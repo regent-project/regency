@@ -6,9 +6,9 @@
 use std::path::PathBuf;
 
 use regencylib::config::{CouchDbConfig, RabbitMqConfig, SecretsConfig};
-use regencylib::control::{AbortPublisher, environment};
+use regencylib::control::{CancelPublisher, environment};
 use regencylib::couch::Couch;
-use regencylib::messages::AbortRequest;
+use regencylib::messages::CancelRequest;
 use regencylib::security::{Level, check_internal};
 use regencylib::topology::{TopologyConfig, declare_control_stream};
 use regent_sdk::secrets::SecretReference;
@@ -189,10 +189,10 @@ async fn level_3_internal_links_with_mutual_tls() {
     let environment = environment(&rabbitmq, &secrets)
         .await
         .expect("stream over TLS");
-    AbortPublisher::new(&environment)
+    CancelPublisher::new(&environment)
         .await
         .expect("stream producer")
-        .publish(&AbortRequest::new("tls-test", "test"))
+        .publish(&CancelRequest::new("tls-test", "test"))
         .await
         .expect("published over TLS");
 

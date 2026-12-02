@@ -57,6 +57,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-gateway"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "lapin",
+ "prometheus",
+ "protobuf 4.36.1-release",
+ "rand 0.9.5",
+ "rcgen",
+ "regencylib",
+ "regent-sdk",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "x509-parser",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -196,6 +227,45 @@ name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+
+[[package]]
+name = "api"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "argon2 0.5.3",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures",
+ "hex",
+ "http",
+ "jsonwebtoken",
+ "lapin",
+ "prometheus",
+ "protobuf 4.36.1-release",
+ "rand 0.9.5",
+ "rcgen",
+ "regencylib",
+ "regent-sdk",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-web",
+ "tower-http",
+ "tower-layer",
+ "tracing",
+ "url",
+ "yaml_serde",
+]
 
 [[package]]
 name = "ar_archive_writer"
@@ -555,45 +625,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "backend"
-version = "0.8.0"
-dependencies = [
- "anyhow",
- "argon2 0.5.3",
- "base64 0.22.1",
- "chrono",
- "clap",
- "futures",
- "hex",
- "http",
- "jsonwebtoken",
- "lapin",
- "prometheus",
- "protobuf 4.36.1-release",
- "rand 0.9.5",
- "rcgen",
- "regencylib",
- "regent-sdk",
- "reqwest",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-util",
- "tonic",
- "tonic-web",
- "tower-http",
- "tower-layer",
- "tracing",
- "url",
- "yaml_serde",
 ]
 
 [[package]]
@@ -1609,25 +1640,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "dbwriter"
-version = "0.8.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "futures",
- "lapin",
- "prometheus",
- "regencylib",
- "regent-sdk",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "defmt"
 version = "0.3.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2038,37 +2050,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "endpoint"
-version = "0.8.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "futures",
- "lapin",
- "prometheus",
- "protobuf 4.36.1-release",
- "rand 0.9.5",
- "rcgen",
- "regencylib",
- "regent-sdk",
- "reqwest",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-util",
- "tonic",
- "tracing",
- "x509-parser",
-]
-
-[[package]]
 name = "enum-ordinalize"
 version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2292,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -6368,6 +6349,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "recorder"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "lapin",
+ "prometheus",
+ "regencylib",
+ "regent-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6398,7 +6398,7 @@ dependencies = [
 
 [[package]]
 name = "regency-aio"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6418,7 +6418,7 @@ dependencies = [
 
 [[package]]
 name = "regencyctl"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6437,7 +6437,7 @@ dependencies = [
 
 [[package]]
 name = "regencylib"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -6479,9 +6479,9 @@ dependencies = [
 
 [[package]]
 name = "regent-sdk"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90e846d0a9f484984dae28c4711abff7d4a44f788e1503897d195704c672770b"
+checksum = "2072559af44a3543e383e91931f87f5ebda78fe7d9630a7a280f9ab8cfb499b1"
 dependencies = [
  "bytes",
  "chrono",
@@ -6674,7 +6674,7 @@ dependencies = [
 
 [[package]]
 name = "runner"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6981,7 +6981,7 @@ dependencies = [
 
 [[package]]
 name = "scheduler"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7563,7 +7563,7 @@ dependencies = [
 
 [[package]]
 name = "sourcesync"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",

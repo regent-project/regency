@@ -23,9 +23,9 @@ fn packaged_configurations_parse() {
     use regencylib::services::*;
     deserialize::<scheduler::Config>(&table("scheduler")).unwrap();
     deserialize::<runner::Config>(&table("runner")).unwrap();
-    deserialize::<dbwriter::Config>(&table("dbwriter")).unwrap();
-    deserialize::<backend::Config>(&table("backend")).unwrap();
-    deserialize::<endpoint::Config>(&table("endpoint")).unwrap();
+    deserialize::<recorder::Config>(&table("recorder")).unwrap();
+    deserialize::<api::Config>(&table("api")).unwrap();
+    deserialize::<agent_gateway::Config>(&table("agent-gateway")).unwrap();
     deserialize::<sourcesync::Config>(&table("sourcesync")).unwrap();
 }
 
@@ -35,9 +35,9 @@ fn packaged_configurations_are_hardened() {
     for service in [
         "scheduler",
         "runner",
-        "dbwriter",
-        "backend",
-        "endpoint",
+        "recorder",
+        "api",
+        "agent-gateway",
         "sourcesync",
     ] {
         let common: regencylib::config::CommonConfig = deserialize(&table(service)).unwrap();
@@ -48,8 +48,8 @@ fn packaged_configurations_are_hardened() {
             .check_internal(true, true)
             .unwrap_or_else(|e| panic!("{service}: {e}"));
     }
-    let backend: regencylib::services::backend::Config = deserialize(&table("backend")).unwrap();
-    for check in regencylib::services::backend::external_checks(&backend) {
+    let api: regencylib::services::api::Config = deserialize(&table("api")).unwrap();
+    for check in regencylib::services::api::external_checks(&api) {
         check.unwrap();
     }
 }
@@ -60,9 +60,9 @@ fn windows_configurations_parse_and_differ_only_by_paths() {
     let windows = |s| table_in("windows", s);
     deserialize::<scheduler::Config>(&windows("scheduler")).unwrap();
     deserialize::<runner::Config>(&windows("runner")).unwrap();
-    deserialize::<dbwriter::Config>(&windows("dbwriter")).unwrap();
-    deserialize::<backend::Config>(&windows("backend")).unwrap();
-    deserialize::<endpoint::Config>(&windows("endpoint")).unwrap();
+    deserialize::<recorder::Config>(&windows("recorder")).unwrap();
+    deserialize::<api::Config>(&windows("api")).unwrap();
+    deserialize::<agent_gateway::Config>(&windows("agent-gateway")).unwrap();
     deserialize::<sourcesync::Config>(&windows("sourcesync")).unwrap();
     let runner: runner::Config = deserialize(&windows("runner")).unwrap();
     assert!(
@@ -81,9 +81,9 @@ fn health_ports_differ_between_services() {
     for service in [
         "scheduler",
         "runner",
-        "dbwriter",
-        "backend",
-        "endpoint",
+        "recorder",
+        "api",
+        "agent-gateway",
         "sourcesync",
     ] {
         let common: regencylib::config::CommonConfig = deserialize(&table(service)).unwrap();

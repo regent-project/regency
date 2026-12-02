@@ -1,13 +1,13 @@
 //! Live view of running jobs (D24), over the RabbitMQ stream `regency.live`.
 //!
-//! - Producers (runner, endpoint) publish batches of regent-sdk `LiveUpdate`s,
-//!   each batch a regent-sdk `ReportLiveRequest` (the message proactive hosts
-//!   already send to the endpoint, forwarded as-is). Best effort: a producer
+//! - Producers (runner, agent gateway) publish batches of regent-sdk `LiveUpdate`s,
+//!   each batch a regent-sdk `ReportLiveRequest` (the message agent-based hosts
+//!   already send to the agent gateway, forwarded as-is). Best effort: a producer
 //!   never waits for the stream, and drops what it cannot send.
-//! - Every backend replica follows the stream ([`follow`]) and serves the live
+//! - Every api replica follows the stream ([`follow`]) and serves the live
 //!   views from memory.
 //! - The run's log (regent-sdk `RunLog`), cropped to the `run_log_max_bytes`
-//!   setting, travels with the outcome ([`crate::messages::set_run_log`]).
+//!   setting, travels with the report ([`crate::messages::set_run_log`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -193,7 +193,7 @@ pub fn start(
 }
 
 /// Apply regency's `run_log_max_bytes` (0 = keep none) to a `RunLog`
-/// received from elsewhere (e.g. a proactive host): `None` when no log is to
+/// received from elsewhere (e.g. an agent-based host): `None` when no log is to
 /// be kept. A log within the limit is forwarded unchanged (unknown fields
 /// included, D6); a larger one is cropped.
 pub fn crop_run_log(
@@ -340,13 +340,13 @@ impl RunLogLimit {
 mod tests {
     use super::*;
     use regent_sdk::hosts::live::{LiveEvent, OutputStream};
-    use regent_sdk::task::Job;
+    use regent_sdk::task::Mode;
 
     fn line(seq: u64, text: &str) -> LiveUpdate {
         LiveUpdate {
             run_id: "job-1".into(),
             host_id: "web-01".into(),
-            job: Job::Assess,
+            mode: Mode::Assess,
             seq,
             at: chrono::Utc::now(),
             event: LiveEvent::Output {

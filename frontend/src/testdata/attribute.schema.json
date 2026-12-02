@@ -9,7 +9,7 @@
       "pattern": "^[0-9]+(\\.[0-9]+)*$",
       "type": "string"
     },
-    "AlloyExpectedState": {
+    "AlloyDesiredState": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -66,7 +66,7 @@
         }
       ]
     },
-    "AppleMpsExpectedState": {
+    "AppleMpsDesiredState": {
       "description": "Desired state of the Apple MPS (Metal) prerequisites.\n\nType-system-first: each variant carries only the parameters that make\nsense for it. `Absent` removes the Xcode Command Line Tools — the only\nremovable MPS component, MPS itself is part of macOS — and needs no\nparameters. `Present` carries the requested prerequisite checks, each\noptional; with none set it simply asserts the host is a Mac (a hardware\n`Ping`).",
       "oneOf": [
         {
@@ -117,7 +117,7 @@
         }
       ]
     },
-    "ApptainerExpectedState": {
+    "ApptainerDesiredState": {
       "additionalProperties": false,
       "properties": {
         "Name": {
@@ -393,7 +393,7 @@
         }
       ]
     },
-    "AptExpectedState": {
+    "AptDesiredState": {
       "anyOf": [
         {
           "const": "SystemUpToDate",
@@ -407,7 +407,7 @@
               "type": "string"
             },
             "State": {
-              "$ref": "#/$defs/PackageExpectedState"
+              "$ref": "#/$defs/PackageState"
             }
           },
           "required": [
@@ -418,7 +418,7 @@
         }
       ]
     },
-    "AptRepoExpectedState": {
+    "AptRepoDesiredState": {
       "additionalProperties": false,
       "description": "Configuration for an APT repository\n\nManages an APT repository source file in `/etc/apt/sources.list.d/`.\nSupports two formats:\n\n**Legacy** (.list): set `repo` to the full one-liner string\n  `repo: \"deb https://... focal main\"`\n\n**Deb822** (.sources): set `types`, `uris`, `suites` (and optionally `components`,\n  `signed_by`, `architectures`, `enabled`)\n\n`filename` (without extension) is required in both cases.",
       "properties": {
@@ -443,7 +443,7 @@
           "default": null
         },
         "State": {
-          "$ref": "#/$defs/RepoExpectedStatus"
+          "$ref": "#/$defs/RepoState"
         }
       },
       "required": [
@@ -540,7 +540,7 @@
           "additionalProperties": false,
           "properties": {
             "Apt": {
-              "$ref": "#/$defs/AptExpectedState"
+              "$ref": "#/$defs/AptDesiredState"
             }
           },
           "required": [
@@ -552,7 +552,7 @@
           "additionalProperties": false,
           "properties": {
             "AptRepo": {
-              "$ref": "#/$defs/AptRepoExpectedState"
+              "$ref": "#/$defs/AptRepoDesiredState"
             }
           },
           "required": [
@@ -564,7 +564,7 @@
           "additionalProperties": false,
           "properties": {
             "YumDnf": {
-              "$ref": "#/$defs/YumDnfExpectedState"
+              "$ref": "#/$defs/YumDnfDesiredState"
             }
           },
           "required": [
@@ -576,7 +576,7 @@
           "additionalProperties": false,
           "properties": {
             "DnfRepo": {
-              "$ref": "#/$defs/DnfRepoExpectedState"
+              "$ref": "#/$defs/DnfRepoDesiredState"
             }
           },
           "required": [
@@ -588,7 +588,7 @@
           "additionalProperties": false,
           "properties": {
             "Dns": {
-              "$ref": "#/$defs/DnsExpectedState"
+              "$ref": "#/$defs/DnsDesiredState"
             }
           },
           "required": [
@@ -600,7 +600,7 @@
           "additionalProperties": false,
           "properties": {
             "Dhcp": {
-              "$ref": "#/$defs/DhcpExpectedState"
+              "$ref": "#/$defs/DhcpDesiredState"
             }
           },
           "required": [
@@ -612,7 +612,7 @@
           "additionalProperties": false,
           "properties": {
             "Pacman": {
-              "$ref": "#/$defs/PacmanExpectedState"
+              "$ref": "#/$defs/PacmanDesiredState"
             }
           },
           "required": [
@@ -624,7 +624,7 @@
           "additionalProperties": false,
           "properties": {
             "LineInFile": {
-              "$ref": "#/$defs/LineInFileExpectedState"
+              "$ref": "#/$defs/LineInFileDesiredState"
             }
           },
           "required": [
@@ -636,7 +636,7 @@
           "additionalProperties": false,
           "properties": {
             "Debug": {
-              "$ref": "#/$defs/DebugExpectedState"
+              "$ref": "#/$defs/DebugDesiredState"
             }
           },
           "required": [
@@ -648,7 +648,7 @@
           "additionalProperties": false,
           "properties": {
             "Ping": {
-              "$ref": "#/$defs/PingExpectedState"
+              "$ref": "#/$defs/PingDesiredState"
             }
           },
           "required": [
@@ -660,7 +660,7 @@
           "additionalProperties": false,
           "properties": {
             "Service": {
-              "$ref": "#/$defs/ServiceExpectedState"
+              "$ref": "#/$defs/ServiceDesiredState"
             }
           },
           "required": [
@@ -672,7 +672,7 @@
           "additionalProperties": false,
           "properties": {
             "Command": {
-              "$ref": "#/$defs/CommandExpectedState"
+              "$ref": "#/$defs/CommandDesiredState"
             }
           },
           "required": [
@@ -684,7 +684,7 @@
           "additionalProperties": false,
           "properties": {
             "User": {
-              "$ref": "#/$defs/UserExpectedState"
+              "$ref": "#/$defs/UserDesiredState"
             }
           },
           "required": [
@@ -696,7 +696,7 @@
           "additionalProperties": false,
           "properties": {
             "Group": {
-              "$ref": "#/$defs/GroupExpectedState"
+              "$ref": "#/$defs/GroupDesiredState"
             }
           },
           "required": [
@@ -708,7 +708,7 @@
           "additionalProperties": false,
           "properties": {
             "Cron": {
-              "$ref": "#/$defs/CronExpectedState"
+              "$ref": "#/$defs/CronDesiredState"
             }
           },
           "required": [
@@ -720,7 +720,7 @@
           "additionalProperties": false,
           "properties": {
             "Hostname": {
-              "$ref": "#/$defs/HostnameExpectedState"
+              "$ref": "#/$defs/HostnameDesiredState"
             }
           },
           "required": [
@@ -732,7 +732,7 @@
           "additionalProperties": false,
           "properties": {
             "Iptables": {
-              "$ref": "#/$defs/IptablesExpectedState"
+              "$ref": "#/$defs/IptablesDesiredState"
             }
           },
           "required": [
@@ -744,7 +744,7 @@
           "additionalProperties": false,
           "properties": {
             "Ollama": {
-              "$ref": "#/$defs/OllamaExpectedState"
+              "$ref": "#/$defs/OllamaDesiredState"
             }
           },
           "required": [
@@ -756,7 +756,7 @@
           "additionalProperties": false,
           "properties": {
             "Onnx": {
-              "$ref": "#/$defs/OnnxExpectedState"
+              "$ref": "#/$defs/OnnxDesiredState"
             }
           },
           "required": [
@@ -768,7 +768,7 @@
           "additionalProperties": false,
           "properties": {
             "Template": {
-              "$ref": "#/$defs/TemplateExpectedState"
+              "$ref": "#/$defs/TemplateDesiredState"
             }
           },
           "required": [
@@ -780,7 +780,7 @@
           "additionalProperties": false,
           "properties": {
             "Docker": {
-              "$ref": "#/$defs/DockerExpectedState"
+              "$ref": "#/$defs/DockerDesiredState"
             }
           },
           "required": [
@@ -792,7 +792,7 @@
           "additionalProperties": false,
           "properties": {
             "Podman": {
-              "$ref": "#/$defs/PodmanExpectedState"
+              "$ref": "#/$defs/PodmanDesiredState"
             }
           },
           "required": [
@@ -804,7 +804,7 @@
           "additionalProperties": false,
           "properties": {
             "Apptainer": {
-              "$ref": "#/$defs/ApptainerExpectedState"
+              "$ref": "#/$defs/ApptainerDesiredState"
             }
           },
           "required": [
@@ -816,7 +816,7 @@
           "additionalProperties": false,
           "properties": {
             "Enroot": {
-              "$ref": "#/$defs/EnrootExpectedState"
+              "$ref": "#/$defs/EnrootDesiredState"
             }
           },
           "required": [
@@ -828,7 +828,7 @@
           "additionalProperties": false,
           "properties": {
             "NvidiaDriver": {
-              "$ref": "#/$defs/NvidiaDriverExpectedState"
+              "$ref": "#/$defs/NvidiaDriverDesiredState"
             }
           },
           "required": [
@@ -840,7 +840,7 @@
           "additionalProperties": false,
           "properties": {
             "NvidiaContainerToolkit": {
-              "$ref": "#/$defs/NvidiaContainerToolkitExpectedState"
+              "$ref": "#/$defs/NvidiaContainerToolkitDesiredState"
             }
           },
           "required": [
@@ -852,7 +852,7 @@
           "additionalProperties": false,
           "properties": {
             "AppleMps": {
-              "$ref": "#/$defs/AppleMpsExpectedState"
+              "$ref": "#/$defs/AppleMpsDesiredState"
             }
           },
           "required": [
@@ -864,7 +864,7 @@
           "additionalProperties": false,
           "properties": {
             "Storage": {
-              "$ref": "#/$defs/StorageExpectedState"
+              "$ref": "#/$defs/StorageDesiredState"
             }
           },
           "required": [
@@ -876,7 +876,7 @@
           "additionalProperties": false,
           "properties": {
             "FluentBit": {
-              "$ref": "#/$defs/FluentBitExpectedState"
+              "$ref": "#/$defs/FluentBitDesiredState"
             }
           },
           "required": [
@@ -888,7 +888,7 @@
           "additionalProperties": false,
           "properties": {
             "NodeExporter": {
-              "$ref": "#/$defs/NodeExporterExpectedState"
+              "$ref": "#/$defs/NodeExporterDesiredState"
             }
           },
           "required": [
@@ -900,7 +900,7 @@
           "additionalProperties": false,
           "properties": {
             "OtelCollector": {
-              "$ref": "#/$defs/OtelCollectorExpectedState"
+              "$ref": "#/$defs/OtelCollectorDesiredState"
             }
           },
           "required": [
@@ -912,7 +912,7 @@
           "additionalProperties": false,
           "properties": {
             "Alloy": {
-              "$ref": "#/$defs/AlloyExpectedState"
+              "$ref": "#/$defs/AlloyDesiredState"
             }
           },
           "required": [
@@ -949,7 +949,7 @@
       "description": "IPv4 or IPv6 address, with an optional prefix length (e.g. 10.0.0.0/8)",
       "type": "string"
     },
-    "CommandExpectedState": {
+    "CommandDesiredState": {
       "additionalProperties": false,
       "description": "Configuration for a shell command to execute\n\nThe command will be executed each time compliance is assessed. Use this for\nidempotent commands or one-time setup tasks.",
       "properties": {
@@ -1036,7 +1036,7 @@
         }
       ]
     },
-    "CronExpectedState": {
+    "CronDesiredState": {
       "additionalProperties": false,
       "properties": {
         "Command": {
@@ -1050,32 +1050,32 @@
             "null"
           ]
         },
-        "Schedule": {
-          "$ref": "#/$defs/CronSchedule"
+        "Recurrence": {
+          "$ref": "#/$defs/CronRecurrence"
         },
         "State": {
-          "$ref": "#/$defs/CronExpectedStatus"
+          "$ref": "#/$defs/CronState"
         },
         "Target": {
           "$ref": "#/$defs/CronTarget"
         }
       },
       "required": [
-        "Schedule",
+        "Recurrence",
         "Command",
         "State",
         "Target"
       ],
       "type": "object"
     },
-    "CronExpectedStatus": {
+    "CronState": {
       "enum": [
         "Present",
         "Absent"
       ],
       "type": "string"
     },
-    "CronSchedule": {
+    "CronRecurrence": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -1141,7 +1141,7 @@
       ]
     },
     "CronSpecialTime": {
-      "description": "Special time strings for cron schedules\n\nThese are shortcuts for common scheduling patterns like @daily, @weekly, etc.",
+      "description": "Special time strings for cron recurrences\n\nThese are shortcuts for common scheduling patterns like @daily, @weekly, etc.",
       "oneOf": [
         {
           "const": "Reboot",
@@ -1217,7 +1217,7 @@
       "description": "CUDA toolkit version `<major>.<minor>` (e.g. `12.8`, `13.0`)",
       "type": "string"
     },
-    "DebugExpectedState": {
+    "DebugDesiredState": {
       "additionalProperties": false,
       "description": "Configuration for a debug message",
       "properties": {
@@ -1315,7 +1315,7 @@
         }
       ]
     },
-    "DhcpExpectedState": {
+    "DhcpDesiredState": {
       "properties": {
         "Check": {
           "$ref": "#/$defs/DhcpCheckBehavior"
@@ -1336,7 +1336,7 @@
       ],
       "type": "object"
     },
-    "DnfRepoExpectedState": {
+    "DnfRepoDesiredState": {
       "description": "Manages a repository section inside a `.repo` file in `/etc/yum.repos.d/`.",
       "oneOf": [
         {
@@ -1504,7 +1504,7 @@
         }
       ]
     },
-    "DnsExpectedState": {
+    "DnsDesiredState": {
       "anyOf": [
         {
           "properties": {
@@ -1900,7 +1900,7 @@
         }
       ]
     },
-    "DockerExpectedState": {
+    "DockerDesiredState": {
       "additionalProperties": false,
       "properties": {
         "Name": {
@@ -1956,7 +1956,7 @@
       ],
       "description": "Driver branch of the open kernel modules: `Latest` or a branch number (e.g. `580`)"
     },
-    "EnrootExpectedState": {
+    "EnrootDesiredState": {
       "additionalProperties": false,
       "properties": {
         "Name": {
@@ -2206,7 +2206,7 @@
         }
       ]
     },
-    "FluentBitExpectedState": {
+    "FluentBitDesiredState": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -2298,7 +2298,7 @@
         }
       ]
     },
-    "GroupExpectedState": {
+    "GroupDesiredState": {
       "additionalProperties": false,
       "description": "Configuration for a system group",
       "properties": {
@@ -2313,7 +2313,7 @@
           "type": "string"
         },
         "State": {
-          "$ref": "#/$defs/GroupExpectedStatus"
+          "$ref": "#/$defs/GroupState"
         }
       },
       "required": [
@@ -2322,7 +2322,7 @@
       ],
       "type": "object"
     },
-    "GroupExpectedStatus": {
+    "GroupState": {
       "description": "Desired state of a group",
       "oneOf": [
         {
@@ -2445,7 +2445,7 @@
       "description": "Host device, CLI syntax: `host_path[:container_path[:permissions]]`\n(container path defaults to the host path, permissions to `rwm`)",
       "type": "string"
     },
-    "HostnameExpectedState": {
+    "HostnameDesiredState": {
       "additionalProperties": false,
       "properties": {
         "Method": {
@@ -2586,7 +2586,7 @@
         }
       ]
     },
-    "IptablesExpectedState": {
+    "IptablesDesiredState": {
       "description": "Desired state for an iptables/ip6tables rule\n\nSerializes to YAML with a `State` tag (`Present` or `Absent`) and uses PascalCase for all\nfields. The `IpVersion` defaults to V4 and is omitted when V4.",
       "oneOf": [
         {
@@ -3187,7 +3187,7 @@
         }
       ]
     },
-    "LineExpectedState": {
+    "LineState": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -3244,7 +3244,7 @@
         }
       ]
     },
-    "LineInFileExpectedState": {
+    "LineInFileDesiredState": {
       "additionalProperties": false,
       "properties": {
         "FilePath": {
@@ -3255,7 +3255,7 @@
           "$ref": "#/$defs/Line"
         },
         "State": {
-          "$ref": "#/$defs/LineExpectedState",
+          "$ref": "#/$defs/LineState",
           "description": "Line to ensure is present or absent. Default state: Present."
         }
       },
@@ -3458,7 +3458,7 @@
       "description": "Name of a network to attach the container to.\n\nNetwork modes (`host`, `none`, `container:...`, and Podman's `slirp4netns`, `pasta`,\n`private`, `ns:...`) are not network names: `host` and `none` are expressed with the `Host`\nand `Isolated` networking variants of each attribute, the others are not supported.",
       "type": "string"
     },
-    "NodeExporterExpectedState": {
+    "NodeExporterDesiredState": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -3559,7 +3559,7 @@
       },
       "type": "object"
     },
-    "NvidiaContainerToolkitExpectedState": {
+    "NvidiaContainerToolkitDesiredState": {
       "additionalProperties": false,
       "properties": {
         "State": {
@@ -3626,7 +3626,7 @@
       },
       "type": "object"
     },
-    "NvidiaDriverExpectedState": {
+    "NvidiaDriverDesiredState": {
       "additionalProperties": false,
       "properties": {
         "State": {
@@ -3725,7 +3725,7 @@
       },
       "type": "object"
     },
-    "OllamaExpectedState": {
+    "OllamaDesiredState": {
       "oneOf": [
         {
           "properties": {
@@ -3803,7 +3803,7 @@
       "description": "`Latest`, or a version such as `0.5.4`",
       "type": "string"
     },
-    "OnnxExpectedState": {
+    "OnnxDesiredState": {
       "oneOf": [
         {
           "properties": {
@@ -3889,7 +3889,7 @@
         }
       ]
     },
-    "OtelCollectorExpectedState": {
+    "OtelCollectorDesiredState": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -3963,14 +3963,14 @@
         }
       ]
     },
-    "PackageExpectedState": {
+    "PackageState": {
       "enum": [
         "Present",
         "Absent"
       ],
       "type": "string"
     },
-    "PacmanExpectedState": {
+    "PacmanDesiredState": {
       "anyOf": [
         {
           "const": "SystemUpgrade",
@@ -3984,7 +3984,7 @@
               "type": "string"
             },
             "State": {
-              "$ref": "#/$defs/PackageExpectedState"
+              "$ref": "#/$defs/PackageState"
             }
           },
           "required": [
@@ -4008,7 +4008,7 @@
       ],
       "description": "A parameter that can be either a clear value or a secret reference.\n\nThis enum allows attributes to accept parameters that are either provided\ndirectly or retrieved from a secret provider.\n\n# Example\n\n```no_run\n\n// Clear parameter\nlet param1: Parameter<String> = Parameter::Clear(\"hello\".to_string());\n\n// Secret parameter\nlet param2: Parameter<String> = Parameter::Secret(\n    SecretReference::from(\"my_secret\", Some(\"files\".to_string()))\n);\n```"
     },
-    "PingExpectedState": {
+    "PingDesiredState": {
       "additionalProperties": false,
       "description": "Configuration for a host connectivity check\n\nThis attribute checks if the host is reachable by running a simple `id` command.\nIt does not require any additional parameters.",
       "type": "object"
@@ -4285,7 +4285,7 @@
         }
       ]
     },
-    "PodmanExpectedState": {
+    "PodmanDesiredState": {
       "additionalProperties": false,
       "properties": {
         "Name": {
@@ -4517,8 +4517,8 @@
       },
       "type": "object"
     },
-    "Privilege": {
-      "description": "Specifies the privilege level for command execution.\n\nThis enum determines how commands are executed on the target host,\nincluding whether privilege escalation is used.\n\n# Variants\n\n- `None`: Execute as the currently authenticated user\n- `WithSudo`: Execute with `sudo` for root privileges\n- `WithSudoRs`: Execute with `sudo-rs` for root privileges\n\n# Example\n\n```no_run\nuse regent_sdk::Privilege;\n\n// Execute as current user\nlet privilege = Privilege::None;\n\n// Execute with sudo\nlet privilege = Privilege::WithSudo;\n\n// Execute with sudo-rs\nlet privilege = Privilege::WithSudoRs;\n```",
+    "Become": {
+      "description": "Specifies the privilege level for command execution.\n\nThis enum determines how commands are executed on the target host,\nincluding whether privilege escalation is used.\n\n# Variants\n\n- `None`: Execute as the currently authenticated user\n- `Sudo`: Execute with `sudo` for root privileges\n- `SudoRs`: Execute with `sudo-rs` for root privileges\n\n# Example\n\n```no_run\nuse regent_sdk::Become;\n\n// Execute as current user\nlet privilege = Become::None;\n\n// Execute with sudo\nlet privilege = Become::Sudo;\n\n// Execute with sudo-rs\nlet privilege = Become::SudoRs;\n```",
       "oneOf": [
         {
           "const": "None",
@@ -4526,12 +4526,12 @@
           "type": "string"
         },
         {
-          "const": "WithSudo",
+          "const": "Sudo",
           "description": "Run command with sudo for root privileges.",
           "type": "string"
         },
         {
-          "const": "WithSudoRs",
+          "const": "SudoRs",
           "description": "Run command with sudo-rs for root privileges.",
           "type": "string"
         }
@@ -4760,7 +4760,7 @@
       ],
       "type": "string"
     },
-    "RepoExpectedStatus": {
+    "RepoState": {
       "enum": [
         "Present",
         "Absent"
@@ -4855,7 +4855,7 @@
       ],
       "type": "string"
     },
-    "ServiceExpectedState": {
+    "ServiceDesiredState": {
       "anyOf": [
         {
           "description": "Manage the service's running state and/or boot enablement\n\nNote: The `enabled` field is only present in this variant to respect the semantics\nthat enabled state is managed alongside running state.",
@@ -4871,7 +4871,7 @@
             "State": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/ServiceExpectedStatus"
+                  "$ref": "#/$defs/ServiceState"
                 },
                 {
                   "type": "null"
@@ -4908,15 +4908,15 @@
       ],
       "description": "Configuration for a system service\n\nThis enum represents the desired state for a system service, supporting configurations:\n- `State`: Manage the service's running state (started/stopped) and/or boot enablement\n- `Action`: Manage unconditional actions (restart/reload)\n\n# YAML Representation\n\n## State with enabled:\n```yaml\nName: httpd\nState: Started\nEnabled: true\n```\n\n## State only:\n```yaml\nName: nginx\nState: Started\n```\n\n## Enabled only:\n```yaml\nName: mysql\nEnabled: true\n```\n\n## Action only:\n```yaml\nName: nginx\nAction: Restarted\n```"
     },
-    "ServiceExpectedStatus": {
+    "ServiceState": {
       "enum": [
         "Started",
         "Stopped"
       ],
       "type": "string"
     },
-    "StorageExpectedState": {
-      "description": "Expected state for storage monitoring on a filesystem or mount point.\n\nWhen the storage usage breaches the configured [`Threshold`], the optional\ncleanup commands are executed one by one to free up space.",
+    "StorageDesiredState": {
+      "description": "Desired state for storage monitoring on a filesystem or mount point.\n\nWhen the storage usage breaches the configured [`Threshold`], the optional\ncleanup commands are executed one by one to free up space.",
       "properties": {
         "Cleanup": {
           "description": "List of shell commands, executed sequentially, to clean up storage",
@@ -5009,7 +5009,7 @@
       ],
       "type": "object"
     },
-    "TemplateExpectedState": {
+    "TemplateDesiredState": {
       "additionalProperties": false,
       "properties": {
         "Context": {
@@ -5220,7 +5220,7 @@
       },
       "type": "object"
     },
-    "UserExpectedState": {
+    "UserDesiredState": {
       "additionalProperties": false,
       "description": "Configuration for a user account\n\nThe `append` field controls whether supplementary groups are appended to existing groups\nor replaced entirely.",
       "properties": {
@@ -5228,7 +5228,7 @@
           "type": "string"
         },
         "State": {
-          "$ref": "#/$defs/UserExpectedStatus",
+          "$ref": "#/$defs/UserState",
           "description": "Desired state of the user (defaults to Present if not specified)"
         }
       },
@@ -5238,7 +5238,7 @@
       ],
       "type": "object"
     },
-    "UserExpectedStatus": {
+    "UserState": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -5283,7 +5283,7 @@
         }
       ]
     },
-    "YumDnfExpectedState": {
+    "YumDnfDesiredState": {
       "anyOf": [
         {
           "const": "SystemUpToDate",
@@ -5297,7 +5297,7 @@
               "type": "string"
             },
             "State": {
-              "$ref": "#/$defs/PackageExpectedState"
+              "$ref": "#/$defs/PackageState"
             }
           },
           "required": [
@@ -5320,8 +5320,8 @@
         "null"
       ]
     },
-    "Privilege": {
-      "$ref": "#/$defs/Privilege"
+    "Become": {
+      "$ref": "#/$defs/Become"
     },
     "Timeout": {
       "default": null,
@@ -5332,7 +5332,7 @@
     }
   },
   "required": [
-    "Privilege",
+    "Become",
     "Detail"
   ],
   "title": "Attribute",

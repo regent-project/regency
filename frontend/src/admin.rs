@@ -1,7 +1,7 @@
 //! Administration pages of D12/D13: local accounts and API tokens (Users),
-//! Cedar policies (Policies) and the certificate deny list of proactive
+//! Cedar policies (Policies) and the certificate deny list of agent-based
 //! hosts (Revocation, on the Security page). Writes are commands (D10):
-//! backend checks and hashes, dbwriter applies, so lists are reloaded a
+//! api checks and hashes, recorder applies, so lists are reloaded a
 //! moment after a change.
 
 use std::time::Duration;
@@ -14,7 +14,7 @@ use crate::Session;
 use crate::client::{api, authed, client, command_id};
 use crate::config::{confirm, message_view, report};
 
-/// How long dbwriter usually needs to apply a command.
+/// How long recorder usually needs to apply a command.
 const RELOAD_AFTER: Duration = Duration::from_millis(1200);
 
 type Message = RwSignal<Option<(bool, String)>>;
@@ -22,12 +22,12 @@ type Message = RwSignal<Option<(bool, String)>>;
 /// Groups of the shipped role templates (`regencylib::policy::TEMPLATES`).
 const ROLE_GROUPS: &[(&str, &str)] = &[
     ("viewers", "read everything"),
-    ("operators", "read, Assess, abort"),
-    ("enforcers", "read, Assess, Reach, abort"),
+    ("operators", "read, Assess, cancel"),
+    ("enforcers", "read, Assess, Apply, cancel"),
     ("admins", "everything"),
 ];
 
-/// Same rule as backend (`UpsertUser`).
+/// Same rule as api (`UpsertUser`).
 const MIN_PASSWORD: usize = 12;
 
 /// The Cedar schema policies are validated against (D12).
@@ -321,7 +321,7 @@ pub fn UsersConfig() -> impl IntoView {
                     <input type="checkbox" prop:checked=flag(|f| f.disabled)
                         on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.disabled = on }); } />
                 </label>
-                <p class="muted">"Passwords are hashed by backend before anything is stored or sent further. OIDC users are managed by their provider and do not appear here."</p>
+                <p class="muted">"Passwords are hashed by api before anything is stored or sent further. OIDC users are managed by their provider and do not appear here."</p>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>
                     <button on:click=move |_| form.set(None)>"Cancel"</button>
@@ -366,7 +366,7 @@ pub fn UsersConfig() -> impl IntoView {
                                     user.groups.iter().map(|g| view! { <span class="chip"><span class="chip-text">{g.clone()}</span></span> " " }).collect::<Vec<_>>().into_any()
                                 }}</td>
                                 <td>{if disabled {
-                                    view! { <span class="badge not_compliant">"Disabled"</span> }.into_any()
+                                    view! { <span class="badge non_compliant">"Disabled"</span> }.into_any()
                                 } else {
                                     view! { <span class="badge compliant">"Enabled"</span> }.into_any()
                                 }}</td>
@@ -412,12 +412,12 @@ struct PolicyForm {
     text: String,
 }
 
-const NEW_POLICY: &str = r#"// Members of group "dba" may read everything, and Assess / Reach
+const NEW_POLICY: &str = r#"// Members of group "dba" may read everything, and Assess / Apply
 // the hosts of the assignment ui/db.
 permit(principal in Group::"dba", action == Action::"read", resource);
 permit(
   principal in Group::"dba",
-  action in [Action::"assess", Action::"reach"],
+  action in [Action::"assess", Action::"apply"],
   resource in Assignment::"ui/db"
 );
 "#;
@@ -509,7 +509,7 @@ pub fn PoliciesConfig() -> impl IntoView {
                 .upsert_policy(authed(request, &session.token()))
                 .await
                 .map(|_| {
-                    format!("{id}: valid and accepted, every backend replica loads it in a moment")
+                    format!("{id}: valid and accepted, every api replica loads it in a moment")
                 });
             let ok = result.is_ok();
             report(message, session, result);
@@ -575,7 +575,7 @@ pub fn PoliciesConfig() -> impl IntoView {
                 <details>
                     <summary>"Schema: principals, actions and resources"</summary>
                     <pre><code>{CEDAR_SCHEMA}</code></pre>
-                    <p class="muted">"Resource ids: " <code>"Host::\"web-01\""</code> ", " <code>"Assignment::\"<source>/<name>\""</code> ", " <code>"Source::\"<source>\""</code> ", " <code>"ExpectedState::\"<source>/<name>\""</code> ", " <code>"Order::\"<name>\""</code> ", " <code>"Settings::\"global\""</code> "."</p>
+                    <p class="muted">"Resource ids: " <code>"Host::\"web-01\""</code> ", " <code>"Assignment::\"<source>/<name>\""</code> ", " <code>"Source::\"<source>\""</code> ", " <code>"DesiredState::\"<source>/<name>\""</code> ", " <code>"Schedule::\"<name>\""</code> ", " <code>"Settings::\"global\""</code> "."</p>
                 </details>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>
@@ -656,7 +656,7 @@ fn list_to_lines(value: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Proactive hosts refused by the endpoint (D13 deny list), on the
+/// Agent-based hosts refused by the agent gateway (D13 deny list), on the
 /// Security page.
 #[component]
 pub fn Revocation() -> impl IntoView {
@@ -703,16 +703,16 @@ pub fn Revocation() -> impl IntoView {
             }
             let _ = message.try_set(Some((
                 true,
-                "deny lists accepted: every endpoint replica applies them in a moment".into(),
+                "deny lists accepted: every agent gateway replica applies them in a moment".into(),
             )));
             set_timeout(load, RELOAD_AFTER);
         });
     };
     view! {
-        <h2>"Certificate revocation " <span class="muted">"(proactive hosts)"</span></h2>
+        <h2>"Certificate revocation " <span class="muted">"(agent-based hosts)"</span></h2>
         {message_view(message)}
         <div class="card form">
-            <p class="muted">"The endpoint refuses every connection matching one of these lists, one entry per line. Deleting a host also drops its pinned self-signed certificate; revoking keeps it out even if it enrolls again."</p>
+            <p class="muted">"The agent gateway refuses every connection matching one of these lists, one entry per line. Deleting a host also drops its pinned self-signed certificate; revoking keeps it out even if it enrolls again."</p>
             {DENY_LISTS.iter().zip(lists).map(|((_, label, placeholder), list)| view! {
                 <label>{*label}
                     <textarea spellcheck="false" rows="4" placeholder=*placeholder

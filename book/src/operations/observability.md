@@ -15,9 +15,9 @@ OpenTelemetry Collector…):
 
 - Fixed keys: `timestamp`, `level`, `service`, `instance`, `version`,
   `target`, `message`, `span`.
-- Ids are shared across services (`job_id`, `host_id`, `order_id`,
+- Ids are shared across services (`job_id`, `host_id`, `schedule_id`,
   `command_id`, `principal`…): one query follows a job from the scheduler
-  through the runner to dbwriter.
+  through the runner to recorder.
 - For Loki, use only `service`, `instance` and `level` as labels (low
   cardinality); query the rest as JSON fields.
 - `[log] level` takes `tracing` directives (`info,lapin=warn`); `RUST_LOG`
@@ -36,11 +36,11 @@ Each service serves, on its health port (`[health] listen`):
 | Metric | Service |
 |---|---|
 | `regency_scheduler_tasks_total`, `regency_scheduler_skips_total`, `regency_scheduler_shards` | scheduler |
-| `regency_runner_tasks_total`, `regency_runner_running_tasks`, `regency_runner_reach_partitions` | runner |
-| `regency_dbwriter_writes_total`, `regency_dbwriter_rejected_total` | dbwriter |
-| `regency_endpoint_outcomes_total` | endpoint |
+| `regency_runner_tasks_total`, `regency_runner_running_tasks`, `regency_runner_apply_partitions` | runner |
+| `regency_recorder_writes_total`, `regency_recorder_rejected_total` | recorder |
+| `regency_agent_gateway_outcomes_total` | agent gateway |
 | `regency_sourcesync_syncs_total` | sourcesync |
-| `regency_backend_rpcs_total` | backend |
+| `regency_api_rpcs_total` | api |
 
 The health port is never authenticated: keep it on a private network.
 

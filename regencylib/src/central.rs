@@ -29,9 +29,9 @@ use crate::topology::EX_STATUS;
 pub const SERVICES: [&str; 6] = [
     "scheduler",
     "runner",
-    "dbwriter",
-    "backend",
-    "endpoint",
+    "recorder",
+    "api",
+    "agent-gateway",
     "sourcesync",
 ];
 
@@ -135,7 +135,7 @@ pub fn doc_ids(service: &str, pool: Option<&str>) -> Vec<String> {
     ids
 }
 
-/// Bootstrap keys found in central settings (refused by backend, ignored by
+/// Bootstrap keys found in central settings (refused by api, ignored by
 /// services).
 pub fn bootstrap_keys_in(settings: &toml::Table) -> Vec<String> {
     let mut found = Vec::new();
@@ -443,7 +443,7 @@ pub struct Resolved<T> {
     pub advertised: BTreeMap<String, String>,
 }
 
-/// An instance's status on `regency.status` (JSON), stored by dbwriter as
+/// An instance's status on `regency.status` (JSON), stored by recorder as
 /// `instance:{service}:{instance}` in `regency_state`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceStatus {
@@ -480,7 +480,7 @@ pub struct InstanceStatus {
     #[serde(default)]
     pub restart_pending: bool,
     /// Public material others need to work with this instance (D25), e.g. a
-    /// runner's `ssh_public_key`, the endpoint's `ca_cert`, `server_names`
+    /// runner's `ssh_public_key`, the agent gateway's `ca_cert`, `server_names`
     /// and `port`. Never secrets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub advertised: BTreeMap<String, String>,
@@ -772,7 +772,7 @@ pub async fn startup<T: DeserializeOwned + Serialize + Send + Sync + 'static>(
     resolved
 }
 
-/// Validation by backend of a central document for `service` (D21): refuses
+/// Validation by api of a central document for `service` (D21): refuses
 /// bootstrap keys, and checks the document merged with each live instance's
 /// local layers (or alone when no instance runs; then missing required keys
 /// are tolerated, the instance checks again before restarting).
@@ -798,17 +798,17 @@ pub fn validate(
                 table,
                 crate::services::runner::external_checks,
             ),
-            "dbwriter" => checks_of::<crate::services::dbwriter::Config>(
+            "recorder" => checks_of::<crate::services::recorder::Config>(
                 table,
-                crate::services::dbwriter::external_checks,
+                crate::services::recorder::external_checks,
             ),
-            "backend" => checks_of::<crate::services::backend::Config>(
+            "api" => checks_of::<crate::services::api::Config>(
                 table,
-                crate::services::backend::external_checks,
+                crate::services::api::external_checks,
             ),
-            "endpoint" => checks_of::<crate::services::endpoint::Config>(
+            "agent-gateway" => checks_of::<crate::services::agent_gateway::Config>(
                 table,
-                crate::services::endpoint::external_checks,
+                crate::services::agent_gateway::external_checks,
             ),
             "sourcesync" => checks_of::<crate::services::sourcesync::Config>(
                 table,
@@ -903,10 +903,10 @@ impl PartialEq for InstanceDoc {
 
 /// An instance unseen for this long is shown as gone.
 pub const INSTANCE_GONE_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
-/// An instance unseen for this long is removed by dbwriter.
+/// An instance unseen for this long is removed by recorder.
 pub const INSTANCE_FORGOTTEN_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(7);
 
-/// Store of a central document, for dbwriter.
+/// Store of a central document, for recorder.
 pub fn stored(doc: ServiceConfigDoc) -> Stored<ServiceConfigDoc> {
     Stored::new(config_doc_id(&doc.service, doc.pool.as_deref()), doc)
 }
@@ -922,14 +922,14 @@ mod tests {
     #[test]
     fn layers_in_order_with_origins() {
         let central = t(
-            "[runner]\nassess_concurrency = 4\nreach_prefetch = 2\npool = \"x\"\n[security]\nexternal = 1\ninternal = 0\n",
+            "[runner]\nassess_concurrency = 4\napply_prefetch = 2\npool = \"x\"\n[security]\nexternal = 1\ninternal = 0\n",
         );
-        let file = t("[runner]\nreach_prefetch = 8\n");
+        let file = t("[runner]\napply_prefetch = 8\n");
         let vars = vec![("REGENCY_SECURITY_EXTERNAL".to_string(), "2".to_string())];
         let (effective, origins) = layer(&central, &file, &vars);
         let runner = effective["runner"].as_table().unwrap();
         assert_eq!(runner["assess_concurrency"].as_integer(), Some(4));
-        assert_eq!(runner["reach_prefetch"].as_integer(), Some(8));
+        assert_eq!(runner["apply_prefetch"].as_integer(), Some(8));
         assert!(!runner.contains_key("pool"), "bootstrap key from central");
         assert!(
             !effective["security"]
@@ -939,7 +939,7 @@ mod tests {
         );
         assert_eq!(effective["security"]["external"].as_integer(), Some(2));
         assert_eq!(origins["runner.assess_concurrency"], Origin::Central);
-        assert_eq!(origins["runner.reach_prefetch"], Origin::File);
+        assert_eq!(origins["runner.apply_prefetch"], Origin::File);
         assert_eq!(origins["security.external"], Origin::Env);
     }
 
@@ -947,8 +947,8 @@ mod tests {
     fn validation_refuses_bootstrap_keys_and_weak_settings() {
         let err = validate("runner", &t("[rabbitmq]\nurl = \"amqp://x\"\n"), &[]).unwrap_err();
         assert!(err.contains("rabbitmq"), "{err}");
-        // backend alone: required session_key missing is tolerated
-        validate("backend", &t("[backend]\nsession_ttl_sec = 600\n"), &[]).unwrap();
+        // api alone: required session_key missing is tolerated
+        validate("api", &t("[api]\nsession_ttl_sec = 600\n"), &[]).unwrap();
         // unknown key in a section is not
         assert!(validate("runner", &t("[runner]\nnope = 1\n"), &[]).is_err());
     }
@@ -956,11 +956,11 @@ mod tests {
     #[test]
     fn validation_merges_live_instances_local_layers() {
         let local = serde_json::json!({
-            "backend": { "session_key": { "SecRef": "k" }, "tls_offloaded": false }
+            "api": { "session_key": { "SecRef": "k" }, "tls_offloaded": false }
         });
         let instance = InstanceStatus {
             schema_version: 1,
-            service: "backend".into(),
+            service: "api".into(),
             instance: "b-1".into(),
             version: "0.1.0".into(),
             sdk_version: "x".into(),
@@ -973,8 +973,8 @@ mod tests {
             security_external: 1,
             config: local,
             origins: BTreeMap::from([
-                ("backend.session_key.SecRef".to_string(), Origin::File),
-                ("backend.tls_offloaded".to_string(), Origin::File),
+                ("api.session_key.SecRef".to_string(), Origin::File),
+                ("api.tls_offloaded".to_string(), Origin::File),
             ]),
             central_revisions: BTreeMap::new(),
             central: true,
@@ -983,12 +983,12 @@ mod tests {
             advertised: BTreeMap::new(),
         };
         validate(
-            "backend",
+            "api",
             &t("[security]\nexternal = 1\n"),
             std::slice::from_ref(&instance),
         )
         .unwrap();
-        let err = validate("backend", &t("[security]\nexternal = 2\n"), &[instance]).unwrap_err();
+        let err = validate("api", &t("[security]\nexternal = 2\n"), &[instance]).unwrap_err();
         assert!(err.contains("b-1") && err.contains("TLS"), "{err}");
     }
 }

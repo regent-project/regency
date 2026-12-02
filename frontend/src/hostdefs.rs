@@ -48,7 +48,7 @@ impl HostForm {
             source_id: str_of(item, "source_id"),
             host_id: str_of(item, "host_id"),
             endpoint: str_of(builder, "Endpoint"),
-            connection: pretty(&builder["HostConnectionMethod"]),
+            connection: pretty(&builder["Connection"]),
             labels: pairs_text(&item["labels"]),
             pool: str_of(item, "pool"),
             vars: pairs_text(&builder["HostVars"]),
@@ -62,7 +62,7 @@ impl HostForm {
         let connection: Value = if self.connection.trim().is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(&self.connection).map_err(|e| format!("connection method: {e}"))?
+            serde_json::from_str(&self.connection).map_err(|e| format!("connection: {e}"))?
         };
         let vars = parse_pairs(&self.vars)?;
         // D29: labels decide the host's assignments; host and source are built in
@@ -79,7 +79,7 @@ impl HostForm {
             "builder": {
                 "Id": self.host_id.trim(),
                 "Endpoint": self.endpoint.trim(),
-                "HostConnectionMethod": connection,
+                "Connection": connection,
                 "HostVars": if vars.is_empty() { Value::Null } else { Value::Object(vars) },
             },
             "labels": labels,
@@ -334,10 +334,10 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 let kind = kind_of(&source_id);
                 let editable = kind != "git";
                 let builder = &item["builder"];
-                let connection = if builder["HostConnectionMethod"].is_null() {
+                let connection = if builder["Connection"].is_null() {
                     "—".to_string()
                 } else {
-                    serde_json::to_string_pretty(&builder["HostConnectionMethod"]).unwrap_or_default()
+                    serde_json::to_string_pretty(&builder["Connection"]).unwrap_or_default()
                 };
                 let pool = str_of(&item, "pool");
                 let (edit_item, doc_id, delete_source) = (item.clone(), entry.doc_id.clone(), source_id.clone());
@@ -410,7 +410,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 {field("Labels (they decide the host's assignments)", |f| f.labels.clone(), |f, v| f.labels = v, "env=prod, role=web")}
                 {field("Runner pool", |f| f.pool.clone(), |f, v| f.pool = v, "default")}
                 {field("Host vars", |f| f.vars.clone(), |f, v| f.vars = v, "key=value, ...")}
-                <label>"Connection method (regent-sdk JSON; secrets as references only)"
+                <label>"connection (regent-sdk JSON; secrets as references only)"
                     <textarea rows="8" prop:value=move || form.get().map(|f| f.connection).unwrap_or_default()
                         on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.connection = v }); }></textarea>
                 </label>
@@ -440,7 +440,7 @@ mod tests {
         Entry {
             doc_id: format!("assignment:{source}:{name}"),
             item: json!({ "type": "assignment", "source_id": source, "name": name,
-                "selector": selector, "priority": priority, "expected_states": [] }),
+                "selector": selector, "priority": priority, "desired_states": [] }),
         }
     }
 

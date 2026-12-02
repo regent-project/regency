@@ -13,10 +13,10 @@ The **bootstrap admin** (`admin`) is created at first start with the
 initial password you provide; it can be disabled but not deleted, and is
 always authorized, so no policy can lock everyone out.
 
-After login, backend issues a short-lived session token. Passwords and
-tokens are hashed (argon2id) before they leave backend.
+After login, api issues a short-lived session token. Passwords and
+tokens are hashed (argon2id) before they leave api.
 
-OIDC providers are configured in backend:
+OIDC providers are configured in api:
 
 ```toml
 [[oidc]]
@@ -30,7 +30,7 @@ groups_claim = "groups"
 
 Every read and every command is checked with [Cedar](https://www.cedarpolicy.com)
 policies. Resources form a hierarchy — `Source` ⊃ `Assignment` ⊃ `Host` —
-plus expected states, orders, settings and policies. A host is in an
+plus desired states, schedules, settings and policies. A host is in an
 `Assignment` while its labels match the assignment's selector, so a policy
 on an assignment follows the hosts' labels.
 
@@ -39,8 +39,8 @@ Built-in roles, by group membership:
 | Group | May |
 |---|---|
 | `viewers` | read everything |
-| `operators` | read, Assess, abort |
-| `enforcers` | read, Assess, Reach, abort |
+| `operators` | read, Assess, cancel |
+| `enforcers` | read, Assess, Apply, cancel |
 | `admins` | everything, including settings, configuration, users and policies |
 
 Your own policies narrow or widen this, for example:
@@ -48,10 +48,10 @@ Your own policies narrow or widen this, for example:
 ```cedar
 permit(
   principal in Group::"web-team",
-  action in [Action::"assess", Action::"reach"],
+  action in [Action::"assess", Action::"apply"],
   resource in Assignment::"infra/web"
 );
 ```
 
 Policies are managed through the API (`UpsertPolicy`, `DeletePolicy`),
-validated before they are accepted, and applied by every backend at once.
+validated before they are accepted, and applied by every api at once.

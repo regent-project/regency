@@ -13,10 +13,10 @@ The chart deploys:
   unless you use external ones;
 - the generated secrets (service account passwords, session and enrollment
   keys, bootstrap admin password, cluster cookies) and a built-in CA with
-  the endpoint's certificate — kept across upgrades;
+  the agent gateway's certificate — kept across upgrades;
 - `regencyctl init` as a post-install/post-upgrade hook Job;
-- Services for backend (web UI and API) and the endpoint, and optionally an
-  Ingress for backend.
+- Services for api (web UI and API) and the agent gateway, and optionally an
+  Ingress for api.
 
 ## Main values
 
@@ -27,10 +27,10 @@ The chart deploys:
 | `services.<svc>.env` | `{}` | extra `REGENCY_<SECTION>_<KEY>` variables |
 | `services.runner.pool` | `default` | runner pool |
 | `services.runner.hostSecrets` | `""` | Secret with host credentials, mounted in `/etc/regency/host-secrets` |
-| `services.endpoint.service.type` | `LoadBalancer` | how regops agents reach the endpoint (no TLS-terminating proxy: mTLS end to end) |
-| `services.endpoint.tlsSecret`, `caSecret` | `""` | your own server certificate / CA instead of generated ones |
+| `services.agentGateway.service.type` | `LoadBalancer` | how regops agents reach the agent gateway (no TLS-terminating proxy: mTLS end to end) |
+| `services.agentGateway.tlsSecret`, `caSecret` | `""` | your own server certificate / CA instead of generated ones |
 | `security.internal`, `security.external` | 1, 1 | security levels |
-| `ingress.enabled`, `ingress.host`, `ingress.tlsSecret` | off | ingress to backend (sets `tls_offloaded` when TLS is on) |
+| `ingress.enabled`, `ingress.host`, `ingress.tlsSecret` | off | ingress to api (sets `tls_offloaded` when TLS is on) |
 | `adminPassword` | generated | initial password of `admin` |
 | `existingSecret` | `""` | use your own Secret with every key instead of generated ones |
 | `rabbitmq.enabled`, `couchdb.enabled` | true | bundled clusters; `false` + `*.external.*` for yours |

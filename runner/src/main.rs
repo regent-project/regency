@@ -1,10 +1,10 @@
 //! regency runner (D4, D7): consumes `RegentTask`s of its pool, runs them
-//! against passive hosts (SSH/SSHOQ, through regent-sdk), publishes outcomes.
+//! against agentless hosts (SSH/SSHOQ, through regent-sdk), publishes reports.
 //!
 //! - Assess: shared queue `regency.tasks.<pool>.assess`, competing runners.
-//! - Reach: partitions `regency.tasks.<pool>.<P>.<N>` owned through exclusive
+//! - Apply: partitions `regency.tasks.<pool>.<P>.<N>` owned through exclusive
 //!   lock queues (`regencylib::shard`), at most `ceil(P / live)` each.
-//! - Aborts: follows the stream `regency.control`.
+//! - Cancels: follows the stream `regency.control`.
 //! - Secrets: its own `SecretProvidersPool` (D9).
 
 mod config;
@@ -17,10 +17,10 @@ use std::time::Duration;
 use clap::Parser;
 use lapin::{Channel, Connection};
 use regencylib::amqp::{Handled, Publisher, closed, connect_retrying, consume, consume_on};
-use regencylib::control::{self, Aborts};
+use regencylib::control::{self, Cancels};
 use regencylib::shard::{self, ShardSpec, Watchdog};
 use regencylib::telemetry::{Health, counter, gauge, shutdown_signal};
-use regencylib::topology::{self, assess_queue, reach_queue};
+use regencylib::topology::{self, apply_queue, assess_queue};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -31,14 +31,14 @@ use crate::executor::{Executor, Metrics};
 
 const SERVICE: &str = "runner";
 
-/// Reach partitions consumed on one AMQP channel (see `reach_partitions`).
+/// Apply partitions consumed on one AMQP channel (see `apply_partitions`).
 const PARTITIONS_PER_CHANNEL: u32 = 32;
 
 #[derive(Parser)]
 #[command(
     name = "regency-runner",
     version,
-    about = "regency runner for passive hosts"
+    about = "regency runner for agentless hosts"
 )]
 struct Args {
     #[arg(short, long, default_value_t = regencylib::config::default_path(SERVICE))]
@@ -98,7 +98,7 @@ async fn run(
     health.register("rabbitmq");
     health.register("control");
     let pool = config.runner.pool.clone();
-    info!(pool = %pool, reach_partitions = config.topology.reach_partitions, "runner starting");
+    info!(pool = %pool, apply_partitions = config.topology.apply_partitions, "runner starting");
 
     // shutdown: stop consuming, then stop the tasks left after the grace
     let consuming = CancellationToken::new();
@@ -116,13 +116,13 @@ async fn run(
     }
 
     let lookback = Duration::from_secs(config.runner.control_lookback_sec);
-    let aborts = Aborts::new(lookback + Duration::from_secs(3600));
+    let cancels = Cancels::new(lookback + Duration::from_secs(3600));
     {
         let health = health.clone();
         tokio::spawn(control::follow(
             config.common.rabbitmq.clone(),
             secrets.clone(),
-            aborts.clone(),
+            cancels.clone(),
             lookback,
             drain.clone(),
             move |ok| {
@@ -152,14 +152,14 @@ async fn run(
             &health,
             "regency_runner_tasks_total",
             "Tasks handled, by job and result",
-            &["job", "result"],
+            &["mode", "result"],
         ),
         running: gauge(&health, "regency_runner_running_tasks", "Tasks running now"),
     });
     let owned_gauge = gauge(
         &health,
-        "regency_runner_reach_partitions",
-        "Reach partitions owned",
+        "regency_runner_apply_partitions",
+        "Apply partitions owned",
     );
 
     let name = format!("{SERVICE}/{pool}/{instance}");
@@ -200,7 +200,7 @@ async fn run(
         let executor = Arc::new(Executor::new(
             publisher,
             secrets.clone(),
-            aborts.clone(),
+            cancels.clone(),
             stop_tasks.clone(),
             instance.clone(),
             pool.clone(),
@@ -225,7 +225,7 @@ async fn run(
                 },
             )
         };
-        let reach = reach_partitions(
+        let reach = apply_partitions(
             &config,
             &pool,
             connection.clone(),
@@ -256,8 +256,8 @@ async fn run(
     Ok(())
 }
 
-/// Own Reach partitions (D3 machinery) and consume the owned ones.
-async fn reach_partitions(
+/// Own Apply partitions (D3 machinery) and consume the owned ones.
+async fn apply_partitions(
     config: &Config,
     pool: &str,
     connection: Arc<Connection>,
@@ -266,7 +266,7 @@ async fn reach_partitions(
     name: &str,
     owned_gauge: &prometheus::IntGauge,
 ) {
-    let partitions = config.topology.reach_partitions;
+    let partitions = config.topology.apply_partitions;
     let spec = ShardSpec {
         lock_prefix: format!("runner.lock.{pool}"),
         item: "part".to_string(),
@@ -276,9 +276,9 @@ async fn reach_partitions(
         watchdog_timeout: Duration::from_secs(60),
     };
     let watchdog = Watchdog::new();
-    // shared by every owned partition: Reaches running at once
+    // shared by every owned partition: Apply runs running at once
     let slots = Arc::new(tokio::sync::Semaphore::new(usize::from(
-        config.runner.reach_concurrency.max(1),
+        config.runner.apply_concurrency.max(1),
     )));
     let (owned_tx, mut owned_rx) = watch::channel(BTreeSet::new());
     let ownership = shard::run(&spec, &connection, &watchdog, &owned_tx, session);
@@ -297,7 +297,7 @@ async fn reach_partitions(
             consumers.retain(|partition, (token, task)| {
                 if !owned.contains(partition) {
                     token.cancel();
-                    info!(partition, "reach partition released");
+                    info!(partition, "apply partition released");
                     return false;
                 }
                 !task.is_finished()
@@ -316,16 +316,16 @@ async fn reach_partitions(
                             channel
                         }
                         Err(e) => {
-                            warn!(partition, error = %e, "no channel for a reach partition, retrying");
+                            warn!(partition, error = %e, "no channel for an apply partition, retrying");
                             continue;
                         }
                     },
                 };
                 let token = session.child_token();
                 let executor = executor.clone();
-                let queue = reach_queue(pool, partitions, partition);
+                let queue = apply_queue(pool, partitions, partition);
                 let tag = format!("{name}/part-{partition}");
-                let prefetch = config.runner.reach_prefetch;
+                let prefetch = config.runner.apply_prefetch;
                 let cancel = token.clone();
                 let slots = slots.clone();
                 let stop = token.clone();
@@ -335,7 +335,7 @@ async fn reach_partitions(
                         let slots = slots.clone();
                         let stop = stop.clone();
                         async move {
-                            // at most reach_concurrency Reaches at once (FIFO);
+                            // at most apply_concurrency Apply runs at once (FIFO);
                             // given back if the partition stops meanwhile
                             let _slot = tokio::select! {
                                 slot = slots.acquire_owned() => match slot {
@@ -350,7 +350,7 @@ async fn reach_partitions(
                     if let Err(e) =
                         consume_on(&channel, &queue, &tag, prefetch, &cancel, handler).await
                     {
-                        warn!(partition, error = %e, "reach consumer stopped, restarting it");
+                        warn!(partition, error = %e, "apply consumer stopped, restarting it");
                     }
                 });
                 consumers.insert(partition, (token, task));

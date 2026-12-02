@@ -7,18 +7,18 @@ use std::time::Instant;
 use lapin::BasicProperties;
 use lapin::message::Delivery;
 use regencylib::amqp::{Handled, Publisher};
-use regencylib::control::Aborts;
+use regencylib::control::Cancels;
 use regencylib::live::{LiveLink, RunLogLimit};
 use regencylib::messages::{
-    JobState, LifecycleEvent, MessageError, TaskEnvelope, TaskHeader, encode_outcome,
-    outcome_envelope, outcome_routing_key, set_checked, set_run_log,
+    JobState, LifecycleEvent, MessageError, TaskEnvelope, TaskHeader, encode_report,
+    report_envelope, report_routing_key, set_checked, set_run_log,
 };
 use regencylib::topology::{EX_LIFECYCLE, EX_OUTCOMES};
 use regencylib::validate::reject_inline_secrets;
 use regent_sdk::RegentError;
 use regent_sdk::hosts::live::RunLog;
 use regent_sdk::secrets::SecretProvidersPool;
-use regent_sdk::task::{Job, RegentTaskResult};
+use regent_sdk::task::{Mode, RegentTaskReport};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span, warn};
 
@@ -30,9 +30,9 @@ pub struct Metrics {
 pub struct Executor {
     pub publisher: Publisher,
     pub secrets: SecretProvidersPool,
-    pub aborts: Aborts,
+    pub cancels: Cancels,
     /// Cancelled on connection loss or at the end of the shutdown grace:
-    /// running tasks stop and are handed back (never recorded as aborted).
+    /// running tasks stop and are handed back (never recorded as cancelled).
     pub stop_tasks: CancellationToken,
     pub instance: String,
     pub pool: String,
@@ -41,9 +41,9 @@ pub struct Executor {
     pub host_level: regencylib::security::Level,
     /// D24: where live updates go (`None`: live views off).
     pub live: Option<LiveLink>,
-    /// D24: size limit of the log kept with each outcome (0 = none).
+    /// D24: size limit of the log kept with each report (0 = none).
     pub run_log_limit: RunLogLimit,
-    /// D4: one Reach at a time per host within this runner.
+    /// D4: one Apply at a time per host within this runner.
     host_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -52,7 +52,7 @@ impl Executor {
     pub fn new(
         publisher: Publisher,
         secrets: SecretProvidersPool,
-        aborts: Aborts,
+        cancels: Cancels,
         stop_tasks: CancellationToken,
         instance: String,
         pool: String,
@@ -64,7 +64,7 @@ impl Executor {
         Self {
             publisher,
             secrets,
-            aborts,
+            cancels,
             stop_tasks,
             instance,
             pool,
@@ -97,14 +97,14 @@ impl Executor {
             .map_err(|e| e.to_string())
     }
 
-    async fn outcome(
+    async fn report(
         &self,
         envelope: &TaskHeader,
-        result: &RegentTaskResult,
+        result: &RegentTaskReport,
         run_log: Option<&RunLog>,
     ) -> Result<(), String> {
         let bytes = result.to_proto_bytes().map_err(|e| e.to_string())?;
-        let mut message = outcome_envelope(
+        let mut message = report_envelope(
             bytes,
             Vec::new(),
             envelope.created_at,
@@ -113,16 +113,16 @@ impl Executor {
         );
         set_checked(&mut message, envelope);
         if let Some(run_log) = run_log {
-            // a log that cannot be encoded is not worth losing the outcome
+            // a log that cannot be encoded is not worth losing the report
             if let Err(e) = set_run_log(&mut message, run_log) {
                 warn!(error = %e, "run log not kept");
             }
         }
-        let payload = encode_outcome(&message).map_err(|e| e.to_string())?;
+        let payload = encode_report(&message).map_err(|e| e.to_string())?;
         self.publisher
             .publish(
                 EX_OUTCOMES,
-                outcome_routing_key(result.job()),
+                report_routing_key(result.mode()),
                 &payload,
                 BasicProperties::default().with_content_type("application/x-protobuf".into()),
             )
@@ -146,9 +146,9 @@ impl Executor {
                 return Handled::Reject;
             }
         };
-        let job = match envelope.task.job() {
-            Job::Assess => "assess",
-            Job::Reach => "reach",
+        let job = match envelope.task.mode() {
+            Mode::Assess => "assess",
+            Mode::Apply => "apply",
         };
         let span = info_span!(
             "task",
@@ -164,9 +164,9 @@ impl Executor {
 
     async fn run(&self, envelope: TaskEnvelope, job: &'static str) -> Handled {
         let key = envelope.task.idempotency_key().to_string();
-        // D7: queued and aborted → not run
-        if self.aborts.is_aborted(&key) {
-            return self.skip_aborted(&envelope.header, job).await;
+        // D7: queued and cancelled → not run
+        if self.cancels.is_cancelled(&key) {
+            return self.skip_cancelled(&envelope.header, job).await;
         }
         // D9: never run a task carrying inline credentials; D19: nor one whose
         // host connection is weaker than this runner's external level
@@ -176,10 +176,10 @@ impl Executor {
         if let Err(reason) = refusal {
             warn!(reason, "task refused");
             let now = chrono::Utc::now();
-            let result = RegentTaskResult::from(
+            let result = RegentTaskReport::from(
                 key.clone(),
                 envelope.task.host_id().to_string(),
-                envelope.task.job(),
+                envelope.task.mode(),
                 now,
                 now,
                 Err(RegentError::WrongInitialization(reason)),
@@ -188,9 +188,9 @@ impl Executor {
                 .finish(&envelope.header, &result, None, job, "refused")
                 .await;
         }
-        // D4: a second Reach for a busy host waits here
+        // D4: a second Apply for a busy host waits here
         let host_lock = self.host_lock(envelope.task.host_id());
-        let _host_guard = if envelope.task.job() == Job::Reach {
+        let _host_guard = if envelope.task.mode() == Mode::Apply {
             tokio::select! {
                 guard = host_lock.lock() => Some(guard),
                 _ = self.stop_tasks.cancelled() => return Handled::Requeue,
@@ -199,25 +199,25 @@ impl Executor {
             None
         };
         let token = self.stop_tasks.child_token();
-        let Some(_running) = self.aborts.start(&key, token.clone()) else {
-            return self.skip_aborted(&envelope.header, job).await;
+        let Some(_running) = self.cancels.start(&key, token.clone()) else {
+            return self.skip_cancelled(&envelope.header, job).await;
         };
         if let Err(e) = self
             .lifecycle(
                 &envelope.header,
-                JobState::Started,
+                JobState::Running,
                 Some(format!("runner/{}", self.instance)),
             )
             .await
         {
-            warn!(error = %e, "cannot publish STARTED, handing the task back");
+            warn!(error = %e, "cannot publish RUNNING, handing the task back");
             return Handled::Requeue;
         }
         info!("task started");
         let started = Instant::now();
         self.metrics.running.inc();
         let mut task = envelope.task.clone();
-        // D24: live view (stream) and log (with the outcome)
+        // D24: live view (stream) and log (with the report)
         let log_limit = self.run_log_limit.get();
         let collector = if self.live.is_some() || log_limit > 0 {
             let (sink, collector) = regencylib::live::start(self.live.clone(), log_limit);
@@ -235,7 +235,7 @@ impl Executor {
             None => None,
         };
         self.metrics.running.dec();
-        if token.is_cancelled() && !self.aborts.is_aborted(&key) {
+        if token.is_cancelled() && !self.cancels.is_cancelled(&key) {
             // connection lost or shutdown: another runner takes it (D4)
             warn!(
                 duration_ms = started.elapsed().as_millis() as u64,
@@ -263,30 +263,30 @@ impl Executor {
     async fn finish(
         &self,
         envelope: &TaskHeader,
-        result: &RegentTaskResult,
+        result: &RegentTaskReport,
         run_log: Option<&RunLog>,
         job: &'static str,
         label: &str,
     ) -> Handled {
-        // ack only after the outcome's publish is confirmed (D4)
-        match self.outcome(envelope, result, run_log).await {
+        // ack only after the report's publish is confirmed (D4)
+        match self.report(envelope, result, run_log).await {
             Ok(()) => {
                 self.metrics.tasks.with_label_values(&[job, label]).inc();
                 Handled::Ack
             }
             Err(e) => {
-                warn!(error = %e, "cannot publish the outcome, handing the task back");
+                warn!(error = %e, "cannot publish the report, handing the task back");
                 Handled::Requeue
             }
         }
     }
 
     /// D20: a task serialized by another regent-sdk version is never run
-    /// (its fields could be misread); its outcome records why.
+    /// (its fields could be misread); its report records why.
     async fn refuse_other_sdk(&self, header: TaskHeader) -> Handled {
-        let job = match header.job {
-            Job::Assess => "assess",
-            Job::Reach => "reach",
+        let job = match header.mode {
+            Mode::Assess => "assess",
+            Mode::Apply => "apply",
         };
         let span = info_span!(
             "task",
@@ -304,10 +304,10 @@ impl Executor {
             );
             warn!(reason, "task refused");
             let now = chrono::Utc::now();
-            let result = RegentTaskResult::from(
+            let result = RegentTaskReport::from(
                 header.job_id.clone(),
                 header.host_id.clone(),
-                header.job,
+                header.mode,
                 now,
                 now,
                 Err(RegentError::WrongInitialization(reason)),
@@ -318,25 +318,25 @@ impl Executor {
         .await
     }
 
-    async fn skip_aborted(&self, envelope: &TaskHeader, job: &'static str) -> Handled {
+    async fn skip_cancelled(&self, envelope: &TaskHeader, job: &'static str) -> Handled {
         match self
             .lifecycle(
                 envelope,
-                JobState::Aborted,
-                Some("aborted before it started".to_string()),
+                JobState::Cancelled,
+                Some("cancelled before it started".to_string()),
             )
             .await
         {
             Ok(()) => {
-                info!("aborted task skipped");
+                info!("cancelled task skipped");
                 self.metrics
                     .tasks
-                    .with_label_values(&[job, "skipped_aborted"])
+                    .with_label_values(&[job, "skipped_cancelled"])
                     .inc();
                 Handled::Ack
             }
             Err(e) => {
-                warn!(error = %e, "cannot publish ABORTED");
+                warn!(error = %e, "cannot publish CANCELLED");
                 Handled::Requeue
             }
         }

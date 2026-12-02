@@ -34,18 +34,18 @@ pub struct Span {
 
 impl Span {
     /// From a job's `states_json` (`{"PENDING": "<RFC 3339>", …}`, D7).
-    /// Pending lasts until it starts or ends (aborted or expired in the
-    /// queue); running, from STARTED until a terminal state. ABORT_REQUIRED
+    /// Pending lasts until it starts or ends (cancelled or expired in the
+    /// queue); running, from RUNNING until a terminal state. CANCELLING
     /// changes neither: the job is still pending or running.
     pub fn of(states_json: &str) -> Span {
         let states: BTreeMap<String, String> =
             serde_json::from_str(states_json).unwrap_or_default();
         let at = |state: &str| states.get(state).and_then(|t| parse_rfc3339_ms(t));
-        let end = ["FINISHED", "ABORTED", "EXPIRED", "FAILED"]
+        let end = ["COMPLETED", "CANCELLED", "EXPIRED", "FAILED"]
             .into_iter()
             .filter_map(at)
             .min();
-        let started = at("STARTED");
+        let started = at("RUNNING");
         let until = |start: i64, end: Option<i64>| (start, end.map(|e| e.max(start)));
         Span {
             pending: at("PENDING")
@@ -505,13 +505,13 @@ mod tests {
     #[test]
     fn spans_follow_the_lifecycle() {
         let done = Span::of(&format!(
-            r#"{{"PENDING":"{T0}","STARTED":"2026-11-08T20:00:10Z","FINISHED":"2026-11-08T20:00:30Z"}}"#
+            r#"{{"PENDING":"{T0}","RUNNING":"2026-11-08T20:00:10Z","COMPLETED":"2026-11-08T20:00:30Z"}}"#
         ));
         assert_eq!(done.pending, Some((at(0), Some(at(10)))));
         assert_eq!(done.running, Some((at(10), Some(at(30)))));
-        // still queued; abort requested changes nothing
+        // still queued; cancellation requested changes nothing
         let queued = Span::of(&format!(
-            r#"{{"PENDING":"{T0}","ABORT_REQUIRED":"2026-11-08T20:00:05Z"}}"#
+            r#"{{"PENDING":"{T0}","CANCELLING":"2026-11-08T20:00:05Z"}}"#
         ));
         assert_eq!(queued.pending, Some((at(0), None)));
         assert_eq!(queued.running, None);
@@ -521,14 +521,14 @@ mod tests {
         ));
         assert_eq!(expired.pending, Some((at(0), Some(at(300)))));
         assert_eq!(expired.running, None);
-        // regops passes: only FINISHED, never in progress
+        // regops passes: only COMPLETED, never in progress
         assert_eq!(
-            Span::of(r#"{"FINISHED":"2026-11-08T20:00:00Z"}"#),
+            Span::of(r#"{"COMPLETED":"2026-11-08T20:00:00Z"}"#),
             Span::default()
         );
         // events recorded out of order: an end before the start is cut to it
         let odd = Span::of(&format!(
-            r#"{{"PENDING":"2026-11-08T20:00:20Z","STARTED":"{T0}","FINISHED":"2026-11-08T20:00:10Z"}}"#
+            r#"{{"PENDING":"2026-11-08T20:00:20Z","RUNNING":"{T0}","COMPLETED":"2026-11-08T20:00:10Z"}}"#
         ));
         assert_eq!(odd.pending, Some((at(20), Some(at(20)))));
         assert_eq!(odd.running, Some((at(0), Some(at(10)))));

@@ -7,13 +7,13 @@
   [![CI](https://github.com/regent-project/regency/actions/workflows/ci.yml/badge.svg)](https://github.com/regent-project/regency/actions/workflows/ci.yml)
   [![Discord](https://img.shields.io/badge/Discord-Join%20our%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/2gxAW7uzsx)
 
-  <img src="book/src/images/demo.gif" alt="regency, dark theme, graph display: 982 hosts on a test bench (one machine running regency, another the managed hosts), each assignment a card linked to the groups of hosts it selects; hovering a host shows its state per assignment, zooming in on it opens its last known state, each attribute coloured with its outcome in the last job; then a Reach of the ssh-managed assignment, started from its card: its links to the hosts turn blue while their jobs run, the hosts turn green, and the run panel follows it live until all 982 jobs are done (sped up); the 30 failed jobs are legacy hosts, unreachable on purpose" width="900" />
+  <img src="book/src/images/demo.gif" alt="regency, dark theme, graph display: 982 hosts on a test bench (one machine running regency, another the managed hosts), each assignment a card linked to the groups of hosts it selects; hovering a host shows its state per assignment, zooming in on it opens its last known state, each attribute coloured with its report in the last job; then an Apply of the ssh-managed assignment, started from its card: its links to the hosts turn blue while their jobs run, the hosts turn green, and the run panel follows it live until all 982 jobs are done (sped up); the 30 failed jobs are legacy hosts, unreachable on purpose" width="900" />
 </div>
 
 regency is the fleet-scale control plane of
 [regent-sdk](https://github.com/regent-project/regent-sdk): describe what your
 hosts should look like, and regency checks them (**Assess**), fixes them
-(**Reach**), records every outcome and shows the whole fleet live.
+(**Apply**), records every report and shows the whole fleet live.
 
 ## Hosts selected by labels, the Kubernetes way
 
@@ -26,20 +26,20 @@ assignment that matches it:
 # assignments/web.yaml
 Selector: '{role="web", env=~"prod|staging"}'   # '{}' = every host
 Priority: 10                                     # lower runs first
-ExpectedStates: [nginx, nginx-prod]              # the last one wins
+DesiredStates: [nginx, nginx-prod]               # the last one wins
 ```
 
-Label a host `role=web` and it gets the web expected states on its next
+Label a host `role=web` and it gets the web desired states on its next
 run. Remove the label and it no longer does. A host's assignments add up
 by priority. If two of them set the same attribute differently, regency
 reports the conflict and runs nothing on that host until it is fixed.
 Hosts running the regops agent report their own labels, so they are
 selected the same way.
 
-<p align="center"><img src="book/src/images/assignment.gif" alt="Building an assignment in the web UI: label filters kind=~"web|api" then env="prod" narrow the matching hosts from 2,479 to 658 live; the expected states baseline, web and prod-tuning are stacked (the last wins) and the final expected state shows each attribute's origin, swappiness from prod-tuning overriding baseline" width="900" /></p>
+<p align="center"><img src="book/src/images/assignment.gif" alt="Building an assignment in the web UI: label filters kind=~"web|api" then env="prod" narrow the matching hosts from 2,479 to 658 live; the desired states baseline, web and prod-tuning are stacked (the last wins) and the final desired state shows each attribute's origin, swappiness from prod-tuning overriding baseline" width="900" /></p>
 
 The same in the web UI: label filters picked from the labels in use narrow
-the matching hosts as you type, and the stack of expected states shows its
+the matching hosts as you type, and the stack of desired states shows its
 final state, each attribute with the state it comes from and the ones it
 overrides.
 
@@ -69,7 +69,7 @@ See the [quick start](https://regent-project.github.io/regency/getting-started/q
 | What | Address | Login |
 |---|---|---|
 | **Web UI** (and gRPC API) | `http://<machine>:8080` | `admin` / the password printed at the end (also in `/var/lib/regency/secrets/bootstrap-admin`) |
-| **regops agents** (proactive hosts) | `https://<machine>:8443` | mTLS; built-in CA in `/var/lib/regency/tls/ca.pem` |
+| **regops agents** (agent-based hosts) | `https://<machine>:8443` | mTLS; built-in CA in `/var/lib/regency/tls/ca.pem` |
 | **RabbitMQ** management UI | `http://localhost:15672` | `RABBITMQ_ADMIN_USER` / `RABBITMQ_ADMIN_PASSWORD` |
 | **CouchDB** (Fauxton UI) | `http://localhost:5984/_utils` | `COUCHDB_ADMIN_USER` / `COUCHDB_ADMIN_PASSWORD` |
 

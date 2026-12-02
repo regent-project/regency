@@ -2,8 +2,8 @@
 
 Every GitHub release (`v<version>`) has a `.deb` and an `.rpm` (amd64) of:
 
-- each service: `regency-scheduler`, `regency-runner`, `regency-dbwriter`,
-  `regency-backend`, `regency-endpoint`, `regency-sourcesync`;
+- each service: `regency-scheduler`, `regency-runner`, `regency-recorder`,
+  `regency-api`, `regency-agent-gateway`, `regency-sourcesync`;
 - `regencyctl` and `regency-frontend` (the web client's files);
 - `regency-all-in-one`: all of them on one host (see below).
 
@@ -33,10 +33,10 @@ journalctl -u regency-all-in-one -f
 ```
 
 At first start it generates the services' passwords, keys, a built-in CA and
-the endpoint's certificate in `/var/lib/regency`, runs `regencyctl init`
+the agent gateway's certificate in `/var/lib/regency`, runs `regencyctl init`
 and starts every service. The web UI is on port 8080 (user `admin`; the
 initial password is `REGENCY_ADMIN_PASSWORD` from the env file, or generated
-and logged once). Proactive hosts reach the endpoint on port 8443. It runs at
+and logged once). Agent-based hosts reach the agent gateway on port 8443. It runs at
 security level 1; the configuration of each service is in
 `/etc/regency/<service>.toml`.
 
@@ -45,7 +45,7 @@ security level 1; the configuration of each service is in
 ## One package per service
 
 ```bash
-sudo apt install ./regency-backend_0.3.1-1_amd64.deb ./regency-frontend_0.3.1-1_all.deb
+sudo apt install ./regency-api_0.3.1-1_amd64.deb ./regency-frontend_0.3.1-1_all.deb
 sudo dnf install ./regency-runner-0.3.1-1.x86_64.rpm
 ```
 
@@ -62,8 +62,8 @@ level 3 and lists every key to fill (broker and database URLs, credentials,
 TLS material). Edit it, then:
 
 ```bash
-sudo systemctl enable --now regency-backend
-journalctl -u regency-backend -f
+sudo systemctl enable --now regency-api
+journalctl -u regency-api -f
 ```
 
 A service refuses to start, listing what is missing, when its configuration
@@ -80,7 +80,7 @@ sudo install -d -o regency -g regency -m 0700 /etc/regency/secrets /etc/regency/
 ```
 
 and reference them in the configuration:
-`password = { SecRef = "/etc/regency/secrets/backend.rabbitmq" }`.
+`password = { SecRef = "/etc/regency/secrets/api.rabbitmq" }`.
 
 ### Initial setup
 
@@ -97,5 +97,5 @@ Services never get admin credentials; they use the accounts `init` creates.
 ### Web client
 
 `regency-frontend` installs the web client in `/usr/share/regency/web`.
-With `frontend_dir = "/usr/share/regency/web"` in `[backend]`, backend
+With `frontend_dir = "/usr/share/regency/web"` in `[api]`, api
 serves it on its own port (no extra web server, no CORS).

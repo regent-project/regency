@@ -4,9 +4,9 @@
 //!   (advertised in their instance status) to authorize on the host, and a
 //!   short form creating the host definition with the pool's key (SSHOQ
 //!   authenticates with the same key, as SSH3 does);
-//! - hosts running regops: an enrollment token for a host id, the endpoint's
-//!   CA certificate and a ready `[Regency]` section (endpoint URL: the
-//!   `endpoint_url` setting, else this page's host and the endpoint's port).
+//! - hosts running regops: an enrollment token for a host id, the agent gateway's
+//!   CA certificate and a ready `[Regency]` section (agent gateway URL: the
+//!   `agent_gateway_url` setting, else this page's host and the agent gateway's port).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -68,21 +68,21 @@ pub fn runner_keys(instances: &[InstanceView]) -> BTreeMap<String, Vec<RunnerKey
     pools
 }
 
-/// What regops agents need from the endpoint.
+/// What regops agents need from the agent gateway.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct EndpointInfo {
+pub struct AgentGatewayInfo {
     pub port: String,
     pub names: Vec<String>,
     pub ca_cert: Option<String>,
 }
 
-pub fn endpoint_info(instances: &[InstanceView]) -> Option<EndpointInfo> {
+pub fn agent_gateway_info(instances: &[InstanceView]) -> Option<AgentGatewayInfo> {
     instances
         .iter()
-        .filter(|i| i.summary.service == "endpoint" && !i.summary.gone)
+        .filter(|i| i.summary.service == "agent-gateway" && !i.summary.gone)
         .map(|i| {
             let advertised = &i.status["advertised"];
-            EndpointInfo {
+            AgentGatewayInfo {
                 port: str_of(advertised, "port"),
                 names: split_list(&str_of(advertised, "server_names")),
                 ca_cert: advertised["ca_cert"].as_str().map(str::to_string),
@@ -92,8 +92,8 @@ pub fn endpoint_info(instances: &[InstanceView]) -> Option<EndpointInfo> {
         .max_by_key(|e| (e.ca_cert.is_some(), !e.names.is_empty()))
 }
 
-/// The endpoint URL agents use: the setting, else this page's host.
-pub fn endpoint_url(setting: &str, page_host: &str, port: &str) -> String {
+/// The agent gateway URL agents use: the setting, else this page's host.
+pub fn agent_gateway_url(setting: &str, page_host: &str, port: &str) -> String {
     if !setting.trim().is_empty() {
         return setting.trim().trim_end_matches('/').to_string();
     }
@@ -169,7 +169,7 @@ pub fn regops_config(url: &str, server_name: Option<&str>, host_id: &str) -> Str
     );
     if let Some(name) = server_name {
         text.push_str(&format!(
-            "# the endpoint's certificate does not name {}\nserver_name = \"{name}\"\n",
+            "# the agent gateway's certificate does not name {}\nserver_name = \"{name}\"\n",
             url_host(url)
         ));
     }
@@ -277,7 +277,7 @@ impl SshHostForm {
             "builder": {
                 "Id": host_id,
                 "Endpoint": endpoint,
-                "HostConnectionMethod": method,
+                "Connection": method,
             },
             "labels": labels,
         });
@@ -358,18 +358,18 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
         {
             let values: Value =
                 serde_json::from_str(&response.into_inner().settings_json).unwrap_or_default();
-            let _ = setting_url.try_set(str_of(&values, "endpoint_url"));
+            let _ = setting_url.try_set(str_of(&values, "agent_gateway_url"));
         }
     });
 
     let pools = Memo::new(move |_| instances.with(|i| runner_keys(i)));
-    let endpoint = Memo::new(move |_| instances.with(|i| endpoint_info(i)));
+    let endpoint = Memo::new(move |_| instances.with(|i| agent_gateway_info(i)));
     let page_host = web_sys::window()
         .and_then(|w| w.location().hostname().ok())
         .unwrap_or_else(|| "localhost".into());
     let url = Memo::new(move |_| {
         let port = endpoint.with(|e| e.as_ref().map(|e| e.port.clone()).unwrap_or_default());
-        endpoint_url(&setting_url.get(), &page_host, &port)
+        agent_gateway_url(&setting_url.get(), &page_host, &port)
     });
     let server_name = Memo::new(move |_| {
         endpoint.with(|e| {
@@ -395,7 +395,7 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
             None => {
                 let item = json!({ "type": "source", "source_id": "ui", "kind": "frontend" });
                 upsert_item(session, item).await?;
-                // dbwriter applies commands concurrently: a host sent now
+                // recorder applies commands concurrently: a host sent now
                 // could arrive before its source and be refused
                 for _ in 0..20 {
                     sleep_ms(500).await;
@@ -600,8 +600,8 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
 
         <Show when=move || way.get() == Way::Regops>
             {move || match endpoint.get() {
-                None => view! { <p class="muted">"No endpoint yet."</p> }.into_any(),
-                Some(_) => view! { <p>"Endpoint: " <code>{move || url.get()}</code></p> }.into_any(),
+                None => view! { <p class="muted">"No agent gateway yet."</p> }.into_any(),
+                Some(_) => view! { <p>"Agent gateway: " <code>{move || url.get()}</code></p> }.into_any(),
             }}
             <p>"Install: " <a href="https://github.com/regent-project/regops/releases" target="_blank">"regops releases"</a></p>
             <h3>"Enrollment token"</h3>
@@ -619,7 +619,7 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
             {move || token.get().map(|(host_id, value, expires)| {
                 let commands = match ca_cert() {
                     Some(ca) => regops_commands(&ca, &value),
-                    None => format!("# the endpoint has no built-in CA: put the CA of its certificate in {CA_PATH}\necho '{value}' | sudo tee {TOKEN_PATH} >/dev/null\nsudo chgrp regops {TOKEN_PATH} && sudo chmod 0640 {TOKEN_PATH}\n"),
+                    None => format!("# the agent gateway has no built-in CA: put the CA of its certificate in {CA_PATH}\necho '{value}' | sudo tee {TOKEN_PATH} >/dev/null\nsudo chgrp regops {TOKEN_PATH} && sudo chmod 0640 {TOKEN_PATH}\n"),
                 };
                 let config = regops_config(&url.get(), server_name.get().as_deref(), &host_id);
                 view! {
@@ -670,7 +670,7 @@ mod tests {
             instance("runner", true, runner("default", "ssh-ed25519 C gone")),
             instance("runner", false, runner("dmz", "ssh-ed25519 D r3")),
             instance("runner", false, json!({ "pool": "edge" })),
-            instance("endpoint", false, json!({})),
+            instance("agent-gateway", false, json!({})),
         ];
         let pools = runner_keys(&instances);
         assert_eq!(pools["default"].len(), 2);
@@ -681,12 +681,12 @@ mod tests {
     #[test]
     fn endpoint_url_and_server_name() {
         assert_eq!(
-            endpoint_url("", "192.168.1.40", "8443"),
+            agent_gateway_url("", "192.168.1.40", "8443"),
             "https://192.168.1.40:8443"
         );
-        assert_eq!(endpoint_url("", "::1", ""), "https://[::1]:8443");
+        assert_eq!(agent_gateway_url("", "::1", ""), "https://[::1]:8443");
         assert_eq!(
-            endpoint_url("https://r.example.com:443/", "x", "8443"),
+            agent_gateway_url("https://r.example.com:443/", "x", "8443"),
             "https://r.example.com:443"
         );
         let names: Vec<String> = ["localhost", "regency", "inference", "192.168.1.40"]
@@ -741,7 +741,7 @@ mod tests {
             .to_item("ui", "/var/lib/regency/secrets/runner-ssh-key")
             .unwrap();
         assert_eq!(item["builder"]["Endpoint"], "10.0.0.5:22");
-        let ssh = &item["builder"]["HostConnectionMethod"]["Ssh2"];
+        let ssh = &item["builder"]["Connection"]["Ssh2"];
         assert_eq!(
             ssh["AuthMethod"]["Key"]["Key"]["SecRef"],
             "/var/lib/regency/secrets/runner-ssh-key"
@@ -758,7 +758,7 @@ mod tests {
         .unwrap();
         assert_eq!(plain["builder"]["Endpoint"], "h:2222");
         assert!(
-            plain["builder"]["HostConnectionMethod"]["Ssh2"]
+            plain["builder"]["Connection"]["Ssh2"]
                 .get("HostKey")
                 .is_none()
         );
@@ -803,7 +803,7 @@ mod tests {
         };
         let item = form.to_item("ui", "/k").unwrap();
         assert_eq!(item["builder"]["Endpoint"], "web-01.example.com:443");
-        let method = &item["builder"]["HostConnectionMethod"];
+        let method = &item["builder"]["Connection"];
         assert!(method.get("Ssh2").is_none());
         assert_eq!(
             method["Sshoq"],
@@ -818,7 +818,7 @@ mod tests {
         }
         .to_item("ui", "/k")
         .unwrap();
-        let sshoq = &pinned["builder"]["HostConnectionMethod"]["Sshoq"];
+        let sshoq = &pinned["builder"]["Connection"]["Sshoq"];
         assert_eq!(sshoq["Path"], "/ssh3");
         assert_eq!(
             sshoq["TlsConfig"],
@@ -831,7 +831,7 @@ mod tests {
         .to_item("ui", "/k")
         .unwrap();
         assert_eq!(
-            insecure["builder"]["HostConnectionMethod"]["Sshoq"]["TlsConfig"],
+            insecure["builder"]["Connection"]["Sshoq"]["TlsConfig"],
             "Insecure"
         );
         assert!(

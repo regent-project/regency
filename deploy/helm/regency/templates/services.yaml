@@ -1,6 +1,6 @@
 {{- $root := . }}
 {{- $full := include "regency.fullname" . }}
-{{- range $svc := list "scheduler" "runner" "dbwriter" "backend" "endpoint" "sourcesync" }}
+{{- range $svc := list "scheduler" "runner" "recorder" "api" "agent-gateway" "sourcesync" }}
 {{- $v := index $root.Values.services $svc }}
 ---
 apiVersion: apps/v1
@@ -61,10 +61,10 @@ spec:
             {{- end }}
           ports:
             - { name: health, containerPort: 9090 }
-            {{- if eq $svc "backend" }}
+            {{- if eq $svc "api" }}
             - { name: http, containerPort: 8080 }
             {{- end }}
-            {{- if eq $svc "endpoint" }}
+            {{- if eq $svc "agent-gateway" }}
             - { name: grpc, containerPort: 8443 }
             {{- end }}
           livenessProbe:
@@ -83,7 +83,7 @@ spec:
             - { name: secrets, mountPath: /etc/regency/secrets, readOnly: true }
             - { name: state, mountPath: /var/lib/regency }
             - { name: tmp, mountPath: /tmp }
-            {{- if eq $svc "endpoint" }}
+            {{- if eq $svc "agent-gateway" }}
             - { name: tls, mountPath: /etc/regency/tls, readOnly: true }
             {{- end }}
             {{- if and (eq $svc "runner") $v.hostSecrets }}
@@ -98,20 +98,20 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
-        {{- if eq $svc "endpoint" }}
+        {{- if eq $svc "agent-gateway" }}
         - name: tls
           projected:
             defaultMode: 0400
             sources:
               {{- if or $v.tlsSecret $v.caSecret }}
               {{- with $v.tlsSecret }}
-              - secret: { name: {{ . }}, items: [{ key: tls.crt, path: endpoint.pem }, { key: tls.key, path: endpoint.key }] }
+              - secret: { name: {{ . }}, items: [{ key: tls.crt, path: agent-gateway.pem }, { key: tls.key, path: agent-gateway.key }] }
               {{- end }}
               {{- with $v.caSecret }}
               - secret: { name: {{ . }}, items: [{ key: tls.crt, path: ca.pem }, { key: tls.key, path: ca.key }] }
               {{- end }}
               {{- else }}
-              - secret: { name: {{ $full }}-endpoint-tls }
+              - secret: { name: {{ $full }}-agent-gateway-tls }
               {{- end }}
         {{- end }}
         {{- if and (eq $svc "runner") $v.hostSecrets }}

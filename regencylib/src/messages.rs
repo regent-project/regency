@@ -3,20 +3,20 @@
 //! | Exchange / stream | Format | Type |
 //! |---|---|---|
 //! | `regency.tasks` | JSON | [`TaskEnvelope`] (tasks stay JSON, D6) |
-//! | `regency.outcomes` | protobuf | [`crate::proto::OutcomeEnvelope`] |
+//! | `regency.reports` | protobuf | [`crate::proto::ReportEnvelope`] |
 //! | `regency.lifecycle` | JSON | [`LifecycleEvent`] |
 //! | `regency.commands` | JSON | [`Command`] |
-//! | stream `regency.control` | JSON | [`AbortRequest`] |
+//! | stream `regency.control` | JSON | [`CancelRequest`] |
 //!
 //! Every message carries `schema_version`; a reader refuses a higher major
 //! version than it knows (it is dead-lettered and the services are upgraded).
 
 use chrono::{DateTime, TimeZone, Utc};
 use protobuf::{Parse, Serialize as _};
-use regent_sdk::task::{Job, RegentTask, RegentTaskResult};
+use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CatalogItem, Order, PolicyDoc, UserDoc};
+use crate::model::{CatalogItem, PolicyDoc, Schedule, UserDoc};
 use crate::selector::HostSelector;
 
 /// Current version of every regency message layout.
@@ -60,20 +60,20 @@ pub struct TaskHeader {
     /// The task's idempotency key (= job id, D7).
     pub job_id: String,
     pub host_id: String,
-    pub job: Job,
+    pub mode: Mode,
     /// Job creation time (D8): scheduler's time for `run`, slot start for
-    /// recurring orders.
+    /// schedules.
     pub created_at: DateTime<Utc>,
-    /// Command id or order id (D10).
+    /// Command id or schedule id (D10).
     pub origin: String,
-    /// Revision of the host's effective expected state the task runs (D23).
+    /// Revision of the host's effective desired state the task runs (D23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_revision: Option<String>,
-    /// A one-shot raw attribute (D23): its outcome never sets the host state.
+    /// An ad hoc raw attribute (D23): its report never sets the host state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub one_shot: bool,
+    pub ad_hoc: bool,
     /// D30: the assignment whose final state the task runs (`state_revision`
-    /// is then its revision); `None` for one-shot attributes.
+    /// is then its revision); `None` for ad hoc attributes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<String>,
 }
@@ -108,11 +108,11 @@ impl TaskEnvelope {
                 sdk_version: regent_sdk::VERSION.to_string(),
                 job_id: task.idempotency_key().to_string(),
                 host_id: task.host_id().to_string(),
-                job: task.job(),
+                mode: task.mode(),
                 created_at,
                 origin: origin.into(),
                 state_revision: None,
-                one_shot: false,
+                ad_hoc: false,
                 assignment: None,
             },
             task,
@@ -120,9 +120,9 @@ impl TaskEnvelope {
     }
 
     /// What the task checks (D23, D30): an assignment's final state at its
-    /// revision, or a one-shot attribute (`None`).
+    /// revision, or an ad hoc attribute (`None`).
     pub fn checking(mut self, checked: Option<(String, String)>) -> Self {
-        self.header.one_shot = checked.is_none();
+        self.header.ad_hoc = checked.is_none();
         let (assignment, revision) = checked.unzip();
         self.header.assignment = assignment;
         self.header.state_revision = revision;
@@ -143,7 +143,7 @@ impl TaskEnvelope {
         let envelope: Self = serde_json::from_slice(bytes)?;
         if envelope.header.job_id != envelope.task.idempotency_key()
             || envelope.header.host_id != envelope.task.host_id()
-            || envelope.header.job != envelope.task.job()
+            || envelope.header.mode != envelope.task.mode()
         {
             return Err(MessageError::Header);
         }
@@ -151,70 +151,70 @@ impl TaskEnvelope {
     }
 }
 
-/// Routing key of an outcome on `regency.outcomes` (D4).
-pub fn outcome_routing_key(job: Job) -> &'static str {
+/// Routing key of a report on `regency.reports` (D4).
+pub fn report_routing_key(job: Mode) -> &'static str {
     match job {
-        Job::Assess => "assess",
-        Job::Reach => "reach",
+        Mode::Assess => "assess",
+        Mode::Apply => "apply",
     }
 }
 
-/// Build an outcome envelope from the SDK's protobuf bytes of a result.
-pub fn outcome_envelope(
+/// Build a report envelope from the SDK's protobuf bytes of a result.
+pub fn report_envelope(
     result_bytes: Vec<u8>,
     reporter_bytes: Vec<u8>,
     created_at: DateTime<Utc>,
     origin: &str,
     publisher: &str,
-) -> crate::proto::OutcomeEnvelope {
-    let mut envelope = crate::proto::OutcomeEnvelope::new();
+) -> crate::proto::ReportEnvelope {
+    let mut envelope = crate::proto::ReportEnvelope::new();
     envelope.set_schema_version(SCHEMA_VERSION);
     envelope.set_created_at_ms(created_at.timestamp_millis());
     envelope.set_origin(origin);
-    envelope.set_result(result_bytes);
+    envelope.set_report(result_bytes);
     envelope.set_reporter(reporter_bytes);
     envelope.set_publisher(publisher);
     envelope
 }
 
-/// Copy what a task checked (D23) into its outcome envelope.
-pub fn set_checked(envelope: &mut crate::proto::OutcomeEnvelope, header: &TaskHeader) {
+/// Copy what a task checked (D23) into its report envelope.
+pub fn set_checked(envelope: &mut crate::proto::ReportEnvelope, header: &TaskHeader) {
     if let Some(revision) = &header.state_revision {
         envelope.set_state_revision(revision.as_str());
     }
     if let Some(assignment) = &header.assignment {
         envelope.set_assignment(assignment.as_str());
     }
-    envelope.set_one_shot(header.one_shot);
+    envelope.set_ad_hoc(header.ad_hoc);
 }
 
-pub fn encode_outcome(envelope: &crate::proto::OutcomeEnvelope) -> Result<Vec<u8>, MessageError> {
+pub fn encode_report(envelope: &crate::proto::ReportEnvelope) -> Result<Vec<u8>, MessageError> {
     envelope
         .serialize()
         .map_err(|e| MessageError::Proto(format!("{e:?}")))
 }
 
-/// A decoded outcome: the envelope fields, the SDK result as Rust types, and
+/// A decoded report: the envelope fields, the SDK result as Rust types, and
 /// the original result bytes (kept as the CouchDB attachment, D8).
-pub struct DecodedOutcome {
+pub struct DecodedReport {
     pub created_at: DateTime<Utc>,
     pub origin: String,
     pub publisher: String,
-    pub result: RegentTaskResult,
+    pub result: RegentTaskReport,
     pub result_bytes: Vec<u8>,
     pub reporter_bytes: Vec<u8>,
-    /// Revision of the effective expected state checked (D23), if known.
+    /// Revision of the effective desired state checked (D23), if known.
     pub state_revision: Option<String>,
-    pub one_shot: bool,
+    pub ad_hoc: bool,
     /// D30: the assignment checked, if the job checked one.
     pub assignment: Option<String>,
     /// regent-sdk `RunLog` bytes (D24), if the producer kept the run's log.
     pub run_log_bytes: Option<Vec<u8>>,
 }
 
-/// Attach a run's log (regent-sdk `RunLog`, D24) to its outcome envelope.
+/// Attach a run's log (regent-sdk `RunLog`, D24) to its report envelope.
 pub fn set_run_log(
-    envelope: &mut crate::proto::OutcomeEnvelope,
+    envelope: &mut crate::proto::ReportEnvelope,
     run_log: &regent_sdk::hosts::live::RunLog,
 ) -> Result<(), MessageError> {
     if run_log.updates().is_empty() && !run_log.is_truncated() {
@@ -227,14 +227,14 @@ pub fn set_run_log(
     Ok(())
 }
 
-pub fn decode_outcome(bytes: &[u8]) -> Result<DecodedOutcome, MessageError> {
-    let envelope = crate::proto::OutcomeEnvelope::parse(bytes)
+pub fn decode_report(bytes: &[u8]) -> Result<DecodedReport, MessageError> {
+    let envelope = crate::proto::ReportEnvelope::parse(bytes)
         .map_err(|e| MessageError::Proto(format!("{e:?}")))?;
     check_version(envelope.schema_version())?;
-    let result_bytes = envelope.result().to_vec();
-    let result = RegentTaskResult::from_proto_bytes(&result_bytes)
+    let result_bytes = envelope.report().to_vec();
+    let result = RegentTaskReport::from_proto_bytes(&result_bytes)
         .map_err(|e| MessageError::Proto(e.to_string()))?;
-    Ok(DecodedOutcome {
+    Ok(DecodedReport {
         created_at: millis_to_datetime(envelope.created_at_ms()),
         origin: envelope.origin().to_string(),
         publisher: envelope.publisher().to_string(),
@@ -242,7 +242,7 @@ pub fn decode_outcome(bytes: &[u8]) -> Result<DecodedOutcome, MessageError> {
         result_bytes,
         reporter_bytes: envelope.reporter().to_vec(),
         state_revision: Some(envelope.state_revision().to_string()).filter(|r| !r.is_empty()),
-        one_shot: envelope.one_shot(),
+        ad_hoc: envelope.ad_hoc(),
         assignment: Some(envelope.assignment().to_string()).filter(|a| !a.is_empty()),
         run_log_bytes: Some(envelope.run_log().to_vec()).filter(|b| !b.is_empty()),
     })
@@ -259,10 +259,10 @@ pub fn millis_to_datetime(ms: i64) -> DateTime<Utc> {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobState {
     Pending,
-    Started,
-    AbortRequired,
-    Finished,
-    Aborted,
+    Running,
+    Cancelling,
+    Completed,
+    Cancelled,
     Expired,
     Failed,
 }
@@ -272,9 +272,9 @@ impl JobState {
     pub fn rank(self) -> u8 {
         match self {
             JobState::Pending => 0,
-            JobState::Started => 1,
-            JobState::AbortRequired => 2,
-            JobState::Finished | JobState::Aborted | JobState::Expired | JobState::Failed => 3,
+            JobState::Running => 1,
+            JobState::Cancelling => 2,
+            JobState::Completed | JobState::Cancelled | JobState::Expired | JobState::Failed => 3,
         }
     }
 
@@ -285,10 +285,10 @@ impl JobState {
     pub fn as_str(self) -> &'static str {
         match self {
             JobState::Pending => "PENDING",
-            JobState::Started => "STARTED",
-            JobState::AbortRequired => "ABORT_REQUIRED",
-            JobState::Finished => "FINISHED",
-            JobState::Aborted => "ABORTED",
+            JobState::Running => "RUNNING",
+            JobState::Cancelling => "CANCELLING",
+            JobState::Completed => "COMPLETED",
+            JobState::Cancelled => "CANCELLED",
             JobState::Expired => "EXPIRED",
             JobState::Failed => "FAILED",
         }
@@ -308,8 +308,8 @@ pub struct LifecycleEvent {
     pub created_at: DateTime<Utc>,
     pub origin: String,
     pub host_id: String,
-    pub job: Job,
-    /// Free text: who aborted, dead-letter reason, runner instance…
+    pub mode: Mode,
+    /// Free text: who cancelled, dead-letter reason, runner instance…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
@@ -321,7 +321,7 @@ impl LifecycleEvent {
         created_at: DateTime<Utc>,
         origin: &str,
         host_id: &str,
-        job: Job,
+        job: Mode,
     ) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -331,7 +331,7 @@ impl LifecycleEvent {
             created_at,
             origin: origin.to_string(),
             host_id: host_id.to_string(),
-            job,
+            mode: job,
             details: None,
         }
     }
@@ -344,7 +344,7 @@ impl LifecycleEvent {
             header.created_at,
             &header.origin,
             &header.host_id,
-            header.job,
+            header.mode,
         )
     }
 
@@ -368,16 +368,16 @@ impl LifecycleEvent {
     }
 }
 
-/// An abort request on the stream `regency.control` (JSON).
+/// A cancel request on the stream `regency.control` (JSON).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AbortRequest {
+pub struct CancelRequest {
     pub schema_version: u32,
     pub job_id: String,
     pub requested_at: DateTime<Utc>,
     pub requested_by: String,
 }
 
-impl AbortRequest {
+impl CancelRequest {
     pub fn new(job_id: &str, requested_by: &str) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -402,12 +402,12 @@ impl AbortRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCommand {
     pub selector: HostSelector,
-    /// `None`: every selected host runs its effective expected state (D23).
-    /// `Some`: a one-shot raw state (hand-written attributes), run as is;
-    /// its outcomes are history only.
+    /// `None`: every selected host runs its effective desired state (D23).
+    /// `Some`: an ad hoc raw state (hand-written attributes), run as is;
+    /// its reports are history only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub one_shot: Option<regent_sdk::ExpectedState>,
-    pub job: Job,
+    pub ad_hoc: Option<regent_sdk::DesiredState>,
+    pub mode: Mode,
     /// Runner pool override (D16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
@@ -420,10 +420,10 @@ pub struct RunCommand {
 pub enum CommandBody {
     #[serde(rename = "run")]
     Run(RunCommand),
-    #[serde(rename = "order.upsert")]
-    OrderUpsert(Order),
-    #[serde(rename = "order.delete")]
-    OrderDelete { order_id: String },
+    #[serde(rename = "schedule.upsert")]
+    ScheduleUpsert(Schedule),
+    #[serde(rename = "schedule.delete")]
+    ScheduleDelete { schedule_id: String },
     /// Sets one key of a settings document (D8), e.g. `retention_months`.
     #[serde(rename = "settings.set")]
     SettingsSet {
@@ -456,9 +456,9 @@ pub enum CommandBody {
     },
     #[serde(rename = "source.refresh")]
     SourceRefresh { source_id: String },
-    /// A Git source was synchronized at `revision` (D28: the head proactive
+    /// A Git source was synchronized at `revision` (D28: the head agent-based
     /// hosts using the same repository are compared with). Routed with the
-    /// other `catalog.*` commands to dbwriter.
+    /// other `catalog.*` commands to recorder.
     #[serde(rename = "catalog.source_synced")]
     CatalogSourceSynced(crate::model::SourceHeadDoc),
     #[serde(rename = "user.upsert")]
@@ -485,8 +485,8 @@ impl CommandBody {
     pub fn kind(&self) -> &'static str {
         match self {
             CommandBody::Run(_) => "run",
-            CommandBody::OrderUpsert(_) => "order.upsert",
-            CommandBody::OrderDelete { .. } => "order.delete",
+            CommandBody::ScheduleUpsert(_) => "schedule.upsert",
+            CommandBody::ScheduleDelete { .. } => "schedule.delete",
             CommandBody::SettingsSet { .. } => "settings.set",
             CommandBody::HostDelete { .. } => "host.delete",
             CommandBody::HostCertPending { .. } => "host.cert_pending",
@@ -549,7 +549,7 @@ impl Command {
 
 /// Idempotency key of a `run` task (D10).
 /// Idempotency key of a run task (D10): one per host and assignment (D30).
-/// One-shot runs (no assignment) keep `run:{command_id}:{host_id}`.
+/// Ad hoc runs (no assignment) keep `run:{command_id}:{host_id}`.
 pub fn run_key(command_id: &str, host_id: &str, assignment: Option<&str>) -> String {
     match assignment {
         Some(assignment) => format!("run:{command_id}:{host_id}:{assignment}"),
@@ -559,27 +559,27 @@ pub fn run_key(command_id: &str, host_id: &str, assignment: Option<&str>) -> Str
 
 /// Idempotency key of a recurring task (D3, D16): `slot` is the interval slot
 /// number or the cron fire time (Unix seconds). One key per host, since an
-/// order targets several hosts.
-pub fn recurring_key(order_id: &str, rev: &str, slot: i64, host_id: &str) -> String {
-    format!("rec:{order_id}:{rev}:{slot}:{host_id}")
+/// schedule targets several hosts.
+pub fn recurring_key(schedule_id: &str, rev: &str, slot: i64, host_id: &str) -> String {
+    format!("rec:{schedule_id}:{rev}:{slot}:{host_id}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regent_sdk::ExpectedState;
+    use regent_sdk::DesiredState;
     use regent_sdk::hosts::managed_host::ManagedHostBuilder;
     use regent_sdk::state::compliance::ManagedHostStatus;
 
     #[test]
     fn job_state_ranks_are_forward_only() {
-        assert!(JobState::Pending.rank() < JobState::Started.rank());
-        assert!(JobState::Started.rank() < JobState::AbortRequired.rank());
-        assert!(JobState::AbortRequired.rank() < JobState::Finished.rank());
+        assert!(JobState::Pending.rank() < JobState::Running.rank());
+        assert!(JobState::Running.rank() < JobState::Cancelling.rank());
+        assert!(JobState::Cancelling.rank() < JobState::Completed.rank());
         assert!(JobState::Expired.is_terminal());
         assert_eq!(
-            serde_json::to_string(&JobState::AbortRequired).unwrap(),
-            "\"ABORT_REQUIRED\""
+            serde_json::to_string(&JobState::Cancelling).unwrap(),
+            "\"CANCELLING\""
         );
     }
 
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn task_envelope_roundtrips() {
         let builder = ManagedHostBuilder::new("web-01", "10.0.0.1:22", None);
-        let task = RegentTask::from(builder, ExpectedState::new(), Job::Assess)
+        let task = RegentTask::from(builder, DesiredState::new(), Mode::Assess)
             .with_idempotency_key("run:c1:web-01");
         let envelope = TaskEnvelope::new(task, Utc::now(), "c1");
         let back = TaskEnvelope::from_bytes(&envelope.to_bytes().unwrap()).unwrap();
@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn task_from_another_sdk_is_refused_but_its_header_reads() {
         let builder = ManagedHostBuilder::new("web-01", "10.0.0.1:22", None);
-        let task = RegentTask::from(builder, ExpectedState::new(), Job::Reach)
+        let task = RegentTask::from(builder, DesiredState::new(), Mode::Apply)
             .with_idempotency_key("run:c1:web-01");
         let mut json = serde_json::to_value(TaskEnvelope::new(task, Utc::now(), "c1")).unwrap();
         json["sdk_version"] = "0.0.1".into();
@@ -628,13 +628,13 @@ mod tests {
         let header = TaskHeader::from_bytes(&bytes).unwrap();
         assert_eq!(header.job_id, "run:c1:web-01");
         assert_eq!(header.host_id, "web-01");
-        assert_eq!(header.job, Job::Reach);
+        assert_eq!(header.mode, Mode::Apply);
     }
 
     #[test]
     fn task_header_must_match_its_task() {
         let builder = ManagedHostBuilder::new("web-01", "10.0.0.1:22", None);
-        let task = RegentTask::from(builder, ExpectedState::new(), Job::Assess);
+        let task = RegentTask::from(builder, DesiredState::new(), Mode::Assess);
         let mut json = serde_json::to_value(TaskEnvelope::new(task, Utc::now(), "c1")).unwrap();
         json["host_id"] = "db-01".into();
         let bytes = serde_json::to_vec(&json).unwrap();
@@ -645,21 +645,21 @@ mod tests {
     }
 
     #[test]
-    fn outcome_envelope_roundtrips_with_original_bytes() {
+    fn report_envelope_roundtrips_with_original_bytes() {
         let now = Utc::now();
-        let result = RegentTaskResult::from(
+        let result = RegentTaskReport::from(
             "k".to_string(),
             "web-01".to_string(),
-            Job::Assess,
+            Mode::Assess,
             now,
             now,
-            Ok(ManagedHostStatus::already_compliant()),
+            Ok(ManagedHostStatus::compliant()),
         );
         let mut bytes = result.to_proto_bytes().unwrap();
         // an unknown field from a newer regent-sdk must survive
         bytes.extend_from_slice(&[0xba, 0x3e, 3, b'n', b'e', b'w']);
-        let envelope = outcome_envelope(bytes.clone(), Vec::new(), now, "regops", "endpoint/a");
-        let decoded = decode_outcome(&encode_outcome(&envelope).unwrap()).unwrap();
+        let envelope = report_envelope(bytes.clone(), Vec::new(), now, "regops", "agent-gateway/a");
+        let decoded = decode_report(&encode_report(&envelope).unwrap()).unwrap();
         assert_eq!(decoded.result_bytes, bytes);
         assert_eq!(decoded.result.host_id(), "web-01");
         assert_eq!(decoded.origin, "regops");
@@ -673,7 +673,7 @@ mod tests {
     fn newer_schema_is_refused() {
         let raw = br#"{"schema_version":99,"job_id":"k","requested_at":"2026-01-01T00:00:00Z","requested_by":"x"}"#;
         assert!(matches!(
-            AbortRequest::from_bytes(raw),
+            CancelRequest::from_bytes(raw),
             Err(MessageError::Version(99))
         ));
     }

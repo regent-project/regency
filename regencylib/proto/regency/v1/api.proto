@@ -1,4 +1,4 @@
-// backend gRPC API (D17), served as gRPC and gRPC-Web (D14). Used by the
+// api gRPC API (D17), served as gRPC and gRPC-Web (D14). Used by the
 // frontend, regencyctl and external API clients.
 //
 // Authentication: `authorization: Bearer <token>` metadata on every call but
@@ -9,7 +9,7 @@
 // live view (D10). Every command carries a client-chosen `command_id`, reused
 // on retry.
 //
-// Complex SDK structures (expected states, host definitions, outcomes) are
+// Complex SDK structures (desired states, host definitions, reports) are
 // carried as JSON text in their serde form (`*_json` fields).
 //
 // Wire-compatibility rules: never reuse or renumber a field.
@@ -27,20 +27,20 @@ service Regency {
   rpc WatchHosts(WatchHostsRequest) returns (stream HostEvent);
   rpc WatchJobs(WatchJobsRequest) returns (stream JobEvent);
   // D24: what running jobs do (buffered past, then as it happens), and the
-  // log kept with a finished job's outcome.
+  // log kept with a finished job's report.
   rpc WatchLive(WatchLiveRequest) returns (stream LiveEvent);
   rpc GetRunLog(GetRunLogRequest) returns (GetRunLogResponse);
 
   // --- reads
-  rpc ListOutcomes(ListOutcomesRequest) returns (ListOutcomesResponse);
-  rpc GetOutcome(GetOutcomeRequest) returns (GetOutcomeResponse);
-  rpc ListOrders(ListOrdersRequest) returns (ListOrdersResponse);
+  rpc ListReports(ListReportsRequest) returns (ListReportsResponse);
+  rpc GetReport(GetReportRequest) returns (GetReportResponse);
+  rpc ListSchedules(ListSchedulesRequest) returns (ListSchedulesResponse);
   rpc ListCatalog(ListCatalogRequest) returns (ListCatalogResponse);
   rpc GetEffectiveState(GetEffectiveStateRequest) returns (GetEffectiveStateResponse);
-  // D27: the final state of a stack of expected states (an assignment being
+  // D27: the final state of a stack of desired states (an assignment being
   // edited), with the blame of each attribute and the suspected conflicts.
   rpc ComposeStates(ComposeStatesRequest) returns (ComposeStatesResponse);
-  // Attribute builder (D23 one-shot): the JSON Schema of an attribute, and
+  // Attribute builder (D23 ad hoc): the JSON Schema of an attribute, and
   // conversions between the YAML and JSON forms (checked with the SDK).
   rpc GetAttributeSchema(GetAttributeSchemaRequest) returns (GetAttributeSchemaResponse);
   rpc ConvertAttributes(ConvertAttributesRequest) returns (ConvertAttributesResponse);
@@ -50,9 +50,9 @@ service Regency {
 
   // --- commands
   rpc RunNow(RunNowRequest) returns (Accepted);
-  rpc AbortJob(AbortJobRequest) returns (Accepted);
-  rpc UpsertOrder(UpsertOrderRequest) returns (Accepted);
-  rpc DeleteOrder(DeleteOrderRequest) returns (Accepted);
+  rpc CancelJob(CancelJobRequest) returns (Accepted);
+  rpc UpsertSchedule(UpsertScheduleRequest) returns (Accepted);
+  rpc DeleteSchedule(DeleteScheduleRequest) returns (Accepted);
   rpc SetSettings(SetSettingsRequest) returns (Accepted);
   rpc DeleteHost(DeleteHostRequest) returns (Accepted);
   rpc ApproveCertificate(ApproveCertificateRequest) returns (Accepted);
@@ -71,7 +71,7 @@ service Regency {
   rpc GetServiceConfig(GetServiceConfigRequest) returns (GetServiceConfigResponse);
   rpc SetServiceConfig(SetServiceConfigRequest) returns (Accepted);
 
-  // --- built-in CA (D13): not a command, backend signs the token itself
+  // --- built-in CA (D13): not a command, api signs the token itself
   rpc IssueEnrollmentToken(IssueEnrollmentTokenRequest) returns (IssueEnrollmentTokenResponse);
 }
 
@@ -92,10 +92,10 @@ message HostSelector {
   string selector = 5;  // Loki-style, e.g. {env="prod", role=~"web|api"}; empty = none
 }
 
-enum JobKind {
-  JOB_KIND_UNSPECIFIED = 0;
-  JOB_KIND_ASSESS = 1;
-  JOB_KIND_REACH = 2;
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_ASSESS = 1;
+  MODE_APPLY = 2;
 }
 
 // ------------------------------------------------------------ auth
@@ -122,14 +122,14 @@ message WhoAmIResponse {
 
 message HostSummary {
   string host_id = 1;
-  string compliance = 2;  // compliant, not_compliant, reach_success, reach_failed, aborted, error, unknown
-  int64 state_at = 3;     // Unix ms of the outcome, 0 if none
+  string compliance = 2;  // compliant, non_compliant, remediated, failed, cancelled, error, unknown
+  int64 state_at = 3;     // Unix ms of the report, 0 if none
   int64 first_seen = 4;
   int64 last_seen = 5;
   string error = 6;
   string items_json = 7;  // remediations / actions (JSON array)
   string last_assess_job = 8;
-  string last_reach_job = 9;
+  string last_apply_job = 9;
   repeated string pending_fingerprints = 10;
   string pinned_fingerprint = 11;
   map<string, string> labels = 12;
@@ -137,7 +137,7 @@ message HostSummary {
   reserved "inventories";  // D29
   bool conflicting = 14;  // defined differently by several sources (D11)
   // D29: every assignment selecting the host, added up into its effective
-  // expected state, in order (priority, then name; `source/name`); empty =
+  // desired state, in order (priority, then name; `source/name`); empty =
   // unassigned.
   repeated string assignments = 15;
   // Revision of the current effective state; empty if none can be composed.
@@ -147,14 +147,14 @@ message HostSummary {
   string state_revision = 17;
   // Why the assignments cannot be composed (e.g. a conflict), if so.
   string assignment_error = 18;
-  // D24: the newest of the last assess / reach (job id and month of its
-  // outcome), to show its run log.
+  // D24: the newest of the last assess / apply (job id and month of its
+  // report), to show its run log.
   string last_job = 19;
   string last_job_month = 20;
-  // D28: a proactive host's agent (e.g. "regops"); empty = passive host.
+  // D28: an agent-based host's agent (e.g. "regops"); empty = agentless host.
   string agent = 21;
   string agent_version = 22;
-  // Where its expected state comes from (repository URL without
+  // Where its desired state comes from (repository URL without
   // credentials, branch, file) and the commit it applied.
   string agent_repo = 23;
   string agent_branch = 24;
@@ -179,10 +179,10 @@ message AssignmentStatus {
   // As HostSummary.compliance; "unknown" when never checked (or cleared by
   // retention).
   string compliance = 2;
-  int64 state_at = 3;       // Unix ms of the outcome, 0 if none
+  int64 state_at = 3;       // Unix ms of the report, 0 if none
   string state_revision = 4;  // revision checked; empty = unknown
   string revision = 5;      // the assignment's current revision
-  string job_id = 6;        // job of that outcome
+  string job_id = 6;        // job of that report
   string job_month = 7;
   string error = 8;
 }
@@ -202,21 +202,21 @@ message HostEvent {
 message JobSummary {
   string job_id = 1;
   string host_id = 2;
-  JobKind job = 3;
+  Mode mode = 3;
   string origin = 4;
   string state = 5;  // PENDING … FAILED (D7)
   int64 created_at = 6;
   int64 updated_at = 7;
   string compliance = 8;
   string error = 9;
-  string outcome_month = 10;
-  string states_json = 11;  // {"STARTED": "2026-…", …}
+  string report_month = 10;
+  string states_json = 11;  // {"RUNNING": "2026-…", …}
 }
 
 message WatchJobsRequest {
   oneof filter {
     string job_id = 1;
-    string origin = 2;  // command id or order id
+    string origin = 2;  // command id or schedule id
     HostSelector hosts = 3;
   }
   // only jobs created in the last `since_hours` (default 24)
@@ -232,7 +232,7 @@ message JobEvent {
 
 // ------------------------------------------------------------ reads
 
-message ListOutcomesRequest {
+message ListReportsRequest {
   oneof filter {
     string host_id = 1;
     string origin = 2;
@@ -241,17 +241,17 @@ message ListOutcomesRequest {
   string page_token = 4;
 }
 
-message OutcomeSummary {
+message ReportSummary {
   string job_id = 1;
   string host_id = 2;
-  JobKind job = 3;
+  Mode mode = 3;
   string origin = 4;
   int64 started_at = 5;
   int64 finished_at = 6;
   string compliance = 7;
   string error = 8;
   string month = 9;
-  bool one_shot = 10;         // D23: history only, never the host's state
+  bool ad_hoc = 10;         // D23: history only, never the host's state
   string state_revision = 11; // effective state revision checked (D23)
   RunLogInfo run_log = 12;    // D24: absent when no log was kept
 }
@@ -262,18 +262,18 @@ message OutcomeSummary {
 message LiveEntry {
   string job_id = 1;
   string host_id = 2;
-  JobKind job = 3;
+  Mode mode = 3;
   uint64 seq = 4;              // order within the run (from 1)
   int64 at = 5;                // Unix ms
   // attribute_started, attribute_assessed, remediation_started,
   // remediation_finished, command_started, output, command_finished,
-  // aborted, dropped, unknown (from a newer regent-sdk)
+  // cancelled, dropped, unknown (from a newer regent-sdk)
   string kind = 6;
   int64 attribute_index = 7;   // attribute being handled; -1 if none
   string attribute = 8;        // its name
   uint64 exec_id = 9;          // command, on command_* and output
   // command_started: the command; output: the line; attribute_assessed: the
-  // details or error; remediation_*: the remediation / outcome (SDK JSON)
+  // details or error; remediation_*: the remediation / report (SDK JSON)
   string text = 10;
   string stream = 11;          // output: stdout / stderr
   string verdict = 12;         // compliant, non_compliant, non_compliant_fatal, failed
@@ -307,7 +307,7 @@ message RunLogInfo {
 
 message GetRunLogRequest {
   string job_id = 1;
-  string month = 2;  // YYYYMM of the outcome; empty = search retained months
+  string month = 2;  // YYYYMM of the report; empty = search retained months
 }
 
 message GetRunLogResponse {
@@ -316,52 +316,52 @@ message GetRunLogResponse {
   repeated LiveEntry entries = 3;
 }
 
-message ListOutcomesResponse {
-  repeated OutcomeSummary outcomes = 1;
+message ListReportsResponse {
+  repeated ReportSummary reports = 1;
   string next_page_token = 2;
 }
 
-message GetOutcomeRequest {
+message GetReportRequest {
   string job_id = 1;
   string month = 2;  // YYYYMM, from the job; empty = search retained months
 }
 
-message GetOutcomeResponse {
-  OutcomeSummary summary = 1;
-  string result_json = 2;  // RegentTaskResult (serde JSON of the writer's SDK)
-  bytes result_proto = 3;  // original regent.v1.RegentTaskResult bytes (D6)
+message GetReportResponse {
+  ReportSummary summary = 1;
+  string result_json = 2;  // RegentTaskReport (serde JSON of the writer's SDK)
+  bytes result_proto = 3;  // original regent.v1.RegentTaskReport bytes (D6)
   string publisher = 4;
 }
 
-message ListOrdersRequest {}
+message ListSchedulesRequest {}
 
-message Order {
-  string order_id = 1;
-  oneof schedule {
+message Schedule {
+  string schedule_id = 1;
+  oneof recurrence {
     uint64 every_seconds = 2;
-    CronSchedule cron = 3;
+    CronRecurrence cron = 3;
   }
-  reserved 4, 5;  // former selector, expected_state (D23)
+  reserved 4, 5;  // former selector, desired_state (D23)
   string assignment = 11;     // source/name (D23)
-  JobKind job = 6;
+  Mode mode = 6;
   string pool = 7;            // empty = from host definitions (D16)
   bool enabled = 8;
-  string author = 9;          // set by backend
+  string author = 9;          // set by api
   string rev = 10;            // CouchDB revision (read only)
 }
 
-message CronSchedule {
+message CronRecurrence {
   string expression = 1;
   string timezone = 2;  // IANA, default UTC
 }
 
-message ListOrdersResponse {
-  repeated Order orders = 1;
+message ListSchedulesResponse {
+  repeated Schedule schedules = 1;
 }
 
 message ListCatalogRequest {
   string source_id = 1;  // empty = all
-  string type = 2;       // source, hostdef, expected_state, assignment; empty = all
+  string type = 2;       // source, hostdef, desired_state, assignment; empty = all
 }
 
 message CatalogEntry {
@@ -373,7 +373,7 @@ message ListCatalogResponse {
   repeated CatalogEntry items = 1;
 }
 
-// D23: a host's effective expected state, composed from its assignments.
+// D23: a host's effective desired state, composed from its assignments.
 message GetEffectiveStateRequest {
   string host_id = 1;
 }
@@ -381,12 +381,12 @@ message GetEffectiveStateRequest {
 message AssignmentLayer {
   string assignment = 1;      // source/name
   int32 priority = 2;         // the assignment's priority (D29)
-  string expected_state = 3;  // source/name
+  string desired_state = 3;  // source/name
 }
 
 // Where a final attribute comes from (D27).
 message AttributeBlame {
-  string origin = 1;              // expected state (source/name)
+  string origin = 1;              // desired state (source/name)
   repeated string overrides = 2;  // earlier states it replaced (same Name), oldest first
   string assignment = 3;          // assignment it comes from (D29); empty in ComposeStates
   repeated string also_in = 4;    // later assignments declaring it identically (applied once)
@@ -399,14 +399,14 @@ message CompositionWarning {
 }
 
 message ComposeStatesRequest {
-  repeated string expected_states = 1;  // source/name, base first (last wins)
+  repeated string desired_states = 1;  // source/name, base first (last wins)
 }
 
 message ComposeStatesResponse {
-  string state_json = 1;                    // ExpectedState (SDK JSON); empty on error
+  string state_json = 1;                    // DesiredState (SDK JSON); empty on error
   repeated AttributeBlame blame = 2;        // one per attribute
   repeated CompositionWarning warnings = 3;
-  string error = 4;                         // e.g. an unknown expected state
+  string error = 4;                         // e.g. an unknown desired state
 }
 
 // JSON Schema of one regent-sdk Attribute (regent_sdk::schema::attribute()).
@@ -416,7 +416,7 @@ message GetAttributeSchemaResponse {
   string sdk_version = 2;
 }
 
-// One attribute, a list of attributes or an expected state, as YAML (the
+// One attribute, a list of attributes or a desired state, as YAML (the
 // SDK's, with tags) or JSON (a list of attributes, serde's form).
 message ConvertAttributesRequest {
   oneof input {
@@ -434,9 +434,9 @@ message ConvertAttributesResponse {
 
 message GetEffectiveStateResponse {
   repeated AssignmentLayer layers = 1;  // in order (D29); empty = unassigned
-  string state_json = 2;                // ExpectedState (SDK JSON); empty if none
+  string state_json = 2;                // DesiredState (SDK JSON); empty if none
   string revision = 3;
-  repeated string origins = 4;          // expected state of each attribute (D27)
+  repeated string origins = 4;          // desired state of each attribute (D27)
   string error = 5;                     // why there is no effective state
   repeated AttributeBlame blame = 6;    // one per attribute (D27)
   repeated CompositionWarning warnings = 7;
@@ -481,28 +481,28 @@ message ListUsersResponse {
 message RunNowRequest {
   string command_id = 1;
   HostSelector selector = 2;
-  reserved 3;  // former expected_state: hosts run their effective state (D23)
-  JobKind job = 4;
+  reserved 3;  // former desired_state: hosts run their effective state (D23)
+  Mode mode = 4;
   string pool = 5;            // optional override (D16)
-  // D23 one-shot: hand-written attributes (YAML: one attribute, a list of
-  // attributes, or an expected state) run as is on the selected hosts;
-  // history only. Empty = each host runs its effective expected state.
-  string one_shot_yaml = 6;
+  // D23 ad hoc: hand-written attributes (YAML: one attribute, a list of
+  // attributes, or a desired state) run as is on the selected hosts;
+  // history only. Empty = each host runs its effective desired state.
+  string ad_hoc_yaml = 6;
 }
 
-message AbortJobRequest {
+message CancelJobRequest {
   string command_id = 1;
   string job_id = 2;
 }
 
-message UpsertOrderRequest {
+message UpsertScheduleRequest {
   string command_id = 1;
-  Order order = 2;
+  Schedule schedule = 2;
 }
 
-message DeleteOrderRequest {
+message DeleteScheduleRequest {
   string command_id = 1;
-  string order_id = 2;
+  string schedule_id = 2;
 }
 
 message SetSettingsRequest {
@@ -542,7 +542,7 @@ message UpsertUserRequest {
   string command_id = 1;
   string name = 2;
   bool service_account = 3;
-  // New password (hashed by backend before publishing, D12); empty = keep.
+  // New password (hashed by api before publishing, D12); empty = keep.
   string password = 4;
   repeated string groups = 5;
   bool disabled = 6;

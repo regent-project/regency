@@ -19,7 +19,7 @@ fn paths(name: &str) -> &'static str {
         "layers" => {
             r#"<path d="M12 3.5 20.5 8 12 12.5 3.5 8z"/><path d="m3.5 12 8.5 4.5 8.5-4.5"/><path d="m3.5 16 8.5 4.5 8.5-4.5"/>"#
         }
-        // a calendar with a repeat arrow: recurring jobs (CronJob)
+        // a calendar with a repeat arrow: recurring jobs (Schedules)
         "calendar" => {
             r#"<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M8 3v4M16 3v4"/><path d="M15 14.5a3 3 0 1 1-1-2.2M15 11.5v1.8h-1.8"/>"#
         }

@@ -1,5 +1,5 @@
 //! Password and token hashing (D12): argon2id, PHC strings. Hashing happens
-//! in the component that receives the secret (backend, regencyctl), never
+//! in the component that receives the secret (api, regencyctl), never
 //! after RabbitMQ.
 
 use argon2::Argon2;

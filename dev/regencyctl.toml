@@ -31,15 +31,15 @@ couchdb_password = { SecRef = "dev/secrets/scheduler.couchdb" }
 rabbitmq_password = { SecRef = "dev/secrets/runner.rabbitmq" }
 # D21: runners read their central configuration (regency_config only)
 couchdb_password = { SecRef = "dev/secrets/runner.couchdb" }
-[accounts.endpoint]
-rabbitmq_password = { SecRef = "dev/secrets/endpoint.rabbitmq" }
-couchdb_password = { SecRef = "dev/secrets/endpoint.couchdb" }
-[accounts.dbwriter]
-rabbitmq_password = { SecRef = "dev/secrets/dbwriter.rabbitmq" }
-couchdb_password = { SecRef = "dev/secrets/dbwriter.couchdb" }
-[accounts.backend]
-rabbitmq_password = { SecRef = "dev/secrets/backend.rabbitmq" }
-couchdb_password = { SecRef = "dev/secrets/backend.couchdb" }
+[accounts.agent_gateway]
+rabbitmq_password = { SecRef = "dev/secrets/agent-gateway.rabbitmq" }
+couchdb_password = { SecRef = "dev/secrets/agent-gateway.couchdb" }
+[accounts.recorder]
+rabbitmq_password = { SecRef = "dev/secrets/recorder.rabbitmq" }
+couchdb_password = { SecRef = "dev/secrets/recorder.couchdb" }
+[accounts.api]
+rabbitmq_password = { SecRef = "dev/secrets/api.rabbitmq" }
+couchdb_password = { SecRef = "dev/secrets/api.couchdb" }
 [accounts.sourcesync]
 rabbitmq_password = { SecRef = "dev/secrets/sourcesync.rabbitmq" }
 couchdb_password = { SecRef = "dev/secrets/sourcesync.couchdb" }

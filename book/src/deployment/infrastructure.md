@@ -8,7 +8,7 @@ Required:
 - plugins `rabbitmq_management` (used by `regencyctl init`) and
   `rabbitmq_stream`;
 - `cluster_partition_handling = pause_minority`;
-- the stream port reachable by runners and backend, and
+- the stream port reachable by runners and api, and
   `stream.advertised_host` set to a name they resolve.
 
 `regencyctl init` creates the vhost, one user per service with least
@@ -28,7 +28,7 @@ Required:
 - an admin account for `regencyctl init`.
 
 `init` creates the databases, their security (readers per service) and the
-validation that only dbwriter writes. dbwriter is a CouchDB **server admin**
+validation that only recorder writes. recorder is a CouchDB **server admin**
 (it creates and drops the monthly databases); every other service only
 reads.
 

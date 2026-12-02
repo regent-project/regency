@@ -33,7 +33,7 @@
   --ok: #12b76a;
   --bad: #f04438;
   --warn: #f79009;
-  --reach: #e8590c;      /* Reach: an action that changes hosts */
+  --apply: #e8590c;      /* Apply: an action that changes hosts */
   --unknown: #98a2b3;
   --unassigned: #c2cbd7;   /* no assignment: nothing is checked (D23) */
   --job: #0ba5ec;          /* hosts with a job in progress */
@@ -75,7 +75,7 @@
   --ok: #12b76a;
   --bad: #f04438;
   --warn: #f79009;
-  --reach: #e8590c;      /* Reach: an action that changes hosts */
+  --apply: #e8590c;      /* Apply: an action that changes hosts */
   --unknown: #667085;
   --unassigned: #283244;
   --job: #0ba5ec;
@@ -206,10 +206,10 @@ td button:last-child { margin-right: 0; }
 td:has(> button) { white-space: nowrap; width: 1%; text-align: right; }
 /* status labels: soft pills */
 .badge { --tone: var(--unknown); display: inline-block; padding: .1rem .6rem; border-radius: 999px; font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap; color: color-mix(in srgb, var(--tone), var(--ink) var(--ink-mix)); background: color-mix(in srgb, var(--tone) 12%, var(--panel)); border: 1px solid transparent; }
-.badge.compliant, .badge.reach_success, .badge.FINISHED { --tone: var(--ok); }
-.badge.not_compliant, .badge.reach_failed, .badge.error, .badge.FAILED { --tone: var(--bad); margin: 0; }
-.badge.aborted, .badge.ABORTED, .badge.ABORT_REQUIRED, .badge.EXPIRED { --tone: var(--warn); }
-.badge.PENDING, .badge.STARTED { --tone: var(--job); }
+.badge.compliant, .badge.remediated, .badge.COMPLETED { --tone: var(--ok); }
+.badge.non_compliant, .badge.failed, .badge.error, .badge.FAILED { --tone: var(--bad); margin: 0; }
+.badge.cancelled, .badge.CANCELLED, .badge.CANCELLING, .badge.EXPIRED { --tone: var(--warn); }
+.badge.PENDING, .badge.RUNNING { --tone: var(--job); }
 .badge.ready { --tone: var(--ok); }
 .badge.unassigned, .badge.never_run { --tone: var(--muted); background: transparent; border-color: var(--line); }
 .badge.never_run { border-style: dashed; }
@@ -231,8 +231,8 @@ button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
 button.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
-button.primary.reach, button.primary.reach:hover { background: var(--reach); border-color: var(--reach); }
-button.primary.reach:hover { filter: brightness(1.1); }
+button.primary.apply, button.primary.apply:hover { background: var(--apply); border-color: var(--apply); }
+button.primary.apply:hover { filter: brightness(1.1); }
 .topbar .icon-button { border-color: var(--nav-line); background: var(--nav-hover); box-shadow: none; }
 .topbar .icon-button:hover { background: var(--nav-hover); }
 .error { color: color-mix(in srgb, var(--bad), var(--ink) var(--ink-mix)); margin: .5rem 0; }
@@ -318,12 +318,12 @@ svg.map .group.node.related .card { stroke: var(--primary); stroke-width: 2; }
 svg.map .group.node.chosen .card { stroke: var(--fg); stroke-width: 2; }
 svg.map .btn rect { stroke-width: 1; }
 svg.map .btn text { font-size: 12px; font-weight: 500; pointer-events: none; }
-/* Assess reads only: quiet; Reach changes hosts: the action colour; Run
+/* Assess reads only: quiet; Apply changes hosts: the action colour; Run
    (one attribute by hand): quiet, outlined */
 svg.map .btn.assess rect { fill: var(--panel-2); stroke: var(--line); }
 svg.map .btn.assess text { fill: var(--muted); }
-svg.map .btn.reach rect { fill: var(--reach); stroke: var(--reach); }
-svg.map .btn.reach text { fill: #fff; font-weight: 600; }
+svg.map .btn.apply rect { fill: var(--apply); stroke: var(--apply); }
+svg.map .btn.apply text { fill: #fff; font-weight: 600; }
 svg.map .btn.run rect { fill: none; stroke: var(--line); }
 svg.map .btn.run text { fill: var(--muted); }
 svg.map .btn:hover rect { filter: brightness(1.1); }
@@ -356,8 +356,8 @@ svg.map .btn.assess:hover text, svg.map .btn.run:hover text { fill: var(--fg); }
 .map-side .toolbar button { font-size: 12px; padding: .2rem .5rem; }
 .map-side .toolbar { margin-bottom: .6rem; }
 tr.expanded td { border-bottom: none; }
-tr.outcome-detail > td { padding-top: 0; }
-tr.outcome-detail pre { margin: 0; max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; }
+tr.report-detail > td { padding-top: 0; }
+tr.report-detail pre { margin: 0; max-height: 60vh; white-space: pre-wrap; overflow-wrap: anywhere; }
 .map-side pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 button.small { font-size: 12px; padding: .05rem .45rem; }
 .map-side .host-head { display: flex; align-items: center; gap: .4rem; margin: 0 0 .5rem; }
@@ -394,16 +394,16 @@ button.small { font-size: 12px; padding: .05rem .45rem; }
 .dialog label { display: flex; flex-direction: column; gap: .4rem; color: var(--fg); font-size: 14px; font-weight: 500; }
 .dialog label input, .dialog label select, .dialog label textarea { font-weight: 400; }
 .dialog .actions { display: flex; gap: .5rem; justify-content: flex-end; }
-.dialog .reach-warning { color: var(--warn); font-size: 13px; }
+.dialog .apply-warning { color: var(--warn); font-size: 13px; }
 .dialog .actions .left { margin-right: auto; }
 .dialog p { margin: 0; }
 .dialog h3 { font-size: .95rem; margin: .6rem 0 .2rem; }
-/* one-shot attribute dialog (D23) */
+/* ad hoc attribute dialog (D23) */
 .dialog.wide { max-width: 860px; width: min(860px, 94vw); max-height: 92vh; overflow: auto; }
 .dialog label.inline { flex-direction: row; align-items: center; gap: .35rem; color: var(--fg); font-size: 14px; }
 .dialog textarea.yaml { min-height: 12rem; color: var(--fg); }
 .dialog .results { max-height: 40vh; overflow: auto; }
-.dialog pre.outcome { max-height: 40vh; }
+.dialog pre.report { max-height: 40vh; }
 .dialog .past-runs ul { margin: .3rem 0 0; padding-left: 1.2rem; font-size: 13px; }
 .dialog .dialog-head { display: flex; align-items: center; gap: 1rem; justify-content: space-between; }
 .dialog .modes { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
@@ -439,7 +439,7 @@ button.small { font-size: 12px; padding: .05rem .45rem; }
 .b-json.invalid { border-color: var(--bad); }
 .b-check { margin: 0; font-size: 13px; }
 
-/* expected state explorer (host page) */
+/* desired state explorer (host page) */
 .attributes { list-style: none; padding: 0; margin: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); overflow: hidden; }
 .attributes > li { border-bottom: 1px solid var(--line); }
 .attributes > li:last-child { border-bottom: none; }
@@ -542,7 +542,7 @@ select.chip-add { width: auto; }
 /* Assignment form + "Matching hosts" panel (D26, D29) */
 .split-editor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(22rem, 1.3fr); gap: 1.5rem; align-items: start; }
 .split-editor > .form { max-width: none; }
-/* Assignment editor (D29): common parameters on top, hosts | expected states below */
+/* Assignment editor (D29): common parameters on top, hosts | desired states below */
 .assignment-editor { display: flex; flex-direction: column; gap: 1rem; }
 .assignment-editor h2, .assignment-editor h3 { margin: 0; }
 .assignment-editor .editor-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
@@ -602,7 +602,7 @@ select.chip-add { width: auto; }
   .matching-hosts { border-left: none; padding-left: 0; position: static; }
 }
 
-/* D28: proactive hosts */
+/* D28: agent-based hosts */
 .badge.repo-up_to_date { --tone: var(--ok); }
 .badge.repo-behind { --tone: var(--warn); }
 .badge.repo-unknown { --tone: var(--unknown); }
@@ -642,11 +642,11 @@ label.filter input, label.filter select { font-weight: 400; }
 table.run-jobs { font-size: 13px; }
 table.run-jobs td { padding: .4rem .7rem; }
 table.run-jobs td:last-child { text-align: right; }
-/* last known state: each attribute coloured with its outcome in the last job */
+/* last known state: each attribute coloured with its report in the last job */
 .attributes > li[class*="run-"] { box-shadow: inset 3px 0 0 var(--tone); }
 .run-compliant, .run-fixed { --tone: var(--ok); }
-.run-not_compliant, .run-fix_failed, .run-cannot_fix, .run-failed { --tone: var(--bad); }
-.run-aborted { --tone: var(--warn); }
+.run-non_compliant, .run-fix_failed, .run-cannot_fix, .run-failed { --tone: var(--bad); }
+.run-cancelled { --tone: var(--warn); }
 .run-not_checked, .run-unknown { --tone: var(--unknown); }
 .run-pill { font-size: 11px; white-space: nowrap; padding: 0 .45rem; border-radius: 999px; color: var(--tone); background: color-mix(in srgb, var(--tone) 14%, transparent); border: 1px solid color-mix(in srgb, var(--tone) 35%, transparent); }
 .attr-last-run { margin-top: .5rem; }

@@ -5,8 +5,8 @@
 //!
 //! - `internal`: its links to the infrastructure (RabbitMQ, its stream port,
 //!   CouchDB);
-//! - `external`: what it exposes to or reaches outside (users for backend,
-//!   managed hosts for endpoint and runners, Git servers for sourcesync).
+//! - `external`: what it exposes to or reaches outside (users for api,
+//!   managed hosts for agent gateway and runners, Git servers for sourcesync).
 //!
 //! | Level | Name | Meaning |
 //! |---|---|---|
@@ -21,10 +21,10 @@
 
 use std::fmt;
 
-use regent_sdk::hosts::handlers::ConnectionMethod;
-use regent_sdk::hosts::handlers::ssh2::Ssh2AuthReference;
-use regent_sdk::hosts::handlers::sshoq::{SshoqAuthReference, SshoqTlsConfig};
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
+use regent_sdk::hosts::transports::Connection;
+use regent_sdk::hosts::transports::ssh2::Ssh2AuthReference;
+use regent_sdk::hosts::transports::sshoq::{SshoqAuthReference, SshoqTlsConfig};
 use serde::{Deserialize, Deserializer};
 
 use crate::config::{CouchDbConfig, RabbitMqConfig};
@@ -216,9 +216,9 @@ pub fn check_internal(
 }
 
 /// Can a runner at `level` connect to this host (D19, external scope of
-/// runners)? `Err` gives the reason, recorded as the task's outcome.
+/// runners)? `Err` gives the reason, recorded as the task's report.
 ///
-/// - 0, 1: any connection method;
+/// - 0, 1: any connection;
 /// - 2: the host's identity must be verified: SSHOQ without `Insecure` TLS;
 ///   SSH needs a `HostKey` (known_hosts file or SHA-256 fingerprints);
 /// - 3: + no password authentication (keys, tokens).
@@ -228,10 +228,10 @@ pub fn check_host(level: Level, builder: &ManagedHostBuilder) -> Result<(), Stri
             "security level {level} forbids this host connection: {why}"
         ))
     };
-    match &builder.host_connection_method {
+    match &builder.connection {
         // no network involved
-        None | Some(ConnectionMethod::Localhost(_)) => Ok(()),
-        Some(ConnectionMethod::Ssh2(auth)) => {
+        None | Some(Connection::Localhost(_)) => Ok(()),
+        Some(Connection::Ssh2(auth)) => {
             if level >= Level::Encrypted && auth.host_key.is_none() {
                 return refuse(
                     "the SSH host key is not verified (set HostKey: a known_hosts file or SHA-256 fingerprints)",
@@ -244,7 +244,7 @@ pub fn check_host(level: Level, builder: &ManagedHostBuilder) -> Result<(), Stri
             }
             Ok(())
         }
-        Some(ConnectionMethod::Sshoq(auth)) => {
+        Some(Connection::Sshoq(auth)) => {
             if level >= Level::Encrypted
                 && matches!(auth.tls_config, Some(SshoqTlsConfig::Insecure))
             {
@@ -304,8 +304,8 @@ pub fn enforce_at_startup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regent_sdk::hosts::handlers::ssh2::{Ssh2Auth, Ssh2HostKey};
-    use regent_sdk::hosts::handlers::sshoq::SshoqAuth;
+    use regent_sdk::hosts::transports::ssh2::{Ssh2Auth, Ssh2HostKey};
+    use regent_sdk::hosts::transports::sshoq::SshoqAuth;
     use regent_sdk::secrets::SecretReference;
 
     #[test]
@@ -371,7 +371,7 @@ mod tests {
         let ssh = ManagedHostBuilder::new(
             "h",
             "h:22",
-            Some(ConnectionMethod::Ssh2(Ssh2Auth::username_password(
+            Some(Connection::Ssh2(Ssh2Auth::username_password(
                 password.clone(),
             ))),
         );
@@ -383,7 +383,7 @@ mod tests {
         );
         let pinned = |auth: Ssh2Auth| {
             let auth = auth.with_host_key(Ssh2HostKey::Fingerprints(vec!["SHA256:x".into()]));
-            ManagedHostBuilder::new("h", "h:22", Some(ConnectionMethod::Ssh2(auth)))
+            ManagedHostBuilder::new("h", "h:22", Some(Connection::Ssh2(auth)))
         };
         let pinned_password = pinned(Ssh2Auth::username_password(password.clone()));
         assert!(check_host(Level::Encrypted, &pinned_password).is_ok());
@@ -400,8 +400,7 @@ mod tests {
             None,
             Some(SshoqTlsConfig::Insecure),
         );
-        let insecure =
-            ManagedHostBuilder::new("h", "h:443", Some(ConnectionMethod::Sshoq(insecure)));
+        let insecure = ManagedHostBuilder::new("h", "h:443", Some(Connection::Sshoq(insecure)));
         assert!(check_host(Level::Authenticated, &insecure).is_ok());
         assert!(
             check_host(Level::Encrypted, &insecure)
@@ -414,8 +413,7 @@ mod tests {
             None,
             None,
         );
-        let verified =
-            ManagedHostBuilder::new("h", "h:443", Some(ConnectionMethod::Sshoq(verified)));
+        let verified = ManagedHostBuilder::new("h", "h:443", Some(Connection::Sshoq(verified)));
         assert!(check_host(Level::Encrypted, &verified).is_ok());
         assert!(
             check_host(Level::Hardened, &verified)
@@ -424,7 +422,7 @@ mod tests {
         );
 
         let token = SshoqAuth::from(SshoqAuthReference::BearerToken(password), None, None);
-        let token = ManagedHostBuilder::new("h", "h:443", Some(ConnectionMethod::Sshoq(token)));
+        let token = ManagedHostBuilder::new("h", "h:443", Some(Connection::Sshoq(token)));
         assert!(check_host(Level::Hardened, &token).is_ok());
 
         let local = ManagedHostBuilder::new("h", "localhost", None);

@@ -3,7 +3,7 @@
 //! assignments selecting them (D29); a host's colour is the worst of its
 //! states per assignment (D30; grey: unassigned, outdated or not checked).
 //! Graph: each assignment is a node (a card with its hosts' states for it
-//! and Assess / Reach of that assignment only, D30), placed near the
+//! and Assess / Apply of that assignment only, D30), placed near the
 //! assignments it shares many hosts with ([`node_anchors`]); each cluster
 //! lies between its assignments' nodes, its hosts on rings inside a soft
 //! outline with a caption shown while the pointer is on it (one line per
@@ -17,7 +17,7 @@
 //! each assignment) show on demand: hovering the host, hovering or
 //! clicking a ribbon (Escape closes them), or Links: per host. Hosts stay in name order in
 //! their cluster (they never move when a state changes). A host with a job
-//! in progress (PENDING, STARTED or ABORT_REQUIRED) is drawn in the job
+//! in progress (PENDING, RUNNING or CANCELLING) is drawn in the job
 //! colour, without animation (redrawing rings every frame cost too much at
 //! scale). Zoom with the wheel,
 //! pan by dragging empty space (or with the middle button), click a
@@ -40,8 +40,8 @@
 //! Shown as "Live view". The legend is a layer on top of the map; one panel,
 //! on the right: groups and the selected host (the fleet counts and the
 //! jobs-in-progress chart are in the masthead, `crate::feeds`; jobs in
-//! progress and their Abort on the Jobs page). Clicking a host
-//! selects it (`/?host=<id>`): its summary and expected state explorer show
+//! progress and their Cancel on the Jobs page). Clicking a host
+//! selects it (`/?host=<id>`): its summary and desired state explorer show
 //! in the right panel, "Details" opens the host page.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -54,17 +54,17 @@ use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_navigate, use_query_map};
 
+use crate::adhoc::AdHocDialog;
 use crate::canvas::{self, Frame, Palette, View};
 use crate::catalog::{AssignmentEditor, AssignmentForm, CatalogData};
 use crate::client::{api, authed, client, command_id, format_ms};
 use crate::config::message_view;
-use crate::expected::{
+use crate::desired::{
     AssignmentEntry, GroupTarget, HostStateExplorer, describe_selector, job_label,
 };
 use crate::feeds::Feeds;
 use crate::graphedit::{ArrowDialog, ClusterPanel, DeleteAssignmentDialog, GraphEdit};
 use crate::live::{HostLive, HostTip, running_jobs};
-use crate::oneshot::OneShotDialog;
 use crate::pages::{assignments_line, badge, host_state};
 use crate::runs::{ActiveRun, KeptRun, RunPanel, RunStatus, watch_run_over};
 use crate::{Session, Theme};
@@ -83,25 +83,25 @@ const CARD_W: f64 = 208.0;
 const CARD_H: f64 = 116.0;
 /// Free space between two groups.
 const GAP: f64 = 70.0;
-/// Graph display, a group with proactive and passive hosts: each half is
+/// Graph display, a group with agent-based and agentless hosts: each half is
 /// pushed this far from the card's vertical axis (a gap twice as wide).
 const SPLIT: f64 = 36.0;
 
 fn is_ok(state: &str) -> bool {
-    matches!(state, "compliant" | "reach_success")
+    matches!(state, "compliant" | "remediated")
 }
 
 fn is_bad(state: &str) -> bool {
-    matches!(state, "not_compliant" | "reach_failed" | "error")
+    matches!(state, "non_compliant" | "failed" | "error")
 }
 
-/// A host state as the map names it: a Reach's result reads as the
-/// compliance it left (`reach_success` → `compliant`, `reach_failed` →
-/// `not_compliant`); the host's details keep the Reach result.
+/// A host state as the map names it: an Apply's result reads as the
+/// compliance it left (`remediated` → `compliant`, `failed` →
+/// `non_compliant`); the host's details keep the Apply result.
 pub fn map_state(state: &str) -> &str {
     match state {
-        "reach_success" => "compliant",
-        "reach_failed" => "not_compliant",
+        "remediated" => "compliant",
+        "failed" => "non_compliant",
         other => other,
     }
 }
@@ -179,7 +179,7 @@ pub fn tone(state: &str) -> Tone {
         Tone::Ok
     } else if is_bad(state) {
         Tone::Bad
-    } else if matches!(state, "aborted" | "invalid") {
+    } else if matches!(state, "cancelled" | "invalid") {
         Tone::Warn
     } else if state == "unassigned" {
         Tone::Unassigned
@@ -193,15 +193,15 @@ pub fn tone(state: &str) -> Tone {
 pub enum Ring {
     Pending,
     Started,
-    AbortRequired,
+    Cancelling,
 }
 
 impl Ring {
     fn of(state: &str) -> Option<Ring> {
         match state {
             "PENDING" => Some(Ring::Pending),
-            "STARTED" => Some(Ring::Started),
-            "ABORT_REQUIRED" => Some(Ring::AbortRequired),
+            "RUNNING" => Some(Ring::Started),
+            "CANCELLING" => Some(Ring::Cancelling),
             _ => None,
         }
     }
@@ -209,8 +209,8 @@ impl Ring {
     fn state(self) -> &'static str {
         match self {
             Ring::Pending => "PENDING",
-            Ring::Started => "STARTED",
-            Ring::AbortRequired => "ABORT_REQUIRED",
+            Ring::Started => "RUNNING",
+            Ring::Cancelling => "CANCELLING",
         }
     }
 }
@@ -233,7 +233,7 @@ fn rings(jobs: &BTreeMap<String, api::JobSummary>) -> Rings {
 }
 
 /// The assignment a run's job checks, from its key
-/// `run:{command}:{host}:{assignment}` (D30). `None` for one-shot runs
+/// `run:{command}:{host}:{assignment}` (D30). `None` for ad hoc runs
 /// (`run:{command}:{host}`) and recurring jobs.
 fn job_assignment(job: &api::JobSummary) -> Option<&str> {
     job.job_id
@@ -269,7 +269,7 @@ fn working(jobs: &BTreeMap<String, api::JobSummary>) -> Working {
         .collect()
 }
 
-/// A host on the map: what the canvas draws, no copy of its summary. Job
+/// A host on the map: what the canvas draws, no copy of its summary. Mode
 /// rings are not part of the layout ([`Rings`]): job events, the most
 /// frequent ones, do not move anything.
 #[derive(Clone, PartialEq)]
@@ -278,8 +278,8 @@ pub struct Placed {
     pub tone: Tone,
     /// Conflicting definitions or certificate pending.
     pub flag: bool,
-    /// D28: a proactive host (its agent reports itself): drawn as a diamond.
-    pub proactive: bool,
+    /// D28: an agent-based host (its agent reports itself): drawn as a diamond.
+    pub agent_based: bool,
     /// D28: its agent's repository is behind the regency Git source's head.
     pub behind: bool,
     pub x: f64,
@@ -298,7 +298,7 @@ pub struct Placed {
 /// What a group of the map is (D31).
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
-    /// An assignment's node (graph display): its card and Assess / Reach.
+    /// An assignment's node (graph display): its card and Assess / Apply.
     Node,
     /// The hosts selected by exactly these assignments (their signature;
     /// empty: unassigned hosts), each host drawn once.
@@ -314,7 +314,7 @@ struct Group {
     kind: Kind,
     /// Its card's size.
     card: (f64, f64),
-    /// What the Assess/Reach buttons select; `None` = no buttons.
+    /// What the Assess/Apply buttons select; `None` = no buttons.
     target: Option<GroupTarget>,
     /// Center of its card.
     x: f64,
@@ -563,7 +563,7 @@ impl Layout {
             host_id: host.host_id.clone(),
             tone: tone(host_state(host)),
             flag: host.conflicting || !host.pending_fingerprints.is_empty(),
-            proactive: !host.agent.is_empty(),
+            agent_based: !host.agent.is_empty(),
             behind: host.repo_status == "behind",
             x,
             y,
@@ -615,7 +615,7 @@ pub fn ribbon_pixels(hosts: usize) -> f64 {
     (1.5 + (hosts as f64).sqrt() * 0.6).min(14.0)
 }
 
-/// A proactive host (an agent reports for it, D28), else passive (reached
+/// An agent-based host (an agent reports for it, D28), else agentless (reached
 /// by runners).
 fn is_active(host: &api::HostSummary) -> bool {
     !host.agent.is_empty()
@@ -648,8 +648,8 @@ fn half_ring_offsets(n: usize, left: bool, first: f64) -> (Vec<(f64, f64)>, f64)
 }
 
 /// Graph display: the offset of every host of an unfolded group from its
-/// card (in `hosts`' order) and the group's radius. Proactive hosts on the
-/// left, passive ones on the right, when it has both (like ∞); else full
+/// card (in `hosts`' order) and the group's radius. Agent-based hosts on the
+/// left, agentless ones on the right, when it has both (like ∞); else full
 /// rings.
 fn graph_offsets(hosts: &[&api::HostSummary]) -> (Vec<(f64, f64)>, f64) {
     let active = hosts.iter().filter(|h| is_active(h)).count();
@@ -688,7 +688,7 @@ fn link_tone(host: &api::HostSummary, reference: &str) -> Tone {
         .find(|s| s.assignment == reference)
     {
         Some(status) => tone(crate::pages::link_state(host, status)),
-        // a backend from before D30: the host's one state
+        // a api from before D30: the host's one state
         None => tone(host_state(host)),
     }
 }
@@ -719,7 +719,7 @@ fn cluster_label(signature: &[String]) -> String {
 }
 
 /// `assignments`: selector of each assignment (D23), for its Assess /
-/// Reach; every assignment gets a node, selecting hosts or not.
+/// Apply; every assignment gets a node, selecting hosts or not.
 fn groups<'a>(
     hosts: &'a BTreeMap<String, api::HostSummary>,
     assignments: &BTreeMap<String, api::HostSelector>,
@@ -1415,7 +1415,7 @@ pub fn truncate(text: &str, max: usize) -> String {
 #[derive(Clone)]
 struct PendingRun {
     target: GroupTarget,
-    job: api::JobKind,
+    job: api::Mode,
     hosts: usize,
 }
 
@@ -1569,7 +1569,7 @@ pub fn Map() -> impl IntoView {
             })
         })
     });
-    // reference -> host selector, for the assignment groups' Assess / Reach
+    // reference -> host selector, for the assignment groups' Assess / Apply
     let selectors = Memo::new(move |_| {
         assignments.with(|list| {
             list.iter()
@@ -2106,8 +2106,8 @@ pub fn Map() -> impl IntoView {
         });
     }
 
-    // Assess / Reach from a group card, after confirmation: every host
-    // runs its own effective expected state (D23), nothing to choose
+    // Assess / Apply from a group card, after confirmation: every host
+    // runs its own effective desired state (D23), nothing to choose
     let pending = RwSignal::new(None::<PendingRun>);
     let message = RwSignal::new(None::<String>);
     let edit = GraphEdit {
@@ -2141,9 +2141,9 @@ pub fn Map() -> impl IntoView {
         )));
         editing.set(Some(Editing::Assignment));
     };
-    // one-shot attribute dialog (D23), opened from an assignment's dialog
-    let one_shot = RwSignal::new(None::<(GroupTarget, usize)>);
-    let ask = move |target: GroupTarget, job: api::JobKind, count: usize| {
+    // ad hoc attribute dialog (D23), opened from an assignment's dialog
+    let ad_hoc = RwSignal::new(None::<(GroupTarget, usize)>);
+    let ask = move |target: GroupTarget, job: api::Mode, count: usize| {
         if moved.get_untracked() {
             return;
         }
@@ -2159,7 +2159,7 @@ pub fn Map() -> impl IntoView {
         if moved.get_untracked() {
             return;
         }
-        one_shot.set(Some((target, hosts)));
+        ad_hoc.set(Some((target, hosts)));
     };
     // the run asked last: followed live in the right panel
     let active_run = RwSignal::new(None::<ActiveRun>);
@@ -2194,11 +2194,11 @@ pub fn Map() -> impl IntoView {
         let id = command_id("run");
         let status =
             page_owner.with_value(|owner| owner.with(|| RwSignal::new(RunStatus::Sending)));
-        // the panel opens at once, before backend answers
+        // the panel opens at once, before api answers
         selected.set(None);
         let active = ActiveRun {
             command_id: id.clone(),
-            job: run.job,
+            mode: run.job,
             target: run.target.describe(),
             expected: run.hosts,
             started_at: js_sys::Date::now() as i64,
@@ -2211,9 +2211,9 @@ pub fn Map() -> impl IntoView {
             let request = api::RunNowRequest {
                 command_id: id,
                 selector: Some(run.target.selector()),
-                job: run.job as i32,
+                mode: run.job as i32,
                 pool: String::new(),
-                one_shot_yaml: String::new(),
+                ad_hoc_yaml: String::new(),
             };
             let kept_id = request.command_id.clone();
             let result = match client().run_now(authed(request, &session.token())).await {
@@ -2462,7 +2462,7 @@ pub fn Map() -> impl IntoView {
                             let id = run.command_id.clone();
                             Callback::new(move |()| forget(&id))
                         });
-                        let label = format!("Job in progress : {} {}", job_label(run.job), run.target);
+                        let label = format!("Job in progress : {} {}", job_label(run.mode), run.target);
                         view! {
                             <button class="run-chip" class:active=shown title="A run in progress: show it"
                                 on:click=move |_| {
@@ -2846,15 +2846,15 @@ pub fn Map() -> impl IntoView {
                             <ul class="legend">
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--ok)" /></svg> " compliant"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--bad)" /></svg> " not compliant / error"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--warn)" /></svg> " aborted / assignments in conflict"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unknown)" /></svg> " not checked yet, or against an older expected state"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unassigned)" /></svg> " unassigned: no expected state"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--job)" /></svg> " job in progress (pending, running or abort requested)"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--warn)" /></svg> " cancelled / assignments in conflict"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unknown)" /></svg> " not checked yet, or against an older desired state"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unassigned)" /></svg> " unassigned: no desired state"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--job)" /></svg> " job in progress (pending, running or cancellation requested)"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="2 2" /></svg> " conflicting definitions or certificate pending"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="var(--accent)" stroke-width="2" /></svg> " selected host"</li>
-                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="var(--unknown)" /></svg> " proactive host (regops): its own Git state, coloured by its last pass"</li>
-                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="none" stroke="var(--warn)" stroke-width="2" /></svg> " proactive host behind its repository's latest commit"</li>
-                                <li><svg width="16" height="16"><path d="M8 1 V15" stroke="var(--muted)" stroke-width="2" stroke-dasharray="2 2" /></svg> " a cluster with both: proactive hosts on the left, passive ones on the right"</li>
+                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="var(--unknown)" /></svg> " agent-based host (regops): its own Git state, coloured by its last pass"</li>
+                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="none" stroke="var(--warn)" stroke-width="2" /></svg> " agent-based host behind its repository's latest commit"</li>
+                                <li><svg width="16" height="16"><path d="M8 1 V15" stroke="var(--muted)" stroke-width="2" stroke-dasharray="2 2" /></svg> " a cluster with both: agent-based hosts on the left, agentless ones on the right"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6.5" fill="none" stroke="var(--muted)" stroke-width="1" /></svg> " graph: hosts selected by exactly the same assignments, drawn together; point at it for its assignments and counts (folded: a pie of their states)"</li>
                                 <li><svg width="16" height="16"><path d="M1 8 H9" stroke="var(--muted)" stroke-width="5" opacity=".5" /><path d="M9 3 L15 8 L9 13 Z" fill="var(--muted)" opacity=".5" /></svg> " graph: one ribbon per cluster and assignment, as wide as its hosts, pointing from the assignment to the hosts it constrains (faint chevrons flow along it); assignments sharing many hosts lie close together; hover or click the assignment for its hosts' states, the ribbon for its hosts' links"</li>
                                 <li><svg width="16" height="16"><path d="M15 4 L5 10" stroke="var(--bad)" stroke-width="2" /><path d="M1 12.5 L6.5 12.6 L4.4 7.6 Z" fill="var(--bad)" /></svg> " a link assignment → host (hover a host or a ribbon, or Links: per host): the host's state for that assignment only; a host is its worst link"</li>
@@ -2931,7 +2931,7 @@ pub fn Map() -> impl IntoView {
         </div>
         <Show when=move || pending.get().is_some()>
             {move || pending.get().map(|run| {
-                let reach = run.job == api::JobKind::Reach;
+                let reach = run.job == api::Mode::Apply;
                 view! {
                     <div class="overlay" on:click=move |_| pending.set(None)>
                         <form class="dialog" on:click=|ev| { ev.stop_propagation(); }
@@ -2941,18 +2941,18 @@ pub fn Map() -> impl IntoView {
                             {match &run.target {
                                 GroupTarget::Assignment(_, selector) => view! { <p class="muted">{format!("Selects {}.", describe_selector(selector))}</p> },
                             }}
-                            {reach.then(|| view! { <p class="reach-warning">"Reach changes the hosts to match their expected state."</p> })}
+                            {reach.then(|| view! { <p class="apply-warning">"Apply changes the hosts to match their desired state."</p> })}
                             <div class="actions">
                                 <button type="button" on:click=move |_| pending.set(None)>"Cancel"</button>
-                                <button class="primary" class:reach=reach type="submit">{job_label(run.job as i32)}</button>
+                                <button class="primary" class:apply=reach type="submit">{job_label(run.job as i32)}</button>
                             </div>
                         </form>
                     </div>
                 }
             })}
         </Show>
-        {move || one_shot.get().map(|(target, hosts)| view! {
-            <OneShotDialog target hosts on_close=Callback::new(move |_| one_shot.set(None)) />
+        {move || ad_hoc.get().map(|(target, hosts)| view! {
+            <AdHocDialog target hosts on_close=Callback::new(move |_| ad_hoc.set(None)) />
         })}
         {move || arrow.get().map(|(assignment, targets, adding)| view! {
             <ArrowDialog edit assignment targets adding on_close=move |()| arrow.set(None) />
@@ -2984,7 +2984,7 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
             {job.map(|state| view! { <dt>"Job"</dt><dd>{badge(state)}</dd> })}
             {host.conflicting.then(|| view! { <dt>"Flag"</dt><dd>"conflicting definitions"</dd> })}
             {(!host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Flag"</dt><dd>"certificate pending"</dd> })}
-            <dt>"Last outcome"</dt><dd><span class="ts">{format_ms(host.state_at)}</span></dd>
+            <dt>"Last report"</dt><dd><span class="ts">{format_ms(host.state_at)}</span></dd>
             <dt>"Last seen"</dt><dd><span class="ts">{format_ms(host.last_seen)}</span></dd>
             <dt>"Labels"</dt><dd>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</dd>
         </dl>
@@ -3016,8 +3016,8 @@ struct CardSignals {
     remove: Callback<(String, usize)>,
 }
 
-/// What an assignment's buttons do: `ask` confirms an Assess / Reach,
-/// `run_attribute` opens the one-shot dialog (D23).
+/// What an assignment's buttons do: `ask` confirms an Assess / Apply,
+/// `run_attribute` opens the ad hoc dialog (D23).
 #[derive(Clone, Copy)]
 struct CardActions<A, R> {
     ask: A,
@@ -3031,7 +3031,7 @@ fn card(
     signals: CardSignals,
     toggle_group: impl Fn(String) + Copy + 'static,
     actions: CardActions<
-        impl Fn(GroupTarget, api::JobKind, usize) + Copy + 'static,
+        impl Fn(GroupTarget, api::Mode, usize) + Copy + 'static,
         impl Fn(GroupTarget, usize) + Copy + 'static,
     >,
 ) -> AnyView {
@@ -3174,14 +3174,14 @@ fn cluster_chip(
 }
 
 /// An assignment's node: name, host count (and jobs running), counts and
-/// compliance donut, then Assess, Reach and Run (one attribute written by
+/// compliance donut, then Assess, Apply and Run (one attribute written by
 /// hand, run once on its hosts).
 fn group_card(
     group: Group,
     running: usize,
     signals: CardSignals,
     actions: CardActions<
-        impl Fn(GroupTarget, api::JobKind, usize) + Copy + 'static,
+        impl Fn(GroupTarget, api::Mode, usize) + Copy + 'static,
         impl Fn(GroupTarget, usize) + Copy + 'static,
     >,
 ) -> impl IntoView {
@@ -3232,20 +3232,20 @@ fn group_card(
         let count = group.total;
         let (t1, t2, t3) = (target.clone(), target.clone(), target);
         view! {
-            <g class="btn assess" on:click=move |ev| { ev.stop_propagation(); ask(t1.clone(), api::JobKind::Assess, count); }>
+            <g class="btn assess" on:click=move |ev| { ev.stop_propagation(); ask(t1.clone(), api::Mode::Assess, count); }>
                 <rect x=x(0.0) y=by width=bw height="22" rx="6" />
                 <text x=x(0.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">"Assess"</text>
-                <title>"Assess this assignment on its hosts (read only; its expected state only)"</title>
+                <title>"Assess this assignment on its hosts (read only; its desired state only)"</title>
             </g>
-            <g class="btn reach" on:click=move |ev| { ev.stop_propagation(); ask(t2.clone(), api::JobKind::Reach, count); }>
+            <g class="btn apply" on:click=move |ev| { ev.stop_propagation(); ask(t2.clone(), api::Mode::Apply, count); }>
                 <rect x=x(1.0) y=by width=bw height="22" rx="6" />
-                <text x=x(1.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">"Reach"</text>
-                <title>"Reach this assignment's expected state on its hosts: changes them (only this assignment)"</title>
+                <text x=x(1.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">"Apply"</text>
+                <title>"Apply this assignment's desired state on its hosts: changes them (only this assignment)"</title>
             </g>
             <g class="btn run" on:click=move |ev| { ev.stop_propagation(); run_attribute(t3.clone(), count); }>
                 <rect x=x(2.0) y=by width=bw height="22" rx="6" />
                 <text x=x(2.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">"Run"</text>
-                <title>"Write one attribute by hand and run it once on this assignment's hosts (Assess or Reach)"</title>
+                <title>"Write one attribute by hand and run it once on this assignment's hosts (Assess or Apply)"</title>
             </g>
         }
     });
@@ -3264,7 +3264,7 @@ fn group_card(
                         <g class="btn tool" on:click=move |ev| { ev.stop_propagation(); edit.run(r1.clone()); }>
                             <rect x=-tw - 3.0 y=ty width=tw height=th rx="6" />
                             <text x=-tw / 2.0 - 3.0 y=ty + 15.0 text-anchor="middle">"Edit"</text>
-                            <title>"Edit this assignment: hosts (label selector), priority, expected states"</title>
+                            <title>"Edit this assignment: hosts (label selector), priority, desired states"</title>
                         </g>
                         <g class="btn tool danger" on:click=move |ev| { ev.stop_propagation(); remove.run((r2.clone(), count)); }>
                             <rect x="3" y=ty width=tw height=th rx="6" />
@@ -3322,10 +3322,10 @@ mod tests {
 
     #[test]
     fn map_names_compliance_only() {
-        assert_eq!(map_state("reach_success"), "compliant");
-        assert_eq!(map_state("reach_failed"), "not_compliant");
+        assert_eq!(map_state("remediated"), "compliant");
+        assert_eq!(map_state("failed"), "non_compliant");
         assert_eq!(map_state("error"), "error");
-        assert_eq!(tone(map_state("reach_failed")), tone("reach_failed"));
+        assert_eq!(tone(map_state("failed")), tone("failed"));
     }
 
     #[test]
@@ -3400,7 +3400,7 @@ mod tests {
                 &format!("h{i}"),
                 &[kind],
                 if i % 7 == 0 {
-                    "not_compliant"
+                    "non_compliant"
                 } else {
                     "compliant"
                 },
@@ -3413,7 +3413,7 @@ mod tests {
         hosts
     }
 
-    /// `fleet()` with every even host proactive (some of each kind).
+    /// `fleet()` with every even host agent-based (some of each kind).
     fn mixed_fleet() -> BTreeMap<String, api::HostSummary> {
         let mut hosts = fleet();
         for i in (0..120).step_by(2) {
@@ -3565,10 +3565,7 @@ mod tests {
         let mut hosts = fleet();
         // compliant with base, not with web: its web link red, the host red
         let h = hosts.get_mut("h0").unwrap();
-        h.assignment_states = vec![
-            status("git/base", "compliant"),
-            status("git/web", "reach_failed"),
-        ];
+        h.assignment_states = vec![status("git/base", "compliant"), status("git/web", "failed")];
         let map = layout(&hosts, &BTreeSet::new(), &selectors());
         let p = map.placements("h0").next().unwrap();
         let tone_of = |label: &str| {
@@ -3609,8 +3606,8 @@ mod tests {
         // but for a bad one
         h.assignment_states[1].revision = "r2".into();
         assert_eq!(host_state(&h), "outdated");
-        h.assignment_states[0].compliance = "not_compliant".into();
-        assert_eq!(host_state(&h), "not_compliant");
+        h.assignment_states[0].compliance = "non_compliant".into();
+        assert_eq!(host_state(&h), "non_compliant");
         // never checked for one assignment
         let mut fresh = host("f", &["web"], "compliant");
         fresh.assignment_states[1] = api::AssignmentStatus {
@@ -3624,13 +3621,13 @@ mod tests {
         assert_eq!(host_state(&h), "invalid");
         h.assignments.clear();
         assert_eq!(host_state(&h), "unassigned");
-        // D28: a proactive host shows its own pass's compliance
+        // D28: an agent-based host shows its own pass's compliance
         h.agent = "regops".into();
         h.compliance = "compliant".into();
         assert_eq!(host_state(&h), "compliant");
-        h.compliance = "not_compliant".into();
-        assert_eq!(host_state(&h), "not_compliant");
-        // a backend from before D30: one state for the whole effective state
+        h.compliance = "non_compliant".into();
+        assert_eq!(host_state(&h), "non_compliant");
+        // a api from before D30: one state for the whole effective state
         let mut old = host("o", &["web"], "compliant");
         old.assignment_states.clear();
         assert_eq!(host_state(&old), "compliant");
@@ -3639,7 +3636,7 @@ mod tests {
     }
 
     #[test]
-    fn proactive_left_passive_right() {
+    fn agent_based_left_agentless_right() {
         let hosts = mixed_fleet();
         // graph: every host of a mixed cluster on its side of the gap
         let map = layout(&hosts, &BTreeSet::new(), &selectors());
@@ -3879,9 +3876,9 @@ mod tests {
             (job.job_id.clone(), job)
         };
         let jobs = [
-            job("a", "h1", "STARTED", 10),
+            job("a", "h1", "RUNNING", 10),
             job("b", "h2", "PENDING", 10),
-            job("c", "h2", "FINISHED", 20),
+            job("c", "h2", "COMPLETED", 20),
         ]
         .into_iter()
         .collect();
@@ -3914,13 +3911,13 @@ mod tests {
             (job.job_id.clone(), job)
         };
         let jobs = [
-            job("run:c1:shared:git/web", "c1", "shared", "STARTED", 10),
+            job("run:c1:shared:git/web", "c1", "shared", "RUNNING", 10),
             job("run:c1:h1:git/db", "c1", "h1", "PENDING", 10),
             // a newer job of the same pair ended: back to normal
-            job("run:c2:h1:git/db", "c2", "h1", "FINISHED", 20),
-            // one-shot run and recurring job: no assignment in the key
-            job("run:c3:h4", "c3", "h4", "STARTED", 10),
-            job("rec:o1:r1:5:h7", "o1", "h7", "STARTED", 10),
+            job("run:c2:h1:git/db", "c2", "h1", "COMPLETED", 20),
+            // ad hoc run and recurring job: no assignment in the key
+            job("run:c3:h4", "c3", "h4", "RUNNING", 10),
+            job("rec:o1:r1:5:h7", "o1", "h7", "RUNNING", 10),
         ]
         .into_iter()
         .collect();

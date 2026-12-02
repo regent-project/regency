@@ -1,8 +1,8 @@
-//! Attribute builder (D23 one-shot; user's request, like Grafana's query
+//! Attribute builder (D23 ad hoc; user's request, like Grafana's query
 //! "builder" next to its "code" view): forms generated from regent-sdk's
-//! JSON Schema of an `Attribute` (feature `schema`, served by backend's
+//! JSON Schema of an `Attribute` (feature `schema`, served by api's
 //! `GetAttributeSchema`), so they follow the SDK's types. The value edited is
-//! serde's JSON form of a list of attributes; backend's `ConvertAttributes`
+//! serde's JSON form of a list of attributes; api's `ConvertAttributes`
 //! turns it into the SDK's YAML (and validates it).
 //!
 //! Schema shapes (as schemars writes them) and their widgets:
@@ -363,7 +363,7 @@ impl Schema {
         Value::Object(out)
     }
 
-    /// What the user still has to fill in, as readable paths (`Privilege`,
+    /// What the user still has to fill in, as readable paths (`Become`,
     /// `LineInFile › State`): required values left blank, choices not made.
     pub fn missing(&self, schema: &Value, value: &Value) -> Vec<String> {
         let mut out = Vec::new();
@@ -1190,7 +1190,7 @@ fn raw_json(ctx: Ctx, path: Path, label: String, help: Option<String>) -> AnyVie
 mod tests {
     use super::*;
 
-    /// regent-sdk 0.23.0's attribute schema (feature `schema`, what backend
+    /// regent-sdk 0.23.0's attribute schema (feature `schema`, what api
     /// serves); regenerate it when regency's SDK pin moves.
     fn schema() -> Schema {
         Schema::new(serde_json::from_str(include_str!("testdata/attribute.schema.json")).unwrap())
@@ -1231,7 +1231,7 @@ mod tests {
         let schema = schema();
         // a fresh attribute: its required choices exist, none made
         let attribute = schema.blank_for(schema.root());
-        assert_eq!(attribute, json!({"Privilege": null, "Detail": null}));
+        assert_eq!(attribute, json!({"Become": null, "Detail": null}));
         // picking LineInFile: its fields, blank; its choices not made
         let detail = &schema.root()["properties"]["Detail"];
         let alts = schema.alternatives(detail).unwrap();
@@ -1254,7 +1254,7 @@ mod tests {
         // Table/Details enum, all in one object
         let schema = schema();
         let states = schema
-            .alternatives(&schema.root()["$defs"]["IptablesExpectedState"])
+            .alternatives(&schema.root()["$defs"]["IptablesDesiredState"])
             .unwrap();
         let labels: Vec<&str> = states.iter().map(|a| a.label.as_str()).collect();
         assert_eq!(labels, ["Present", "Absent"]);
@@ -1274,8 +1274,8 @@ mod tests {
         let schema = schema();
         let root = schema.root().clone();
         let fresh = schema.blank_for(&root);
-        assert_eq!(schema.missing(&root, &fresh), ["Privilege", "Nature"]);
-        let started = json!({"Privilege": "None",
+        assert_eq!(schema.missing(&root, &fresh), ["Become", "Nature"]);
+        let started = json!({"Become": "None",
             "Detail": {"LineInFile": {"FilePath": "", "State": null, "Line": null}}});
         assert_eq!(
             schema.missing(&root, &started),
@@ -1285,7 +1285,7 @@ mod tests {
                 "Nature › LineInFile › Line"
             ]
         );
-        let done = json!({"Privilege": "None", "Detail": {"LineInFile": {"FilePath": "/etc/motd",
+        let done = json!({"Become": "None", "Detail": {"LineInFile": {"FilePath": "/etc/motd",
             "State": {"Present": {"Position": {"InsertAfter": "EOF"}}}, "Line": {"Raw": "hello"}}}});
         assert!(
             schema.missing(&root, &done).is_empty(),

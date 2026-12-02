@@ -5,9 +5,9 @@ regency does not invent its own configuration language: it runs
 ("configuration management as a library"). Everything regency does to a host
 is a regent-sdk operation.
 
-## Expected states and attributes
+## Desired states and attributes
 
-An **expected state** describes what a host should look like. It is a list of
+An **desired state** describes what a host should look like. It is a list of
 **attributes**, each one a building block with its own typed parameters:
 
 | Category | Attributes (examples) |
@@ -19,18 +19,18 @@ An **expected state** describes what a host should look like. It is a list of
 | shell | commands |
 | containers, GPU, observability, AI | Docker/Podman/Apptainer, NVIDIA drivers, Fluent Bit, OpenTelemetry Collector, Grafana Alloy, Ollama… |
 
-Expected states are written in YAML (or built in Rust). YAML uses tags for
+Desired states are written in YAML (or built in Rust). YAML uses tags for
 variants (`!Present`, `!Raw`…) and PascalCase keys:
 
 ```yaml
 Attributes:
   - Name: nginx installed
-    Privilege: !WithSudo
+    Become: !Sudo
     Detail: !Apt
       Package: nginx
       State: Present
   - Name: SSH root login disabled
-    Privilege: !WithSudo
+    Become: !Sudo
     Detail: !LineInFile
       FilePath: /etc/ssh/sshd_config
       Line: !Raw PermitRootLogin no
@@ -38,22 +38,22 @@ Attributes:
         Position: !InsertAfter EOF
 ```
 
-## Assess and Reach
+## Assess and Apply
 
 regent-sdk works in two modes:
 
 - **Assess** — a read-only compliance check. Each attribute compares the host
-  with its expected state and lists the *remediations* that would be needed.
+  with its desired state and lists the *remediations* that would be needed.
   Nothing is changed.
-- **Reach** — assess, then apply the remediations, and verify them. A host
+- **Apply** — assess, then apply the remediations, and verify them. A host
   that is already compliant is left untouched.
 
-Operations are **idempotent** wherever possible: reaching a compliant host
+Operations are **idempotent** wherever possible: applying to a compliant host
 twice does nothing the second time. This is what lets regency retry safely.
 
 ## Hosts and connections
 
-A host is reached through a **connection method**:
+A host is reached through a **connection**:
 
 | Method | Use |
 |---|---|
@@ -67,19 +67,19 @@ local groups, hostname, commands, files and templates) with the SDK's
 
 ## Secrets are references
 
-Credentials never appear in expected states or inventories: they are
+Credentials never appear in desired states or inventories: they are
 **secret references** (`{ SecRef: ops_key, Provider: files }`) resolved by a
 *secret provider* where the work runs (files, environment variables, AWS
 Secrets Manager, Google Secret Manager…). regency enforces this: anything
 carrying a plaintext credential is refused.
 
-## Tasks and outcomes
+## Tasks and reports
 
-A **task** (`RegentTask`) bundles one host, one expected state and a mode
-(Assess or Reach). It can be serialized, sent to a worker and run there; it
-always returns an **outcome** (`RegentTaskResult`): the compliance status,
+A **task** (`RegentTask`) bundles one host, one desired state and a mode
+(Assess or Apply). It can be serialized, sent to a worker and run there; it
+always returns an **report** (`RegentTaskReport`): the compliance status,
 the remediations or actions done, and any error. regency is, at heart, a
-distributed system that moves tasks to runners and outcomes back to a
+distributed system that moves tasks to runners and reports back to a
 database.
 
 ## The host lock
@@ -88,4 +88,4 @@ On any host, several assessments may run at once, but a remediation runs
 alone. regent-sdk enforces it with a lock taken **on the host itself**
 (`flock` on Linux, a lock file on Windows), shared by every regent process —
 regency runners and the regops agent alike. A busy host makes the task fail
-with "host busy", which is recorded like any other outcome.
+with "host busy", which is recorded like any other report.

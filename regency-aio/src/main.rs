@@ -28,8 +28,8 @@
 //! oneshot = true
 //!
 //! [[process]]
-//! name = "dbwriter"
-//! command = "regency-dbwriter"
+//! name = "recorder"
+//! command = "regency-recorder"
 //! ```
 
 use std::collections::BTreeMap;
@@ -257,8 +257,8 @@ async fn supervise(
     }
 }
 
-/// Run a one-shot process until it succeeds (or shutdown).
-async fn run_oneshot(
+/// Run an ad hoc process until it succeeds (or shutdown).
+async fn run_ad_hoc(
     process: &ProcessConfig,
     out: &Arc<Mutex<tokio::io::Stdout>>,
     stop: &CancelFlag,
@@ -329,7 +329,7 @@ async fn main() {
             break;
         }
         if process.oneshot {
-            if !run_oneshot(&process, &out, &stop).await {
+            if !run_ad_hoc(&process, &out, &stop).await {
                 break;
             }
         } else {

@@ -2,9 +2,9 @@
 //! at startup, what it depends on.
 //!
 //! Dead-lettering: task queues dead-letter to `regency.dead` with routing key
-//! `task` (queue `regency.dead`, read by dbwriter: `EXPIRED` / `FAILED`, D7);
+//! `task` (queue `regency.dead`, read by recorder: `EXPIRED` / `FAILED`, D7);
 //! other queues dead-letter with key `parked` to the queue
-//! `regency.dead.parked`, kept for inspection (a poison outcome or command is
+//! `regency.dead.parked`, kept for inspection (a poison report or command is
 //! never silently lost).
 
 use lapin::options::{ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions};
@@ -14,18 +14,18 @@ use lapin::{Channel, ExchangeKind};
 use crate::amqp::{long, string, table};
 
 pub const EX_TASKS: &str = "regency.tasks";
-pub const EX_OUTCOMES: &str = "regency.outcomes";
+pub const EX_OUTCOMES: &str = "regency.reports";
 pub const EX_LIFECYCLE: &str = "regency.lifecycle";
 pub const EX_COMMANDS: &str = "regency.commands";
 pub const EX_DEAD: &str = "regency.dead";
 /// Instance status (D21).
 pub const EX_STATUS: &str = "regency.status";
 
-pub const Q_OUTCOMES_DBWRITER: &str = "regency.outcomes.dbwriter";
-pub const Q_LIFECYCLE_DBWRITER: &str = "regency.lifecycle.dbwriter";
+pub const Q_OUTCOMES_RECORDER: &str = "regency.reports.recorder";
+pub const Q_LIFECYCLE_RECORDER: &str = "regency.lifecycle.recorder";
 pub const Q_COMMANDS_SCHEDULER: &str = "regency.commands.scheduler";
-pub const Q_COMMANDS_DBWRITER: &str = "regency.commands.dbwriter";
-pub const Q_STATUS_DBWRITER: &str = "regency.status.dbwriter";
+pub const Q_COMMANDS_RECORDER: &str = "regency.commands.recorder";
+pub const Q_STATUS_RECORDER: &str = "regency.status.recorder";
 pub const Q_DEAD: &str = "regency.dead";
 pub const Q_DEAD_PARKED: &str = "regency.dead.parked";
 pub const STREAM_CONTROL: &str = "regency.control";
@@ -35,9 +35,9 @@ pub const STREAM_LIVE: &str = "regency.live";
 pub const DEAD_KEY_TASK: &str = "task";
 pub const DEAD_KEY_PARKED: &str = "parked";
 
-/// Command kinds handled by dbwriter (D10).
-pub const DBWRITER_COMMAND_KEYS: [&str; 7] = [
-    "order.*",
+/// Command kinds handled by recorder (D10).
+pub const RECORDER_COMMAND_KEYS: [&str; 7] = [
+    "schedule.*",
     "settings.*",
     "host.*",
     "catalog.*",
@@ -50,9 +50,9 @@ pub const DBWRITER_COMMAND_KEYS: [&str; 7] = [
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TopologyConfig {
-    /// Reach partitions per pool (D4).
+    /// Apply partitions per pool (D4).
     #[serde(default = "default_partitions")]
-    pub reach_partitions: u32,
+    pub apply_partitions: u32,
     /// Quorum `delivery-limit` before dead-lettering (D4).
     #[serde(default = "default_delivery_limit")]
     pub delivery_limit: i64,
@@ -92,7 +92,7 @@ fn default_live_max_bytes() -> u64 {
 impl Default for TopologyConfig {
     fn default() -> Self {
         Self {
-            reach_partitions: default_partitions(),
+            apply_partitions: default_partitions(),
             delivery_limit: default_delivery_limit(),
             task_consumer_timeout_ms: default_consumer_timeout(),
             control_max_age_sec: default_control_max_age(),
@@ -111,12 +111,12 @@ pub fn assess_key(pool: &str) -> String {
     format!("{pool}.assess")
 }
 
-/// Reach partition queue `regency.tasks.<pool>.<P>.<N>`.
-pub fn reach_queue(pool: &str, partitions: u32, partition: u32) -> String {
+/// Apply partition queue `regency.tasks.<pool>.<P>.<N>`.
+pub fn apply_queue(pool: &str, partitions: u32, partition: u32) -> String {
     format!("{EX_TASKS}.{pool}.{partitions}.{partition}")
 }
 
-pub fn reach_key(pool: &str, partitions: u32, partition: u32) -> String {
+pub fn apply_key(pool: &str, partitions: u32, partition: u32) -> String {
     format!("{pool}.{partitions}.{partition}")
 }
 
@@ -224,7 +224,7 @@ fn task_arguments(config: &TopologyConfig) -> FieldTable {
     ])
 }
 
-/// Task queues of a pool: shared assess queue + every Reach partition
+/// Task queues of a pool: shared assess queue + every Apply partition
 /// (single-active-consumer).
 pub async fn declare_pool(
     channel: &Channel,
@@ -234,42 +234,42 @@ pub async fn declare_pool(
     declare_dead(channel).await?;
     quorum(channel, &assess_queue(pool), task_arguments(config)).await?;
     bind(channel, &assess_queue(pool), EX_TASKS, &assess_key(pool)).await?;
-    for partition in 0..config.reach_partitions {
+    for partition in 0..config.apply_partitions {
         let mut arguments = task_arguments(config);
         arguments.insert(
             s("x-single-active-consumer"),
             lapin::types::AMQPValue::Boolean(true),
         );
-        let queue = reach_queue(pool, config.reach_partitions, partition);
+        let queue = apply_queue(pool, config.apply_partitions, partition);
         quorum(channel, &queue, arguments).await?;
         bind(
             channel,
             &queue,
             EX_TASKS,
-            &reach_key(pool, config.reach_partitions, partition),
+            &apply_key(pool, config.apply_partitions, partition),
         )
         .await?;
     }
     Ok(())
 }
 
-pub async fn declare_outcomes_dbwriter(
+pub async fn declare_outcomes_recorder(
     channel: &Channel,
     config: &TopologyConfig,
 ) -> lapin::Result<()> {
     declare_dead(channel).await?;
-    consumer_queue(channel, config, Q_OUTCOMES_DBWRITER, EX_OUTCOMES, &["#"]).await
+    consumer_queue(channel, config, Q_OUTCOMES_RECORDER, EX_OUTCOMES, &["#"]).await
 }
 
-pub async fn declare_lifecycle_dbwriter(
+pub async fn declare_lifecycle_recorder(
     channel: &Channel,
     config: &TopologyConfig,
 ) -> lapin::Result<()> {
     declare_dead(channel).await?;
-    consumer_queue(channel, config, Q_LIFECYCLE_DBWRITER, EX_LIFECYCLE, &["#"]).await
+    consumer_queue(channel, config, Q_LIFECYCLE_RECORDER, EX_LIFECYCLE, &["#"]).await
 }
 
-pub async fn declare_commands_dbwriter(
+pub async fn declare_commands_recorder(
     channel: &Channel,
     config: &TopologyConfig,
 ) -> lapin::Result<()> {
@@ -277,16 +277,16 @@ pub async fn declare_commands_dbwriter(
     consumer_queue(
         channel,
         config,
-        Q_COMMANDS_DBWRITER,
+        Q_COMMANDS_RECORDER,
         EX_COMMANDS,
-        &DBWRITER_COMMAND_KEYS,
+        &RECORDER_COMMAND_KEYS,
     )
     .await
 }
 
 /// Instance statuses (D21): a status older than the next one is useless, so
-/// the queue keeps few messages (newest wins in dbwriter anyway).
-pub async fn declare_status_dbwriter(
+/// the queue keeps few messages (newest wins in recorder anyway).
+pub async fn declare_status_recorder(
     channel: &Channel,
     config: &TopologyConfig,
 ) -> lapin::Result<()> {
@@ -294,8 +294,8 @@ pub async fn declare_status_dbwriter(
     let mut arguments = parked(config);
     arguments.insert(s("x-max-length"), long(10_000));
     arguments.insert(s("x-overflow"), string("drop-head"));
-    quorum(channel, Q_STATUS_DBWRITER, arguments).await?;
-    bind(channel, Q_STATUS_DBWRITER, EX_STATUS, "#").await
+    quorum(channel, Q_STATUS_RECORDER, arguments).await?;
+    bind(channel, Q_STATUS_RECORDER, EX_STATUS, "#").await
 }
 
 pub async fn declare_commands_scheduler(

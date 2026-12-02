@@ -8,10 +8,10 @@ a whole fleet.
 | Need | regency's answer |
 |---|---|
 | Thousands of hosts | tasks are distributed through RabbitMQ to any number of runners |
-| Regular checks | recurring **orders** (every N minutes, or cron) fire tasks automatically |
-| History and live state | every outcome is stored in CouchDB; the web UI shows the fleet live |
-| Several sources of truth | hosts, expected states and assignments from Git, the API or the UI, in one catalog |
-| Hosts that pull their own configuration | regops agents report to regency's endpoint |
+| Regular checks | **schedules** (every N minutes, or cron) fire tasks automatically |
+| History and live state | every report is stored in CouchDB; the web UI shows the fleet live |
+| Several sources of truth | hosts, desired states and assignments from Git, the API or the UI, in one catalog |
+| Hosts that pull their own configuration | regops agents report to regency's agent gateway |
 | Access control | users, groups, API tokens, OIDC, and Cedar policies |
 | Production operations | replicated services, clustered infrastructure, packages, images, Helm |
 
@@ -24,21 +24,21 @@ every one can run several replicas, and losing one never loses work.
   runner takes it; if the runner dies, another one picks the task up.
 - Delivery is **at least once** and every task has an **idempotency key**:
   a task run twice is recorded once.
-- Where exactly one actor must do something (firing a recurring order,
+- Where exactly one actor must do something (firing a schedule,
   running a remediation on a host), regency uses **ownership through
   RabbitMQ**: exclusive queues act as locks that vanish when their holder
   disconnects, so there is no lease to renew and no clock to trust.
 - The host lock (in regent-sdk) protects hosts even from a runner that lost
   its connection to RabbitMQ but still talks to the host.
 
-## Passive and proactive hosts
+## Agentless and agent-based hosts
 
 ```text
-passive:    scheduler ─▶ RabbitMQ ─▶ runner ──SSH/SSHOQ──▶ host
-proactive:  host (regops, pulls Git) ──gRPC/mTLS──▶ endpoint ─▶ RabbitMQ
+agentless:  scheduler ─▶ RabbitMQ ─▶ runner ──SSH/SSHOQ──▶ host
+agent-based:  host (regops, pulls Git) ──gRPC/mTLS──▶ agent gateway ─▶ RabbitMQ
 ```
 
-Both produce exactly the same outcome format, so the rest of regency never
+Both produce exactly the same report format, so the rest of regency never
 needs to know how a host is managed. A host can be both: regops keeps it
 compliant between runs, and regency runners can still assess it on demand.
 

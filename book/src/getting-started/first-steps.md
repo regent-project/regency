@@ -47,23 +47,23 @@ level 2).
 Install [regops](https://github.com/regent-project/regops) on the host,
 then in the **With regops** tab give the host id (regops' `host_id`, by default its
 hostname) and click **Issue a token**. The dialog shows the commands writing
-the endpoint's CA certificate and the token on the host, and the lines to
+the agent gateway's CA certificate and the token on the host, and the lines to
 put in `/etc/regops/config.toml`; restart regops. The host appears after its
-first pass. Its expected state still comes from its own Git repository (see
-[Proactive hosts](../operations/proactive-hosts.md)).
+first pass. Its desired state still comes from its own Git repository (see
+[Agent-based hosts](../operations/agent-based-hosts.md)).
 
-The endpoint address given to agents is the web UI's host with the
-endpoint's port (8443); set another one in **Settings → Endpoint URL** (for
+The agent gateway address given to agents is the web UI's host with the
+agent gateway's port (8443); set another one in **Settings → Agent gateway URL** (for
 example behind a proxy or a DNS name).
 
-## 2. Add an expected state and assign it
+## 2. Add a desired state and assign it
 
-1. **States → New expected state**: a name
+1. **States → New desired state**: a name
    (`base`) and its attributes in regent-sdk YAML, checked as you type:
 
    ```yaml
    - Name: motd
-     Privilege: !None
+     Become: !None
      Detail: !LineInFile
        FilePath: /etc/motd
        State: !Present
@@ -73,9 +73,9 @@ example behind a proxy or a DNS name).
 
 2. **Assignments → New assignment**: a name (`base`), the hosts as a label
    selector (`{role="web"}`, or `{}` for every host; the form shows the
-   hosts it selects as you type) and the expected state `ui/base`, picked
+   hosts it selects as you type) and the desired state `ui/base`, picked
    from the catalog (so it is created first). More states can be stacked on
-   it, each overriding the previous ones; the **Final expected state** next
+   it, each overriding the previous ones; the **Final desired state** next
    to the form shows the result.
 
 A host gets every assignment whose selector matches its labels: label a
@@ -85,11 +85,11 @@ no assignment selects is *unassigned*: nothing runs on it.
 ## 3. Assess
 
 On the assignment's row, or on the host's page (`/hosts/web-01`), click
-**Assess**. The job appears in **Jobs** (`PENDING` → `STARTED` →
-`FINISHED`), the host appears on the **Live view** with its colour, and its
-page shows the remediations that would be needed and the outcome history.
+**Assess**. The job appears in **Jobs** (`PENDING` → `RUNNING` →
+`COMPLETED`), the host appears on the **Live view** with its colour, and its
+page shows the remediations that would be needed and the report history.
 
-**Reach** applies them. Both are recorded; nothing is lost if a service
+**Apply** applies them. Both are recorded; nothing is lost if a service
 restarts meanwhile.
 
 ## 4. Look inside

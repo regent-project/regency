@@ -1,4 +1,4 @@
-//! In-memory copies of what the scheduler reads (D8: orders, catalog,
+//! In-memory copies of what the scheduler reads (D8: schedules, catalog,
 //! policies), each following its database's `_changes`.
 
 use std::collections::HashMap;
@@ -7,8 +7,8 @@ use std::sync::{Arc, RwLock};
 use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
-    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, HostDef, Order,
-    PolicyDoc,
+    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, HostDef,
+    PolicyDoc, Schedule,
 };
 use regencylib::policy::Authorizer;
 use regencylib::telemetry::Health;
@@ -17,8 +17,8 @@ use tracing::warn;
 
 #[derive(Default)]
 struct Inner {
-    /// order id → (order, CouchDB `_rev`)
-    orders: HashMap<String, (Order, String)>,
+    /// schedule id → (schedule, CouchDB `_rev`)
+    schedules: HashMap<String, (Schedule, String)>,
     catalog: HashMap<String, CatalogItem>,
     policies: HashMap<String, PolicyDoc>,
 }
@@ -55,7 +55,7 @@ impl State {
 
     pub fn spawn_followers(&self, couch: &Couch, health: &Health, cancel: &CancellationToken) {
         for (db, check) in [
-            (DB_ORDERS, "orders"),
+            (DB_ORDERS, "schedules"),
             (DB_CATALOG, "catalog"),
             (DB_POLICIES, "policies"),
         ] {
@@ -83,12 +83,12 @@ impl State {
         let mut inner = self.inner.write().expect("state lock");
         match db {
             DB_ORDERS => {
-                let Some(order_id) = change.id.strip_prefix("order:") else {
+                let Some(schedule_id) = change.id.strip_prefix("schedule:") else {
                     return;
                 };
-                inner.orders.remove(order_id);
+                inner.schedules.remove(schedule_id);
                 if !change.deleted
-                    && let Some(order) = parse::<Order>(&change)
+                    && let Some(schedule) = parse::<Schedule>(&change)
                 {
                     let rev = change
                         .doc
@@ -96,7 +96,9 @@ impl State {
                         .and_then(|d| d["_rev"].as_str())
                         .unwrap_or_default()
                         .to_string();
-                    inner.orders.insert(order_id.to_string(), (order, rev));
+                    inner
+                        .schedules
+                        .insert(schedule_id.to_string(), (schedule, rev));
                 }
             }
             DB_CATALOG => {
@@ -122,11 +124,11 @@ impl State {
         }
     }
 
-    pub fn orders(&self) -> Vec<(Order, String)> {
+    pub fn schedules(&self) -> Vec<(Schedule, String)> {
         self.inner
             .read()
             .expect("state lock")
-            .orders
+            .schedules
             .values()
             .cloned()
             .collect()
@@ -147,7 +149,7 @@ impl State {
         (hostdefs, assignments)
     }
 
-    /// Assignments and expected states at their latest revision (D11, D23).
+    /// Assignments and desired states at their latest revision (D11, D23).
     pub fn assignments(&self) -> Assignments {
         Assignments::from_catalog(self.inner.read().expect("state lock").catalog.values())
     }

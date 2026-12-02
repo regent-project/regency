@@ -1,23 +1,23 @@
-# Assignments and effective expected states
+# Assignments and effective desired states
 
 An **assignment** says what some hosts should look like: a **label
 selector** (the hosts it applies to, in the style of Loki or Kubernetes),
-a **priority** and a **stack of expected states**, like Helm values files
+a **priority** and a **stack of desired states**, like Helm values files
 (`-f values.yaml -f prod.yaml`): the first state is the base, and each next
 one overrides the previous ones. The result is the assignment's **final
-expected state**.
+desired state**.
 
 | Field | Example |
 |---|---|
 | hosts | `{role=~"web\|api", env="prod"}` (`{}` = every host) |
 | priority | `10` (order among a host's assignments, lower first; default 0) |
-| expected states | `infra/nginx`, then `infra/nginx-prod` |
+| desired states | `infra/nginx`, then `infra/nginx-prod` |
 
 A host gets **every** assignment whose selector matches its labels, like a
 Salt top file targeting grains or Ansible groups: adding the label
 `monitoring="true"` to a host gives it the `monitoring` assignment, nothing
 else to edit. Their final states add up into the host's **effective
-expected state**. A host has a state **per assignment** (did it comply
+desired state**. A host has a state **per assignment** (did it comply
 with that assignment's state when last checked?), and its colour on the
 map is the worst of them: a host is green when it complies with each of
 its assignments, and nothing else.
@@ -25,20 +25,20 @@ its assignments, and nothing else.
 Like the rest of the catalog, assignments come from a Git source
 (`assignments/*.yaml`, read-only in regency, see [Sources](sources.md)),
 the API, or the web UI: **Assignments** creates, edits and deletes them.
-The expected states are picked from the catalog, so they are created first
+The desired states are picked from the catalog, so they are created first
 (**States**). The form reads like a sheet: source, name and priority on
-top, then two columns, **Hosts** and **Expected states**, whose rows line
+top, then two columns, **Hosts** and **Desired states**, whose rows line
 up. The hosts are chosen like Grafana's label filters on Loki
 (**Builder**: each filter is a chip, `env="prod"`, on one line; **+ Label
 filter** or a click on a chip edits one with a label, an operator and a
 value picked from the labels in use), or written as text (**Code**). The
 stack is a line of chips too, base first, each moved with ◀ ▶ or removed
 with ×. Below them, **Matching hosts** lists the hosts the selector
-selects, and **Final expected state** shows the result as you edit: the
+selects, and **Final desired state** shows the result as you edit: the
 suspected conflicts and every attribute with its origin. Clicking an
 assignment's name shows the result read-only.
 
-![Building an assignment in the web UI: label filters kind=~"web|api" then env="prod" narrow the matching hosts from 2,479 to 658 live; the expected states baseline, web and prod-tuning are stacked (the last wins) and the final expected state shows each attribute's origin, swappiness from prod-tuning overriding baseline](../images/assignment.gif)
+![Building an assignment in the web UI: label filters kind=~"web|api" then env="prod" narrow the matching hosts from 2,479 to 658 live; the desired states baseline, web and prod-tuning are stacked (the last wins) and the final desired state shows each attribute's origin, swappiness from prod-tuning overriding baseline](../images/assignment.gif)
 
 *Building an assignment: two label filters select the production web and
 API hosts (658 of 2,479), and the stack `baseline`, `web`, `prod-tuning`
@@ -142,25 +142,25 @@ assignment; the host page also shows its assignments in order, each with
 its stack, and the effective state's attributes, each tagged with its
 state and assignment.
 
-## Assess and Reach
+## Assess and Apply
 
-Assess and Reach of an **assignment** (its card on the map, its row in
-**Assignments**, an order) run that assignment's final state only, on the
-hosts it selects: "reach this state, because these hosts carry these
+Assess and Apply of an **assignment** (its card on the map, its row in
+**Assignments**, a schedule) run that assignment's final state only, on the
+hosts it selects: "apply this state, because these hosts carry these
 labels". The hosts' other assignments are not touched, and their colours
 for them do not change. This is safe because assignments never override
 each other: an attribute set differently by two assignments is a conflict,
 and a host with conflicting assignments gets no job at all.
 
-Assess and Reach of a **host** (its page) run each of its assignments, one
+Assess and Apply of a **host** (its page) run each of its assignments, one
 job each.
 
-Orders reference an assignment, a mode and a schedule (see
-[Running jobs and recurring orders](jobs-orders.md)).
+Schedules reference an assignment, a mode and a schedule (see
+[Running jobs and schedules](jobs-schedules.md)).
 
-## One-shot attributes
+## Ad hoc attributes
 
-To check or fix something once, without adding it to an expected state,
+To check or fix something once, without adding it to a desired state,
 click **Run** on an assignment's card on the map. Write the attributes one of two ways, like a
 query in Grafana, and switch at any time:
 
@@ -172,28 +172,28 @@ query in Grafana, and switch at any time:
   field explains itself. The form comes from regent-sdk's own description of
   its attributes, so it always matches what the runners accept, and the
   attributes are checked as you type ("✓ valid attributes" or the problem).
-- **Code**: the YAML (one attribute, a list, or a whole expected state).
+- **Code**: the YAML (one attribute, a list, or a whole desired state).
 
 The dialog starts empty: nothing is pre-filled, neither an example nor the
-assignment's expected state. In the builder, picking a type or a choice
+assignment's desired state. In the builder, picking a type or a choice
 only adds its fields, blank, and lists what is still to fill in until the
 attributes are valid; Run is enabled then.
 
 Switching converts between the two (YAML the form cannot hold is reported
 and stays in Code; an unfinished form switches to Code without changing
-its text). Then pick Assess or Reach and run it on the
+its text). Then pick Assess or Apply and run it on the
 assignment's hosts. The dialog follows the jobs live, with each host's
-result and outcome.
+result and report.
 
-One-shot outcomes are kept in the hosts' history (their origin is the
+Ad hoc reports are kept in the hosts' history (their origin is the
 command id) but **never change a host's colour**. Inline credentials are
 refused, as everywhere. The browser remembers the last 20 runs, to show
 their results again.
 
-## Proactive hosts
+## Agent-based hosts
 
 A host running regops joins assignments by the labels its agent reports,
 but still applies the state of its own Git repository; regency warns when
-that state differs from its effective state (see [Proactive
-hosts](proactive-hosts.md#in-the-fleet-labels-assignments-freshness)).
+that state differs from its effective state (see [Agent-based
+hosts](agent-based-hosts.md#in-the-fleet-labels-assignments-freshness)).
 Pulling the final state from regency needs a new regops release.

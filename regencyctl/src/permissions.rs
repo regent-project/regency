@@ -5,7 +5,7 @@
 //! binding a queue needs write on the queue and read on the exchange;
 //! publishing needs write on the exchange; consuming needs read on the queue.
 
-const EXCHANGES: &str = r"regency\.(tasks|outcomes|lifecycle|commands|dead|status)";
+const EXCHANGES: &str = r"regency\.(tasks|reports|lifecycle|commands|dead|status)";
 /// Every service publishes its instance status (D21).
 const STATUS: &str = r"regency\.status";
 const DEAD: &str = r"regency\.dead(\.parked)?";
@@ -58,7 +58,7 @@ pub fn for_service(service: &str) -> Option<Permissions> {
             &[EXCHANGES, r"regency\.tasks\..+", DEAD, r"runner\..+"],
             &[
                 STATUS,
-                r"regency\.(outcomes|lifecycle)",
+                r"regency\.(reports|lifecycle)",
                 r"regency\.tasks\..+",
                 DEAD,
                 r"runner\..+",
@@ -71,29 +71,29 @@ pub fn for_service(service: &str) -> Option<Permissions> {
                 r"runner\..+",
             ],
         ),
-        "endpoint" => p(
+        "agent-gateway" => p(
             &[EXCHANGES],
-            &[STATUS, r"regency\.(outcomes|commands)", r"regency\.live"],
+            &[STATUS, r"regency\.(reports|commands)", r"regency\.live"],
             &[],
         ),
-        "dbwriter" => p(
+        "recorder" => p(
             &[
                 EXCHANGES,
-                r"regency\.(outcomes|lifecycle|commands|status)\.dbwriter",
+                r"regency\.(reports|lifecycle|commands|status)\.recorder",
                 DEAD,
             ],
             &[
                 STATUS,
-                r"regency\.(outcomes|lifecycle|commands|status)\.dbwriter",
+                r"regency\.(reports|lifecycle|commands|status)\.recorder",
                 DEAD,
             ],
             &[
                 EXCHANGES,
-                r"regency\.(outcomes|lifecycle|commands|status)\.dbwriter",
+                r"regency\.(reports|lifecycle|commands|status)\.recorder",
                 r"regency\.dead",
             ],
         ),
-        "backend" => p(
+        "api" => p(
             &[EXCHANGES],
             &[
                 STATUS,
@@ -120,10 +120,10 @@ pub fn for_service(service: &str) -> Option<Permissions> {
 pub fn couch_role(service: &str) -> Option<&'static str> {
     use regencylib::databases::*;
     Some(match service {
-        "dbwriter" => ROLE_DBWRITER,
-        "backend" => ROLE_BACKEND,
+        "recorder" => ROLE_RECORDER,
+        "api" => ROLE_API,
         "scheduler" => ROLE_SCHEDULER,
-        "endpoint" => ROLE_ENDPOINT,
+        "agent-gateway" => ROLE_AGENT_GATEWAY,
         "sourcesync" => ROLE_SOURCESYNC,
         "runner" => ROLE_RUNNER,
         _ => return None,
@@ -143,19 +143,19 @@ mod tests {
         for service in [
             "scheduler",
             "runner",
-            "endpoint",
-            "dbwriter",
-            "backend",
+            "agent-gateway",
+            "recorder",
+            "api",
             "sourcesync",
         ] {
             assert!(for_service(service).is_some(), "{service}");
         }
         assert!(for_service("nope").is_none());
-        let endpoint = for_service("endpoint").unwrap();
-        assert!(allows(&endpoint.write, "regency.outcomes"));
+        let gateway = for_service("agent-gateway").unwrap();
+        assert!(allows(&gateway.write, "regency.reports"));
         assert!(
-            !allows(&endpoint.write, "regency.tasks"),
-            "a compromised endpoint cannot publish tasks"
+            !allows(&gateway.write, "regency.tasks"),
+            "a compromised agent gateway cannot publish tasks"
         );
         let runner = for_service("runner").unwrap();
         assert!(allows(&runner.read, "regency.tasks.default.assess"));
@@ -165,21 +165,21 @@ mod tests {
         let scheduler = for_service("scheduler").unwrap();
         assert!(allows(&scheduler.write, "regency.tasks"));
         assert!(allows(&scheduler.configure, "scheduler.lock.256.shard-0"));
-        assert!(!allows(&scheduler.write, "regency.outcomes"));
-        let backend = for_service("backend").unwrap();
-        assert!(allows(&backend.write, "regency.control"));
-        // D24: runners and the endpoint publish live views, backend reads them
+        assert!(!allows(&scheduler.write, "regency.reports"));
+        let api = for_service("api").unwrap();
+        assert!(allows(&api.write, "regency.control"));
+        // D24: runners and the agent gateway publish live views, api reads them
         assert!(allows(&runner.write, "regency.live"));
-        assert!(allows(&endpoint.write, "regency.live"));
-        assert!(allows(&backend.read, "regency.live"));
-        assert!(!allows(&backend.write, "regency.live"));
-        assert!(!allows(&endpoint.read, "regency.live"));
+        assert!(allows(&gateway.write, "regency.live"));
+        assert!(allows(&api.read, "regency.live"));
+        assert!(!allows(&api.write, "regency.live"));
+        assert!(!allows(&gateway.read, "regency.live"));
         for service in [
             "scheduler",
             "runner",
-            "endpoint",
-            "dbwriter",
-            "backend",
+            "agent-gateway",
+            "recorder",
+            "api",
             "sourcesync",
         ] {
             let permissions = for_service(service).unwrap();
@@ -189,8 +189,8 @@ mod tests {
                 "{service}"
             );
         }
-        let dbwriter = for_service("dbwriter").unwrap();
-        assert!(allows(&dbwriter.read, "regency.status.dbwriter"));
-        assert!(!allows(&backend.write, "regency.tasks"));
+        let recorder = for_service("recorder").unwrap();
+        assert!(allows(&recorder.read, "regency.status.recorder"));
+        assert!(!allows(&api.write, "regency.tasks"));
     }
 }

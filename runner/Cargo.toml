@@ -1,6 +1,6 @@
 [package]
 name = "runner"
-description = "regency runner: executes RegentTasks against passive hosts"
+description = "regency runner: executes RegentTasks against agentless hosts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -35,7 +35,7 @@ name = "regency-runner"
 maintainer = "Romain SUZANNE <romzorus591@gmail.com>"
 copyright = "2026, Romain SUZANNE"
 license-file = ["../LICENSE", "0"]
-extended-description = "regency runner: runs assessment/remediation tasks against passive hosts."
+extended-description = "regency runner: runs assessment/remediation tasks against agentless hosts."
 depends = "$auto, systemd, adduser"
 section = "admin"
 priority = "optional"
@@ -50,7 +50,7 @@ assets = [
 
 [package.metadata.generate-rpm]
 name = "regency-runner"
-summary = "regency runner: runs assessment/remediation tasks against passive hosts"
+summary = "regency runner: runs assessment/remediation tasks against agentless hosts"
 release = "1"
 assets = [
     { source = "target/release/regency-runner", dest = "/usr/bin/regency-runner", mode = "755" },

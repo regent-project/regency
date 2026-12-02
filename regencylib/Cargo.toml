@@ -9,7 +9,7 @@ repository.workspace = true
 build = "build.rs"
 
 [features]
-# backend gRPC API stubs (D17), for backend and its clients (regencyctl).
+# api gRPC API stubs (D17), for api and its clients (regencyctl).
 api = ["regent-sdk/grpc", "dep:tonic", "dep:tonic-build"]
 # test infrastructure in containers (D18)
 testing = ["dep:testcontainers"]

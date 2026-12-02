@@ -1,7 +1,7 @@
-//! Effective expected state of a host (D23, D27, D29): the final states of
+//! Effective desired state of a host (D23, D27, D29): the final states of
 //! every assignment whose selector matches its labels, added up.
 //!
-//! - An assignment stacks expected states like Helm values files: the
+//! - An assignment stacks desired states like Helm values files: the
 //!   first is the base, each next one overrides the previous ones (last
 //!   wins). Attributes are matched by `Name`: a later attribute replaces the
 //!   earlier one in its place; unnamed attributes are always added.
@@ -15,32 +15,32 @@
 //!   target with another content is a conflict (no task), and so are two
 //!   assignments with the same priority and name (ambiguous order).
 //!
-//! Shared by scheduler (tasks), backend (UI) and endpoint (regops).
+//! Shared by scheduler (tasks), api (UI) and agent gateway (regops).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use regent_sdk::state::ExpectedState;
+use regent_sdk::state::DesiredState;
 use regent_sdk::state::attribute::Attribute;
 use serde_json::Value;
 
 use crate::hashing::stable_hash;
 use crate::labels::HostLabels;
-use crate::model::{AssignmentDef, CatalogBody, CatalogItem, ExpectedStateDef, ambiguity_message};
+use crate::model::{AssignmentDef, CatalogBody, CatalogItem, DesiredStateDef, ambiguity_message};
 
-/// One layer of an effective state: an expected state of an assignment's
+/// One layer of an effective state: a desired state of an assignment's
 /// stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layer {
     /// `{source_id}/{name}` of the assignment.
     pub assignment: String,
-    /// `{source_id}/{name}` of the expected state.
-    pub expected_state: String,
+    /// `{source_id}/{name}` of the desired state.
+    pub desired_state: String,
 }
 
 /// Where a final attribute comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Blame {
-    /// Expected state the attribute comes from.
+    /// Desired state the attribute comes from.
     pub origin: String,
     /// Earlier states whose attribute of the same `Name` it replaced,
     /// oldest first.
@@ -60,16 +60,16 @@ pub struct Warning {
     pub attributes: Vec<usize>,
 }
 
-/// The final state of a stack of expected states.
+/// The final state of a stack of desired states.
 #[derive(Debug, Clone)]
 pub struct Composition {
-    pub state: ExpectedState,
+    pub state: DesiredState,
     /// One per attribute of `state`.
     pub blame: Vec<Blame>,
     pub warnings: Vec<Warning>,
 }
 
-/// Effective expected state of one host.
+/// Effective desired state of one host.
 #[derive(Debug, Clone)]
 pub enum Effective {
     /// No assignment selects the host: nothing to check (grey, no task).
@@ -79,7 +79,7 @@ pub enum Effective {
     Invalid { layers: Vec<Layer>, reason: String },
     Ready {
         layers: Vec<Layer>,
-        state: ExpectedState,
+        state: DesiredState,
         blame: Vec<Blame>,
         warnings: Vec<Warning>,
         /// Changes whenever an assignment, its stack or one of its states
@@ -115,12 +115,12 @@ impl Effective {
     }
 }
 
-/// Assignments and expected states of the catalog, with their revisions.
+/// Assignments and desired states of the catalog, with their revisions.
 #[derive(Debug, Clone, Default)]
 pub struct Assignments {
     /// reference → (definition, revision)
     assignments: BTreeMap<String, (AssignmentDef, String)>,
-    states: HashMap<String, (ExpectedStateDef, String)>,
+    states: HashMap<String, (DesiredStateDef, String)>,
 }
 
 impl Assignments {
@@ -132,7 +132,7 @@ impl Assignments {
                     this.assignments
                         .insert(def.reference(), (def.clone(), item.revision.clone()));
                 }
-                CatalogBody::ExpectedState(def) => {
+                CatalogBody::DesiredState(def) => {
                     this.states.insert(
                         format!("{}/{}", def.source_id, def.name),
                         (def.clone(), item.revision.clone()),
@@ -163,7 +163,7 @@ impl Assignments {
         selected
     }
 
-    /// Final state of a stack of expected states (`{source_id}/{name}`,
+    /// Final state of a stack of desired states (`{source_id}/{name}`,
     /// base first), e.g. an assignment being edited.
     pub fn compose_refs(&self, stack: &[String]) -> Result<Composition, String> {
         let mut parts = Vec::with_capacity(stack.len());
@@ -171,7 +171,7 @@ impl Assignments {
             let (def, _) = self
                 .states
                 .get(reference)
-                .ok_or_else(|| format!("unknown expected state {reference}"))?;
+                .ok_or_else(|| format!("unknown desired state {reference}"))?;
             parts.push((reference.as_str(), &def.state));
         }
         Ok(compose(&parts))
@@ -182,7 +182,7 @@ impl Assignments {
     pub fn revision_of(&self, reference: &str) -> Option<String> {
         let (def, revision) = self.assignments.get(reference)?;
         let mut fingerprint = vec![format!("{reference}@{revision}")];
-        for state in &def.expected_states {
+        for state in &def.desired_states {
             let (_, state_revision) = self.states.get(state)?;
             fingerprint.push(format!("{state}@{state_revision}"));
         }
@@ -191,14 +191,14 @@ impl Assignments {
 
     /// D30: what a task of one assignment runs on any host it selects
     /// (whose effective state is valid): its final state and revision.
-    pub fn final_state(&self, reference: &str) -> Result<(ExpectedState, String), String> {
+    pub fn final_state(&self, reference: &str) -> Result<(DesiredState, String), String> {
         let def = self
             .get(reference)
             .ok_or_else(|| format!("unknown assignment {reference}"))?;
-        let composition = self.compose_refs(&def.expected_states)?;
+        let composition = self.compose_refs(&def.desired_states)?;
         let revision = self
             .revision_of(reference)
-            .ok_or_else(|| format!("assignment {reference} refers to an unknown expected state"))?;
+            .ok_or_else(|| format!("assignment {reference} refers to an unknown desired state"))?;
         Ok((composition.state, revision))
     }
 
@@ -211,9 +211,9 @@ impl Assignments {
         let layers: Vec<Layer> = selected
             .iter()
             .flat_map(|def| {
-                def.expected_states.iter().map(|state| Layer {
+                def.desired_states.iter().map(|state| Layer {
                     assignment: def.reference(),
-                    expected_state: state.clone(),
+                    desired_state: state.clone(),
                 })
             })
             .collect();
@@ -234,7 +234,7 @@ impl Assignments {
                 .map(|(_, r)| r.as_str())
                 .unwrap_or_default();
             fingerprint.push(format!("{}@{revision}", def.reference()));
-            for state in &def.expected_states {
+            for state in &def.desired_states {
                 match self.states.get(state) {
                     Some((_, state_revision)) => {
                         fingerprint.push(format!("{state}@{state_revision}"))
@@ -243,14 +243,14 @@ impl Assignments {
                         return Effective::Invalid {
                             layers,
                             reason: format!(
-                                "assignment {} refers to unknown expected state {state}",
+                                "assignment {} refers to unknown desired state {state}",
                                 def.reference()
                             ),
                         };
                     }
                 }
             }
-            match self.compose_refs(&def.expected_states) {
+            match self.compose_refs(&def.desired_states) {
                 Ok(composition) => compositions.push((def.reference(), composition)),
                 Err(reason) => return Effective::Invalid { layers, reason },
             }
@@ -364,7 +364,7 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
     if !conflicts.is_empty() {
         return Err(conflicts);
     }
-    let mut state = ExpectedState::new();
+    let mut state = DesiredState::new();
     state.attributes = attributes;
     Ok(Composition {
         state,
@@ -373,8 +373,8 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
     })
 }
 
-/// Compose a stack of expected states, base first (last wins).
-pub fn compose(stack: &[(&str, &ExpectedState)]) -> Composition {
+/// Compose a stack of desired states, base first (last wins).
+pub fn compose(stack: &[(&str, &DesiredState)]) -> Composition {
     let mut result: Vec<(Attribute, Blame)> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut warnings = Vec::new();
@@ -427,7 +427,7 @@ pub fn compose(stack: &[(&str, &ExpectedState)]) -> Composition {
     warnings.extend(suspected_conflicts(&attributes, |i| {
         result[i].1.origin.as_str()
     }));
-    let mut state = ExpectedState::new();
+    let mut state = DesiredState::new();
     state.attributes = attributes;
     Composition {
         state,
@@ -647,12 +647,12 @@ fn template_matches(template: &str, text: &str, bound: &mut HashMap<String, Stri
     true
 }
 
-/// How a proactive host's applied state (D28, the agent's `ExpectedState`
+/// How an agent-based host's applied state (D28, the agent's `DesiredState`
 /// as serde JSON) differs from its assignment's final state: `None` when
 /// they are the same. Attributes are paired by `Name`, unnamed ones by
 /// content; templates of the final state match their rendered values
 /// ([`same_attribute`]).
-pub fn drift(final_state: &ExpectedState, applied: &Value) -> Option<String> {
+pub fn drift(final_state: &DesiredState, applied: &Value) -> Option<String> {
     let wanted: Vec<Value> = final_state
         .attributes
         .iter()
@@ -734,26 +734,26 @@ pub fn drift(final_state: &ExpectedState, applied: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn state(yaml: &str) -> ExpectedState {
+    fn state(yaml: &str) -> DesiredState {
         yaml_serde::from_str(yaml).unwrap()
     }
 
     fn line(name: Option<&str>, text: &str) -> String {
         let name = name.map(|n| format!("    Name: {n}\n")).unwrap_or_default();
         format!(
-            "  - Privilege: !None\n{name}    Detail: !LineInFile\n      FilePath: /etc/motd\n      State: !Present {{}}\n      Line: !Raw {text}\n"
+            "  - Become: !None\n{name}    Detail: !LineInFile\n      FilePath: /etc/motd\n      State: !Present {{}}\n      Line: !Raw {text}\n"
         )
     }
 
     fn service(name: &str, unit: &str, status: &str) -> String {
         format!(
-            "  - Privilege: !None\n    Name: {name}\n    Detail: !Service\n      Name: {unit}\n      State: {status}\n      Enabled: true\n"
+            "  - Become: !None\n    Name: {name}\n    Detail: !Service\n      Name: {unit}\n      State: {status}\n      Enabled: true\n"
         )
     }
 
     fn catalog(
         assignments: Vec<(&str, &str, Vec<&str>)>,
-        states: Vec<(&str, ExpectedState)>,
+        states: Vec<(&str, DesiredState)>,
     ) -> Vec<CatalogItem> {
         let mut out = Vec::new();
         for (name, selector, stack) in assignments {
@@ -763,14 +763,14 @@ mod tests {
                     name: name.into(),
                     selector: crate::labels::LabelSelector::parse(selector).unwrap(),
                     priority: 0,
-                    expected_states: stack.iter().map(|s| format!("s/{s}")).collect(),
+                    desired_states: stack.iter().map(|s| format!("s/{s}")).collect(),
                 }),
                 revision: "1".into(),
             });
         }
         for (name, expected) in states {
             out.push(CatalogItem {
-                body: CatalogBody::ExpectedState(ExpectedStateDef {
+                body: CatalogBody::DesiredState(DesiredStateDef {
                     source_id: "s".into(),
                     name: name.into(),
                     state: expected,
@@ -790,7 +790,7 @@ mod tests {
     }
 
     /// The marker word of each attribute, in order.
-    fn texts(state: &ExpectedState) -> Vec<&'static str> {
+    fn texts(state: &DesiredState) -> Vec<&'static str> {
         state
             .attributes
             .iter()
@@ -930,7 +930,7 @@ mod tests {
         assert!(assignments.final_state("s/nope").is_err());
         // a change to one of its states changes its revision, not the others'
         for item in &mut items {
-            if let CatalogBody::ExpectedState(def) = &item.body
+            if let CatalogBody::DesiredState(def) = &item.body
                 && def.name == "web"
             {
                 item.revision = "2".into();
@@ -1083,7 +1083,7 @@ mod tests {
     fn rendered_templates_are_no_drift() {
         let wanted = |file: &str, line: &str| {
             state(&format!(
-                "Attributes:\n  - Name: motd\n    Privilege: !None\n    Detail: !LineInFile\n      FilePath: \"{file}\"\n      State: !Present\n        Create: true\n      Line: !Raw \"{line}\"\n"
+                "Attributes:\n  - Name: motd\n    Become: !None\n    Detail: !LineInFile\n      FilePath: \"{file}\"\n      State: !Present\n        Create: true\n      Line: !Raw \"{line}\"\n"
             ))
         };
         let template = wanted(

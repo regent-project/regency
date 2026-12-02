@@ -12,7 +12,7 @@
 <Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
   <Product Id='*' Name='regency runner' UpgradeCode='{B768C440-152F-42DF-B966-6C206EDB4A29}' Manufacturer='regent-project'
            Language='1033' Codepage='1252' Version='$(var.Version)'>
-    <Package Id='*' Keywords='Installer' Description='regency runner: runs tasks against passive hosts' Manufacturer='regent-project'
+    <Package Id='*' Keywords='Installer' Description='regency runner: runs tasks against agentless hosts' Manufacturer='regent-project'
              InstallerVersion='500' Languages='1033' Compressed='yes' InstallScope='perMachine' SummaryCodepage='1252' />
     <MajorUpgrade Schedule='afterInstallInitialize' DowngradeErrorMessage='A newer version of [ProductName] is already installed.' />
     <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' />
@@ -25,7 +25,7 @@
               <!-- installed stopped and manual: edit the configuration first,
                    then Set-Service regency-runner -StartupType Automatic; Start-Service regency-runner -->
               <ServiceInstall Id='service' Name='regency-runner' DisplayName='regency runner'
-                              Description='regency runner: runs tasks against passive hosts' Type='ownProcess' Start='demand'
+                              Description='regency runner: runs tasks against agentless hosts' Type='ownProcess' Start='demand'
                               ErrorControl='normal' Account='NT AUTHORITY\NetworkService'
                               Arguments='--windows-service --config "[CommonAppDataFolder]regency\runner.toml"'>
                 <!-- D21: a service exits to apply a new central configuration; restart it -->

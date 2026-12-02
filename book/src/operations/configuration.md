@@ -37,7 +37,7 @@ command_prefetch = 16
 external = 2
 ```
 
-- backend validates the document against every live instance's own file
+- api validates the document against every live instance's own file
   and environment, and refuses it if any instance would end up invalid.
 - Each instance checks it again locally (TLS files, secrets…). If valid, it
   waits a random delay (`[central] restart_jitter_sec`, default 30 s), stops

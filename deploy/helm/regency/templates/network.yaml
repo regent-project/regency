@@ -2,29 +2,29 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $full }}-backend
+  name: {{ $full }}-api
   labels: {{- include "regency.labels" . | nindent 4 }}
 spec:
-  type: {{ .Values.services.backend.service.type }}
+  type: {{ .Values.services.api.service.type }}
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/name: regency-backend
+    app.kubernetes.io/name: regency-api
   ports:
-    - { name: http, port: {{ .Values.services.backend.service.port }}, targetPort: http }
+    - { name: http, port: {{ .Values.services.api.service.port }}, targetPort: http }
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $full }}-endpoint
+  name: {{ $full }}-agent-gateway
   labels: {{- include "regency.labels" . | nindent 4 }}
 spec:
-  type: {{ .Values.services.endpoint.service.type }}
+  type: {{ .Values.services.agentGateway.service.type }}
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/name: regency-endpoint
+    app.kubernetes.io/name: regency-agent-gateway
   ports:
-    # mTLS end to end (D13): no TLS-terminating proxy in front of the endpoint
-    - { name: grpc, port: {{ .Values.services.endpoint.service.port }}, targetPort: grpc }
+    # mTLS end to end (D13): no TLS-terminating proxy in front of the agent gateway
+    - { name: grpc, port: {{ .Values.services.agentGateway.service.port }}, targetPort: grpc }
 {{- if .Values.ingress.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -54,8 +54,8 @@ spec:
         paths:
           - path: /
             pathType: Prefix
-            backend:
+            api:
               service:
-                name: {{ $full }}-backend
+                name: {{ $full }}-api
                 port: { name: http }
 {{- end }}

@@ -1,5 +1,5 @@
 //! regency production frontend (D14): Leptos, client-side rendering, talking
-//! gRPC-Web to backend.
+//! gRPC-Web to api.
 
 mod admin;
 mod builder;
@@ -7,22 +7,22 @@ mod canvas;
 mod catalog;
 mod client;
 mod config;
-mod cronjobs;
-mod expected;
+mod desired;
 mod feeds;
 mod graphedit;
 mod hostdefs;
 mod icons;
 mod jobchart;
 mod labelpicker;
+mod schedules;
 // D26: the same label selectors as the services (regencylib), for previews
+mod adhoc;
 #[path = "../../regencylib/src/labels.rs"]
 #[allow(dead_code)] // parts only the services use
 mod labels;
 mod live;
 mod map;
 mod onboarding;
-mod oneshot;
 mod pages;
 mod runs;
 
@@ -223,7 +223,7 @@ fn App() -> impl IntoView {
                         <NavItem href="/assignments" icon="layers" label="Assignments" />
                         <div class="nav-section">"Activity"</div>
                         <NavItem href="/jobs" icon="clock" label="Jobs" />
-                        <NavItem href="/cronjobs" icon="calendar" label="CronJob" />
+                        <NavItem href="/schedules" icon="calendar" label="Schedules" />
                         <div class="nav-section">"Administration"</div>
                         <NavItem href="/config/sources" icon="branch" label="Sources" />
                         <NavItem href="/config/services" icon="box" label="Services" />
@@ -262,16 +262,16 @@ fn App() -> impl IntoView {
                         <Route path=path!("/hosts/:id") view=pages::HostPage />
                         // D29: inventories are gone, assignments select their hosts
                         <Route path=path!("/inventories") view=catalog::AssignmentsConfig />
-                        <Route path=path!("/states") view=catalog::ExpectedStatesConfig />
+                        <Route path=path!("/states") view=catalog::DesiredStatesConfig />
                         <Route path=path!("/assignments") view=catalog::AssignmentsConfig />
                         <Route path=path!("/jobs") view=pages::Jobs />
-                        <Route path=path!("/cronjobs") view=cronjobs::CronJobs />
+                        <Route path=path!("/schedules") view=schedules::Schedules />
                         // host definitions are on the Hosts pages now
                         <Route path=path!("/config") view=|| view! { <Redirect path="/hosts" /> } />
                         <Route path=path!("/config/hosts") view=|| view! { <Redirect path="/hosts" /> } />
                         // former addresses (bookmarks)
                         <Route path=path!("/config/inventories") view=catalog::AssignmentsConfig />
-                        <Route path=path!("/config/expected-states") view=catalog::ExpectedStatesConfig />
+                        <Route path=path!("/config/desired-states") view=catalog::DesiredStatesConfig />
                         <Route path=path!("/config/assignments") view=catalog::AssignmentsConfig />
                         <Route path=path!("/config/sources") view=config::SourcesConfig />
                         <Route path=path!("/config/services") view=config::ServicesConfig />

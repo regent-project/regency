@@ -421,7 +421,7 @@ impl From<lapin::Error> for ConsumeError {
 
 /// Like [`consume`], on a channel that may carry other consumers: a broker
 /// allows a limited number of channels per connection (RabbitMQ 4.4: 256 by
-/// default), so a service consuming many queues (the runner's Reach
+/// default), so a service consuming many queues (the runner's Apply
 /// partitions) groups them on a few channels. `concurrency` is this
 /// consumer's own prefetch (`basic.qos` without `global`).
 ///

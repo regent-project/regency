@@ -1,5 +1,5 @@
-//! The abort stream `regency.control` (D7), over the RabbitMQ stream
-//! protocol: backend appends [`AbortRequest`]s, runners follow it.
+//! The cancellation stream `regency.control` (D7), over the RabbitMQ stream
+//! protocol: api appends [`CancelRequest`]s, runners follow it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::{RabbitMqConfig, resolve_secret};
-use crate::messages::AbortRequest;
+use crate::messages::CancelRequest;
 use crate::topology::STREAM_CONTROL;
 
 #[derive(Debug, thiserror::Error)]
@@ -74,12 +74,12 @@ pub async fn environment(
         .map_err(|e| ControlError::Stream(e.to_string()))
 }
 
-/// Appends abort requests (backend).
-pub struct AbortPublisher {
+/// Appends cancel request (api).
+pub struct CancelPublisher {
     producer: Producer<NoDedup>,
 }
 
-impl AbortPublisher {
+impl CancelPublisher {
     pub async fn new(environment: &Environment) -> Result<Self, ControlError> {
         let producer = environment
             .producer()
@@ -89,7 +89,7 @@ impl AbortPublisher {
         Ok(Self { producer })
     }
 
-    pub async fn publish(&self, request: &AbortRequest) -> Result<(), ControlError> {
+    pub async fn publish(&self, request: &CancelRequest) -> Result<(), ControlError> {
         let body = request
             .to_bytes()
             .map_err(|e| ControlError::Stream(e.to_string()))?;
@@ -102,32 +102,32 @@ impl AbortPublisher {
             Ok(())
         } else {
             Err(ControlError::Stream(
-                "abort request not confirmed".to_string(),
+                "cancel request not confirmed".to_string(),
             ))
         }
     }
 }
 
-/// What a runner knows about aborts: an expiring set of aborted job ids,
+/// What a runner knows about cancels: an expiring set of cancelled job ids,
 /// plus the cancellation tokens of its running tasks.
 #[derive(Clone)]
-pub struct Aborts {
-    inner: Arc<Mutex<AbortsInner>>,
+pub struct Cancels {
+    inner: Arc<Mutex<CancelsInner>>,
     retention: Duration,
     ids: Arc<AtomicU64>,
 }
 
-struct AbortsInner {
-    aborted: HashMap<String, Instant>,
+struct CancelsInner {
+    cancelled: HashMap<String, Instant>,
     running: HashMap<String, Vec<(u64, CancellationToken)>>,
 }
 
-impl Aborts {
-    /// `retention`: how long an abort is remembered (the look-back window).
+impl Cancels {
+    /// `retention`: how long a cancellation is remembered (the look-back window).
     pub fn new(retention: Duration) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(AbortsInner {
-                aborted: HashMap::new(),
+            inner: Arc::new(Mutex::new(CancelsInner {
+                cancelled: HashMap::new(),
                 running: HashMap::new(),
             })),
             retention,
@@ -135,16 +135,16 @@ impl Aborts {
         }
     }
 
-    /// Record an abort; cancels the task if it runs here. Returns whether it
+    /// Record a cancellation; cancels the task if it runs here. Returns whether it
     /// was running.
-    pub fn abort(&self, job_id: &str) -> bool {
-        let mut inner = self.inner.lock().expect("aborts lock");
+    pub fn cancel(&self, job_id: &str) -> bool {
+        let mut inner = self.inner.lock().expect("cancels lock");
         let now = Instant::now();
         let retention = self.retention;
         inner
-            .aborted
+            .cancelled
             .retain(|_, at| now.duration_since(*at) < retention);
-        inner.aborted.insert(job_id.to_string(), now);
+        inner.cancelled.insert(job_id.to_string(), now);
         match inner.running.get(job_id) {
             Some(tokens) => {
                 for (_, token) in tokens {
@@ -156,19 +156,19 @@ impl Aborts {
         }
     }
 
-    pub fn is_aborted(&self, job_id: &str) -> bool {
+    pub fn is_cancelled(&self, job_id: &str) -> bool {
         self.inner
             .lock()
-            .expect("aborts lock")
-            .aborted
+            .expect("cancels lock")
+            .cancelled
             .contains_key(job_id)
     }
 
-    /// Register a running task; its token is cancelled by a later abort.
-    /// `None` if the job is already aborted.
+    /// Register a running task; its token is cancelled by a later cancellation.
+    /// `None` if the job is already cancelled.
     pub fn start(&self, job_id: &str, token: CancellationToken) -> Option<RunningGuard> {
-        let mut inner = self.inner.lock().expect("aborts lock");
-        if inner.aborted.contains_key(job_id) {
+        let mut inner = self.inner.lock().expect("cancels lock");
+        if inner.cancelled.contains_key(job_id) {
             return None;
         }
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
@@ -178,7 +178,7 @@ impl Aborts {
             .or_default()
             .push((id, token));
         Some(RunningGuard {
-            aborts: self.clone(),
+            cancels: self.clone(),
             job_id: job_id.to_string(),
             id,
         })
@@ -187,14 +187,14 @@ impl Aborts {
 
 /// Unregisters a running task when dropped.
 pub struct RunningGuard {
-    aborts: Aborts,
+    cancels: Cancels,
     job_id: String,
     id: u64,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        let mut inner = self.aborts.inner.lock().expect("aborts lock");
+        let mut inner = self.cancels.inner.lock().expect("cancels lock");
         if let Some(tokens) = inner.running.get_mut(&self.job_id) {
             tokens.retain(|(id, _)| *id != self.id);
             if tokens.is_empty() {
@@ -204,12 +204,12 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Follow `regency.control` from `now - lookback`, feeding `aborts`, until
+/// Follow `regency.control` from `now - lookback`, feeding `cancels`, until
 /// `cancel`; resubscribes on errors. `on_ready(true)` once subscribed.
 pub async fn follow(
     config: RabbitMqConfig,
     secrets: SecretProvidersPool,
-    aborts: Aborts,
+    cancels: Cancels,
     lookback: Duration,
     cancel: CancellationToken,
     on_ready: impl Fn(bool),
@@ -256,12 +256,12 @@ pub async fn follow(
                     let Some(data) = delivery.message().data() else {
                         continue;
                     };
-                    match AbortRequest::from_bytes(data) {
+                    match CancelRequest::from_bytes(data) {
                         Ok(request) => {
-                            let running = aborts.abort(&request.job_id);
-                            info!(job_id = %request.job_id, principal = %request.requested_by, running, "abort requested");
+                            let running = cancels.cancel(&request.job_id);
+                            info!(job_id = %request.job_id, principal = %request.requested_by, running, "cancellation requested");
                         }
-                        Err(e) => warn!(error = %e, "unreadable abort request skipped"),
+                        Err(e) => warn!(error = %e, "unreadable cancel request skipped"),
                     }
                 }
                 Some(Err(e)) => warn!(error = %e, "regency.control delivery error"),
@@ -280,15 +280,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn abort_cancels_running_and_blocks_queued() {
-        let aborts = Aborts::new(Duration::from_secs(60));
+    fn cancel_stops_running_and_blocks_queued() {
+        let cancels = Cancels::new(Duration::from_secs(60));
         let token = CancellationToken::new();
-        let guard = aborts.start("k1", token.clone()).unwrap();
-        assert!(aborts.abort("k1"));
+        let guard = cancels.start("k1", token.clone()).unwrap();
+        assert!(cancels.cancel("k1"));
         assert!(token.is_cancelled());
         drop(guard);
-        assert!(aborts.start("k1", CancellationToken::new()).is_none());
-        assert!(!aborts.abort("k2"));
-        assert!(aborts.is_aborted("k2"));
+        assert!(cancels.start("k1", CancellationToken::new()).is_none());
+        assert!(!cancels.cancel("k2"));
+        assert!(cancels.is_cancelled("k2"));
     }
 }

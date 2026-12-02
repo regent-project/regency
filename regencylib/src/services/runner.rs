@@ -23,17 +23,17 @@ pub struct RunnerSection {
     /// Assessments run concurrently (prefetch of the assess queue).
     #[serde(default = "default_concurrency")]
     pub assess_concurrency: u16,
-    /// Prefetch of each owned Reach partition (different hosts run
-    /// concurrently; a second Reach for a busy host waits locally).
-    #[serde(default = "default_reach_prefetch")]
-    pub reach_prefetch: u16,
-    /// Reaches run at once by this runner, all partitions together (each
+    /// Prefetch of each owned Apply partition (different hosts run
+    /// concurrently; a second Apply for a busy host waits locally).
+    #[serde(default = "default_apply_prefetch")]
+    pub apply_prefetch: u16,
+    /// Apply runs run at once by this runner, all partitions together (each
     /// opens a connection to its host); the others wait their turn, still
-    /// pending. Without it, a Reach of thousands of hosts would run up to
-    /// `reach_prefetch` × owned partitions at once (1024 by default) and
+    /// pending. Without it, an Apply of thousands of hosts would run up to
+    /// `apply_prefetch` × owned partitions at once (1024 by default) and
     /// overwhelm SSH servers, bastions or the runner itself. 0 reads as 1.
     #[serde(default = "default_concurrency")]
-    pub reach_concurrency: u16,
+    pub apply_concurrency: u16,
     /// D7 look-back on `regency.control`: longest task TTL + consumer_timeout.
     #[serde(default = "default_lookback")]
     pub control_lookback_sec: u64,
@@ -41,11 +41,11 @@ pub struct RunnerSection {
     /// handed back to the queue.
     #[serde(default = "default_grace")]
     pub shutdown_grace_sec: u64,
-    /// Shard-ownership round period (D3 machinery for Reach partitions).
+    /// Shard-ownership round period (D3 machinery for Apply partitions).
     #[serde(default = "default_lock_retry")]
     pub lock_retry_sec: u64,
     /// D24: publish what running tasks do on `regency.live` (live views). The
-    /// run's log is kept with its outcome either way (`run_log_max_bytes`
+    /// run's log is kept with its report either way (`run_log_max_bytes`
     /// setting).
     #[serde(default = "default_live")]
     pub live: bool,
@@ -63,7 +63,7 @@ fn default_pool() -> String {
 fn default_concurrency() -> u16 {
     16
 }
-fn default_reach_prefetch() -> u16 {
+fn default_apply_prefetch() -> u16 {
     4
 }
 fn default_lookback() -> u64 {
@@ -84,8 +84,8 @@ impl Default for RunnerSection {
         Self {
             pool: default_pool(),
             assess_concurrency: default_concurrency(),
-            reach_prefetch: default_reach_prefetch(),
-            reach_concurrency: default_concurrency(),
+            apply_prefetch: default_apply_prefetch(),
+            apply_concurrency: default_concurrency(),
             control_lookback_sec: default_lookback(),
             shutdown_grace_sec: default_grace(),
             lock_retry_sec: default_lock_retry(),

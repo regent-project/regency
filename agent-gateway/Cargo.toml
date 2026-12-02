@@ -1,0 +1,78 @@
+[package]
+name = "agent-gateway"
+description = "regency's gRPC gateway for agent-based hosts (regops)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "regency-agent-gateway"
+path = "src/main.rs"
+
+[dependencies]
+regencylib = { workspace = true }
+regent-sdk = { workspace = true, features = ["grpc"] }
+protobuf = { workspace = true }
+tonic = { workspace = true, features = ["server", "router", "tls-aws-lc"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rcgen = { workspace = true }
+x509-parser = { workspace = true }
+sha2 = { workspace = true }
+futures = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
+time = "0.3"
+rand = { workspace = true }
+lapin = { workspace = true }
+prometheus = { workspace = true }
+
+[dev-dependencies]
+regencylib = { workspace = true, features = ["testing"] }
+tonic = { workspace = true, features = ["channel", "tls-aws-lc"] }
+reqwest = { workspace = true }
+
+# Packages (D15, D20: one version, released with tag v<version>): cargo deb -p agent-gateway / cargo generate-rpm -p agent-gateway
+[package.metadata.deb]
+name = "regency-agent-gateway"
+maintainer = "Romain SUZANNE <romzorus591@gmail.com>"
+copyright = "2026, Romain SUZANNE"
+license-file = ["../LICENSE", "0"]
+extended-description = "regency agent gateway: gRPC gateway of agent-based hosts (regops)."
+depends = "$auto, systemd, adduser"
+section = "admin"
+priority = "optional"
+maintainer-scripts = "../packaging/debian/"
+conf-files = ["/etc/regency/agent-gateway.toml"]
+assets = [
+    ["target/release/regency-agent-gateway", "usr/bin/", "755"],
+    ["../packaging/systemd/regency-agent-gateway.service", "lib/systemd/system/", "644"],
+    ["../packaging/config/agent-gateway.toml", "etc/regency/", "640"],
+    ["../CHANGELOG.md", "usr/share/doc/regency-agent-gateway/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "regency-agent-gateway"
+summary = "regency agent gateway: gRPC gateway of agent-based hosts (regops)"
+release = "1"
+assets = [
+    { source = "target/release/regency-agent-gateway", dest = "/usr/bin/regency-agent-gateway", mode = "755" },
+    { source = "../packaging/systemd/regency-agent-gateway.service", dest = "/usr/lib/systemd/system/regency-agent-gateway.service", mode = "644" },
+    { source = "../packaging/config/agent-gateway.toml", dest = "/etc/regency/agent-gateway.toml", mode = "640", config = "noreplace" },
+    { source = "../CHANGELOG.md", dest = "/usr/share/doc/regency-agent-gateway/CHANGELOG.md", mode = "644", doc = true },
+]
+post_install_script = "../packaging/rpm/agent-gateway/postinst"
+pre_uninstall_script = "../packaging/rpm/agent-gateway/preun"
+post_uninstall_script = "../packaging/rpm/agent-gateway/postun"
+
+[package.metadata.generate-rpm.requires]
+systemd = "*"

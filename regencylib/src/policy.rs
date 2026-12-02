@@ -1,14 +1,14 @@
-//! Cedar authorization (D12), embedded in backend and scheduler.
+//! Cedar authorization (D12), embedded in api and scheduler.
 //!
 //! - Principals: `User`, `ServiceAccount`, members of `Group`s.
 //! - Resources: `Source` ⊃ `Assignment` ⊃ `Host` (a host is in the
-//!   assignments selecting it, D29), plus `ExpectedState`,
-//!   `Order`, `Settings` (singleton `Settings::"global"`, also the resource of
+//!   assignments selecting it, D29), plus `DesiredState`,
+//!   `Schedule`, `Settings` (singleton `Settings::"global"`, also the resource of
 //!   user management) and `Policy`.
-//! - Actions: `read`, and one per command (D10/D17): `assess` / `reach` (run
-//!   and orders, per resolved host, D16), `abort`, `order.upsert`, …
+//! - Actions: `read`, and one per command (D10/D17): `assess` / `apply` (run
+//!   and schedules, per resolved host, D16), `cancel`, `schedule.upsert`, …
 //! - Shipped role templates (always loaded): groups `viewers`, `operators`
-//!   (Assess, abort), `enforcers` (+ Reach), `admins` (everything).
+//!   (Assess, cancel), `enforcers` (+ Apply), `admins` (everything).
 //! - The bootstrap admin is always permitted (lockout guard).
 //!
 //! Live-view filtering evaluates each host once per subscription and caches
@@ -35,11 +35,11 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ),
     (
         "builtin-operator",
-        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"assess", Action::"abort"], resource);"#,
+        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"assess", Action::"cancel"], resource);"#,
     ),
     (
         "builtin-enforcer",
-        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"assess", Action::"reach", Action::"abort"], resource);"#,
+        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"assess", Action::"apply", Action::"cancel"], resource);"#,
     ),
     (
         "builtin-admin",
@@ -70,7 +70,7 @@ impl Principal {
         }
     }
 
-    /// `User::"alice"` (the form stored as `issued_by` / order `author`).
+    /// `User::"alice"` (the form stored as `issued_by` / schedule `author`).
     pub fn display(&self) -> String {
         format!("{}::{:?}", self.type_name(), self.name)
     }
@@ -113,8 +113,8 @@ pub enum Resource {
     /// `source/name`.
     Assignment(String),
     /// `source/name`.
-    ExpectedState(String),
-    Order(String),
+    DesiredState(String),
+    Schedule(String),
     Settings,
     Policy(String),
 }
@@ -173,7 +173,7 @@ impl Authorizer {
         }
     }
 
-    /// Check a policy text before accepting it (backend, D12).
+    /// Check a policy text before accepting it (api, D12).
     pub fn validate_policy(id: &str, text: &str) -> Result<(), PolicyError> {
         let set = parse(id, text)?;
         validate(&schema(), id, &set)
@@ -228,11 +228,11 @@ impl Authorizer {
                 entities.push(Entity::new_no_attrs(s.clone(), HashSet::new()));
                 s
             }
-            Resource::Assignment(reference) | Resource::ExpectedState(reference) => {
+            Resource::Assignment(reference) | Resource::DesiredState(reference) => {
                 let kind = if matches!(resource, Resource::Assignment(_)) {
                     "Assignment"
                 } else {
-                    "ExpectedState"
+                    "DesiredState"
                 };
                 let source = uid("Source", source_of(reference).unwrap_or_default());
                 entities.push(Entity::new_no_attrs(source.clone(), HashSet::new()));
@@ -240,7 +240,7 @@ impl Authorizer {
                 entities.push(Entity::new_no_attrs(item.clone(), HashSet::from([source])));
                 item
             }
-            Resource::Order(id) => uid("Order", id),
+            Resource::Schedule(id) => uid("Schedule", id),
             Resource::Settings => uid("Settings", "global"),
             Resource::Policy(id) => uid("Policy", id),
         };
@@ -379,10 +379,10 @@ impl Resource {
 }
 
 /// Cedar action of a job (D12).
-pub fn job_action(job: regent_sdk::task::Job) -> &'static str {
+pub fn job_action(job: regent_sdk::task::Mode) -> &'static str {
     match job {
-        regent_sdk::task::Job::Assess => "assess",
-        regent_sdk::task::Job::Reach => "reach",
+        regent_sdk::task::Mode::Assess => "assess",
+        regent_sdk::task::Mode::Apply => "apply",
     }
 }
 
@@ -409,8 +409,8 @@ mod tests {
         assert!(authz.is_authorized(&viewer, "read", &h));
         assert!(!authz.is_authorized(&viewer, "assess", &h));
         assert!(authz.is_authorized(&operator, "assess", &h));
-        assert!(!authz.is_authorized(&operator, "reach", &h));
-        assert!(authz.is_authorized(&enforcer, "reach", &h));
+        assert!(!authz.is_authorized(&operator, "apply", &h));
+        assert!(authz.is_authorized(&enforcer, "apply", &h));
         assert!(!authz.is_authorized(&nobody, "read", &h));
         assert!(authz.is_authorized(
             &Principal::user("admin", &[]),
@@ -423,14 +423,14 @@ mod tests {
     fn stored_policies_follow_the_hierarchy() {
         let doc = PolicyDoc {
             policy_id: "web-team".into(),
-            text: r#"permit(principal == User::"alice", action == Action::"reach", resource in Assignment::"git/web");"#.into(),
+            text: r#"permit(principal == User::"alice", action == Action::"apply", resource in Assignment::"git/web");"#.into(),
             description: String::new(),
         };
         Authorizer::validate_policy(&doc.policy_id, &doc.text).unwrap();
         let authz = Authorizer::new(&[doc], None);
         let alice = Principal::user("alice", &[]);
-        assert!(authz.is_authorized(&alice, "reach", &host("web-01", "git/web")));
-        assert!(!authz.is_authorized(&alice, "reach", &host("db-01", "git/db")));
+        assert!(authz.is_authorized(&alice, "apply", &host("web-01", "git/web")));
+        assert!(!authz.is_authorized(&alice, "apply", &host("db-01", "git/db")));
     }
 
     #[test]

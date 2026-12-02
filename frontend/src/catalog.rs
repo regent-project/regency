@@ -1,8 +1,8 @@
-//! Catalog pages (D11, D23, D29): CRUD on the expected states and
+//! Catalog pages (D11, D23, D29): CRUD on the desired states and
 //! assignments of API/frontend sources; items of Git sources are shown
 //! read-only (edited in Git). Host definitions are in `hostdefs`.
 //! Every write is a `catalog.upsert` / `catalog.delete` command (D10):
-//! backend accepts it, dbwriter applies it, so lists are reloaded a moment
+//! api accepts it, recorder applies it, so lists are reloaded a moment
 //! after a change.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,20 +13,20 @@ use leptos::task::spawn_local;
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::adhoc::{Input, convert};
 use crate::client::{api, authed, client, command_id};
 use crate::config::{
     Entry, confirm, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
 };
-use crate::expected::job_label;
+use crate::desired::job_label;
 use crate::labels::{HostLabels, LabelSelector};
-use crate::oneshot::{Input, convert};
 
-/// How long dbwriter usually needs to apply a catalog command.
+/// How long recorder usually needs to apply a catalog command.
 const RELOAD_AFTER: Duration = Duration::from_millis(1200);
 
-/// The Code placeholder of an expected state (a syntax hint, not a value).
+/// The Code placeholder of a desired state (a syntax hint, not a value).
 const STATE_PLACEHOLDER: &str = r#"- Name: motd present
-  Privilege: !None
+  Become: !None
   Detail: !LineInFile
     FilePath: /etc/motd
     State: !Present
@@ -96,12 +96,12 @@ impl CatalogData {
 
     pub(crate) fn load(&self, session: Session) {
         load_catalog_with(session, "assignment", self.assignments, self.error);
-        load_catalog_with(session, "expected_state", self.states, self.error);
+        load_catalog_with(session, "desired_state", self.states, self.error);
         load_catalog_with(session, "hostdef", self.hostdefs, self.error);
         load_catalog_with(session, "source", self.sources.0, self.error);
     }
 
-    /// Load again once dbwriter applied a command.
+    /// Load again once recorder applied a command.
     pub(crate) fn reload_soon(&self, session: Session) {
         let data = *self;
         set_timeout(move || data.load(session), RELOAD_AFTER);
@@ -123,7 +123,7 @@ fn check_name(what: &str, name: &str) -> Result<(), String> {
     }
 }
 
-/// Save `item`, then close the form and reload once dbwriter applied it.
+/// Save `item`, then close the form and reload once recorder applied it.
 fn save_item(
     session: Session,
     message: Message,
@@ -252,7 +252,7 @@ fn describe_hosts(hosts: &[String]) -> String {
     }
 }
 
-// --------------------------------------------------------- expected states
+// --------------------------------------------------------- desired states
 
 #[derive(Clone, Default)]
 struct StateForm {
@@ -264,7 +264,7 @@ struct StateForm {
 }
 
 #[component]
-pub fn ExpectedStatesConfig() -> impl IntoView {
+pub fn DesiredStatesConfig() -> impl IntoView {
     let session = expect_context::<Session>();
     let states = RwSignal::new(Vec::<Entry>::new());
     let assignments = RwSignal::new(Vec::<Entry>::new());
@@ -272,14 +272,14 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let message = RwSignal::new(None::<(bool, String)>);
     let reload = move || {
-        load_catalog_with(session, "expected_state", states, error);
+        load_catalog_with(session, "desired_state", states, error);
         load_catalog_with(session, "assignment", assignments, error);
         load_catalog_with(session, "source", sources.0, error);
     };
     reload();
     let form = RwSignal::new(None::<StateForm>);
     let filter = RwSignal::new(String::new());
-    // the YAML as checked by backend (the SDK's serde, D9 included):
+    // the YAML as checked by api (the SDK's serde, D9 included):
     // Ok(attribute count) or the problem
     let check = RwSignal::new(None::<Result<usize, String>>);
     let busy = RwSignal::new(false);
@@ -289,7 +289,7 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
             .get()
             .iter()
             .filter(|a| {
-                crate::expected::stack_of(&a.item)
+                crate::desired::stack_of(&a.item)
                     .iter()
                     .any(|s| s == reference)
             })
@@ -371,7 +371,7 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
             return;
         }
         let name = current.name.trim().to_string();
-        if let Err(e) = check_name("expected state name", &name) {
+        if let Err(e) = check_name("desired state name", &name) {
             message.set(Some((false, e)));
             return;
         }
@@ -388,7 +388,7 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
             match attributes {
                 Ok(attributes) => {
                     let item = json!({
-                        "type": "expected_state",
+                        "type": "desired_state",
                         "source_id": current.source_id,
                         "name": name,
                         "state": { "Attributes": attributes },
@@ -425,19 +425,19 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
     let read_only = move || form.get().is_some_and(|f| f.read_only);
 
     view! {
-        <h1>"Expected states"</h1>
+        <h1>"Desired states"</h1>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
         <div class="toolbar">
             <input placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
             <button class="primary" disabled=move || sources.editable().is_empty()
-                on:click=move |_| form.set(Some(StateForm { source_id: sources.first_editable(), ..Default::default() }))>"New expected state"</button>
+                on:click=move |_| form.set(Some(StateForm { source_id: sources.first_editable(), ..Default::default() }))>"New desired state"</button>
             <button on:click=move |_| reload()>"Refresh"</button>
             {no_source_hint(session, sources, message, reload)}
         </div>
         <Show when=move || form.get().is_some()>
             <div class="card form wide-form">
-                <h2>{move || if read_only() { "Expected state (read-only: Git source)" } else { "Expected state" }}</h2>
+                <h2>{move || if read_only() { "Desired state (read-only: Git source)" } else { "Desired state" }}</h2>
                 <Show when=move || !form.get().is_some_and(|f| f.existing)
                     fallback=move || view! { <p class="muted">{move || form.get().map(|f| format!("{}/{}", f.source_id, f.name)).unwrap_or_default()}</p> }>
                     {source_select(sources,
@@ -448,7 +448,7 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name = v }); } />
                     </label>
                 </Show>
-                <label>"Attributes (regent-sdk YAML: a list of attributes, or a whole expected state)"
+                <label>"Attributes (regent-sdk YAML: a list of attributes, or a whole desired state)"
                     <textarea class="yaml" rows="18" spellcheck="false" placeholder=STATE_PLACEHOLDER
                         prop:readonly=read_only
                         prop:value=move || form.get().map(|f| f.yaml).unwrap_or_default()
@@ -457,7 +457,7 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
                 <Show when=move || !read_only()>
                     <p class="b-check">{move || match check.get() {
                         None => view! { <span class="muted">"checking…"</span> }.into_any(),
-                        Some(Ok(0)) => view! { <span class="muted">"No attribute: an empty expected state."</span> }.into_any(),
+                        Some(Ok(0)) => view! { <span class="muted">"No attribute: an empty desired state."</span> }.into_any(),
                         Some(Ok(n)) => view! { <span class="notice">{format!("✓ {n} valid attribute(s)")}</span> }.into_any(),
                         Some(Err(problem)) => view! { <span class="error">{problem}</span> }.into_any(),
                     }}</p>
@@ -472,7 +472,7 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
             </div>
         </Show>
         <table>
-            <thead><tr><th>"Expected state"</th><th>"Source"</th><th>"Attributes"</th><th>"Used by"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Desired state"</th><th>"Source"</th><th>"Attributes"</th><th>"Used by"</th><th>"Revision"</th><th></th></tr></thead>
             <tbody>
                 <For each=visible key=|(e, kind)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone()) let:row>
                     {
@@ -504,7 +504,7 @@ pub fn ExpectedStatesConfig() -> impl IntoView {
                                                 format!(" It is used by {}: their hosts can then not be checked.", users.join(", "))
                                             };
                                             let (doc_id, source_id) = (doc_id.clone(), source_id.clone());
-                                            if confirm(&format!("Delete the expected state {}?{warning}", delete_ref)) {
+                                            if confirm(&format!("Delete the desired state {}?{warning}", delete_ref)) {
                                                 remove_item(session, message, doc_id, source_id, reload);
                                             }
                                         }>"Delete"</button>
@@ -527,10 +527,10 @@ pub(crate) struct AssignmentForm {
     name: String,
     /// Label selector of its hosts (D29), as text.
     pub(crate) selector: String,
-    /// Order among a host's assignments, lower first (D29); as typed.
+    /// Schedule among a host's assignments, lower first (D29); as typed.
     priority: String,
     /// Base first, last wins (D27).
-    expected_states: Vec<String>,
+    desired_states: Vec<String>,
     existing: bool,
     /// Set when the form opens (each opening differs).
     stamp: u64,
@@ -593,7 +593,7 @@ impl AssignmentForm {
             name: str_of(item, "name"),
             selector: str_of(item, "selector"),
             priority: priority_of(item).to_string(),
-            expected_states: crate::expected::stack_of(item),
+            desired_states: crate::desired::stack_of(item),
             existing: true,
             stamp: next_stamp(),
         }
@@ -616,12 +616,12 @@ impl AssignmentForm {
         check_name("assignment name", name)?;
         let selector = LabelSelector::parse(&self.selector).map_err(|e| format!("hosts: {e}"))?;
         let priority = self.priority()?;
-        if self.expected_states.is_empty() {
-            return Err("add at least one expected state".into());
+        if self.desired_states.is_empty() {
+            return Err("add at least one desired state".into());
         }
-        for (i, state) in self.expected_states.iter().enumerate() {
-            if !is_reference(state) || self.expected_states[..i].contains(state) {
-                return Err(format!("expected state {state}: invalid or twice"));
+        for (i, state) in self.desired_states.iter().enumerate() {
+            if !is_reference(state) || self.desired_states[..i].contains(state) {
+                return Err(format!("desired state {state}: invalid or twice"));
             }
         }
         Ok(json!({
@@ -630,7 +630,7 @@ impl AssignmentForm {
             "name": name,
             "selector": selector.to_string(),
             "priority": priority,
-            "expected_states": self.expected_states,
+            "desired_states": self.desired_states,
         }))
     }
 
@@ -653,13 +653,13 @@ pub(crate) fn reference_of(entry: &Entry) -> String {
     )
 }
 
-/// The final expected state of a stack (D27), composed by backend
+/// The final desired state of a stack (D27), composed by api
 /// (`ComposeStates`): each attribute with the state it comes from and the
 /// ones it overrides, the suspected conflicts, and the hosts the selector
 /// selects.
 #[component]
 fn FinalState(
-    /// Expected states, base first.
+    /// Desired states, base first.
     #[prop(into)]
     stack: Signal<Vec<String>>,
     /// Label selector, as text; empty: the hosts are not shown (the editor
@@ -667,12 +667,12 @@ fn FinalState(
     #[prop(into)]
     selector: Signal<String>,
     #[prop(into)] hosts: Signal<Vec<(String, HostLabels)>>,
-    /// Changes when an expected state changes (recompose).
+    /// Changes when a desired state changes (recompose).
     #[prop(into)]
     version: Signal<String>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
-    let composed = RwSignal::new(None::<Result<crate::expected::StateEntry, String>>);
+    let composed = RwSignal::new(None::<Result<crate::desired::StateEntry, String>>);
     let generation = StoredValue::new(0u64);
     Effect::new(move |_| {
         version.track();
@@ -685,7 +685,7 @@ fn FinalState(
         }
         crate::pages::spawn_scoped(async move {
             let request = api::ComposeStatesRequest {
-                expected_states: stack,
+                desired_states: stack,
             };
             let result = match client()
                 .compose_states(authed(request, &session.token()))
@@ -694,7 +694,7 @@ fn FinalState(
                 Ok(response) => {
                     let r = response.into_inner();
                     if r.error.is_empty() {
-                        crate::expected::StateEntry::composed(
+                        crate::desired::StateEntry::composed(
                             &r.state_json,
                             "",
                             &r.blame,
@@ -731,12 +731,12 @@ fn FinalState(
     });
     view! {
         <div class="final-state">
-            <h3>"Final expected state"</h3>
+            <h3>"Final desired state"</h3>
             {selects}
             {move || match composed.get() {
-                None => view! { <p class="muted">"No expected state yet."</p> }.into_any(),
+                None => view! { <p class="muted">"No desired state yet."</p> }.into_any(),
                 Some(Err(e)) => view! { <p class="error">{e}</p> }.into_any(),
-                Some(Ok(_)) => view! { <crate::expected::ExpectedStateView state=state /> }.into_any(),
+                Some(Ok(_)) => view! { <crate::desired::DesiredStateView state=state /> }.into_any(),
             }}
         </div>
     }
@@ -744,7 +744,7 @@ fn FinalState(
 
 type StackChange = Box<dyn FnOnce(&mut Vec<String>)>;
 
-/// The ordered expected states of an assignment, base first, as chips on
+/// The ordered desired states of an assignment, base first, as chips on
 /// one wrapping line, each with buttons to move it earlier / later or
 /// remove it, and a list to add one (from the catalog only).
 fn stack_editor(
@@ -754,14 +754,14 @@ fn stack_editor(
     let stack = move || {
         form.with(|f| {
             f.as_ref()
-                .map(|f| f.expected_states.clone())
+                .map(|f| f.desired_states.clone())
                 .unwrap_or_default()
         })
     };
     let edit = move |change: StackChange| {
         form.update(|f| {
             if let Some(f) = f {
-                change(&mut f.expected_states)
+                change(&mut f.desired_states)
             }
         })
     };
@@ -773,7 +773,7 @@ fn stack_editor(
             .map(|(i, reference)| {
                 let missing = !state_refs.with(|known| known.contains(&reference));
                 let title = match (i, missing) {
-                    (_, true) => "No such expected state in the catalog",
+                    (_, true) => "No such desired state in the catalog",
                     (0, _) => "The base",
                     _ => "Overrides the states before it",
                 };
@@ -810,7 +810,7 @@ fn stack_editor(
                         edit(Box::new(move |s| s.push(v)));
                     }
                 }>
-                <option value="">{move || if addable().is_empty() { "No other expected state" } else { "+ Expected state…" }}</option>
+                <option value="">{move || if addable().is_empty() { "No other desired state" } else { "+ Desired state…" }}</option>
                 <For each=addable key=|r| r.clone() let:reference>
                     <option value=reference.clone()>{reference.clone()}</option>
                 </For>
@@ -884,8 +884,8 @@ fn selector_body(
 
 /// The form of an assignment (shown while `form` holds one): source, name,
 /// priority, hosts (label filters or Code, matching hosts) and the stack
-/// of expected states with its final state. `compact`: one column (the
-/// map's right panel, D32). `on_saved` runs once backend accepted it.
+/// of desired states with its final state. `compact`: one column (the
+/// map's right panel, D32). `on_saved` runs once api accepted it.
 #[component]
 pub(crate) fn AssignmentEditor(
     form: RwSignal<Option<AssignmentForm>>,
@@ -933,7 +933,7 @@ pub(crate) fn AssignmentEditor(
         let Some(current) = form.get_untracked() else {
             return;
         };
-        // D29: backend refuses it too; say it before
+        // D29: api refuses it too; say it before
         if let Some(other) = rows.with_untracked(|r| current.ambiguous_with(r).cloned()) {
             message.set(Some((
                 false,
@@ -960,7 +960,7 @@ pub(crate) fn AssignmentEditor(
     let stack_of = move || {
         form.with(|f| {
             f.as_ref()
-                .map(|f| f.expected_states.clone())
+                .map(|f| f.desired_states.clone())
                 .unwrap_or_default()
         })
     };
@@ -1017,14 +1017,14 @@ pub(crate) fn AssignmentEditor(
                 </div>
                 {common}
                 {if compact {
-                    // one column: hosts, then expected states
+                    // one column: hosts, then desired states
                     view! {
                         <div class="assignment-stacked">
                             <h3>"Hosts"</h3>
                             {selector_head(form, code, opened, message)}
                             {selector_body(form, hosts, code, opened)}
                             {matching}
-                            <h3>"Expected states"</h3>
+                            <h3>"Desired states"</h3>
                             {stack_head}
                             {stack_editor(form, state_refs)}
                             {final_state}
@@ -1035,7 +1035,7 @@ pub(crate) fn AssignmentEditor(
                     view! {
                         <div class="assignment-grid">
                             <h3 class="cell">"Hosts"</h3>
-                            <h3 class="cell right">"Expected states"</h3>
+                            <h3 class="cell right">"Desired states"</h3>
                             <div class="cell">{selector_head(form, code, opened, message)}</div>
                             <div class="cell right">{stack_head}</div>
                             <div class="cell">{selector_body(form, hosts, code, opened)}</div>
@@ -1123,13 +1123,13 @@ pub fn AssignmentsConfig() -> impl IntoView {
             <button on:click=move |_| reload()>"Refresh"</button>
             {no_source_hint(session, sources, message, reload)}
             <Show when=move || state_refs.with(Vec::is_empty)>
-                <span class="muted">"Create " <a href="/states">"an expected state"</a> " first."</span>
+                <span class="muted">"Create " <a href="/states">"a desired state"</a> " first."</span>
             </Show>
         </div>
         <AssignmentEditor form catalog message on_saved=move |()| { let _ = form.try_set(None); } />
         {move || shown.get().map(|entry| {
             let reference = reference_of(&entry);
-            let stack = crate::expected::stack_of(&entry.item);
+            let stack = crate::desired::stack_of(&entry.item);
             let selector = str_of(&entry.item, "selector");
             let priority = priority_of(&entry.item);
             let rows_view = stack.iter().enumerate().map(|(i, s)| view! {
@@ -1141,7 +1141,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
                     <div class="form">
                         <h2>{format!("Assignment {reference}")}</h2>
                         <p>"Hosts " <code>{selector.clone()}</code> " · priority " <b>{priority}</b></p>
-                        <div class="field-label">"Expected states (base first, the last wins)"</div>
+                        <div class="field-label">"Desired states (base first, the last wins)"</div>
                         <ol class="stack-list">{rows_view}</ol>
                         <div class="toolbar"><button on:click=move |_| details.set(None)>"Close"</button></div>
                     </div>
@@ -1154,7 +1154,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
             }
         })}
         <table>
-            <thead><tr><th>"Priority"</th><th>"Assignment"</th><th>"Source"</th><th>"Hosts"</th><th>"Selected"</th><th>"Expected states"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Priority"</th><th>"Assignment"</th><th>"Source"</th><th>"Hosts"</th><th>"Selected"</th><th>"Desired states"</th><th>"Revision"</th><th></th></tr></thead>
             <tbody>
                 <For each=visible key=|(e, kind, selected)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone(), selected.as_ref().map(Vec::len)) let:row>
                     {
@@ -1164,28 +1164,28 @@ pub fn AssignmentsConfig() -> impl IntoView {
                         let reference = format!("{source_id}/{}", str_of(&item, "name"));
                         let editable = kind != "git";
                         let selector = str_of(&item, "selector");
-                        let stack = crate::expected::stack_of(&item);
+                        let stack = crate::desired::stack_of(&item);
                         let stack_view = stack.iter().enumerate().map(|(i, state)| {
                             let wanted = state.clone();
                             let missing = move || !state_refs.get().contains(&wanted);
                             view! {
                                 {(i > 0).then(|| view! { <span class="muted">" → "</span> })}
                                 {state.clone()}
-                                {move || missing().then(|| view! { " " <span class="error small" title="No such expected state in the catalog">"(missing)"</span> })}
+                                {move || missing().then(|| view! { " " <span class="error small" title="No such desired state in the catalog">"(missing)"</span> })}
                             }
                         }).collect::<Vec<_>>();
                         let count = selected.as_ref().map_or(0, Vec::len);
                         let hosts_title = selected.as_deref().map(describe_hosts).unwrap_or_default();
                         let run_selector = api::HostSelector { assignments: vec![reference.clone()], ..Default::default() };
                         let run_ref = reference.clone();
-                        let run = move |job: api::JobKind| {
+                        let run = move |job: api::Mode| {
                             let label = job_label(job as i32);
-                            if !confirm(&format!("{label} the {count} host(s) of assignment {run_ref} (each against its whole expected state)?")) {
+                            if !confirm(&format!("{label} the {count} host(s) of assignment {run_ref} (each against its whole desired state)?")) {
                                 return;
                             }
                             run_now(session, message, run_selector.clone(), job);
                         };
-                        let run_reach = run.clone();
+                        let run_apply = run.clone();
                         let (edit_item, doc_id, delete_ref, details_ref) = (item.clone(), entry.doc_id.clone(), reference.clone(), reference.clone());
                         view! {
                             <tr>
@@ -1199,13 +1199,13 @@ pub fn AssignmentsConfig() -> impl IntoView {
                                 <td>{stack_view}</td>
                                 {revision_cell(&item)}
                                 <td>
-                                    <button disabled=count == 0 title="Assess now every host it selects" on:click=move |_| run(api::JobKind::Assess)>"Assess"</button>
-                                    <button disabled=count == 0 title="Reach now every host it selects" on:click=move |_| run_reach(api::JobKind::Reach)>"Reach"</button>
+                                    <button disabled=count == 0 title="Assess now every host it selects" on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
+                                    <button disabled=count == 0 title="Apply now every host it selects" on:click=move |_| run_apply(api::Mode::Apply)>"Apply"</button>
                                 {editable.then(|| view! {
                                     <button on:click=move |_| open_form(AssignmentForm::from_item(&edit_item))>"Edit"</button>
                                     <button on:click=move |_| {
                                         let (doc_id, source_id) = (doc_id.clone(), source_id.clone());
-                                        if confirm(&format!("Delete the assignment {delete_ref}? Its hosts no longer get its expected states.")) {
+                                        if confirm(&format!("Delete the assignment {delete_ref}? Its hosts no longer get its desired states.")) {
                                             remove_item(session, message, doc_id, source_id, reload);
                                         }
                                     }>"Delete"</button>
@@ -1220,16 +1220,16 @@ pub fn AssignmentsConfig() -> impl IntoView {
     }
 }
 
-/// Assess / Reach now the hosts of `selector`, each against its effective
-/// expected state (D23); results show in Jobs and on the hosts.
-fn run_now(session: Session, message: Message, selector: api::HostSelector, job: api::JobKind) {
+/// Assess / Apply now the hosts of `selector`, each against its effective
+/// desired state (D23); results show in Jobs and on the hosts.
+fn run_now(session: Session, message: Message, selector: api::HostSelector, job: api::Mode) {
     spawn_local(async move {
         let request = api::RunNowRequest {
             command_id: command_id("run"),
             selector: Some(selector),
-            job: job as i32,
+            mode: job as i32,
             pool: String::new(),
-            one_shot_yaml: String::new(),
+            ad_hoc_yaml: String::new(),
         };
         let result = client()
             .run_now(authed(request, &session.token()))
@@ -1284,29 +1284,26 @@ mod tests {
             name: "web".into(),
             selector: r#"{ role =~ "web|api",env="prod" }"#.into(),
             priority: "10".into(),
-            expected_states: vec!["infra/base".into(), "infra/nginx".into()],
+            desired_states: vec!["infra/base".into(), "infra/nginx".into()],
             existing: false,
             stamp: 0,
         };
         let item = form.to_item().unwrap();
         assert_eq!(item["type"], "assignment");
-        assert_eq!(
-            item["expected_states"],
-            json!(["infra/base", "infra/nginx"])
-        );
+        assert_eq!(item["desired_states"], json!(["infra/base", "infra/nginx"]));
         assert_eq!(item["priority"], 10);
         assert_eq!(
             item["selector"], r#"{role=~"web|api", env="prod"}"#,
             "canonical form"
         );
         let back = AssignmentForm::from_item(&item);
-        assert_eq!(back.expected_states, form.expected_states);
+        assert_eq!(back.desired_states, form.desired_states);
         assert_eq!(back.priority, "10");
         assert!(back.existing);
         // one state, no priority
         let old = AssignmentForm::from_item(&json!({"source_id": "ui", "name": "a",
-            "selector": "{}", "expected_state": "ui/x"}));
-        assert_eq!(old.expected_states, ["ui/x"]);
+            "selector": "{}", "desired_state": "ui/x"}));
+        assert_eq!(old.desired_states, ["ui/x"]);
         assert_eq!(old.priority().unwrap(), 0);
         let bad = |change: fn(&mut AssignmentForm)| {
             let mut f = form.clone();
@@ -1316,8 +1313,8 @@ mod tests {
         assert!(bad(|f| f.name = "a/b".into()));
         assert!(bad(|f| f.selector = "{env=prod}".into()));
         assert!(bad(|f| f.priority = "high".into()));
-        assert!(bad(|f| f.expected_states.clear()));
-        assert!(bad(|f| f.expected_states.push("infra/base".into())));
+        assert!(bad(|f| f.desired_states.clear()));
+        assert!(bad(|f| f.desired_states.push("infra/base".into())));
         // same priority and name in another source: ambiguous
         let row = |source: &str, priority: i32| AssignmentRow {
             reference: format!("{source}/web"),

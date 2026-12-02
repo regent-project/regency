@@ -1,5 +1,5 @@
 //! Turning resolved hosts into published tasks (D4, D9, D16), shared by
-//! recurring orders and `run` commands.
+//! schedules and `run` commands.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,8 @@ use regencylib::messages::{JobState, LifecycleEvent, TaskEnvelope};
 use regencylib::selector::ResolvedHost;
 use regencylib::topology::{self, EX_LIFECYCLE, EX_TASKS, TopologyConfig};
 use regencylib::validate::reject_inline_secrets;
-use regent_sdk::ExpectedState;
-use regent_sdk::task::{Job, RegentTask};
+use regent_sdk::DesiredState;
+use regent_sdk::task::{Mode, RegentTask};
 use tracing::{debug, warn};
 
 /// Tasks of one dispatch waiting for their publisher confirm at once.
@@ -31,31 +31,31 @@ pub enum Body<'a> {
         assignments: &'a Assignments,
         scope: Option<&'a BTreeSet<String>>,
     },
-    /// A one-shot raw state, the same for every host.
-    OneShot(&'a ExpectedState),
+    /// An ad hoc raw state, the same for every host.
+    AdHoc(&'a DesiredState),
 }
 
 /// One task to publish: a host and what it checks.
 struct Item<'a> {
     target: &'a ResolvedHost,
-    state: ExpectedState,
-    /// (assignment, revision); `None` for a one-shot state.
+    state: DesiredState,
+    /// (assignment, revision); `None` for an ad hoc state.
     checked: Option<(String, String)>,
 }
 
 /// What to build for every host.
 pub struct Plan<'a> {
-    pub job: Job,
+    pub mode: Mode,
     pub body: Body<'a>,
     /// Job creation time (D8): slot start, or the command's issue time.
     pub created_at: DateTime<Utc>,
-    /// Order id or command id (D10).
+    /// Schedule id or command id (D10).
     pub origin: &'a str,
     /// Per-message TTL (recurring tasks: until the next slot, D4).
     pub ttl: Option<Duration>,
     /// Idempotency key of a host's task for an assignment (D30).
     pub key: &'a (dyn Fn(&str, Option<&str>) -> String + Sync),
-    /// Called after each published task: firing a large order is slow but
+    /// Called after each published task: firing a large schedule is slow but
     /// alive, which the shard watchdog (D3) must see.
     pub progress: &'a (dyn Fn() + Sync),
 }
@@ -111,23 +111,23 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn routing_key(&self, pool: &str, job: Job, host_id: &str) -> String {
+    fn routing_key(&self, pool: &str, job: Mode, host_id: &str) -> String {
         match job {
-            Job::Assess => topology::assess_key(pool),
-            Job::Reach => {
-                let partitions = self.topology.reach_partitions;
-                topology::reach_key(pool, partitions, bucket(host_id, partitions))
+            Mode::Assess => topology::assess_key(pool),
+            Mode::Apply => {
+                let partitions = self.topology.apply_partitions;
+                topology::apply_key(pool, partitions, bucket(host_id, partitions))
             }
         }
     }
 
     /// The tasks of the targets: one per host and assignment in scope
-    /// (D30), or one per host for a one-shot state. Hosts without a valid
+    /// (D30), or one per host for an ad hoc state. Hosts without a valid
     /// effective state get none (D23, D29).
     fn items<'t>(&self, targets: &'t [ResolvedHost], plan: &Plan<'_>) -> Vec<Item<'t>> {
         let mut items = Vec::new();
         let (assignments, scope) = match &plan.body {
-            Body::OneShot(state) => {
+            Body::AdHoc(state) => {
                 return targets
                     .iter()
                     .map(|target| Item {
@@ -140,7 +140,7 @@ impl Dispatcher {
             Body::Assignments { assignments, scope } => (*assignments, *scope),
         };
         // the same for every host (D30), composed once
-        let mut finals: HashMap<String, Option<(ExpectedState, String)>> = HashMap::new();
+        let mut finals: HashMap<String, Option<(DesiredState, String)>> = HashMap::new();
         for target in targets {
             let effective = assignments.effective(&target.labels);
             match &effective {
@@ -184,7 +184,7 @@ impl Dispatcher {
     /// were published; stops at the first broker error (the caller retries:
     /// keys are deterministic, duplicates are harmless). Up to
     /// [`IN_FLIGHT`] tasks wait for their confirm at once: one at a time
-    /// would cap a large order at a few dozen tasks per second.
+    /// would cap a large schedule at a few dozen tasks per second.
     pub async fn dispatch(
         &self,
         targets: &[ResolvedHost],
@@ -213,11 +213,11 @@ impl Dispatcher {
     async fn dispatch_one(&self, item: Item<'_>, plan: &Plan<'_>) -> Result<bool, String> {
         let Item {
             target,
-            state: expected_state,
+            state: desired_state,
             checked,
         } = item;
         let key = (plan.key)(&target.host_id, checked.as_ref().map(|(a, _)| a.as_str()));
-        let task = RegentTask::from(target.builder.clone(), expected_state, plan.job)
+        let task = RegentTask::from(target.builder.clone(), desired_state, plan.mode)
             .with_idempotency_key(key.clone());
         // D9, again at the scheduler
         if let Err(reason) = reject_inline_secrets(&task) {
@@ -232,7 +232,7 @@ impl Dispatcher {
         if let Some(ttl) = plan.ttl {
             properties = properties.with_expiration(ttl.as_millis().max(1).to_string().into());
         }
-        let routing_key = self.routing_key(&target.pool, plan.job, &target.host_id);
+        let routing_key = self.routing_key(&target.pool, plan.mode, &target.host_id);
         self.publisher
             .publish(EX_TASKS, &routing_key, &payload, properties)
             .await

@@ -2,7 +2,7 @@
 //! (`WatchLive`), and the log kept with a finished job (`GetRunLog`).
 //!
 //! Everything live is marked as such (red "LIVE" dot); a finished job's log is
-//! marked "FINISHED", with a warning when it is incomplete (cropped to the
+//! marked "COMPLETED", with a warning when it is incomplete (cropped to the
 //! `run_log_max_bytes` setting, or updates lost while running).
 
 use leptos::prelude::*;
@@ -11,7 +11,7 @@ use leptos::task::spawn_local;
 use crate::Session;
 use crate::client::api::{self, live_event, watch_live_request};
 use crate::client::{authed, client, format_ms};
-use crate::expected::job_label;
+use crate::desired::job_label;
 use crate::pages::{next_batch, spawn_scoped};
 
 /// Entries kept per feed in the browser (the oldest go first).
@@ -103,7 +103,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// A remediation or outcome (SDK JSON) in one short line: its variant and
+/// A remediation or report (SDK JSON) in one short line: its variant and
 /// content, truncated.
 fn short_json(text: &str) -> String {
     let compact = match serde_json::from_str::<serde_json::Value>(text) {
@@ -172,7 +172,7 @@ pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
             Some(code) => ("rc bad", format!("  ↳ exit {code}")),
             None => ("rc bad", "  ↳ could not run".to_string()),
         },
-        "aborted" => ("step warn", "■ aborted".to_string()),
+        "cancelled" => ("step warn", "■ cancelled".to_string()),
         "dropped" => (
             "step warn",
             format!("… {} updates lost (live view overloaded)", entry.count),
@@ -241,9 +241,9 @@ pub fn live_mark() -> impl IntoView {
     view! { <span class="live-mark" title="Live: shown as it happens"><i></i>"LIVE"</span> }
 }
 
-/// The grey "FINISHED" mark.
+/// The grey "COMPLETED" mark.
 pub fn finished_mark() -> impl IntoView {
-    view! { <span class="finished-mark" title="Over: what was recorded">"FINISHED"</span> }
+    view! { <span class="finished-mark" title="Over: what was recorded">"COMPLETED"</span> }
 }
 
 /// A running job, live: its mode and state, the attribute being handled,
@@ -263,7 +263,7 @@ pub fn LiveJob(job: api::JobSummary, #[prop(optional)] tail: Option<usize>) -> i
         <div class="live-job" class:compact=tail.is_some()>
             <div class="live-head">
                 {live_mark()}
-                <b>{job_label(job.job)}</b>
+                <b>{job_label(job.mode)}</b>
                 {crate::pages::badge(job.state.clone())}
                 <span class="muted">{move || current()}</span>
             </div>
@@ -302,7 +302,7 @@ fn log_warnings(info: &api::RunLogInfo) -> Vec<String> {
     warnings
 }
 
-/// Mark for a history row whose outcome kept a log (⚠ when incomplete).
+/// Mark for a history row whose report kept a log (⚠ when incomplete).
 pub fn log_badge(info: Option<&api::RunLogInfo>) -> impl IntoView + use<> {
     let info = info.cloned();
     info.map(|info| {
@@ -317,7 +317,7 @@ pub fn log_badge(info: Option<&api::RunLogInfo>) -> impl IntoView + use<> {
     })
 }
 
-/// The log kept with a finished job's outcome. `finished_at`: shown in the
+/// The log kept with a finished job's report. `finished_at`: shown in the
 /// header when known.
 #[component]
 pub fn RunLogView(
@@ -382,11 +382,11 @@ pub fn RunLogView(
 pub struct LastRun {
     pub job: i32,
     pub finished_at: i64,
-    /// Lines about no attribute (e.g. the run being aborted).
+    /// Lines about no attribute (e.g. the run being cancelled).
     pub general: Vec<api::LiveEntry>,
     /// Per attribute index of the run: its name there and its lines.
     pub attributes: std::collections::BTreeMap<i64, (String, Vec<api::LiveEntry>)>,
-    pub aborted: bool,
+    pub cancelled: bool,
     /// Every update of the run was kept (nothing cropped or dropped).
     pub complete: bool,
     /// Why the log is incomplete, if it is.
@@ -407,7 +407,7 @@ impl LastRun {
         }
         for entry in &log.entries {
             match entry.kind.as_str() {
-                "aborted" => run.aborted = true,
+                "cancelled" => run.cancelled = true,
                 "dropped" => run.complete = false,
                 _ => {}
             }
@@ -425,8 +425,8 @@ impl LastRun {
     }
 
     /// What the run found about attribute `index`, whose name in a run is
-    /// `name` (its `Name`, or its kind when unnamed): its outcome
-    /// ([`attribute_outcome`]) and its lines. Found at the same place, or by
+    /// `name` (its `Name`, or its kind when unnamed): its report
+    /// ([`attribute_report`]) and its lines. Found at the same place, or by
     /// its name elsewhere when the run checked an earlier state (attributes
     /// added or removed since moved the others); `not_checked` when the run
     /// did not have it. `None` when it cannot be told: several attributes of
@@ -450,7 +450,7 @@ impl LastRun {
         };
         match found {
             Some(entries) => Some((
-                attribute_outcome(self.job, entries, self.aborted),
+                attribute_report(self.job, entries, self.cancelled),
                 entries.clone(),
             )),
             None if self.complete => Some(("not_checked", Vec::new())),
@@ -459,11 +459,11 @@ impl LastRun {
     }
 }
 
-/// One attribute's outcome in a run, from its log lines: `compliant`,
-/// `fixed` (Reach), `not_compliant`, `fix_failed`, `cannot_fix`, `failed`
-/// (the assessment itself), `aborted` or `unknown`.
-pub fn attribute_outcome(job: i32, entries: &[api::LiveEntry], aborted: bool) -> &'static str {
-    let reach = job == api::JobKind::Reach as i32;
+/// One attribute's report in a run, from its log lines: `compliant`,
+/// `fixed` (Apply), `non_compliant`, `fix_failed`, `cannot_fix`, `failed`
+/// (the assessment itself), `cancelled` or `unknown`.
+pub fn attribute_report(job: i32, entries: &[api::LiveEntry], cancelled: bool) -> &'static str {
+    let reach = job == api::Mode::Apply as i32;
     let verdict = entries
         .iter()
         .find(|e| e.kind == "attribute_assessed")
@@ -481,30 +481,30 @@ pub fn attribute_outcome(job: i32, entries: &[api::LiveEntry], aborted: bool) ->
         }
     });
     match verdict {
-        None if aborted => "aborted",
+        None if cancelled => "cancelled",
         None => "unknown",
         Some("compliant") => "compliant",
         Some("failed") => "failed",
         Some("non_compliant_fatal") => "cannot_fix",
-        Some("non_compliant") if !reach => "not_compliant",
+        Some("non_compliant") if !reach => "non_compliant",
         Some("non_compliant") if refused > 0 => "fix_failed",
         Some("non_compliant") if started > 0 && done == started => "fixed",
-        Some("non_compliant") if aborted => "aborted",
-        Some("non_compliant") => "not_compliant",
+        Some("non_compliant") if cancelled => "cancelled",
+        Some("non_compliant") => "non_compliant",
         Some(_) => "unknown",
     }
 }
 
-/// How an attribute outcome reads.
-pub fn outcome_label(outcome: &str) -> &'static str {
-    match outcome {
+/// How an attribute report reads.
+pub fn report_label(report: &str) -> &'static str {
+    match report {
         "compliant" => "Compliant",
         "fixed" => "Fixed",
-        "not_compliant" => "Not compliant",
+        "non_compliant" => "Not compliant",
         "fix_failed" => "Fix failed",
         "cannot_fix" => "Cannot be fixed",
         "failed" => "Check failed",
-        "aborted" => "Aborted",
+        "cancelled" => "Cancelled",
         "not_checked" => "Not checked",
         _ => "Unknown",
     }
@@ -537,7 +537,7 @@ pub fn running_jobs(
 }
 
 pub fn is_running(state: &str) -> bool {
-    matches!(state, "PENDING" | "STARTED" | "ABORT_REQUIRED")
+    matches!(state, "PENDING" | "RUNNING" | "CANCELLING")
 }
 
 /// A host's live section: one live feed per running job, or a note.
@@ -553,7 +553,7 @@ pub fn HostLive(#[prop(into)] running: Signal<Vec<api::JobSummary>>) -> impl Int
     }
 }
 
-/// The hover tip of a map host: live when a job runs, else its last outcome.
+/// The hover tip of a map host: live when a job runs, else its last report.
 #[component]
 pub fn HostTip(host: api::HostSummary, running: Option<api::JobSummary>) -> impl IntoView {
     let state = crate::map::map_state(crate::pages::host_state(&host)).to_string();
@@ -567,7 +567,7 @@ pub fn HostTip(host: api::HostSummary, running: Option<api::JobSummary>) -> impl
                 <div class="tip-finished">
                     <div class="live-head">
                         {finished_mark()}
-                        <span class="muted">"last outcome " {format_ms(host.state_at)}</span>
+                        <span class="muted">"last report " {format_ms(host.state_at)}</span>
                     </div>
                     {(!host.error.is_empty()).then(|| view! { <p class="error">{crate::map::truncate(&host.error, 200)}</p> })}
                     <p class="muted">"No job running. Click the host for its last known state."</p>
@@ -666,32 +666,32 @@ mod tests {
     }
 
     #[test]
-    fn attributes_get_their_outcome_from_the_log() {
-        let reach = api::JobKind::Reach as i32;
-        let assess = api::JobKind::Assess as i32;
+    fn attributes_get_their_report_from_the_log() {
+        let reach = api::Mode::Apply as i32;
+        let assess = api::Mode::Assess as i32;
         let fixed = [
             assessed(0, "a", "non_compliant"),
             at("remediation_started", 0, "a"),
             finished(0, "a", "{}"),
         ];
-        assert_eq!(attribute_outcome(reach, &fixed, false), "fixed");
+        assert_eq!(attribute_report(reach, &fixed, false), "fixed");
         assert_eq!(
-            attribute_outcome(assess, &fixed[..1], false),
-            "not_compliant"
+            attribute_report(assess, &fixed[..1], false),
+            "non_compliant"
         );
         let refused = [
             assessed(0, "a", "non_compliant"),
             at("remediation_started", 0, "a"),
             finished(0, "a", ""),
         ];
-        assert_eq!(attribute_outcome(reach, &refused, false), "fix_failed");
-        // a remediation tried and failed: its outcome says so
+        assert_eq!(attribute_report(reach, &refused, false), "fix_failed");
+        // a remediation tried and failed: its report says so
         let failed = [
             assessed(0, "a", "non_compliant"),
             at("remediation_started", 0, "a"),
             finished(0, "a", r#"{"Failure":"Permission denied"}"#),
         ];
-        assert_eq!(attribute_outcome(reach, &failed, false), "fix_failed");
+        assert_eq!(attribute_report(reach, &failed, false), "fix_failed");
         assert_eq!(
             describe(&failed[2]),
             (
@@ -704,19 +704,19 @@ mod tests {
             at("remediation_started", 0, "a"),
             finished(0, "a", r#"{"Success":null}"#),
         ];
-        assert_eq!(attribute_outcome(reach, &fixed_json, false), "fixed");
-        assert_eq!(attribute_outcome(reach, &refused[..2], true), "aborted");
+        assert_eq!(attribute_report(reach, &fixed_json, false), "fixed");
+        assert_eq!(attribute_report(reach, &refused[..2], true), "cancelled");
         assert_eq!(
-            attribute_outcome(assess, &[assessed(0, "a", "compliant")], false),
+            attribute_report(assess, &[assessed(0, "a", "compliant")], false),
             "compliant"
         );
         assert_eq!(
-            attribute_outcome(assess, &[assessed(0, "a", "failed")], false),
+            attribute_report(assess, &[assessed(0, "a", "failed")], false),
             "failed"
         );
         assert_eq!(
-            attribute_outcome(assess, &[at("attribute_started", 0, "a")], true),
-            "aborted"
+            attribute_report(assess, &[at("attribute_started", 0, "a")], true),
+            "cancelled"
         );
 
         let log = api::GetRunLogResponse {
@@ -733,10 +733,10 @@ mod tests {
         assert_eq!(run.attribute(0, "Apt").map(|r| r.0), Some("compliant"));
         assert_eq!(
             run.attribute(1, "sshd").map(|(o, lines)| (o, lines.len())),
-            Some(("not_compliant", 2))
+            Some(("non_compliant", 2))
         );
         // an earlier state: found by name elsewhere, or not checked at all
-        assert_eq!(run.attribute(3, "sshd").map(|r| r.0), Some("not_compliant"));
+        assert_eq!(run.attribute(3, "sshd").map(|r| r.0), Some("non_compliant"));
         assert_eq!(run.attribute(1, "nginx").map(|r| r.0), Some("not_checked"));
         // two unnamed attributes of one kind, neither at that place
         let mut twice = run.clone();

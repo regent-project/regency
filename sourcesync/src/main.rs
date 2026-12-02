@@ -2,7 +2,7 @@
 //! shard ownership (`sourcesync.lock.<count>.shard-N`). A shard leader polls
 //! each of its Git sources at its interval (or on `source.refresh`), diffs the
 //! repository against the catalog and publishes `catalog.upsert` /
-//! `catalog.delete` commands (dbwriter writes them).
+//! `catalog.delete` commands (recorder writes them).
 
 mod git;
 mod parse;
@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span, warn};
 
 const SERVICE: &str = "sourcesync";
-/// Issuer of sourcesync's commands (dbwriter's D11 ownership rule).
+/// Issuer of sourcesync's commands (recorder's D11 ownership rule).
 const ISSUER: &str = "service:sourcesync";
 
 #[derive(Parser)]
@@ -234,7 +234,7 @@ impl Syncer {
                 deletes += 1;
             }
         }
-        // D28: the head proactive hosts on this repository are compared with
+        // D28: the head agent-based hosts on this repository are compared with
         let command = Command::new(
             format!(
                 "synced:{}:{sha}:{}",

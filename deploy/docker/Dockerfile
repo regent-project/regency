@@ -3,7 +3,7 @@
 #
 #   docker build -f deploy/docker/Dockerfile --target <image> -t regency-<image> .
 #
-# targets: scheduler runner dbwriter backend endpoint sourcesync regencyctl
+# targets: scheduler runner recorder api agent-gateway sourcesync regencyctl
 #          frontend aio
 #
 # Every image runs as the unprivileged user `regency` (uid 10001), reads
@@ -39,8 +39,8 @@ COPY . .
 RUN cargo build --release --locked --workspace --exclude frontend \
  && mkdir -p /out \
  && cp target/release/regency-scheduler target/release/regency-runner \
-       target/release/regency-dbwriter target/release/regency-backend \
-       target/release/regency-endpoint target/release/regency-sourcesync \
+       target/release/regency-recorder target/release/regency-api \
+       target/release/regency-agent-gateway target/release/regency-sourcesync \
        target/release/regencyctl target/release/regency-aio /out/
 
 # ---------------------------------------------------------------- web client
@@ -73,25 +73,25 @@ COPY --from=build /out/regency-runner /usr/bin/
 EXPOSE 9090
 ENTRYPOINT ["/usr/bin/regency-runner", "--config", "/etc/regency/runner.toml"]
 
-FROM runtime AS dbwriter
-COPY --from=build /out/regency-dbwriter /usr/bin/
+FROM runtime AS recorder
+COPY --from=build /out/regency-recorder /usr/bin/
 EXPOSE 9090
-ENTRYPOINT ["/usr/bin/regency-dbwriter", "--config", "/etc/regency/dbwriter.toml"]
+ENTRYPOINT ["/usr/bin/regency-recorder", "--config", "/etc/regency/recorder.toml"]
 
-FROM runtime AS backend
-COPY --from=build /out/regency-backend /usr/bin/
+FROM runtime AS api
+COPY --from=build /out/regency-api /usr/bin/
 # the web client, served on the API port when frontend_dir is set
 COPY --from=web /web /usr/share/regency/web
-ENV REGENCY_BACKEND_LISTEN=0.0.0.0:8080 \
-    REGENCY_BACKEND_FRONTEND_DIR=/usr/share/regency/web
+ENV REGENCY_API_LISTEN=0.0.0.0:8080 \
+    REGENCY_API_FRONTEND_DIR=/usr/share/regency/web
 EXPOSE 8080 9090
-ENTRYPOINT ["/usr/bin/regency-backend", "--config", "/etc/regency/backend.toml"]
+ENTRYPOINT ["/usr/bin/regency-api", "--config", "/etc/regency/api.toml"]
 
-FROM runtime AS endpoint
-COPY --from=build /out/regency-endpoint /usr/bin/
-ENV REGENCY_ENDPOINT_LISTEN=0.0.0.0:8443
+FROM runtime AS agent-gateway
+COPY --from=build /out/regency-agent-gateway /usr/bin/
+ENV REGENCY_AGENT_GATEWAY_LISTEN=0.0.0.0:8443
 EXPOSE 8443 9090
-ENTRYPOINT ["/usr/bin/regency-endpoint", "--config", "/etc/regency/endpoint.toml"]
+ENTRYPOINT ["/usr/bin/regency-agent-gateway", "--config", "/etc/regency/agent-gateway.toml"]
 
 FROM runtime AS sourcesync
 COPY --from=build /out/regency-sourcesync /usr/bin/
@@ -105,13 +105,13 @@ CMD ["init"]
 
 # ---------------------------------------------------------------- frontend
 # The web client alone (static files), for a CDN or a separate web server.
-# REGENCY_BACKEND_URL: backend's gRPC-Web URL (empty = same origin).
+# REGENCY_API_URL: api's gRPC-Web URL (empty = same origin).
 FROM nginxinc/nginx-unprivileged:stable-alpine AS frontend
 COPY --from=web /web /usr/share/nginx/html
 COPY deploy/docker/frontend/default.conf /etc/nginx/conf.d/default.conf
-COPY deploy/docker/frontend/40-regency-backend.sh /docker-entrypoint.d/40-regency-backend.sh
+COPY deploy/docker/frontend/40-regency-api.sh /docker-entrypoint.d/40-regency-api.sh
 USER root
-RUN chmod 0755 /docker-entrypoint.d/40-regency-backend.sh \
+RUN chmod 0755 /docker-entrypoint.d/40-regency-api.sh \
  && chown -R nginx /usr/share/nginx/html
 USER nginx
 EXPOSE 8080

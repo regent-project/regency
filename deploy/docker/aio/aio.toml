@@ -22,9 +22,9 @@ secrets_dir = "/var/lib/regency/secrets"
 secrets = [
   "scheduler.rabbitmq", "scheduler.couchdb",
   "runner.rabbitmq", "runner.couchdb",
-  "dbwriter.rabbitmq", "dbwriter.couchdb",
-  "backend.rabbitmq", "backend.couchdb",
-  "endpoint.rabbitmq", "endpoint.couchdb",
+  "recorder.rabbitmq", "recorder.couchdb",
+  "api.rabbitmq", "api.couchdb",
+  "agent-gateway.rabbitmq", "agent-gateway.couchdb",
   "sourcesync.rabbitmq", "sourcesync.couchdb",
   "session-key", "enrollment-key",
 ]
@@ -51,9 +51,9 @@ REGENCY_COUCHDB_USERNAME = "${COUCHDB_ADMIN_USER:-admin}"
 REGENCY_RABBITMQ_MANAGEMENT_URL = "${RABBITMQ_MANAGEMENT_URL:-http://rabbitmq:15672}"
 
 [[process]]
-name = "dbwriter"
-command = "/usr/bin/regency-dbwriter"
-args = ["--config", "/etc/regency/dbwriter.toml"]
+name = "recorder"
+command = "/usr/bin/regency-recorder"
+args = ["--config", "/etc/regency/recorder.toml"]
 
 [[process]]
 name = "scheduler"
@@ -66,14 +66,14 @@ command = "/usr/bin/regency-runner"
 args = ["--config", "/etc/regency/runner.toml"]
 
 [[process]]
-name = "backend"
-command = "/usr/bin/regency-backend"
-args = ["--config", "/etc/regency/backend.toml"]
+name = "api"
+command = "/usr/bin/regency-api"
+args = ["--config", "/etc/regency/api.toml"]
 
 [[process]]
-name = "endpoint"
-command = "/usr/bin/regency-endpoint"
-args = ["--config", "/etc/regency/endpoint.toml"]
+name = "agent-gateway"
+command = "/usr/bin/regency-agent-gateway"
+args = ["--config", "/etc/regency/agent-gateway.toml"]
 
 [[process]]
 name = "sourcesync"

@@ -100,7 +100,7 @@ pub fn fetch(
             .map_err(|_| format!("path {subpath} is not a directory"))?;
     }
     let mut files = Vec::new();
-    for dir_name in ["inventories", "expected_states", "assignments"] {
+    for dir_name in ["inventories", "desired_states", "assignments"] {
         let Some(entry) = tree
             .clone()
             .peel_to_entry_by_path(dir_name)

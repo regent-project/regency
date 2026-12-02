@@ -1,4 +1,4 @@
-//! gRPC-Web client of backend (D14, D17) and the session token.
+//! gRPC-Web client of api (D14, D17) and the session token.
 
 use tonic::Request;
 use tonic_web_wasm_client::Client;
@@ -28,16 +28,12 @@ pub fn save_token(token: Option<&str>) {
     }
 }
 
-/// Backend URL from `<meta name="regency-backend">`, else this origin.
-pub fn backend_url() -> String {
+/// Backend URL from `<meta name="regency-api">`, else this origin.
+pub fn api_url() -> String {
     let document = web_sys::window().and_then(|w| w.document());
     let configured = document
         .as_ref()
-        .and_then(|d| {
-            d.query_selector("meta[name=regency-backend]")
-                .ok()
-                .flatten()
-        })
+        .and_then(|d| d.query_selector("meta[name=regency-api]").ok().flatten())
         .and_then(|e| e.get_attribute("content"))
         .filter(|c| !c.trim().is_empty());
     configured.unwrap_or_else(|| {
@@ -48,7 +44,7 @@ pub fn backend_url() -> String {
 }
 
 pub fn client() -> Regency {
-    api::regency_client::RegencyClient::new(Client::new(backend_url()))
+    api::regency_client::RegencyClient::new(Client::new(api_url()))
 }
 
 /// A request carrying the session token.

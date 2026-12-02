@@ -1,5 +1,5 @@
 //! regencyctl (D15): the swiss-army knife of regency's distributed
-//! architecture. For now: `init`. Further commands (admin through backend,
+//! architecture. For now: `init`. Further commands (admin through api,
 //! direct RabbitMQ/CouchDB operations, per-service interaction) are not
 //! designed yet.
 

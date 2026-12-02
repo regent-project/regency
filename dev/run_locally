@@ -4,20 +4,20 @@
 # (trunk), then every service with its dev config, logs prefixed in this
 # terminal and kept in dev/logs/<service>.log. Ctrl-C stops the services.
 # It starts a dozen runners (two of them in the `edge` pool), three
-# dbwriters (they absorb the dataset's write load) and, once
-# backend is ready, loads a representative dataset (backend/examples/
+# recorders (they absorb the dataset's write load) and, once
+# api is ready, loads a representative dataset (api/examples/
 # dataset.rs: thousands of hosts, all of them this machine under
-# /tmp/regency-dev, labels, expected states, assignments, recurring orders).
+# /tmp/regency-dev, labels, desired states, assignments, schedules).
 #
 #   dev/run_locally [options]          (from anywhere)
 #
 #   --release       build and run release binaries
 #   --runners N     number of runners (default 12; the last 2 in pool `edge`)
-#   --dbwriters N   number of dbwriters (default 3)
+#   --recorders N   number of recorders (default 3)
 #   --hosts N       hosts of the dataset (default 3000)
 #   --no-dataset    do not load the dataset
 #   --no-frontend   do not (re)build the web client (frontend/dist)
-#   --no-endpoint   do not start the endpoint (started only if dev/tls/ exists)
+#   --no-agent-gateway   do not start the agent gateway (started only if dev/tls/ exists)
 #   --down          also stop RabbitMQ and CouchDB on exit (data kept)
 #   --reset         wipe RabbitMQ and CouchDB data first (removes the containers)
 #   -h, --help      this help
@@ -30,11 +30,11 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
 profile=debug
 frontend=1
-endpoint=1
+agent_gateway=1
 down=0
 reset=0
 runners=12
-dbwriters=3
+recorders=3
 hosts=3000
 dataset=1
 while (($#)); do
@@ -42,17 +42,17 @@ while (($#)); do
   shift
   case "$arg" in
     --release) profile=release ;;
-    --runners|--dbwriters|--hosts)
+    --runners|--recorders|--hosts)
       [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || { echo "$arg needs a positive number" >&2; exit 2; }
       case "$arg" in
         --runners) runners=$1 ;;
-        --dbwriters) dbwriters=$1 ;;
+        --recorders) recorders=$1 ;;
         --hosts) hosts=$1 ;;
       esac
       shift ;;
     --no-dataset) dataset=0 ;;
     --no-frontend) frontend=0 ;;
-    --no-endpoint) endpoint=0 ;;
+    --no-agent-gateway) agent_gateway=0 ;;
     --down) down=1 ;;
     --reset) reset=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -68,12 +68,12 @@ mkdir -p "$logs"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
-services=(dbwriter runner scheduler backend sourcesync)
-if [[ $endpoint == 1 ]]; then
-  if [[ -f dev/tls/endpoint.pem ]]; then
-    services+=(endpoint)
+services=(recorder runner scheduler api sourcesync)
+if [[ $agent_gateway == 1 ]]; then
+  if [[ -f dev/tls/agent-gateway.pem ]]; then
+    services+=(agent-gateway)
   else
-    say "endpoint skipped: no TLS material in dev/tls/ (see dev/endpoint.toml)"
+    say "agent-gateway skipped: no TLS material in dev/tls/ (see dev/agent-gateway.toml)"
   fi
 fi
 
@@ -93,7 +93,7 @@ for s in "${services[@]}"; do packages+=(-p "$s"); done
 say "building ${services[*]} and regencyctl ($profile)"
 cargo build "${cargo_flags[@]}" "${packages[@]}"
 if [[ $dataset == 1 ]]; then
-  cargo build "${cargo_flags[@]}" -p backend --example dataset
+  cargo build "${cargo_flags[@]}" -p api --example dataset
 fi
 bin="target/$profile"
 
@@ -192,16 +192,16 @@ start_runners() {
   fi
 }
 
-# dbwriters: dbwriter-1 is dev/dbwriter.toml as is (health port 9092), the
+# recorders: recorder-1 is dev/recorder.toml as is (health port 9092), the
 # others get their own instance name and health port (9142, 9143, …).
-start_dbwriters() {
+start_recorders() {
   local n
-  start dbwriter-1 dbwriter
-  # first: it declares regency.status.dbwriter, without which the other
+  start recorder-1 recorder
+  # first: it declares regency.status.recorder, without which the other
   # services' first status messages are unroutable (warnings)
   for _ in $(seq 60); do ready 9092 && break; sleep 1; done
-  for n in $(seq 2 "$dbwriters"); do
-    start "dbwriter-$n" dbwriter REGENCY_INSTANCE="dev-dbwriter-$n" \
+  for n in $(seq 2 "$recorders"); do
+    start "recorder-$n" recorder REGENCY_INSTANCE="dev-recorder-$n" \
       REGENCY_HEALTH_LISTEN="127.0.0.1:$((9140 + n))"
   done
 }
@@ -209,12 +209,12 @@ start_dbwriters() {
 for s in "${services[@]}"; do
   case "$s" in
     runner) start_runners ;;
-    dbwriter) start_dbwriters ;;
+    recorder) start_recorders ;;
     *) start "$s" "$s" ;;
   esac
 done
 
-# Announce the UI once backend is ready (health port of dev/backend.toml).
+# Announce the UI once api is ready (health port of dev/api.toml).
 (
   for _ in $(seq 120); do
     # readyz first, then the API port itself (opened just after)
@@ -231,7 +231,7 @@ done
     fi
     sleep 1
   done
-  say "backend not ready after 120 s, see $logs/backend.log"
+  say "api not ready after 120 s, see $logs/api.log"
 ) &
 
 # Stop everything as soon as one service dies (other than a D21 restart).

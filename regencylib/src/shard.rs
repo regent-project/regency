@@ -1,5 +1,5 @@
 //! Shard ownership through RabbitMQ exclusive queues (D3), shared by the
-//! scheduler (orders), runners (Reach partitions, D4) and sourcesync (D11).
+//! scheduler (schedules), runners (Apply partitions, D4) and sourcesync (D11).
 //!
 //! - lock: declaring the exclusive queue `<prefix>.<count>.<item>-<N>` succeeds
 //!   for exactly one connection; others get `RESOURCE_LOCKED` (which closes

@@ -1,5 +1,5 @@
-// Regency envelope around an outcome (D2, D6), published on the
-// `regency.outcomes` exchange by runners and the endpoint.
+// Regency envelope around a report (D2, D6), published on the
+// `regency.reports` exchange by runners and the agent gateway.
 //
 // Wire-compatibility rules: never reuse or renumber a field; mark removed
 // fields `reserved`.
@@ -8,35 +8,35 @@ syntax = "proto3";
 
 package regency.v1;
 
-message OutcomeEnvelope {
+message ReportEnvelope {
   // Envelope layout version (currently 1).
   uint32 schema_version = 1;
   // Job creation time, Unix milliseconds (D8): set once by the job's creator
   // and copied by every event of the job; picks the monthly databases.
   int64 created_at_ms = 2;
-  // What created the job (D10): command id, order id, or "regops".
+  // What created the job (D10): command id, schedule id, or "regops".
   string origin = 3;
-  // regent-sdk's `regent.v1.RegentTaskResult`, as serialized by its producer.
+  // regent-sdk's `regent.v1.RegentTaskReport`, as serialized by its producer.
   // Declared as bytes (same wire format as an embedded message) so that the
   // producer's bytes are forwarded unchanged, unknown fields included (D6).
-  bytes result = 4;
-  // regent-sdk's `regent.v1.ReporterInfo` for proactive hosts (empty for
+  bytes report = 4;
+  // regent-sdk's `regent.v1.ReporterInfo` for agent-based hosts (empty for
   // runners), forwarded unchanged.
   bytes reporter = 5;
-  // Which component published it: "runner/<instance>", "endpoint/<instance>".
+  // Which component published it: "runner/<instance>", "agent-gateway/<instance>".
   string publisher = 6;
-  // Revision of the host's effective expected state the job checked (D23);
+  // Revision of the host's effective desired state the job checked (D23);
   // empty when unknown (e.g. regops pulling its state from Git).
   string state_revision = 7;
-  // A one-shot raw attribute (D23): kept in history, never sets the host's
+  // An ad hoc raw attribute (D23): kept in history, never sets the host's
   // state.
-  bool one_shot = 8;
+  bool ad_hoc = 8;
   // regent-sdk's `regent.v1.RunLog`: the live view of the run, cropped to the
   // `run_log_max_bytes` setting (D24); empty when not kept. Stored as the
-  // outcome's `run_log.pb` attachment.
+  // report's `run_log.pb` attachment.
   bytes run_log = 9;
   // D30: the assignment (`source/name`) whose final state the job checked;
-  // `state_revision` is then that assignment's revision. Empty for one-shot
+  // `state_revision` is then that assignment's revision. Empty for ad hoc
   // attributes, regops passes and jobs from before D30 (the whole effective
   // state).
   string assignment = 10;

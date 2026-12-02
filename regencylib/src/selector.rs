@@ -1,4 +1,4 @@
-//! Host selector (D16), shared by recurring orders, `run` commands and live
+//! Host selector (D16), shared by schedules, `run` commands and live
 //! views, and its resolution against the catalog at fire time. A host's
 //! assignments are computed from its labels (own + built-in, D26/D29),
 //! never stored.
@@ -123,7 +123,7 @@ pub struct ResolvedHost {
     pub assignments: BTreeSet<String>,
 }
 
-/// Outcome of a resolution.
+/// Report of a resolution.
 #[derive(Debug, Default)]
 pub struct Resolution {
     pub targets: Vec<ResolvedHost>,
@@ -225,7 +225,7 @@ mod tests {
             name: name.into(),
             selector: LabelSelector::parse(selector).unwrap(),
             priority: 0,
-            expected_states: vec!["s/x".into()],
+            desired_states: vec!["s/x".into()],
         }
     }
 

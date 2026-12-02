@@ -8,7 +8,7 @@ A host definition gives regency everything it needs to reach a host:
 |---|---|
 | host id | the global identity of the host (unique across sources) |
 | endpoint | address and port (`10.0.0.5:22`), or `localhost` |
-| connection method | `Ssh2`, `Sshoq` or `Localhost`, with secret references |
+| connection | `Ssh2`, `Sshoq` or `Localhost`, with secret references |
 | labels | `key=value` pairs: they decide which [assignments](assignments.md) the host gets |
 | runner pool | which runners reach it (default `default`) |
 | host vars | variables for templates |
@@ -17,13 +17,13 @@ Definitions come from [sources](sources.md): Git repositories (read-only in
 regency), the API, or the web UI: **Hosts → Add host** (tabs *Over SSH*,
 *Over SSHOQ*, *With Regops*) for a host reached with the runners' key (SSHOQ
 authenticates with the same key) or running the regops agent; a host's page (**Hosts →** the host) shows its
-definitions and edits, adds or deletes them (any connection method).
+definitions and edits, adds or deletes them (any connection).
 
 The **Hosts** page lists every host, whether regency has seen it (it has
-outcomes) or only defined it: a defined host that never ran shows as
+reports) or only defined it: a defined host that never ran shows as
 *Never run* until its first job, and the *Defined by* column shows its
 sources (`regops` for a host whose agent reports by itself, `—` for a host
-known only from its outcomes). Deleting a definition never deletes the
+known only from its reports). Deleting a definition never deletes the
 host's history.
 
 ## The runners' SSH key
@@ -38,14 +38,14 @@ never by its content.
 
 A host defined but never run has no state yet: it shows on the map and in
 the Hosts table after its first job. Its page (`/hosts/<id>`) already shows
-its effective expected state, with Assess and Reach.
+its effective desired state, with Assess and Apply.
 
 ## Labels
 
 Labels are what regency selects hosts by, as Loki selects streams and
 Kubernetes selects pods: an [assignment](assignments.md) applies to the
 hosts its label selector matches, so labelling a host is how it gets its
-expected states (`role=web` → the `web` assignment). Runs, live views and
+desired states (`role=web` → the `web` assignment). Runs, live views and
 access policies select hosts the same way.
 
 ```text
@@ -63,11 +63,11 @@ matches, `!=` if none does). Hosts cannot set these two themselves.
 
 Nothing is stored about which assignments a host gets: change a host's
 labels, or an assignment's selector, and the hosts follow at once
-(effective states, runs, the map, access policies). Connection method,
+(effective states, runs, the map, access policies). connection,
 variables and runner pool belong to each host.
 
 Deleting a definition never deletes the host's history. To remove a host
-and all its jobs and outcomes, use **Delete host data** on the host's page;
+and all its jobs and reports, use **Delete host data** on the host's page;
 a host that reports again (regops still running) comes back as a new host.
 
 ## Conflicting definitions
@@ -82,7 +82,7 @@ built for it until the sources agree.
 A pool is a set of runners serving some hosts — typically a network zone
 (`dmz`, `factory-1`). Runners of a pool only take tasks of their pool, and
 hold only the credentials of their hosts. Set the pool on a host
-definition (in Git, on a whole `hosts/` file), or override it in an order.
+definition (in Git, on a whole `hosts/` file), or override it in a schedule.
 
 ## Host selectors
 
@@ -111,14 +111,14 @@ picked up by the next firing.
   Hover a host, or hover / click a ribbon, to see the hosts' own links,
   each coloured with the host's state for that assignment only; Escape
   closes them; the toolbar's **Links: per host** shows them all. In a
-  group with both kinds, proactive hosts (regops) are on the left and
-  passive ones (reached by runners) on the right: two half-ring lobes
+  group with both kinds, agent-based hosts (regops) are on the left and
+  agentless ones (reached by runners) on the right: two half-ring lobes
   either side of the group, like ∞.
-  **Assess** and **Reach** (an assignment's card) run that assignment's expected state only, on its hosts: the
-  hosts' other assignments are not touched; Reach, which changes the
+  **Assess** and **Apply** (an assignment's card) run that assignment's desired state only, on its hosts: the
+  hosts' other assignments are not touched; Apply, which changes the
   hosts, stands out in orange. **Run** on the card writes one attribute
   by hand and runs it once on the assignment's hosts. Once confirmed, the run opens in the right panel and
-  is followed live: whether the command was accepted, LIVE then FINISHED,
+  is followed live: whether the command was accepted, LIVE then COMPLETED,
   a progress bar, counts and its hosts (those needing attention first;
   click one to see it). The browser keeps a run until all its jobs have
   ended: after a reload, or back from another page, its panel opens again,
@@ -134,18 +134,18 @@ picked up by the next firing.
   The browser remembers the arrangement, per display; **Auto-arrange**
   puts everything back in the automatic layout, and **Center** zooms and
   pans to fit the whole map in view without moving anything. A host with
-  a job in progress (pending, running or abort requested) turns light blue
+  a job in progress (pending, running or cancellation requested) turns light blue
   until it finishes; so do the links (ribbons and per-host links) from the
-  assignment that job runs (Assess / Reach) to that host. Zoom with the wheel, pan by dragging;
+  assignment that job runs (Assess / Apply) to that host. Zoom with the wheel, pan by dragging;
   hovering a host shows a tip next to the cursor; clicking it opens the
   right panel: its summary, what runs on it live, and its **Last known
   state**, the attributes of its effective state each coloured with its
-  outcome in the host's last job (green compliant or fixed, red not
-  compliant or failed, amber aborted, grey not checked); unfold one for
+  report in the host's last job (green compliant or fixed, red not
+  compliant or failed, amber cancelled, grey not checked); unfold one for
   its definition and what the last job did with it. **Details** opens
   its page. The right panel floats over the map; drag its left edge to
-  resize it. Proactive hosts
-  are diamonds ([Proactive hosts](proactive-hosts.md)).
+  resize it. Agent-based hosts
+  are diamonds ([Agent-based hosts](agent-based-hosts.md)).
 - **Hosts**: a live table with filters, all applied together: a plain
   search (words found anywhere in the host's id, state, labels,
   assignments or error; no syntax), a state, an assignment (or
@@ -153,10 +153,10 @@ picked up by the next firing.
   written by hand or built from the hosts' labels, as on the Assignments
   page).
 - **Host page**: state, failing attributes and needed remediations,
-  certificate status (proactive hosts), outcome history with full details,
-  and its **effective expected state**: its assignments in order, each with
+  certificate status (agent-based hosts), report history with full details,
+  and its **effective desired state**: its assignments in order, each with
   its stack,
-  Assess / Reach now, and its attributes, one folded row each, named after
+  Assess / Apply now, and its attributes, one folded row each, named after
   the attribute type and its name, tagged with the assignment each comes
   from.
 

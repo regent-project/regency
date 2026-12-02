@@ -12,7 +12,7 @@
 <Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
   <Product Id='*' Name='regency scheduler' UpgradeCode='{55253056-7977-4219-8C9C-CFD7FD51F71A}' Manufacturer='regent-project'
            Language='1033' Codepage='1252' Version='$(var.Version)'>
-    <Package Id='*' Keywords='Installer' Description='regency scheduler: fires recurring orders and expands run commands' Manufacturer='regent-project'
+    <Package Id='*' Keywords='Installer' Description='regency scheduler: fires schedules and expands run commands' Manufacturer='regent-project'
              InstallerVersion='500' Languages='1033' Compressed='yes' InstallScope='perMachine' SummaryCodepage='1252' />
     <MajorUpgrade Schedule='afterInstallInitialize' DowngradeErrorMessage='A newer version of [ProductName] is already installed.' />
     <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' />
@@ -25,7 +25,7 @@
               <!-- installed stopped and manual: edit the configuration first,
                    then Set-Service regency-scheduler -StartupType Automatic; Start-Service regency-scheduler -->
               <ServiceInstall Id='service' Name='regency-scheduler' DisplayName='regency scheduler'
-                              Description='regency scheduler: fires recurring orders and expands run commands' Type='ownProcess' Start='demand'
+                              Description='regency scheduler: fires schedules and expands run commands' Type='ownProcess' Start='demand'
                               ErrorControl='normal' Account='NT AUTHORITY\NetworkService'
                               Arguments='--windows-service --config "[CommonAppDataFolder]regency\scheduler.toml"'>
                 <!-- D21: a service exits to apply a new central configuration; restart it -->

@@ -15,7 +15,7 @@ A **source** is where catalog items come from:
   hosts/
     web.yaml
     databases.yaml
-  expected_states/
+  desired_states/
     base.yaml
     nginx.yaml
   assignments/
@@ -25,7 +25,7 @@ A **source** is where catalog items come from:
 
 A hosts file is a regent-sdk inventory file (the format `reg` reads), with
 regency's optional `Labels` and `Pool`, for the whole file and on each
-host. Values at the top of the file (connection method, variables, labels,
+host. Values at the top of the file (connection, variables, labels,
 pool) are copied into each of its hosts; a host's own values win. The
 file name means nothing.
 
@@ -33,7 +33,7 @@ file name means nothing.
 # hosts/web.yaml
 Pool: dmz
 Labels: { role: web }
-DefaultConnectionMethod: !Ssh2
+DefaultConnection: !Ssh2
   AuthMethod: !Key
     Username: ops
     Key: { SecRef: /etc/regency/host-secrets/ops_ed25519, Provider: files }
@@ -49,11 +49,11 @@ Hosts:
     Labels: { env: staging }
 ```
 
-Expected states are regent-sdk expected states, named after their file
-(`infra/nginx` for `expected_states/nginx.yaml` in source `infra`).
+Desired states are regent-sdk desired states, named after their file
+(`infra/nginx` for `desired_states/nginx.yaml` in source `infra`).
 
 An assignment ([Assignments](assignments.md)) gives the hosts its label
-selector matches ([Labels](hosts.md#labels)) a stack of expected states,
+selector matches ([Labels](hosts.md#labels)) a stack of desired states,
 base first, each one overriding the previous ones; names without a `/`
 refer to this source. A host gets every assignment matching it, applied by
 `Priority` (lower first, default 0), then by name:
@@ -62,10 +62,10 @@ refer to this source. A host gets every assignment matching it, applied by
 # assignments/web.yaml
 Selector: '{role="web", env=~"prod|staging"}'   # '{}' = every host
 Priority: 10
-ExpectedStates:               # base first, the last wins
+DesiredStates:                # base first, the last wins
   - nginx
   - nginx-prod                # or other-source/name
-# ExpectedState: nginx        # shorthand for a single state
+# DesiredState: nginx        # shorthand for a single state
 ```
 
 An assignment with the same `Priority` and name as another source's

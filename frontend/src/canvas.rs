@@ -299,7 +299,7 @@ fn circle(ctx: &Ctx, x: f64, y: f64, r: f64) {
     let _ = ctx.arc(x, y, r, 0.0, TAU);
 }
 
-/// A proactive host's mark (D28): a diamond about as large as a dot.
+/// An agent-based host's mark (D28): a diamond about as large as a dot.
 fn diamond(ctx: &Ctx, x: f64, y: f64, r: f64) {
     let d = r * 1.3;
     ctx.move_to(x, y - d);
@@ -579,7 +579,7 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
         ctx.stroke();
         let _ = ctx.set_line_dash(&solid);
     }
-    // D28: proactive hosts whose repository is behind its regency source
+    // D28: agent-based hosts whose repository is behind its regency source
     if hosts.iter().any(|p| p.behind) {
         ctx.set_stroke_style_str(palette.tone(Tone::Warn));
         ctx.set_line_width(vp.line(2.0));
@@ -627,7 +627,7 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
         } else {
             ctx.begin_path();
             for p in of_fill {
-                if p.proactive {
+                if p.agent_based {
                     diamond(ctx, p.x, p.y, DOT);
                 } else {
                     circle(ctx, p.x, p.y, DOT);

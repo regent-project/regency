@@ -1,4 +1,4 @@
-//! D14: prost-generated client from the same `.proto` as backend (same wire
+//! D14: prost-generated client from the same `.proto` as api (same wire
 //! format; no Google protobuf runtime in WASM).
 
 fn main() {

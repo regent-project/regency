@@ -1,5 +1,5 @@
 [Unit]
-Description=regency scheduler (recurring orders and run commands)
+Description=regency scheduler (schedules and run commands)
 Documentation=https://github.com/regent-project/regency
 After=network-online.target
 Wants=network-online.target

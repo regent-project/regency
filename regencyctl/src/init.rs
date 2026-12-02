@@ -134,9 +134,9 @@ impl Init<'_> {
         let channel = connection.create_channel().await?;
         topology::declare_exchanges(&channel).await?;
         topology::declare_dead(&channel).await?;
-        topology::declare_outcomes_dbwriter(&channel, &config.topology).await?;
-        topology::declare_lifecycle_dbwriter(&channel, &config.topology).await?;
-        topology::declare_commands_dbwriter(&channel, &config.topology).await?;
+        topology::declare_outcomes_recorder(&channel, &config.topology).await?;
+        topology::declare_lifecycle_recorder(&channel, &config.topology).await?;
+        topology::declare_commands_recorder(&channel, &config.topology).await?;
         topology::declare_commands_scheduler(&channel, &config.topology).await?;
         topology::declare_control_stream(&channel, &config.topology).await?;
         topology::declare_live_stream(&channel, &config.topology).await?;
@@ -144,7 +144,7 @@ impl Init<'_> {
             topology::declare_pool(&channel, &config.topology, pool).await?;
             info!(
                 pool,
-                partitions = config.topology.reach_partitions,
+                partitions = config.topology.apply_partitions,
                 "pool queues ready"
             );
         }
@@ -203,9 +203,9 @@ impl Init<'_> {
             }
             let stored: Stored<Value> = serde_json::from_value(doc)?;
             couch.put("_users", &stored).await?;
-            // D8: monthly databases are created and dropped by dbwriter, which
+            // D8: monthly databases are created and dropped by recorder, which
             // needs CouchDB server admin (set on every node)
-            if service == "dbwriter" {
+            if service == "recorder" {
                 let membership: Value = http
                     .get(format!("{base}/_membership"))
                     .basic_auth(&admin, Some(&admin_password))

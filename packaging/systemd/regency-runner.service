@@ -1,5 +1,5 @@
 [Unit]
-Description=regency runner (runs tasks against passive hosts)
+Description=regency runner (runs tasks against agentless hosts)
 Documentation=https://github.com/regent-project/regency
 After=network-online.target
 Wants=network-online.target

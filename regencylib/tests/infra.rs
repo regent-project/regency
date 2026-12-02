@@ -97,7 +97,7 @@ async fn merge_upsert_resolves_conflicts() {
 
     let t0 = chrono::Utc::now();
     let mut a = HostDoc::empty("h", t0);
-    a.state.compliance = "not_compliant".into();
+    a.state.compliance = "non_compliant".into();
     a.state_at = Some(t0);
     let mut b = HostDoc::empty("h", t0 + chrono::Duration::seconds(5));
     b.state.compliance = "compliant".into();
@@ -138,7 +138,7 @@ async fn merge_upsert_resolves_conflicts() {
     assert!(couch.delete_db(&db).await.unwrap());
 }
 
-/// Several consumers on one channel (`amqp::consume_on`, the runner's Reach
+/// Several consumers on one channel (`amqp::consume_on`, the runner's Apply
 /// partitions): cancelling one gives back what it was delivered but had not
 /// started, keeps the channel open and the other consumers running.
 #[tokio::test]

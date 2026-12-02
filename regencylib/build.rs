@@ -1,7 +1,7 @@
 //! Protobuf code generation (needs `protoc` 36.1 exactly, like regent-sdk, D6).
 //!
-//! - always: `proto/regency/v1/envelope.proto` (outcome envelope on RabbitMQ);
-//! - feature `api`: `proto/regency/v1/api.proto` messages and the backend
+//! - always: `proto/regency/v1/envelope.proto` (report envelope on RabbitMQ);
+//! - feature `api`: `proto/regency/v1/api.proto` messages and the api
 //!   service stubs (tonic, with regent-sdk's codec for Google protobuf messages).
 
 fn main() {

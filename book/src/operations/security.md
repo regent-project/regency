@@ -58,11 +58,11 @@ key = { SecRef = "/run/secrets/runner.key" }
 
 [couchdb]
 url = "https://couchdb.internal:6984"
-username = "regency-backend"
+username = "regency-api"
 password = { SecRef = "/run/secrets/couchdb-password" }
 ca_file = "/etc/regency/tls/ca.pem"
-cert_file = "/etc/regency/tls/backend.pem"
-key = { SecRef = "/run/secrets/backend.key" }
+cert_file = "/etc/regency/tls/api.pem"
+key = { SecRef = "/run/secrets/api.key" }
 ```
 
 On the broker side, for level 3: RabbitMQ `ssl_options.verify = verify_peer`,
@@ -73,16 +73,16 @@ itself: the broker enforces TLS 1.3.)
 
 ## External level
 
-### backend (users, frontend, API clients)
+### api (users, frontend, API clients)
 
 | Level | Behaviour / requires |
 |---|---|
 | 0 | callers without credentials act as the bootstrap admin; plain HTTP/2 |
 | 1 | authentication required (login sessions, API tokens, OIDC); Cedar authorization |
-| 2 | + TLS: `[backend] tls_cert` + `tls_key`, or `tls_offloaded = true` behind a TLS-terminating proxy; OIDC issuers `https://` |
-| 3 | + TLS 1.3 only (when backend terminates TLS); password login only for the bootstrap admin (break-glass), everyone else uses OIDC or API tokens; `session_ttl_sec <= 3600` |
+| 2 | + TLS: `[api] tls_cert` + `tls_key`, or `tls_offloaded = true` behind a TLS-terminating proxy; OIDC issuers `https://` |
+| 3 | + TLS 1.3 only (when api terminates TLS); password login only for the bootstrap admin (break-glass), everyone else uses OIDC or API tokens; `session_ttl_sec <= 3600` |
 
-### endpoint (proactive hosts running regops)
+### agent-gateway (agent-based hosts running regops)
 
 TLS is always on (regops requires it).
 
@@ -93,27 +93,27 @@ TLS is always on (regops requires it).
 | 2 | + `pinning.trust_on_first_use = false`: an admin approves each self-signed fingerprint |
 | 3 | CA-issued certificates only (external CA or built-in CA with `cert_lifetime_days <= 30`), self-signed pinning disabled; TLS 1.3 only |
 
-### runner (passive hosts, checked for every task)
+### runner (agentless hosts, checked for every task)
 
 | Level | Allows |
 |---|---|
-| 0, 1 | any connection method |
+| 0, 1 | any connection |
 | 2 | only verified host identities: SSH with a `HostKey` (known_hosts file or SHA-256 fingerprints), SSHOQ without `Insecure` TLS |
 | 3 | + no password authentication: SSH keys, SSHOQ keys or bearer tokens |
 
-SSH host key verification, in a host's connection method (in Git, a
-hosts file's `DefaultConnectionMethod` applies it to every host of the
+SSH host key verification, in a host's connection (in Git, a
+hosts file's `DefaultConnection` applies it to every host of the
 file):
 
 ```yaml
-DefaultConnectionMethod: !Ssh2
+DefaultConnection: !Ssh2
   AuthMethod: !Key
     Username: ops
     Key: { SecRef: ops_ed25519, Provider: files }
   HostKey: !KnownHostsFile /etc/regency/known_hosts   # or: !Fingerprints [SHA256:…]
 ```
 
-A task refused by the runner's level is not run; its outcome records the
+A task refused by the runner's level is not run; its report records the
 reason (`security level 2 (encrypted) forbids this host connection: …`).
 Different runner pools can run at different levels (e.g. a lab pool at 1, a
 production pool at 3).
@@ -125,13 +125,13 @@ production pool at 3).
 | 0, 1 | any repository URL |
 | 2, 3 | `https://` repositories (or local paths) |
 
-scheduler and dbwriter have no external surface.
+scheduler and recorder have no external surface.
 
 ## Typical setups
 
 - **Trying regency** (all-in-one image, laptop): `internal = 0`, `external = 0`.
 - **All-in-one exposed to a network:** `internal = 0` (everything inside one
-  container), `external = 3` for backend and endpoint.
+  container), `external = 3` for api and agent gateway.
 - **Lab cluster:** `internal = 1`, `external = 1` (the `dev/` configurations).
 - **Production:** `internal = 3`, `external = 3`.
 

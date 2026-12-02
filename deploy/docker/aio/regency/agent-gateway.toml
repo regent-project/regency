@@ -1,0 +1,38 @@
+# agent-gateway in the all-in-one image and package. Levels: raise them with
+# REGENCY_SECURITY_INTERNAL / REGENCY_SECURITY_EXTERNAL (D19).
+instance = "aio-agent-gateway"
+
+[security]
+internal = 1
+external = 1
+
+[rabbitmq]
+url = "amqp://rabbitmq:5672"
+stream_host = "rabbitmq"
+username = "regency-agent-gateway"
+password = { SecRef = "/var/lib/regency/secrets/agent-gateway.rabbitmq" }
+
+[couchdb]
+url = "http://couchdb:5984"
+username = "regency-agent-gateway"
+password = { SecRef = "/var/lib/regency/secrets/agent-gateway.couchdb" }
+
+[health]
+listen = "127.0.0.1:9095"
+
+[log]
+format = "json"
+
+[central]
+restart_jitter_sec = 0
+
+[agent_gateway]
+listen = "0.0.0.0:8443"
+cert = "/var/lib/regency/tls/agent-gateway.pem"
+key = { SecRef = "/var/lib/regency/tls/agent-gateway.key" }
+
+# built-in CA + enrollment (D13), material generated at first start
+[ca]
+cert = "/var/lib/regency/tls/ca.pem"
+key = { SecRef = "/var/lib/regency/tls/ca.key" }
+enrollment_key = { SecRef = "/var/lib/regency/secrets/enrollment-key" }

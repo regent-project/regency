@@ -75,7 +75,7 @@ sudo apt purge rabbitmq-server couchdb   # or: sudo dnf remove rabbitmq-server c
 Requirements:
 
 - Docker with the compose plugin
-- ports 8080 (web UI and API) and 8443 (endpoint for regops agents) free
+- ports 8080 (web UI and API) and 8443 (agent gateway for regops agents) free
 
 Start:
 
@@ -97,7 +97,7 @@ REGENCY_AIO_IMAGE=regency-aio:local REGENCY_ADMIN_PASSWORD='choose-a-password' \
 On first start, the container:
 
 1. generates every service account password, the session and enrollment
-   keys, a built-in CA with a certificate for the endpoint (naming
+   keys, a built-in CA with a certificate for the agent gateway (naming
    `localhost`, `regency` and the machine's hostname, FQDN and IP
    addresses) and the runner's SSH key (all kept in the `regency` volume);
 2. runs `regencyctl init`: RabbitMQ users, permissions and queues, CouchDB
@@ -128,11 +128,11 @@ docker compose -f deploy/compose/quickstart.yaml down -v    # deletes everything
 
 | Process | Health port (inside the container) |
 |---|---|
-| dbwriter | 9091 |
+| recorder | 9091 |
 | scheduler | 9092 |
 | runner (pool `default`) | 9093 |
-| backend (+ web UI, port 8080) | 9094 |
-| endpoint (port 8443) | 9095 |
+| api (+ web UI, port 8080) | 9094 |
+| agent gateway (port 8443) | 9095 |
 | sourcesync | 9096 |
 
 The services run at security level 1 (authenticated, no TLS) inside and

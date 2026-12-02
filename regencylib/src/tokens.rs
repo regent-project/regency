@@ -1,5 +1,5 @@
-//! Signed tokens (HS256 JWT): enrollment tokens (D13, issued by backend,
-//! checked by the endpoint) and backend session tokens (D12). Keys are shared
+//! Signed tokens (HS256 JWT): enrollment tokens (D13, issued by api,
+//! checked by the agent gateway) and api session tokens (D12). Keys are shared
 //! through secret references; key ids allow rotation.
 
 use std::collections::BTreeMap;

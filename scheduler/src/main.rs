@@ -1,10 +1,10 @@
-//! regency scheduler (D3, D10, D16): fires recurring orders of the shards it
+//! regency scheduler (D3, D10, D16): fires schedules of the shards it
 //! leads, and expands `run` commands, into `RegentTask`s on `regency.tasks`.
 
 mod commands;
 mod config;
 mod dispatch;
-mod orders;
+mod schedules;
 mod state;
 
 use std::collections::BTreeSet;
@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::dispatch::Dispatcher;
-use crate::orders::Skips;
+use crate::schedules::Skips;
 use crate::state::State;
 
 const SERVICE: &str = "scheduler";
@@ -108,7 +108,7 @@ async fn run(
     let owned_gauge = gauge(
         &health,
         "regency_scheduler_shards",
-        "Order shards led by this scheduler",
+        "Schedule shards led by this scheduler",
     );
     let spec = ShardSpec {
         lock_prefix: "scheduler.lock".to_string(),
@@ -152,7 +152,7 @@ async fn run(
         let (owned_tx, owned_rx) = watch::channel(BTreeSet::new());
 
         let ownership = shard::run(&spec, &connection, &watchdog, &owned_tx, &session);
-        let firing = orders::fire_loop(
+        let firing = schedules::fire_loop(
             state.clone(),
             dispatcher.clone(),
             owned_rx.clone(),

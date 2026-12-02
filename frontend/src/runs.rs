@@ -1,4 +1,4 @@
-//! A run started from the Live view (Assess / Reach of an assignment):
+//! A run started from the Live view (Assess / Apply of an assignment):
 //! the right panel following its jobs in real time, from the moment the
 //! button is clicked (jobs of the run = jobs whose origin is its command
 //! id, D10).
@@ -9,17 +9,17 @@ use leptos::prelude::*;
 
 use crate::client::api;
 use crate::client::format_ms;
-use crate::expected::job_label;
+use crate::desired::job_label;
 use crate::pages::{badge, watch_jobs_of};
 
 /// Where the run's command stands.
 #[derive(Clone, PartialEq, Debug)]
 pub enum RunStatus {
-    /// Sent to backend, no answer yet.
+    /// Sent to api, no answer yet.
     Sending,
     /// Accepted (published to the scheduler).
     Accepted,
-    /// Refused by backend (the reason).
+    /// Refused by api (the reason).
     Refused(String),
 }
 
@@ -27,7 +27,7 @@ pub enum RunStatus {
 #[derive(Clone)]
 pub struct ActiveRun {
     pub command_id: String,
-    pub job: api::JobKind,
+    pub mode: api::Mode,
     /// What it runs on, e.g. "assignment dataset/web".
     pub target: String,
     /// Hosts the map showed for it (the scheduler resolves them again).
@@ -42,8 +42,8 @@ pub struct ActiveRun {
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeptRun {
     pub command_id: String,
-    /// `api::JobKind` as a number.
-    pub job: i32,
+    /// `api::Mode` as a number.
+    pub mode: i32,
     pub target: String,
     pub expected: usize,
     pub started_at: i64,
@@ -57,7 +57,7 @@ impl KeptRun {
     pub fn of(run: &ActiveRun) -> Self {
         KeptRun {
             command_id: run.command_id.clone(),
-            job: run.job as i32,
+            mode: run.mode as i32,
             target: run.target.clone(),
             expected: run.expected,
             started_at: run.started_at,
@@ -70,7 +70,7 @@ impl KeptRun {
         status.set(RunStatus::Accepted);
         ActiveRun {
             command_id: self.command_id.clone(),
-            job: api::JobKind::try_from(self.job).unwrap_or(api::JobKind::Assess),
+            mode: api::Mode::try_from(self.mode).unwrap_or(api::Mode::Assess),
             target: self.target.clone(),
             expected: self.expected,
             started_at: self.started_at,
@@ -110,13 +110,13 @@ fn fresh(runs: Vec<KeptRun>, now: i64) -> Vec<KeptRun> {
 pub struct Progress {
     pub jobs: usize,
     pub pending: usize,
-    /// Started, or abort requested.
+    /// Started, or cancellation requested.
     pub running: usize,
-    /// Finished: compliant / reach success.
+    /// Finished: compliant / remediated.
     pub ok: usize,
-    /// Finished: not compliant, reach failed, error.
+    /// Finished: non compliant, failed, error.
     pub bad: usize,
-    /// Finished otherwise (aborted run, unknown), or never ran (aborted,
+    /// Finished otherwise (cancelled run, unknown), or never ran (cancelled,
     /// expired, failed).
     pub other: usize,
 }
@@ -164,10 +164,10 @@ impl Stage {
     fn of(job: &api::JobSummary) -> Self {
         match job.state.as_str() {
             "PENDING" => Stage::Pending,
-            "STARTED" | "ABORT_REQUIRED" => Stage::Running,
-            "FINISHED" => match job.compliance.as_str() {
-                "compliant" | "reach_success" => Stage::Ok,
-                "not_compliant" | "reach_failed" | "error" => Stage::Bad,
+            "RUNNING" | "CANCELLING" => Stage::Running,
+            "COMPLETED" => match job.compliance.as_str() {
+                "compliant" | "remediated" => Stage::Ok,
+                "non_compliant" | "failed" | "error" => Stage::Bad,
                 _ => Stage::Other,
             },
             _ => Stage::Other,
@@ -237,7 +237,7 @@ pub fn RunPanel(
     let progress = Memo::new(move |_| jobs.with(Progress::of));
     let status = run.status;
     let expected = run.expected;
-    let title = format!("{} {}", job_label(run.job as i32), run.target);
+    let title = format!("{} {}", job_label(run.mode as i32), run.target);
     let summary = move || {
         let p = progress.get();
         if p.jobs == 0 {
@@ -265,7 +265,7 @@ pub fn RunPanel(
         <div class="run-head">
             {move || match status.get() {
                 RunStatus::Refused(_) => view! { <span class="badge error">"Refused"</span> }.into_any(),
-                _ if progress.with(Progress::finished) => view! { <span class="finished-mark">"FINISHED"</span> }.into_any(),
+                _ if progress.with(Progress::finished) => view! { <span class="finished-mark">"COMPLETED"</span> }.into_any(),
                 _ => view! { <span class="live-mark"><i></i>"LIVE"</span> }.into_any(),
             }}
             <span class="muted">"started " <span class="ts">{format_ms(run.started_at)}</span></span>
@@ -295,8 +295,8 @@ pub fn RunPanel(
                 [
                     ("running", "Running", p.running),
                     ("pending", "Pending", p.pending),
-                    ("ok", if run.job == api::JobKind::Reach { "Success" } else { "Compliant" }, p.ok),
-                    ("bad", if run.job == api::JobKind::Reach { "Failed" } else { "Not compliant" }, p.bad),
+                    ("ok", if run.mode == api::Mode::Apply { "Success" } else { "Compliant" }, p.ok),
+                    ("bad", if run.mode == api::Mode::Apply { "Failed" } else { "Not compliant" }, p.bad),
                     ("other", "Other", p.other),
                 ]
                 .into_iter()
@@ -317,7 +317,7 @@ pub fn RunPanel(
                     {move || jobs.with(ordered).into_iter().take(LISTED).map(|job| {
                         let host = job.host_id.clone();
                         let state = job.state.clone();
-                        let result = (state == "FINISHED" && !job.compliance.is_empty()).then(|| job.compliance.clone());
+                        let result = (state == "COMPLETED" && !job.compliance.is_empty()).then(|| job.compliance.clone());
                         view! {
                             <tr>
                                 <td><a href="#" title="Show this host" on:click=move |ev| {
@@ -359,12 +359,12 @@ mod tests {
     #[test]
     fn progress_counts_and_order() {
         let jobs: BTreeMap<_, _> = [
-            job("a", "FINISHED", "compliant"),
-            job("b", "FINISHED", "not_compliant"),
-            job("c", "STARTED", ""),
+            job("a", "COMPLETED", "compliant"),
+            job("b", "COMPLETED", "non_compliant"),
+            job("c", "RUNNING", ""),
             job("d", "PENDING", ""),
             job("e", "EXPIRED", ""),
-            job("f", "FINISHED", "reach_success"),
+            job("f", "COMPLETED", "remediated"),
         ]
         .into_iter()
         .collect();
@@ -390,7 +390,7 @@ mod tests {
     fn kept_runs_last_a_day() {
         let run = |id: &str, started_at| KeptRun {
             command_id: id.into(),
-            job: api::JobKind::Reach as i32,
+            mode: api::Mode::Apply as i32,
             target: "assignment dataset/web".into(),
             expected: 3,
             started_at,
@@ -408,9 +408,12 @@ mod tests {
     #[test]
     fn finished_once_every_job_ended() {
         assert!(!Progress::of(&BTreeMap::new()).finished());
-        let jobs: BTreeMap<_, _> = [job("a", "FINISHED", "compliant"), job("b", "ABORTED", "")]
-            .into_iter()
-            .collect();
+        let jobs: BTreeMap<_, _> = [
+            job("a", "COMPLETED", "compliant"),
+            job("b", "CANCELLED", ""),
+        ]
+        .into_iter()
+        .collect();
         assert!(Progress::of(&jobs).finished());
     }
 }

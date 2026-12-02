@@ -1,0 +1,65 @@
+[package]
+name = "recorder"
+description = "regency's only CouchDB writer: reports, job lifecycle, commands, retention"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "regency-recorder"
+path = "src/main.rs"
+
+[dependencies]
+regencylib = { workspace = true }
+regent-sdk = { workspace = true }
+lapin = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
+prometheus = { workspace = true }
+
+[dev-dependencies]
+regencylib = { workspace = true, features = ["testing"] }
+
+# Packages (D15, D20: one version, released with tag v<version>): cargo deb -p recorder / cargo generate-rpm -p recorder
+[package.metadata.deb]
+name = "regency-recorder"
+maintainer = "Romain SUZANNE <romzorus591@gmail.com>"
+copyright = "2026, Romain SUZANNE"
+license-file = ["../LICENSE", "0"]
+extended-description = "regency recorder: records reports, jobs and commands in CouchDB."
+depends = "$auto, systemd, adduser"
+section = "admin"
+priority = "optional"
+maintainer-scripts = "../packaging/debian/"
+conf-files = ["/etc/regency/recorder.toml"]
+assets = [
+    ["target/release/regency-recorder", "usr/bin/", "755"],
+    ["../packaging/systemd/regency-recorder.service", "lib/systemd/system/", "644"],
+    ["../packaging/config/recorder.toml", "etc/regency/", "640"],
+    ["../CHANGELOG.md", "usr/share/doc/regency-recorder/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "regency-recorder"
+summary = "regency recorder: records reports, jobs and commands in CouchDB"
+release = "1"
+assets = [
+    { source = "target/release/regency-recorder", dest = "/usr/bin/regency-recorder", mode = "755" },
+    { source = "../packaging/systemd/regency-recorder.service", dest = "/usr/lib/systemd/system/regency-recorder.service", mode = "644" },
+    { source = "../packaging/config/recorder.toml", dest = "/etc/regency/recorder.toml", mode = "640", config = "noreplace" },
+    { source = "../CHANGELOG.md", dest = "/usr/share/doc/regency-recorder/CHANGELOG.md", mode = "644", doc = true },
+]
+post_install_script = "../packaging/rpm/recorder/postinst"
+pre_uninstall_script = "../packaging/rpm/recorder/preun"
+post_uninstall_script = "../packaging/rpm/recorder/postun"
+
+[package.metadata.generate-rpm.requires]
+systemd = "*"

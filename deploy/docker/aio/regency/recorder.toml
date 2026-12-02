@@ -1,0 +1,27 @@
+# recorder in the all-in-one image and package. Levels: raise them with
+# REGENCY_SECURITY_INTERNAL / REGENCY_SECURITY_EXTERNAL (D19).
+instance = "aio-recorder"
+
+[security]
+internal = 1
+external = 1
+
+[rabbitmq]
+url = "amqp://rabbitmq:5672"
+stream_host = "rabbitmq"
+username = "regency-recorder"
+password = { SecRef = "/var/lib/regency/secrets/recorder.rabbitmq" }
+
+[couchdb]
+url = "http://couchdb:5984"
+username = "regency-recorder"
+password = { SecRef = "/var/lib/regency/secrets/recorder.couchdb" }
+
+[health]
+listen = "127.0.0.1:9091"
+
+[log]
+format = "json"
+
+[central]
+restart_jitter_sec = 0

@@ -1,6 +1,6 @@
 //! CouchDB document model (D8, D11, D12, D16) and its deterministic merges.
 //!
-//! `dbwriter` is the only writer; backend, scheduler, endpoint and sourcesync
+//! `recorder` is the only writer; api, scheduler, agent gateway and sourcesync
 //! read these types. Every merge is commutative and idempotent, so concurrent
 //! writers (and CouchDB `_conflicts` leaves) converge to the same document.
 
@@ -10,16 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike, Months, Utc};
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::secrets::SecretReference;
-use regent_sdk::state::ExpectedState;
+use regent_sdk::state::DesiredState;
 use regent_sdk::state::compliance::ManagedHostStatus;
-use regent_sdk::task::{Job, RegentTaskResult};
+use regent_sdk::task::{Mode, RegentTaskReport};
 use serde::{Deserialize, Serialize};
 
 use crate::messages::JobState;
-use crate::schedule::Schedule;
+use crate::recurrence::Recurrence;
 
 pub const DB_SETTINGS: &str = "regency_settings";
-pub const DB_ORDERS: &str = "regency_orders";
+pub const DB_ORDERS: &str = "regency_schedules";
 pub const DB_USERS: &str = "regency_users";
 pub const DB_POLICIES: &str = "regency_policies";
 pub const DB_CATALOG: &str = "regency_catalog";
@@ -27,7 +27,7 @@ pub const DB_STATE: &str = "regency_state";
 /// Central service configuration (D21).
 pub const DB_CONFIG: &str = "regency_config";
 pub const JOBS_PREFIX: &str = "regency_jobs_";
-pub const OUTCOMES_PREFIX: &str = "regency_outcomes_";
+pub const OUTCOMES_PREFIX: &str = "regency_reports_";
 
 /// Databases that are never rotated.
 pub const STATIC_DATABASES: [&str; 6] = [
@@ -99,26 +99,26 @@ pub fn job_doc_id(job_id: &str) -> String {
     format!("job:{job_id}")
 }
 
-/// Reference to an outcome document, with its month (D8).
+/// Reference to a report document, with its month (D8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutcomeRef {
+pub struct ReportRef {
     pub id: String,
     pub month: String,
     pub finished_at: DateTime<Utc>,
-    /// Reset by retention (D8): the outcome no longer exists.
+    /// Reset by retention (D8): the report no longer exists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleared: bool,
 }
 
-impl OutcomeRef {
+impl ReportRef {
     /// Newer `finished_at` wins; at equal times a cleared ref wins (a reset
-    /// only ever applies to that same outcome); then the id decides.
+    /// only ever applies to that same report); then the id decides.
     fn key(&self) -> (DateTime<Utc>, bool, &str) {
         (self.finished_at, self.cleared, &self.id)
     }
 }
 
-fn newest_ref(a: Option<OutcomeRef>, b: Option<OutcomeRef>) -> Option<OutcomeRef> {
+fn newest_ref(a: Option<ReportRef>, b: Option<ReportRef>) -> Option<ReportRef> {
     match (a, b) {
         (Some(a), Some(b)) => Some(if b.key() > a.key() { b } else { a }),
         (a, b) => a.or(b),
@@ -132,7 +132,7 @@ pub struct JobDoc {
     pub kind: String,
     pub job_id: String,
     pub host_id: String,
-    pub job: Job,
+    pub mode: Mode,
     pub origin: String,
     pub created_at: DateTime<Utc>,
     /// Current state (highest rank; first terminal one).
@@ -140,11 +140,11 @@ pub struct JobDoc {
     /// Earliest time each state was seen.
     pub states: BTreeMap<JobState, DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<OutcomeRef>,
-    /// Compliance summary of the outcome (see [`HostState`]).
+    pub report: Option<ReportRef>,
+    /// Compliance summary of the report (see [`HostState`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<HostState>,
-    /// Details per state (who aborted, dead-letter reason…).
+    /// Details per state (who cancelled, dead-letter reason…).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<JobState, String>,
 }
@@ -155,12 +155,12 @@ impl JobDoc {
             kind: "job".to_string(),
             job_id: event.job_id.clone(),
             host_id: event.host_id.clone(),
-            job: event.job,
+            mode: event.mode,
             origin: event.origin.clone(),
             created_at: event.created_at,
             state: event.state,
             states: BTreeMap::from([(event.state, event.at)]),
-            outcome: None,
+            report: None,
             result: None,
             details: BTreeMap::new(),
         };
@@ -170,59 +170,59 @@ impl JobDoc {
         doc
     }
 
-    /// Job doc carried by an outcome (`FINISHED`, or `ABORTED` for a
+    /// Job doc carried by a report (`COMPLETED`, or `CANCELLED` for a
     /// cancelled run).
-    pub fn from_outcome(
-        result: &RegentTaskResult,
+    pub fn from_report(
+        result: &RegentTaskReport,
         created_at: DateTime<Utc>,
         origin: &str,
-        outcome: OutcomeRef,
+        report: ReportRef,
     ) -> Self {
         let state = if result
             .host_status()
-            .is_some_and(ManagedHostStatus::is_aborted)
+            .is_some_and(ManagedHostStatus::is_cancelled)
         {
-            JobState::Aborted
+            JobState::Cancelled
         } else {
-            JobState::Finished
+            JobState::Completed
         };
         let mut states = BTreeMap::from([(state, result.finished_at())]);
-        states.insert(JobState::Started, result.started_at());
+        states.insert(JobState::Running, result.started_at());
         Self {
             kind: "job".to_string(),
             job_id: result.idempotency_key().to_string(),
             host_id: result.host_id().to_string(),
-            job: result.job(),
+            mode: result.mode(),
             origin: origin.to_string(),
             created_at,
             state,
             states,
-            outcome: Some(outcome),
+            report: Some(report),
             result: Some(HostState::of_result(result)),
             details: BTreeMap::new(),
         }
     }
 
-    /// Job doc from a stored outcome (used when the outcome already existed:
-    /// the first recorded outcome wins, D4).
-    pub fn from_outcome_doc(doc: &OutcomeDoc, outcome: OutcomeRef) -> Self {
-        let state = if doc.state.compliance == "aborted" {
-            JobState::Aborted
+    /// Job doc from a stored report (used when the report already existed:
+    /// the first recorded report wins, D4).
+    pub fn from_report_doc(doc: &ReportDoc, report: ReportRef) -> Self {
+        let state = if doc.state.compliance == "cancelled" {
+            JobState::Cancelled
         } else {
-            JobState::Finished
+            JobState::Completed
         };
         let mut states = BTreeMap::from([(state, doc.finished_at)]);
-        states.insert(JobState::Started, doc.started_at);
+        states.insert(JobState::Running, doc.started_at);
         Self {
             kind: "job".to_string(),
             job_id: doc.job_id.clone(),
             host_id: doc.host_id.clone(),
-            job: doc.job,
+            mode: doc.mode,
             origin: doc.origin.clone(),
             created_at: doc.created_at,
             state,
             states,
-            outcome: Some(outcome),
+            report: Some(report),
             result: Some(doc.state.clone()),
             details: BTreeMap::new(),
         }
@@ -265,10 +265,10 @@ impl JobDoc {
             })
             .map(|(state, _)| *state)
             .unwrap_or(self.state);
-        let outcome = newest_ref(self.outcome.clone(), other.outcome.clone());
-        let result = match (&self.result, &other.result, &outcome) {
-            (Some(a), _, Some(o)) if self.outcome.as_ref() == Some(o) => Some(a.clone()),
-            (_, Some(b), Some(o)) if other.outcome.as_ref() == Some(o) => Some(b.clone()),
+        let report = newest_ref(self.report.clone(), other.report.clone());
+        let result = match (&self.result, &other.result, &report) {
+            (Some(a), _, Some(o)) if self.report.as_ref() == Some(o) => Some(a.clone()),
+            (_, Some(b), Some(o)) if other.report.as_ref() == Some(o) => Some(b.clone()),
             (a, b, _) => a.clone().or_else(|| b.clone()),
         };
         // identity fields: the smaller value, for determinism (they are equal
@@ -277,22 +277,22 @@ impl JobDoc {
             kind: "job".to_string(),
             job_id: self.job_id.clone(),
             host_id: self.host_id.clone().min(other.host_id.clone()),
-            job: self.job,
+            mode: self.mode,
             origin: self.origin.clone().min(other.origin.clone()),
             created_at: self.created_at.min(other.created_at),
             state,
             states,
-            outcome,
+            report,
             result,
             details,
         }
     }
 }
 
-// ---------------------------------------------------------------- outcomes
+// ---------------------------------------------------------------- reports
 
-pub fn outcome_doc_id(job_id: &str) -> String {
-    format!("outcome:{job_id}")
+pub fn report_doc_id(job_id: &str) -> String {
+    format!("report:{job_id}")
 }
 
 /// Name of the attachment holding the original protobuf bytes (D6, D8).
@@ -300,7 +300,7 @@ pub const OUTCOME_ATTACHMENT: &str = "result.pb";
 /// Name of the attachment holding the run's log (regent-sdk `RunLog`, D24).
 pub const RUN_LOG_ATTACHMENT: &str = "run_log.pb";
 
-/// What an outcome's `run_log.pb` holds (D24), readable without the
+/// What a report's `run_log.pb` holds (D24), readable without the
 /// attachment: the UI warns when the log is incomplete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunLogSummary {
@@ -332,14 +332,14 @@ impl RunLogSummary {
     }
 }
 
-/// Compliance summary of an outcome, shared by job, host and outcome docs.
+/// Compliance summary of a report, shared by job, host and report docs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostState {
-    /// `compliant`, `not_compliant`, `reach_success`, `reach_failed`,
-    /// `aborted`, `error` (the task failed), or `unknown` (no data within
+    /// `compliant`, `non_compliant`, `remediated`, `failed`,
+    /// `cancelled`, `error` (the task failed), or `unknown` (no data within
     /// retention, D8).
     pub compliance: String,
-    /// Remediations still needed (Assess) or actions taken (Reach), as their
+    /// Remediations still needed (Assess) or actions taken (Apply), as their
     /// SDK JSON form.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<serde_json::Value>,
@@ -356,7 +356,7 @@ impl HostState {
         }
     }
 
-    pub fn of_result(result: &RegentTaskResult) -> Self {
+    pub fn of_result(result: &RegentTaskReport) -> Self {
         match result.outcome() {
             Err(error) => Self {
                 compliance: "error".to_string(),
@@ -364,20 +364,20 @@ impl HostState {
                 error: Some(error.to_string()),
             },
             Ok(status) => {
-                let compliance = if status.is_aborted() {
-                    "aborted"
-                } else if status.is_already_compliant() {
+                let compliance = if status.is_cancelled() {
+                    "cancelled"
+                } else if status.is_compliant() {
                     "compliant"
-                } else if status.is_not_compliant() {
-                    "not_compliant"
-                } else if status.is_reach_compliance_success() {
-                    "reach_success"
-                } else if status.is_reach_compliance_failed() {
-                    "reach_failed"
+                } else if status.is_non_compliant() {
+                    "non_compliant"
+                } else if status.is_remediated() {
+                    "remediated"
+                } else if status.is_failed() {
+                    "failed"
                 } else {
                     "unknown"
                 };
-                let items = if status.is_not_compliant() {
+                let items = if status.is_non_compliant() {
                     status
                         .all_remediations()
                         .iter()
@@ -385,12 +385,12 @@ impl HostState {
                         .collect()
                 } else {
                     status
-                        .actions_taken()
+                        .changes()
                         .iter()
-                        .filter_map(|(r, outcome)| {
+                        .filter_map(|(r, report)| {
                             Some(serde_json::json!({
                                 "remediation": serde_json::to_value(r).ok()?,
-                                "result": serde_json::to_value(outcome).ok()?,
+                                "result": serde_json::to_value(report).ok()?,
                             }))
                         })
                         .collect()
@@ -405,26 +405,26 @@ impl HostState {
     }
 }
 
-/// `outcome:{key}` in `regency_outcomes_YYYYMM`: immutable, created once.
+/// `report:{key}` in `regency_reports_YYYYMM`: immutable, created once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OutcomeDoc {
+pub struct ReportDoc {
     #[serde(rename = "type")]
     pub kind: String,
     pub job_id: String,
     pub host_id: String,
-    pub job: Job,
+    pub mode: Mode,
     pub origin: String,
     pub publisher: String,
     pub created_at: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub state: HostState,
-    /// Revision of the effective expected state (D23).
+    /// Revision of the effective desired state (D23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_revision: Option<String>,
-    /// A one-shot raw attribute (D23): history only, never the host state.
+    /// An ad hoc raw attribute (D23): history only, never the host state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub one_shot: bool,
+    pub ad_hoc: bool,
     /// D30: the assignment checked (`state_revision` is its revision).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<String>,
@@ -436,18 +436,18 @@ pub struct OutcomeDoc {
     pub run_log: Option<RunLogSummary>,
 }
 
-impl OutcomeDoc {
+impl ReportDoc {
     pub fn from_result(
-        result: &RegentTaskResult,
+        result: &RegentTaskReport,
         created_at: DateTime<Utc>,
         origin: &str,
         publisher: &str,
     ) -> Self {
         Self {
-            kind: "outcome".to_string(),
+            kind: "report".to_string(),
             job_id: result.idempotency_key().to_string(),
             host_id: result.host_id().to_string(),
-            job: result.job(),
+            mode: result.mode(),
             origin: origin.to_string(),
             publisher: publisher.to_string(),
             created_at,
@@ -455,7 +455,7 @@ impl OutcomeDoc {
             finished_at: result.finished_at(),
             state: HostState::of_result(result),
             state_revision: None,
-            one_shot: false,
+            ad_hoc: false,
             assignment: None,
             result: serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
             run_log: None,
@@ -507,25 +507,25 @@ pub struct HostDoc {
     pub first_seen: DateTime<Utc>,
     /// Newest `finished_at` seen.
     pub last_seen: DateTime<Utc>,
-    /// Latest outcome summary; `unknown` when reset by retention.
+    /// Latest report summary; `unknown` when reset by retention.
     pub state: HostState,
-    /// `finished_at` of the outcome the state comes from.
+    /// `finished_at` of the report the state comes from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_at: Option<DateTime<Utc>>,
-    /// Reset by retention (wins over the same outcome at equal `state_at`).
+    /// Reset by retention (wins over the same report at equal `state_at`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub state_cleared: bool,
-    /// Revision of the effective expected state the state was checked
+    /// Revision of the effective desired state the state was checked
     /// against (D23); `None`: unknown (e.g. regops pulling from Git).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_assess: Option<OutcomeRef>,
+    pub last_assess: Option<ReportRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_reach: Option<OutcomeRef>,
+    pub last_apply: Option<ReportRef>,
     #[serde(default)]
     pub certs: CertPins,
-    /// What a proactive host's agent last reported about itself (D28).
+    /// What an agent-based host's agent last reported about itself (D28).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentReport>,
     /// D30: the host's state per assignment (`source/name`), from the jobs
@@ -535,7 +535,7 @@ pub struct HostDoc {
 }
 
 /// D30: key of [`HostDoc::assignments`] holding the host's newest check of
-/// its whole effective state (an outcome without assignment: a scheduler
+/// its whole effective state (a report without assignment: a scheduler
 /// or runner from before D30). It keeps counting for each assignment while
 /// the effective revision is unchanged, even after other assignments got
 /// their own checks (which replace the host's latest state).
@@ -545,14 +545,14 @@ pub const WHOLE_STATE: &str = "";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssignmentState {
     pub state: HostState,
-    /// `finished_at` of that job's outcome.
+    /// `finished_at` of that job's report.
     pub at: DateTime<Utc>,
     /// Revision of the assignment checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
-    pub job: Job,
-    pub outcome: OutcomeRef,
-    /// Reset by retention (wins over the same outcome at equal `at`).
+    pub mode: Mode,
+    pub report: ReportRef,
+    /// Reset by retention (wins over the same report at equal `at`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleared: bool,
 }
@@ -569,7 +569,7 @@ impl AssignmentState {
     }
 }
 
-/// A proactive host's agent report (D28), from the newest pass.
+/// An agent-based host's agent report (D28), from the newest pass.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentReport {
     /// e.g. `regops`
@@ -582,7 +582,7 @@ pub struct AgentReport {
     /// keys are dropped).
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    /// Where the applied expected state comes from (credentials removed by
+    /// Where the applied desired state comes from (credentials removed by
     /// the agent): repository URL, branch, file and commit.
     #[serde(default)]
     pub repo: String,
@@ -592,9 +592,9 @@ pub struct AgentReport {
     pub path: String,
     #[serde(default)]
     pub revision: String,
-    /// The applied `ExpectedState` (serde JSON), if sent.
+    /// The applied `DesiredState` (serde JSON), if sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_state: Option<serde_json::Value>,
+    pub desired_state: Option<serde_json::Value>,
 }
 
 impl AgentReport {
@@ -618,7 +618,7 @@ impl AgentReport {
                 dropped.push(key);
             }
         }
-        let expected_state = Some(reporter.expected_state_json().to_string())
+        let desired_state = Some(reporter.desired_state_json().to_string())
             .filter(|s| !s.is_empty())
             .and_then(|s| serde_json::from_str(&s).ok());
         Some((
@@ -631,7 +631,7 @@ impl AgentReport {
                 branch: reporter.source_branch().to_string(),
                 path: reporter.source_path().to_string(),
                 revision: reporter.source_revision().to_string(),
-                expected_state,
+                desired_state,
             },
             dropped,
         ))
@@ -665,36 +665,36 @@ impl HostDoc {
             state_cleared: false,
             state_revision: None,
             last_assess: None,
-            last_reach: None,
+            last_apply: None,
             certs: CertPins::default(),
             agent: None,
             assignments: BTreeMap::new(),
         }
     }
 
-    pub fn from_outcome(
-        result: &RegentTaskResult,
-        outcome: OutcomeRef,
+    pub fn from_report(
+        result: &RegentTaskReport,
+        report: ReportRef,
         state_revision: Option<String>,
     ) -> Self {
         let mut doc = Self::empty(result.host_id(), result.finished_at());
         doc.state = HostState::of_result(result);
         doc.state_at = Some(result.finished_at());
         doc.state_revision = state_revision;
-        match result.job() {
-            Job::Assess => doc.last_assess = Some(outcome),
-            Job::Reach => doc.last_reach = Some(outcome),
+        match result.mode() {
+            Mode::Assess => doc.last_assess = Some(report),
+            Mode::Apply => doc.last_apply = Some(report),
         }
         doc
     }
 
-    /// Host doc from a stored outcome.
-    pub fn from_outcome_doc(doc: &OutcomeDoc, outcome: OutcomeRef) -> Self {
+    /// Host doc from a stored report.
+    pub fn from_report_doc(doc: &ReportDoc, report: ReportRef) -> Self {
         let mut host = Self::empty(&doc.host_id, doc.finished_at);
         host.state = doc.state.clone();
         host.state_at = Some(doc.finished_at);
         host.state_revision = doc.state_revision.clone();
-        // an outcome without assignment checked the whole effective state
+        // a report without assignment checked the whole effective state
         {
             let assignment = doc.assignment.as_deref().unwrap_or(WHOLE_STATE);
             host.assignments.insert(
@@ -703,15 +703,15 @@ impl HostDoc {
                     state: doc.state.clone(),
                     at: doc.finished_at,
                     revision: doc.state_revision.clone(),
-                    job: doc.job,
-                    outcome: outcome.clone(),
+                    mode: doc.mode,
+                    report: report.clone(),
                     cleared: false,
                 },
             );
         }
-        match doc.job {
-            Job::Assess => host.last_assess = Some(outcome),
-            Job::Reach => host.last_reach = Some(outcome),
+        match doc.mode {
+            Mode::Assess => host.last_assess = Some(report),
+            Mode::Apply => host.last_apply = Some(report),
         }
         host
     }
@@ -723,9 +723,9 @@ impl HostDoc {
             return None;
         }
         let at = self.state_at?;
-        let (job, outcome) = [
-            (Job::Assess, &self.last_assess),
-            (Job::Reach, &self.last_reach),
+        let (job, report) = [
+            (Mode::Assess, &self.last_assess),
+            (Mode::Apply, &self.last_apply),
         ]
         .into_iter()
         .find_map(|(job, r)| {
@@ -737,8 +737,8 @@ impl HostDoc {
             state: self.state.clone(),
             at,
             revision: self.state_revision.clone(),
-            job,
-            outcome: outcome.clone(),
+            mode: job,
+            report: report.clone(),
             cleared: false,
         })
     }
@@ -774,7 +774,7 @@ impl HostDoc {
             state_cleared,
             state_revision,
             last_assess: newest_ref(self.last_assess.clone(), other.last_assess.clone()),
-            last_reach: newest_ref(self.last_reach.clone(), other.last_reach.clone()),
+            last_apply: newest_ref(self.last_apply.clone(), other.last_apply.clone()),
             certs: self.certs.merge(&other.certs),
             agent: AgentReport::newest(&self.agent, &other.agent),
             assignments: {
@@ -801,7 +801,7 @@ impl HostDoc {
     /// anything changed.
     pub fn clear_month(&mut self, month: &str) -> bool {
         let mut changed = false;
-        for reference in [&mut self.last_assess, &mut self.last_reach]
+        for reference in [&mut self.last_assess, &mut self.last_apply]
             .into_iter()
             .flatten()
         {
@@ -810,7 +810,7 @@ impl HostDoc {
                 changed = true;
             }
         }
-        let state_in_month = [&self.last_assess, &self.last_reach]
+        let state_in_month = [&self.last_assess, &self.last_apply]
             .into_iter()
             .flatten()
             .any(|r| r.month == month && Some(r.finished_at) == self.state_at);
@@ -822,10 +822,10 @@ impl HostDoc {
         }
         // D30: states per assignment from that month
         for state in self.assignments.values_mut() {
-            if state.outcome.month == month && !state.cleared {
+            if state.report.month == month && !state.cleared {
                 state.state = HostState::unknown();
                 state.revision = None;
-                state.outcome.cleared = true;
+                state.report.cleared = true;
                 state.cleared = true;
                 changed = true;
             }
@@ -835,11 +835,11 @@ impl HostDoc {
 
     /// Months referred to (retention, D8/D30).
     pub fn months(&self) -> BTreeSet<String> {
-        [&self.last_assess, &self.last_reach]
+        [&self.last_assess, &self.last_apply]
             .into_iter()
             .flatten()
             .map(|r| r.month.clone())
-            .chain(self.assignments.values().map(|s| s.outcome.month.clone()))
+            .chain(self.assignments.values().map(|s| s.report.month.clone()))
             .collect()
     }
 }
@@ -849,10 +849,10 @@ impl HostDoc {
 /// The single settings document of `regency_settings`.
 pub const SETTINGS_DOC_ID: &str = "settings:global";
 pub const DEFAULT_RETENTION_MONTHS: i64 = 3;
-/// D25: public URL of the endpoint shown to regops agents (`https://…`);
-/// absent or empty = the web client's host and the endpoint's port.
-pub const ENDPOINT_URL_KEY: &str = "endpoint_url";
-/// Size limit of a job's log kept with its outcome (D24), bytes (estimate).
+/// D25: public URL of the agent gateway shown to regops agents (`https://…`);
+/// absent or empty = the web client's host and the agent gateway's port.
+pub const AGENT_GATEWAY_URL_KEY: &str = "agent_gateway_url";
+/// Size limit of a job's log kept with its report (D24), bytes (estimate).
 pub const RUN_LOG_MAX_BYTES_KEY: &str = "run_log_max_bytes";
 pub const DEFAULT_RUN_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
@@ -886,7 +886,7 @@ impl SettingsDoc {
         }
     }
 
-    /// D24: size limit of the run log kept with an outcome; 0 = no log kept.
+    /// D24: size limit of the run log kept with a report; 0 = no log kept.
     /// Absent or not a non-negative integer: the default.
     pub fn run_log_max_bytes(&self) -> u64 {
         self.values
@@ -933,7 +933,7 @@ pub const REVOKED_SERIALS_KEY: &str = "revoked_serials";
 pub const REVOKED_FINGERPRINTS_KEY: &str = "revoked_fingerprints";
 
 /// Check a deny list set through `settings.set` and write it the way the
-/// endpoint compares it (exact strings): serials as lowercase hex without
+/// agent gateway compares it (exact strings): serials as lowercase hex without
 /// separators, fingerprints as uppercase `AB:CD:…` SHA-256; entries trimmed,
 /// sorted, deduplicated, empty ones dropped. `None` when `key` is not a
 /// deny list.
@@ -1000,21 +1000,21 @@ pub fn normalize_revocation(
     )))
 }
 
-// ---------------------------------------------------------------- orders (D16)
+// ---------------------------------------------------------------- schedules (D16)
 
-pub fn order_doc_id(order_id: &str) -> String {
-    format!("order:{order_id}")
+pub fn schedule_doc_id(schedule_id: &str) -> String {
+    format!("schedule:{schedule_id}")
 }
 
-/// A recurring order in `regency_orders`.
+/// A schedule in `regency_schedules`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Order {
-    pub order_id: String,
-    pub schedule: Schedule,
+pub struct Schedule {
+    pub schedule_id: String,
+    pub recurrence: Recurrence,
     /// `{source_id}/{name}` of an assignment (D23): its hosts, each with
-    /// its effective expected state.
+    /// its effective desired state.
     pub assignment: String,
-    pub job: Job,
+    pub mode: Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
     /// Principal re-checked at fire time (D12).
@@ -1031,14 +1031,14 @@ fn yes() -> bool {
     true
 }
 
-impl Order {
-    /// Checks shared by backend (before publishing) and dbwriter (before
+impl Schedule {
+    /// Checks shared by api (before publishing) and recorder (before
     /// writing).
     pub fn validate(&self) -> Result<(), String> {
-        if self.order_id.is_empty() || self.order_id.contains(['/', ':']) {
-            return Err("order_id must be non-empty, without '/' or ':'".to_string());
+        if self.schedule_id.is_empty() || self.schedule_id.contains(['/', ':']) {
+            return Err("schedule_id must be non-empty, without '/' or ':'".to_string());
         }
-        self.schedule.validate().map_err(|e| e.to_string())?;
+        self.recurrence.validate().map_err(|e| e.to_string())?;
         if split_ref(&self.assignment).is_none() {
             return Err("assignment must be <source_id>/<name>".to_string());
         }
@@ -1068,7 +1068,7 @@ pub struct SourceDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// Directory inside the repository holding `hosts/`, `inventories/`,
-    /// `expected_states/` and `assignments/` (D26 layout).
+    /// `desired_states/` and `assignments/` (D26 layout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default = "default_poll")]
@@ -1158,14 +1158,14 @@ pub struct HostDef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExpectedStateDef {
+pub struct DesiredStateDef {
     pub source_id: String,
     pub name: String,
-    pub state: ExpectedState,
+    pub state: DesiredState,
 }
 
 /// An assignment (D23, D27, D29): the hosts whose labels match `selector`
-/// get its stack of expected states, the first being the base and each next
+/// get its stack of desired states, the first being the base and each next
 /// one overriding the previous ones (last wins). A host gets every
 /// assignment selecting it; their final states add up, in `priority` order
 /// (lower first), then by name.
@@ -1176,14 +1176,14 @@ pub struct AssignmentDef {
     pub name: String,
     /// The hosts it applies to (D26 matchers, `{}` = every host).
     pub selector: LabelSelector,
-    /// Order among the assignments of a host: lower first (D29).
+    /// Schedule among the assignments of a host: lower first (D29).
     #[serde(default)]
     pub priority: i32,
-    /// `{source_id}/{name}` of each expected state, base first (D27).
-    pub expected_states: Vec<String>,
+    /// `{source_id}/{name}` of each desired state, base first (D27).
+    pub desired_states: Vec<String>,
 }
 
-/// Stored form, also reading a stack written as one `expected_state`
+/// Stored form, also reading a stack written as one `desired_state`
 /// (before D27). `selector` is required: a document without it (former
 /// shapes) is unreadable, never "every host".
 #[derive(Deserialize)]
@@ -1194,25 +1194,25 @@ struct AssignmentDoc {
     #[serde(default)]
     priority: i32,
     #[serde(default)]
-    expected_states: Vec<String>,
+    desired_states: Vec<String>,
     #[serde(default)]
-    expected_state: Option<String>,
+    desired_state: Option<String>,
 }
 
 impl From<AssignmentDoc> for AssignmentDef {
     fn from(doc: AssignmentDoc) -> Self {
-        let mut expected_states = doc.expected_states;
-        if expected_states.is_empty()
-            && let Some(one) = doc.expected_state
+        let mut desired_states = doc.desired_states;
+        if desired_states.is_empty()
+            && let Some(one) = doc.desired_state
         {
-            expected_states.push(one);
+            desired_states.push(one);
         }
         Self {
             source_id: doc.source_id,
             name: doc.name,
             selector: doc.selector,
             priority: doc.priority,
-            expected_states,
+            desired_states,
         }
     }
 }
@@ -1223,7 +1223,7 @@ impl AssignmentDef {
         format!("{}/{}", self.source_id, self.name)
     }
 
-    /// Order of a host's assignments (D29): priority, then name, then
+    /// Schedule of a host's assignments (D29): priority, then name, then
     /// source (only to be deterministic: same priority and name is
     /// [`ambiguous_with`](Self::ambiguous_with)).
     pub fn order_key(&self) -> (i32, &str, &str) {
@@ -1242,17 +1242,17 @@ impl AssignmentDef {
         if self.name.is_empty() || self.name.contains(['/', ':']) {
             return Err("assignment name must be non-empty, without '/' or ':'".to_string());
         }
-        if self.expected_states.is_empty() {
-            return Err("an assignment needs at least one expected state".to_string());
+        if self.desired_states.is_empty() {
+            return Err("an assignment needs at least one desired state".to_string());
         }
-        for (i, state) in self.expected_states.iter().enumerate() {
+        for (i, state) in self.desired_states.iter().enumerate() {
             if split_ref(state).is_none() {
                 return Err(format!(
-                    "expected state {state:?} must be <source_id>/<name>"
+                    "desired state {state:?} must be <source_id>/<name>"
                 ));
             }
-            if self.expected_states[..i].contains(state) {
-                return Err(format!("expected state {state} is twice in the stack"));
+            if self.desired_states[..i].contains(state) {
+                return Err(format!("desired state {state} is twice in the stack"));
             }
         }
         Ok(())
@@ -1288,7 +1288,7 @@ pub enum CatalogBody {
     /// Former inventory (D29): read to be deleted only.
     Inventory(FormerInventory),
     Hostdef(HostDef),
-    ExpectedState(ExpectedStateDef),
+    DesiredState(DesiredStateDef),
     Assignment(AssignmentDef),
 }
 
@@ -1301,7 +1301,7 @@ pub struct CatalogItem {
 }
 
 impl CatalogItem {
-    /// Checks of an item's content shared by backend, dbwriter and
+    /// Checks of an item's content shared by api, recorder and
     /// sourcesync (names, label keys, references).
     pub fn validate(&self) -> Result<(), String> {
         let name_ok = |what: &str, name: &str| {
@@ -1317,7 +1317,7 @@ impl CatalogItem {
                 "inventories are gone (D29): an assignment selects its hosts with a label selector"
                     .to_string(),
             ),
-            CatalogBody::ExpectedState(d) => name_ok("expected state name", &d.name),
+            CatalogBody::DesiredState(d) => name_ok("desired state name", &d.name),
             CatalogBody::Assignment(d) => d.validate(),
             CatalogBody::Hostdef(d) => {
                 name_ok("host id", &d.host_id)?;
@@ -1334,7 +1334,7 @@ impl CatalogItem {
             CatalogBody::Source(d) => &d.source_id,
             CatalogBody::Inventory(d) => &d.source_id,
             CatalogBody::Hostdef(d) => &d.source_id,
-            CatalogBody::ExpectedState(d) => &d.source_id,
+            CatalogBody::DesiredState(d) => &d.source_id,
             CatalogBody::Assignment(d) => &d.source_id,
         }
     }
@@ -1344,7 +1344,7 @@ impl CatalogItem {
             CatalogBody::Source(d) => format!("source:{}", d.source_id),
             CatalogBody::Inventory(d) => format!("inventory:{}:{}", d.source_id, d.name),
             CatalogBody::Hostdef(d) => format!("hostdef:{}:{}", d.source_id, d.host_id),
-            CatalogBody::ExpectedState(d) => format!("expected_state:{}:{}", d.source_id, d.name),
+            CatalogBody::DesiredState(d) => format!("desired_state:{}:{}", d.source_id, d.name),
             CatalogBody::Assignment(d) => format!("assignment:{}:{}", d.source_id, d.name),
         }
     }
@@ -1357,8 +1357,8 @@ pub fn split_ref(reference: &str) -> Option<(&str, &str)> {
         .filter(|(s, n)| !s.is_empty() && !n.is_empty())
 }
 
-pub fn expected_state_doc_id(reference: &str) -> Option<String> {
-    split_ref(reference).map(|(source, name)| format!("expected_state:{source}:{name}"))
+pub fn desired_state_doc_id(reference: &str) -> Option<String> {
+    split_ref(reference).map(|(source, name)| format!("desired_state:{source}:{name}"))
 }
 
 pub fn assignment_doc_id(reference: &str) -> Option<String> {
@@ -1427,7 +1427,7 @@ mod tests {
     }
 
     fn event(state: JobState, t: i64) -> JobDoc {
-        let mut e = LifecycleEvent::new("k", state, at(0), "o", "h", Job::Reach);
+        let mut e = LifecycleEvent::new("k", state, at(0), "o", "h", Mode::Apply);
         e.at = at(t);
         JobDoc::from_event(&e)
     }
@@ -1436,10 +1436,10 @@ mod tests {
     fn job_merge_is_commutative_and_forward_only() {
         let docs = [
             event(JobState::Pending, 0),
-            event(JobState::Started, 1),
-            event(JobState::AbortRequired, 2),
-            event(JobState::Aborted, 4),
-            event(JobState::Finished, 3),
+            event(JobState::Running, 1),
+            event(JobState::Cancelling, 2),
+            event(JobState::Cancelled, 4),
+            event(JobState::Completed, 3),
         ];
         let forward = docs
             .iter()
@@ -1452,12 +1452,12 @@ mod tests {
             .fold(docs[4].clone(), |acc, d| acc.merge(d));
         assert_eq!(forward, backward);
         // first terminal state recorded wins
-        assert_eq!(forward.state, JobState::Finished);
+        assert_eq!(forward.state, JobState::Completed);
         assert_eq!(forward.merge(&forward), forward);
-        // a late ABORT_REQUIRED never moves a terminal job back
+        // a late CANCELLING never moves a terminal job back
         assert_eq!(
-            forward.merge(&event(JobState::AbortRequired, 9)).state,
-            JobState::Finished
+            forward.merge(&event(JobState::Cancelling, 9)).state,
+            JobState::Completed
         );
     }
 
@@ -1471,15 +1471,15 @@ mod tests {
                 error: None,
             };
             doc.state_at = Some(at(t));
-            doc.last_assess = Some(OutcomeRef {
-                id: format!("outcome:{t}"),
+            doc.last_assess = Some(ReportRef {
+                id: format!("report:{t}"),
                 month: month_of(at(t)),
                 finished_at: at(t),
                 cleared: false,
             });
             doc
         };
-        let old = mk(0, "not_compliant");
+        let old = mk(0, "non_compliant");
         let new = mk(10, "compliant");
         assert_eq!(old.merge(&new), new.merge(&old));
         assert_eq!(old.merge(&new).state.compliance, "compliant");
@@ -1488,10 +1488,10 @@ mod tests {
         let mut reset = new.clone();
         assert!(reset.clear_month(&month_of(at(10))));
         assert_eq!(reset.state.compliance, "unknown");
-        // the reset wins over the very outcome it cleared, in any order
+        // the reset wins over the very report it cleared, in any order
         assert_eq!(reset.merge(&new), new.merge(&reset));
         assert_eq!(new.merge(&reset).state.compliance, "unknown");
-        // but a newer outcome always wins
+        // but a newer report always wins
         assert_eq!(
             reset.merge(&mk(20, "compliant")).state.compliance,
             "compliant"
@@ -1510,19 +1510,19 @@ mod tests {
     #[test]
     fn catalog_item_json_is_flat() {
         let item = CatalogItem {
-            body: CatalogBody::ExpectedState(ExpectedStateDef {
+            body: CatalogBody::DesiredState(DesiredStateDef {
                 source_id: "git1".into(),
                 name: "web".into(),
-                state: ExpectedState::new(),
+                state: DesiredState::new(),
             }),
             revision: "abc".into(),
         };
         let json = serde_json::to_value(&item).unwrap();
-        assert_eq!(json["type"], "expected_state");
+        assert_eq!(json["type"], "desired_state");
         assert_eq!(json["revision"], "abc");
-        assert_eq!(item.doc_id(), "expected_state:git1:web");
+        assert_eq!(item.doc_id(), "desired_state:git1:web");
         let stored: Stored<CatalogItem> =
-            serde_json::from_value(serde_json::json!({"_id": "x", "_rev": "1-a", "type": "expected_state",
+            serde_json::from_value(serde_json::json!({"_id": "x", "_rev": "1-a", "type": "desired_state",
                 "source_id": "git1", "name": "web", "state": {"Attributes": []}, "revision": "abc"}))
             .unwrap();
         assert_eq!(stored.doc.source_id(), "git1");
@@ -1532,18 +1532,18 @@ mod tests {
     fn assignments_select_and_stack() {
         let old: AssignmentDef = serde_json::from_value(serde_json::json!({
             "source_id": "ui", "name": "web", "selector": "{role=\"web\"}",
-            "expected_state": "ui/nginx"}))
+            "desired_state": "ui/nginx"}))
         .unwrap();
-        assert_eq!(old.expected_states, ["ui/nginx"]);
+        assert_eq!(old.desired_states, ["ui/nginx"]);
         assert_eq!(old.priority, 0);
         let new = serde_json::to_value(&old).unwrap();
-        assert_eq!(new["expected_states"], serde_json::json!(["ui/nginx"]));
+        assert_eq!(new["desired_states"], serde_json::json!(["ui/nginx"]));
         assert_eq!(new["selector"], "{role=\"web\"}");
         // former shapes (an inventory, D26/D27) are unreadable
         assert!(
             serde_json::from_value::<AssignmentDef>(serde_json::json!({
                 "source_id": "ui", "name": "web", "inventory": "ui/web",
-                "expected_states": ["ui/nginx"]}))
+                "desired_states": ["ui/nginx"]}))
             .is_err()
         );
         let mut other = old.clone();
@@ -1554,7 +1554,7 @@ mod tests {
         assert!(!old.ambiguous_with(&other));
         assert!(!old.ambiguous_with(&old));
         let mut twice = old.clone();
-        twice.expected_states.push("ui/nginx".into());
+        twice.desired_states.push("ui/nginx".into());
         assert!(twice.validate().is_err());
     }
 }
@@ -1626,7 +1626,7 @@ mod d30_tests {
     use super::*;
     use chrono::TimeZone;
 
-    fn outcome(assignment: &str, t: i64, compliance: &str, month: &str) -> HostDoc {
+    fn report(assignment: &str, t: i64, compliance: &str, month: &str) -> HostDoc {
         let at = Utc.timestamp_opt(t, 0).unwrap();
         let mut doc = HostDoc::empty("h", at);
         doc.state.compliance = compliance.into();
@@ -1641,9 +1641,9 @@ mod d30_tests {
                 },
                 at,
                 revision: Some(format!("{assignment}@{t}")),
-                job: Job::Assess,
-                outcome: OutcomeRef {
-                    id: format!("outcome:{assignment}:{t}"),
+                mode: Mode::Assess,
+                report: ReportRef {
+                    id: format!("report:{assignment}:{t}"),
                     month: month.into(),
                     finished_at: at,
                     cleared: false,
@@ -1656,24 +1656,21 @@ mod d30_tests {
 
     #[test]
     fn states_per_assignment_merge_independently() {
-        let web_old = outcome("s/web", 10, "not_compliant", "202611");
-        let base = outcome("s/base", 20, "compliant", "202611");
-        let web_new = outcome("s/web", 30, "reach_success", "202611");
+        let web_old = report("s/web", 10, "non_compliant", "202611");
+        let base = report("s/base", 20, "compliant", "202611");
+        let web_new = report("s/web", 30, "remediated", "202611");
         let merged = web_old.merge(&base).merge(&web_new);
         assert_eq!(merged, web_new.merge(&base).merge(&web_old), "commutative");
-        assert_eq!(
-            merged.assignments["s/web"].state.compliance,
-            "reach_success"
-        );
+        assert_eq!(merged.assignments["s/web"].state.compliance, "remediated");
         assert_eq!(merged.assignments["s/base"].state.compliance, "compliant");
-        // the host-level state stays the newest outcome
-        assert_eq!(merged.state.compliance, "reach_success");
+        // the host-level state stays the newest report
+        assert_eq!(merged.state.compliance, "remediated");
         assert_eq!(merged.merge(&merged), merged, "idempotent");
     }
 
     #[test]
     fn retention_clears_states_of_the_month() {
-        let mut doc = outcome("s/web", 10, "compliant", "202608").merge(&outcome(
+        let mut doc = report("s/web", 10, "compliant", "202608").merge(&report(
             "s/base",
             20,
             "compliant",
@@ -1688,9 +1685,9 @@ mod d30_tests {
         assert!(doc.assignments["s/web"].cleared);
         assert_eq!(doc.assignments["s/base"].state.compliance, "compliant");
         assert!(!doc.clear_month("202608"), "already cleared");
-        // a newer outcome of the assignment wins over the reset
-        let again = doc.merge(&outcome("s/web", 40, "not_compliant", "202611"));
-        assert_eq!(again.assignments["s/web"].state.compliance, "not_compliant");
+        // a newer report of the assignment wins over the reset
+        let again = doc.merge(&report("s/web", 40, "non_compliant", "202611"));
+        assert_eq!(again.assignments["s/web"].state.compliance, "non_compliant");
     }
 
     /// A doc written before D30: its latest state is a whole-state check,
@@ -1701,8 +1698,8 @@ mod d30_tests {
         doc.state.compliance = compliance.into();
         doc.state_at = Some(at);
         doc.state_revision = Some("effective".into());
-        doc.last_assess = Some(OutcomeRef {
-            id: format!("outcome:whole:{t}"),
+        doc.last_assess = Some(ReportRef {
+            id: format!("report:whole:{t}"),
             month: "202611".into(),
             finished_at: at,
             cleared: false,
@@ -1713,8 +1710,8 @@ mod d30_tests {
     #[test]
     fn a_whole_state_check_outlives_checks_of_one_assignment() {
         // upgrade: a doc from before D30, then one assignment checked alone
-        let old = before_d30(10, "not_compliant");
-        let web = outcome("s/web", 20, "compliant", "202611");
+        let old = before_d30(10, "non_compliant");
+        let web = report("s/web", 20, "compliant", "202611");
         let merged = old.merge(&web);
         assert_eq!(merged, web.merge(&old), "commutative");
         assert_eq!(merged.merge(&web), merged, "idempotent");
@@ -1723,16 +1720,16 @@ mod d30_tests {
             "latest state replaced"
         );
         let whole = &merged.assignments[WHOLE_STATE];
-        assert_eq!(whole.state.compliance, "not_compliant");
+        assert_eq!(whole.state.compliance, "non_compliant");
         assert_eq!(whole.revision.as_deref(), Some("effective"));
-        assert_eq!(whole.outcome.id, "outcome:whole:10");
+        assert_eq!(whole.report.id, "report:whole:10");
         assert_eq!(merged.assignments["s/web"].state.compliance, "compliant");
-        // a newer whole-state outcome (an older scheduler, rolling upgrade)
+        // a newer whole-state report (an older scheduler, rolling upgrade)
         // replaces it, and leaves the assignment's own state
-        // (recorded by a dbwriter from 0.8.0 on: under WHOLE_STATE already)
-        let newer = outcome(WHOLE_STATE, 30, "compliant", "202611");
+        // (recorded by a recorder from 0.8.0 on: under WHOLE_STATE already)
+        let newer = report(WHOLE_STATE, 30, "compliant", "202611");
         let merged = merged.merge(&newer);
-        assert_eq!(merged.assignments[WHOLE_STATE].outcome.id, "outcome::30");
+        assert_eq!(merged.assignments[WHOLE_STATE].report.id, "report::30");
         assert_eq!(merged.assignments["s/web"].state.compliance, "compliant");
     }
 }

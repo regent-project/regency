@@ -11,7 +11,7 @@ pub fn stable_hash(value: &str) -> u64 {
     xxh3_64_with_seed(value.as_bytes(), SEED)
 }
 
-/// Bucket of `value` among `count` (shard of an order, Reach partition of a
+/// Bucket of `value` among `count` (shard of a schedule, Apply partition of a
 /// host). `count` must be > 0.
 pub fn bucket(value: &str, count: u32) -> u32 {
     (stable_hash(value) % u64::from(count.max(1))) as u32

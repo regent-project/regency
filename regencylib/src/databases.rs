@@ -1,14 +1,14 @@
 //! CouchDB databases (D8): design documents, `_security` and roles, shared by
-//! dbwriter (monthly databases) and `regencyctl init` (everything else).
+//! recorder (monthly databases) and `regencyctl init` (everything else).
 //!
 //! Roles (CouchDB users get them in `_users`):
 //!
 //! | Role | Gets |
 //! |---|---|
-//! | `regency_dbwriter` | admin of every regency database (only writer, D8); creating and dropping monthly databases needs CouchDB **server admin** (a CouchDB limitation) |
-//! | `regency_backend` | reads settings, users, policies, catalog, state, jobs, outcomes |
-//! | `regency_scheduler` | reads orders, policies, catalog |
-//! | `regency_endpoint` | reads settings (deny list), state (pins) |
+//! | `regency_recorder` | admin of every regency database (only writer, D8); creating and dropping monthly databases needs CouchDB **server admin** (a CouchDB limitation) |
+//! | `regency_api` | reads settings, users, policies, catalog, state, jobs, reports |
+//! | `regency_scheduler` | reads schedules, policies, catalog |
+//! | `regency_agent_gateway` | reads settings (deny list), state (pins) |
 //! | `regency_sourcesync` | reads catalog |
 //! | `regency_runner` | reads config, settings (run log limit, D24) |
 //!
@@ -22,48 +22,48 @@ use crate::model::{
     OUTCOMES_PREFIX,
 };
 
-pub const ROLE_DBWRITER: &str = "regency_dbwriter";
-pub const ROLE_BACKEND: &str = "regency_backend";
+pub const ROLE_RECORDER: &str = "regency_recorder";
+pub const ROLE_API: &str = "regency_api";
 pub const ROLE_SCHEDULER: &str = "regency_scheduler";
-pub const ROLE_ENDPOINT: &str = "regency_endpoint";
+pub const ROLE_AGENT_GATEWAY: &str = "regency_agent_gateway";
 pub const ROLE_SOURCESYNC: &str = "regency_sourcesync";
 pub const ROLE_RUNNER: &str = "regency_runner";
 
 /// Reader roles of a database (D8 table).
 pub fn reader_roles(db: &str) -> Vec<&'static str> {
     match db {
-        DB_SETTINGS => vec![ROLE_BACKEND, ROLE_ENDPOINT, ROLE_RUNNER],
-        DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_BACKEND],
-        DB_USERS => vec![ROLE_BACKEND],
-        DB_POLICIES => vec![ROLE_BACKEND, ROLE_SCHEDULER],
-        DB_CATALOG => vec![ROLE_SCHEDULER, ROLE_BACKEND, ROLE_SOURCESYNC],
-        DB_STATE => vec![ROLE_BACKEND, ROLE_ENDPOINT],
+        DB_SETTINGS => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_RUNNER],
+        DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API],
+        DB_USERS => vec![ROLE_API],
+        DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER],
+        DB_CATALOG => vec![ROLE_SCHEDULER, ROLE_API, ROLE_SOURCESYNC],
+        DB_STATE => vec![ROLE_API, ROLE_AGENT_GATEWAY],
         DB_CONFIG => vec![
-            ROLE_BACKEND,
+            ROLE_API,
             ROLE_SCHEDULER,
-            ROLE_ENDPOINT,
+            ROLE_AGENT_GATEWAY,
             ROLE_SOURCESYNC,
             ROLE_RUNNER,
         ],
-        db if db.starts_with(JOBS_PREFIX) || db.starts_with(OUTCOMES_PREFIX) => vec![ROLE_BACKEND],
+        db if db.starts_with(JOBS_PREFIX) || db.starts_with(OUTCOMES_PREFIX) => vec![ROLE_API],
         _ => vec![],
     }
 }
 
 /// `_security` of a database. Members can read; in CouchDB they could also
 /// write documents, so readers' accounts must only be used by the services
-/// that read (a `validate_doc_update` in [`design`] refuses non-dbwriter
+/// that read (a `validate_doc_update` in [`design`] refuses non-recorder
 /// writes as well).
 pub fn security(db: &str) -> Value {
     json!({
-        "admins": { "names": [], "roles": [ROLE_DBWRITER] },
+        "admins": { "names": [], "roles": [ROLE_RECORDER] },
         "members": { "names": [], "roles": reader_roles(db) },
     })
 }
 
-const ONLY_DBWRITER: &str = r#"function (newDoc, oldDoc, userCtx) {
-  if (userCtx.roles.indexOf('_admin') === -1 && userCtx.roles.indexOf('regency_dbwriter') === -1) {
-    throw({ forbidden: 'only regency dbwriter writes here' });
+const ONLY_RECORDER: &str = r#"function (newDoc, oldDoc, userCtx) {
+  if (userCtx.roles.indexOf('_admin') === -1 && userCtx.roles.indexOf('regency_recorder') === -1) {
+    throw({ forbidden: 'only regency recorder writes here' });
   }
 }"#;
 
@@ -86,22 +86,22 @@ pub fn design(db: &str) -> Value {
     } else if db.starts_with(OUTCOMES_PREFIX) {
         views.insert(
             "by_host".into(),
-            json!({ "map": "function (doc) { if (doc.type === 'outcome') emit([doc.host_id, doc.finished_at], null); }" }),
+            json!({ "map": "function (doc) { if (doc.type === 'report') emit([doc.host_id, doc.finished_at], null); }" }),
         );
         views.insert(
             "by_origin".into(),
-            json!({ "map": "function (doc) { if (doc.type === 'outcome') emit([doc.origin, doc.finished_at], null); }" }),
+            json!({ "map": "function (doc) { if (doc.type === 'report') emit([doc.origin, doc.finished_at], null); }" }),
         );
     } else if db == DB_STATE {
         views.insert(
             "by_month".into(),
-            json!({ "map": "function (doc) { if (doc.type === 'host') { if (doc.last_assess) emit(doc.last_assess.month, null); if (doc.last_reach && (!doc.last_assess || doc.last_reach.month !== doc.last_assess.month)) emit(doc.last_reach.month, null); } }" }),
+            json!({ "map": "function (doc) { if (doc.type === 'host') { if (doc.last_assess) emit(doc.last_assess.month, null); if (doc.last_apply && (!doc.last_assess || doc.last_apply.month !== doc.last_assess.month)) emit(doc.last_apply.month, null); } }" }),
         );
         // D30: also the months of the states per assignment (a new name, as
         // views are never changed in place, D20)
         views.insert(
             "by_month_v2".into(),
-            json!({ "map": "function (doc) { if (doc.type === 'host') { var m = {}; if (doc.last_assess) m[doc.last_assess.month] = 1; if (doc.last_reach) m[doc.last_reach.month] = 1; if (doc.assignments) { for (var a in doc.assignments) { var o = doc.assignments[a].outcome; if (o) m[o.month] = 1; } } for (var k in m) emit(k, null); } }" }),
+            json!({ "map": "function (doc) { if (doc.type === 'host') { var m = {}; if (doc.last_assess) m[doc.last_assess.month] = 1; if (doc.last_apply) m[doc.last_apply.month] = 1; if (doc.assignments) { for (var a in doc.assignments) { var o = doc.assignments[a].report; if (o) m[o.month] = 1; } } for (var k in m) emit(k, null); } }" }),
         );
     } else if db == DB_CATALOG {
         views.insert(
@@ -112,7 +112,7 @@ pub fn design(db: &str) -> Value {
     json!({
         "language": "javascript",
         "views": views,
-        "validate_doc_update": ONLY_DBWRITER,
+        "validate_doc_update": ONLY_RECORDER,
     })
 }
 

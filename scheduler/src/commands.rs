@@ -1,5 +1,5 @@
 //! `run` commands (D10): any replica expands one into a task per host.
-//! backend authorized the command on the resolved hosts (D12, D16).
+//! api authorized the command on the resolved hosts (D12, D16).
 
 use std::collections::BTreeSet;
 
@@ -29,8 +29,8 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
         // D30: a run selecting assignments runs those only; otherwise every
         // assignment of each host
         let scope: BTreeSet<String> = run.selector.assignments.iter().cloned().collect();
-        let body = match &run.one_shot {
-            Some(one_shot) => Body::OneShot(one_shot),
+        let body = match &run.ad_hoc {
+            Some(ad_hoc) => Body::AdHoc(ad_hoc),
             None => Body::Assignments {
                 assignments: &assignments,
                 scope: (!scope.is_empty()).then_some(&scope),
@@ -45,7 +45,7 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
         let key =
             move |host: &str, assignment: Option<&str>| run_key(&command_id, host, assignment);
         let plan = Plan {
-            job: run.job,
+            mode: run.mode,
             body,
             created_at: command.issued_at,
             origin: &command.command_id,
@@ -55,7 +55,7 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
         };
         match dispatcher.dispatch(&resolution.targets, &plan).await {
             Ok(published) => {
-                info!(published, one_shot = run.one_shot.is_some(), "run expanded");
+                info!(published, ad_hoc = run.ad_hoc.is_some(), "run expanded");
                 Handled::Ack
             }
             Err(e) => {

@@ -6,7 +6,7 @@
 #
 # Web UI: http://localhost:8080 (user `admin`; password = REGENCY_ADMIN_PASSWORD
 # below, or the generated one printed once in the logs)
-# Proactive hosts (regops, D5): https://localhost:8443 (built-in CA in the
+# Agent-based hosts (regops, D5): https://localhost:8443 (built-in CA in the
 # `regency` volume: /var/lib/regency/tls/ca.pem)
 name: regency-quickstart
 

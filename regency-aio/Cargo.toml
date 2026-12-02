@@ -42,12 +42,12 @@ maintainer = "Romain SUZANNE <romzorus591@gmail.com>"
 copyright = "2026, Romain SUZANNE"
 license-file = ["../LICENSE", "0"]
 extended-description = """\
-Every regency service (scheduler, runner, dbwriter, backend, endpoint, \
+Every regency service (scheduler, runner, recorder, api, agent-gateway, \
 sourcesync), regencyctl and the web client on one host, supervised by one \
 systemd unit. Not highly available. RabbitMQ and CouchDB are not included: \
 set their addresses and admin credentials in /etc/regency/all-in-one.env."""
 depends = "$auto, systemd, adduser"
-conflicts = "regency-scheduler, regency-runner, regency-dbwriter, regency-backend, regency-endpoint, regency-sourcesync, regencyctl, regency-frontend"
+conflicts = "regency-scheduler, regency-runner, regency-recorder, regency-api, regency-agent-gateway, regency-sourcesync, regencyctl, regency-frontend"
 section = "admin"
 priority = "optional"
 maintainer-scripts = "../packaging/debian/"
@@ -56,9 +56,9 @@ conf-files = [
     "/etc/regency/aio.toml",
     "/etc/regency/scheduler.toml",
     "/etc/regency/runner.toml",
-    "/etc/regency/dbwriter.toml",
-    "/etc/regency/backend.toml",
-    "/etc/regency/endpoint.toml",
+    "/etc/regency/recorder.toml",
+    "/etc/regency/api.toml",
+    "/etc/regency/agent-gateway.toml",
     "/etc/regency/sourcesync.toml",
     "/etc/regency/regencyctl.toml",
 ]
@@ -66,9 +66,9 @@ assets = [
     ["target/release/regency-aio", "usr/bin/", "755"],
     ["target/release/regency-scheduler", "usr/bin/", "755"],
     ["target/release/regency-runner", "usr/bin/", "755"],
-    ["target/release/regency-dbwriter", "usr/bin/", "755"],
-    ["target/release/regency-backend", "usr/bin/", "755"],
-    ["target/release/regency-endpoint", "usr/bin/", "755"],
+    ["target/release/regency-recorder", "usr/bin/", "755"],
+    ["target/release/regency-api", "usr/bin/", "755"],
+    ["target/release/regency-agent-gateway", "usr/bin/", "755"],
     ["target/release/regency-sourcesync", "usr/bin/", "755"],
     ["target/release/regencyctl", "usr/bin/", "755"],
     ["../frontend/dist/*", "usr/share/regency/web/", "644"],
@@ -87,9 +87,9 @@ assets = [
     { source = "target/release/regency-aio", dest = "/usr/bin/regency-aio", mode = "755" },
     { source = "target/release/regency-scheduler", dest = "/usr/bin/regency-scheduler", mode = "755" },
     { source = "target/release/regency-runner", dest = "/usr/bin/regency-runner", mode = "755" },
-    { source = "target/release/regency-dbwriter", dest = "/usr/bin/regency-dbwriter", mode = "755" },
-    { source = "target/release/regency-backend", dest = "/usr/bin/regency-backend", mode = "755" },
-    { source = "target/release/regency-endpoint", dest = "/usr/bin/regency-endpoint", mode = "755" },
+    { source = "target/release/regency-recorder", dest = "/usr/bin/regency-recorder", mode = "755" },
+    { source = "target/release/regency-api", dest = "/usr/bin/regency-api", mode = "755" },
+    { source = "target/release/regency-agent-gateway", dest = "/usr/bin/regency-agent-gateway", mode = "755" },
     { source = "target/release/regency-sourcesync", dest = "/usr/bin/regency-sourcesync", mode = "755" },
     { source = "target/release/regencyctl", dest = "/usr/bin/regencyctl", mode = "755" },
     { source = "../frontend/dist/*", dest = "/usr/share/regency/web/", mode = "644" },
@@ -109,9 +109,9 @@ systemd = "*"
 [package.metadata.generate-rpm.conflicts]
 regency-scheduler = "*"
 regency-runner = "*"
-regency-dbwriter = "*"
-regency-backend = "*"
-regency-endpoint = "*"
+regency-recorder = "*"
+regency-api = "*"
+regency-agent-gateway = "*"
 regency-sourcesync = "*"
 regencyctl = "*"
 regency-frontend = "*"

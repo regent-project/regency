@@ -2,7 +2,7 @@
 //! page: every host (WatchHosts) and the jobs of the last hour (WatchJobs).
 //! The masthead draws the fleet counts and the jobs-in-progress chart from
 //! them; the Live view (map) and the Hosts page use them instead of opening
-//! their own streams. A feed that ends (backend restart, network) is
+//! their own streams. A feed that ends (api restart, network) is
 //! restarted after `RETRY_MS`.
 
 use std::collections::{BTreeMap, HashMap};

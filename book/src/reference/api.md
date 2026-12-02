@@ -1,6 +1,6 @@
 # gRPC API
 
-backend serves one gRPC service, `regency.v1.Regency`
+api serves one gRPC service, `regency.v1.Regency`
 (`regencylib/proto/regency/v1/api.proto`), as gRPC (HTTP/2) and gRPC-Web
 (for browsers). Authenticate with `authorization: Bearer <token>` (a session
 from `Login`, an API token, or an OIDC access token).
@@ -15,16 +15,16 @@ rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
 rpc WatchHosts(WatchHostsRequest) returns (stream HostEvent);
 rpc WatchJobs(WatchJobsRequest) returns (stream JobEvent);
 rpc ListOutcomes(ListOutcomesRequest) returns (ListOutcomesResponse);
-rpc GetOutcome(GetOutcomeRequest) returns (GetOutcomeResponse);
-rpc ListOrders(ListOrdersRequest) returns (ListOrdersResponse);
+rpc GetReport(GetReportRequest) returns (GetReportResponse);
+rpc ListSchedules(ListSchedulesRequest) returns (ListSchedulesResponse);
 rpc ListCatalog(ListCatalogRequest) returns (ListCatalogResponse);
 rpc GetSettings(GetSettingsRequest) returns (GetSettingsResponse);
 rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
 rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
 rpc RunNow(RunNowRequest) returns (Accepted);
-rpc AbortJob(AbortJobRequest) returns (Accepted);
-rpc UpsertOrder(UpsertOrderRequest) returns (Accepted);
-rpc DeleteOrder(DeleteOrderRequest) returns (Accepted);
+rpc CancelJob(AbortJobRequest) returns (Accepted);
+rpc UpsertSchedule(UpsertScheduleRequest) returns (Accepted);
+rpc DeleteSchedule(DeleteScheduleRequest) returns (Accepted);
 rpc SetSettings(SetSettingsRequest) returns (Accepted);
 rpc DeleteHost(DeleteHostRequest) returns (Accepted);
 rpc ApproveCertificate(ApproveCertificateRequest) returns (Accepted);

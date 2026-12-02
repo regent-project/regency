@@ -6,9 +6,9 @@
 //!
 //! ```json
 //! {"timestamp":"2026-11-04T09:23:15.123456Z","level":"info",
-//!  "service":"endpoint","instance":"endpoint-7f9c","version":"0.1.0",
-//!  "target":"endpoint::service","message":"outcome accepted",
-//!  "span":"report_outcome","host_id":"web-01","job_id":"rec:o1:3-a:5900"}
+//!  "service":"agent-gateway","instance":"agent-gateway-7f9c","version":"0.1.0",
+//!  "target":"agent_gateway::service","message":"report accepted",
+//!  "span":"report_run","host_id":"web-01","job_id":"rec:o1:3-a:5900"}
 //! ```
 //!
 //! - fields of the enclosing spans are merged into the line (innermost span
@@ -42,13 +42,13 @@ pub mod fields {
     /// Job id = the task's idempotency key (D7).
     pub const JOB_ID: &str = "job_id";
     pub const HOST_ID: &str = "host_id";
-    /// `assess` / `reach`.
+    /// `assess` / `apply`.
     pub const JOB: &str = "job";
     /// Lifecycle state (`PENDING`, …).
     pub const STATE: &str = "state";
-    pub const ORDER_ID: &str = "order_id";
+    pub const ORDER_ID: &str = "schedule_id";
     pub const COMMAND_ID: &str = "command_id";
-    /// Command kind / routing key (`run`, `order.upsert`, …).
+    /// Command kind / routing key (`run`, `schedule.upsert`, …).
     pub const KIND: &str = "kind";
     /// Command origin (D10).
     pub const ORIGIN: &str = "origin";

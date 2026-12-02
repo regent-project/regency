@@ -1,6 +1,6 @@
 //! First-start preparation of the all-in-one image: random secrets (service
 //! account passwords, session and enrollment keys, bootstrap admin password)
-//! and the endpoint's TLS material (a built-in CA and a server certificate
+//! and the agent gateway's TLS material (a built-in CA and a server certificate
 //! signed by it). Existing files are never overwritten, so a volume on the
 //! state directory keeps them across restarts.
 
@@ -36,7 +36,7 @@ pub struct Prepare {
 #[serde(deny_unknown_fields)]
 pub struct TlsPrepare {
     pub dir: String,
-    /// DNS names of the endpoint's server certificate.
+    /// DNS names of the agent gateway's server certificate.
     pub names: Vec<String>,
     /// D25: also put this machine's hostname, FQDN and IP addresses in it,
     /// so that regops agents on other machines can reach it by any of them.
@@ -109,7 +109,7 @@ fn prepare_tls(tls: &TlsPrepare) -> Result<(), String> {
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
     let dir = PathBuf::from(&tls.dir);
     let (ca_cert, ca_key) = (dir.join("ca.pem"), dir.join("ca.key"));
-    let (cert, key) = (dir.join("endpoint.pem"), dir.join("endpoint.key"));
+    let (cert, key) = (dir.join("agent-gateway.pem"), dir.join("agent-gateway.key"));
     if ca_cert.exists() && cert.exists() {
         return Ok(());
     }
@@ -160,7 +160,7 @@ fn prepare_tls(tls: &TlsPrepare) -> Result<(), String> {
         };
         result.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
-    info!(dir = %dir.display(), names = ?names, "endpoint TLS material generated (built-in CA)");
+    info!(dir = %dir.display(), names = ?names, "agent gateway TLS material generated (built-in CA)");
     Ok(())
 }
 
@@ -289,7 +289,7 @@ mod tests {
             std::fs::read_to_string(dir.join("secrets/a")).unwrap(),
             first
         );
-        let pem = std::fs::read_to_string(dir.join("tls/endpoint.pem")).unwrap();
+        let pem = std::fs::read_to_string(dir.join("tls/agent-gateway.pem")).unwrap();
         assert!(pem.contains("BEGIN CERTIFICATE"));
         // the configured names come first, then this machine's
         let (_, der) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();

@@ -1,4 +1,4 @@
-//! Pages: login, live hosts, host detail (with its expected state explorer),
+//! Pages: login, live hosts, host detail (with its desired state explorer),
 //! live jobs.
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,7 +11,7 @@ use leptos_router::hooks::{use_params_map, use_query_map};
 use crate::Session;
 use crate::client::api::{self, host_event, job_event};
 use crate::client::{authed, client, command_id, format_ms, save_token};
-use crate::expected::{HostStateExplorer, job_label};
+use crate::desired::{HostStateExplorer, job_label};
 use crate::labels::{HostLabels, LabelSelector};
 
 /// Run `task` until the component is dropped.
@@ -26,10 +26,10 @@ pub fn spawn_scoped(task: impl std::future::Future<Output = ()> + 'static) {
 /// What a host's colour means (D23, D30): the **worst** of its states per
 /// assignment ([`link_state`]), or why there is none to trust:
 /// `unassigned` (no assignment), `invalid` (assignments that cannot be
-/// composed). Defined hosts without outcome have compliance `never_run`
+/// composed). Defined hosts without report have compliance `never_run`
 /// (`hostdefs::never_run_hosts`).
 pub fn host_state(host: &api::HostSummary) -> &str {
-    // D28: a proactive host checks its own state: its colour is its last
+    // D28: an agent-based host checks its own state: its colour is its last
     // pass's, assigned or not
     if !host.agent.is_empty() {
         return &host.compliance;
@@ -39,7 +39,7 @@ pub fn host_state(host: &api::HostSummary) -> &str {
     } else if !host.assignment_error.is_empty() {
         "invalid"
     } else if host.assignment_states.is_empty() {
-        // a backend from before D30: one state for the whole effective state
+        // a api from before D30: one state for the whole effective state
         if host.compliance != "unknown" && host.state_revision != host.effective_revision {
             "outdated"
         } else {
@@ -59,7 +59,7 @@ pub fn host_state(host: &api::HostSummary) -> &str {
 
 /// D30: a host's state for one of its assignments: its newest check of
 /// that assignment, `outdated` when the assignment changed since. A
-/// proactive host's pass counts for each (D28).
+/// agent-based host's pass counts for each (D28).
 pub fn link_state<'a>(host: &'a api::HostSummary, status: &'a api::AssignmentStatus) -> &'a str {
     if !host.agent.is_empty() {
         &host.compliance
@@ -99,9 +99,9 @@ pub fn assignment_states(host: &api::HostSummary) -> impl IntoView + use<> {
 /// How bad a state is, for the worst of several (D30).
 pub fn severity(state: &str) -> u8 {
     match state {
-        "not_compliant" | "reach_failed" | "error" => 4,
-        "aborted" | "invalid" => 3,
-        "compliant" | "reach_success" => 1,
+        "non_compliant" | "failed" | "error" => 4,
+        "cancelled" | "invalid" => 3,
+        "compliant" | "remediated" => 1,
         _ => 2,
     }
 }
@@ -123,10 +123,10 @@ pub fn assignments_line(host: &api::HostSummary) -> impl IntoView + use<> {
     }
 }
 
-/// D28: a proactive host's agent, where its expected state comes from and
+/// D28: an agent-based host's agent, where its desired state comes from and
 /// how that compares with regency (`dt`/`dd` pairs of a host's `dl`).
 pub fn agent_lines(host: &api::HostSummary) -> impl IntoView + use<> {
-    let proactive = !host.agent.is_empty();
+    let agent_based = !host.agent.is_empty();
     let short = |sha: &str| sha.chars().take(10).collect::<String>();
     let source = [
         host.agent_repo.as_str(),
@@ -159,16 +159,16 @@ pub fn agent_lines(host: &api::HostSummary) -> impl IntoView + use<> {
     let revision = short(&host.agent_revision);
     let drift = host.state_drift.clone();
     let agent = format!("{} {}", host.agent, host.agent_version);
-    proactive.then(|| {
+    agent_based.then(|| {
         view! {
-            <dt>"Proactive"</dt><dd>{agent}</dd>
+            <dt>"Agent-based"</dt><dd>{agent}</dd>
             <dt>"Its state"</dt><dd>{if source.is_empty() { "—".to_string() } else { source }}</dd>
             <dt>"Commit"</dt><dd>
                 {if revision.is_empty() { "—".to_string() } else { revision }} " "
                 <span class=format!("badge repo-{}", host.repo_status) title=status_title>{status}</span>
             </dd>
             {(!drift.is_empty()).then(|| view! {
-                <dt>"Drift"</dt><dd class="drift" title="Its Git expected state differs from its assignment's final state">{format!("⚠ {drift}")}</dd>
+                <dt>"Drift"</dt><dd class="drift" title="Its Git desired state differs from its assignment's final state">{format!("⚠ {drift}")}</dd>
             })}
         }
     })
@@ -179,7 +179,7 @@ pub fn badge(state: String) -> impl IntoView {
     view! { <span class=class>{humanize(&state)}</span> }
 }
 
-/// A state as shown in a pill: `NOT_COMPLIANT` / `not_compliant` → `Not compliant`.
+/// A state as shown in a pill: `NOT_COMPLIANT` / `non_compliant` → `Not compliant`.
 pub fn humanize(state: &str) -> String {
     let text = state.replace('_', " ").to_lowercase();
     let mut chars = text.chars();
@@ -282,7 +282,7 @@ pub fn WhoAmI() -> impl IntoView {
 
 /// Live updates are applied in batches: the first message of a batch, then
 /// whatever else arrives within this delay. Thousands of hosts (the initial
-/// snapshot, a recurring order firing on a whole assignment) then cost a few
+/// snapshot, a schedule firing on a whole assignment) then cost a few
 /// signal updates instead of one per message.
 const BATCH_MS: i32 = 150;
 
@@ -657,7 +657,7 @@ pub fn Hosts() -> impl IntoView {
             <p class="error">{move || error.get()}</p>
         </Show>
         <table>
-            <thead><tr><th>"Host"</th><th>"State"</th><th>"Address"</th><th>"Defined by"</th><th>"Last outcome"</th><th>"Last seen"</th><th>"Labels"</th><th>"Assignments"</th></tr></thead>
+            <thead><tr><th>"Host"</th><th>"State"</th><th>"Address"</th><th>"Defined by"</th><th>"Last report"</th><th>"Last seen"</th><th>"Labels"</th><th>"Assignments"</th></tr></thead>
             <tbody>
                 <For each=move || {
                     let defs = definitions.get();
@@ -674,14 +674,14 @@ pub fn Hosts() -> impl IntoView {
                     <tr>
                         <td><a href=format!("/hosts/{}", host.host_id)>{host.host_id.clone()}</a>
                             {host.conflicting.then(|| view! { " " <span class="badge error">"conflicting definitions"</span> })}
-                            {(!host.pending_fingerprints.is_empty()).then(|| view! { " " <span class="badge aborted">"certificate pending"</span> })}
+                            {(!host.pending_fingerprints.is_empty()).then(|| view! { " " <span class="badge cancelled">"certificate pending"</span> })}
                         </td>
                         <td>{badge(host_state(&host).to_string())}
                             {(!host.error.is_empty()).then(|| view! { <div class="muted">{host.error.clone()}</div> })}</td>
                         <td>{addresses.join(", ")}</td>
                         <td>{def_sources.join(", ")}
-                            {agent.map(|a| view! { " " <span class="badge" title="Reports by itself (proactive host)">{a}</span> })}
-                            {undefined.then(|| view! { <span class="muted" title="Outcomes only: no definition tells runners how to reach it">"—"</span> })}
+                            {agent.map(|a| view! { " " <span class="badge" title="Reports by itself (agent-based host)">{a}</span> })}
+                            {undefined.then(|| view! { <span class="muted" title="Reports only: no definition tells runners how to reach it">"—"</span> })}
                         </td>
                         <td><span class="ts">{format_ms(host.state_at)}</span></td>
                         <td><span class="ts">{format_ms(host.last_seen)}</span></td>
@@ -788,8 +788,8 @@ pub fn HostPage() -> impl IntoView {
     let logs_open = RwSignal::new(std::collections::BTreeSet::<String>::new());
 
     // history
-    let outcomes = RwSignal::new(Vec::<api::OutcomeSummary>::new());
-    // expanded history rows: job id -> its outcome (None while loading),
+    let reports = RwSignal::new(Vec::<api::ReportSummary>::new());
+    // expanded history rows: job id -> its report (None while loading),
     // kept when collapsed so reopening needs no request
     let expanded = RwSignal::new(BTreeMap::<String, Option<String>>::new());
     let fetched = RwSignal::new(BTreeMap::<String, String>::new());
@@ -798,17 +798,17 @@ pub fn HostPage() -> impl IntoView {
         move || {
             let host_id = host_id.clone();
             spawn_local(async move {
-                let request = api::ListOutcomesRequest {
-                    filter: Some(api::list_outcomes_request::Filter::HostId(host_id)),
+                let request = api::ListReportsRequest {
+                    filter: Some(api::list_reports_request::Filter::HostId(host_id)),
                     page_size: 50,
                     page_token: String::new(),
                 };
                 match client()
-                    .list_outcomes(authed(request, &session.token()))
+                    .list_reports(authed(request, &session.token()))
                     .await
                 {
                     Ok(response) => {
-                        let _ = outcomes.try_set(response.into_inner().outcomes);
+                        let _ = reports.try_set(response.into_inner().reports);
                     }
                     Err(status) => {
                         session.check(&status);
@@ -819,7 +819,7 @@ pub fn HostPage() -> impl IntoView {
         }
     };
     load_history();
-    let toggle_outcome = move |job_id: String, month: String| {
+    let toggle_report = move |job_id: String, month: String| {
         if expanded.with_untracked(|e| e.contains_key(&job_id)) {
             expanded.update(|e| {
                 e.remove(&job_id);
@@ -838,8 +838,8 @@ pub fn HostPage() -> impl IntoView {
         spawn_local(async move {
             let key = job_id.clone();
             match client()
-                .get_outcome(authed(
-                    api::GetOutcomeRequest { job_id, month },
+                .get_report(authed(
+                    api::GetReportRequest { job_id, month },
                     &session.token(),
                 ))
                 .await
@@ -891,7 +891,7 @@ pub fn HostPage() -> impl IntoView {
             });
         }
     };
-    // D8: manual deletion of the host and its jobs/outcomes
+    // D8: manual deletion of the host and its jobs/reports
     let delete_host = {
         let host_id = host_id.clone();
         move || {
@@ -899,7 +899,7 @@ pub fn HostPage() -> impl IntoView {
             let confirmed = web_sys::window()
                 .and_then(|w| {
                     w.confirm_with_message(&format!(
-                        "Delete {host_id} and all its jobs and outcomes? It comes back if it reports again."
+                        "Delete {host_id} and all its jobs and reports? It comes back if it reports again."
                     ))
                     .ok()
                 })
@@ -941,7 +941,7 @@ pub fn HostPage() -> impl IntoView {
     view! {
         <h1>{host_id.clone()}</h1>
         <Show when=move || ready.get() && summary.with(Option::is_none)>
-            <p class="muted">"No outcome yet for this host: it appears on the map after its first job."</p>
+            <p class="muted">"No report yet for this host: it appears on the map after its first job."</p>
         </Show>
         <Show when=move || error.get().is_some()>
             <p class="error">{move || error.get()}</p>
@@ -953,7 +953,7 @@ pub fn HostPage() -> impl IntoView {
                     <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} " " <span class="muted">{host.error.clone()}</span></dd>
                     <dt>"Assignments"</dt><dd>{assignments_line(&host)}{assignment_states(&host)}</dd>
                     {agent_lines(&host)}
-                    <dt>"Last outcome"</dt><dd><span class="ts">{format_ms(host.state_at)}</span></dd>
+                    <dt>"Last report"</dt><dd><span class="ts">{format_ms(host.state_at)}</span></dd>
                     <dt>"First seen"</dt><dd><span class="ts">{format_ms(host.first_seen)}</span></dd>
                     <dt>"Last seen"</dt><dd><span class="ts">{format_ms(host.last_seen)}</span></dd>
                     <dt>"Labels"</dt><dd>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</dd>
@@ -974,7 +974,7 @@ pub fn HostPage() -> impl IntoView {
         <crate::hostdefs::HostDefinitions host_id=host_id.clone() />
         <h2>"Live"</h2>
         <crate::live::HostLive running=running />
-        <h2>"Effective expected state"</h2>
+        <h2>"Effective desired state"</h2>
         <HostStateExplorer host=explored />
         <p class="muted">{move || message.get()}</p>
 
@@ -983,10 +983,10 @@ pub fn HostPage() -> impl IntoView {
         <table>
             <thead><tr><th>"Finished"</th><th>"Job"</th><th>"Result"</th><th>"Origin"</th><th></th></tr></thead>
             <tbody>
-                <For each=move || outcomes.get() key=|o| o.job_id.clone() let:outcome>
+                <For each=move || reports.get() key=|o| o.job_id.clone() let:report>
                     {
-                        let (job_id, month) = (outcome.job_id.clone(), outcome.month.clone());
-                        let toggle = toggle_outcome;
+                        let (job_id, month) = (report.job_id.clone(), report.month.clone());
+                        let toggle = toggle_report;
                         let open = Memo::new({
                             let job_id = job_id.clone();
                             move |_| expanded.with(|e| e.contains_key(&job_id))
@@ -999,7 +999,7 @@ pub fn HostPage() -> impl IntoView {
                             let job_id = job_id.clone();
                             move |_| logs_open.with(|l| l.contains(&job_id))
                         });
-                        let has_log = outcome.run_log.is_some();
+                        let has_log = report.run_log.is_some();
                         let toggle_log = {
                             let job_id = job_id.clone();
                             move |_| logs_open.update(|l| {
@@ -1008,30 +1008,30 @@ pub fn HostPage() -> impl IntoView {
                                 }
                             })
                         };
-                        let (log_job, log_month, finished_at) = (job_id.clone(), month.clone(), outcome.finished_at);
+                        let (log_job, log_month, finished_at) = (job_id.clone(), month.clone(), report.finished_at);
                         view! {
                             <tr class:expanded=open>
-                                <td><span class="ts">{format_ms(outcome.finished_at)}</span></td>
-                                <td>{job_label(outcome.job)} {outcome.one_shot.then(|| view! { <span class="tag" title="One-shot attribute: kept in history, does not set the host's state">"one-shot"</span> })}</td>
-                                <td>{badge(outcome.compliance.clone())} " " <span class="muted">{outcome.error.clone()}</span></td>
-                                <td class="muted">{outcome.origin.clone()}</td>
+                                <td><span class="ts">{format_ms(report.finished_at)}</span></td>
+                                <td>{job_label(report.mode)} {report.ad_hoc.then(|| view! { <span class="tag" title="Ad hoc attribute: kept in history, does not set the host's state">"ad hoc"</span> })}</td>
+                                <td>{badge(report.compliance.clone())} " " <span class="muted">{report.error.clone()}</span></td>
+                                <td class="muted">{report.origin.clone()}</td>
                                 <td><button aria-expanded=move || open.get().to_string() on:click=move |_| toggle(job_id.clone(), month.clone())>
                                     {move || if open.get() { "Hide" } else { "Details" }}</button>
                                     {has_log.then(|| view! {
                                         " " <button aria-expanded=move || log_open.get().to_string() on:click=toggle_log.clone()>
                                             {move || if log_open.get() { "Hide log" } else { "Log" }}</button>
                                     })}
-                                    " " {crate::live::log_badge(outcome.run_log.as_ref())}</td>
+                                    " " {crate::live::log_badge(report.run_log.as_ref())}</td>
                             </tr>
                             <Show when=move || log_open.get()>
-                                <tr class="outcome-detail">
+                                <tr class="report-detail">
                                     <td colspan="5">
                                         <crate::live::RunLogView job_id=log_job.clone() month=log_month.clone() finished_at=finished_at />
                                     </td>
                                 </tr>
                             </Show>
                             <Show when=move || open.get()>
-                                <tr class="outcome-detail">
+                                <tr class="report-detail">
                                     <td colspan="5">
                                         {move || match body.get() {
                                             Some(json) => view! { <pre>{json}</pre> }.into_any(),
@@ -1077,8 +1077,8 @@ pub type Flashes = HashMap<String, f64>;
 pub const FLASH_MS: f64 = 1_500.0;
 
 /// Jobs that appeared in a batch already finished: their host was never
-/// drawn as running (the job was quick, its PENDING / STARTED updates were
-/// merged by CouchDB's `_changes` or by the backend for a slow client, or
+/// drawn as running (the job was quick, its PENDING / RUNNING updates were
+/// merged by CouchDB's `_changes` or by the api for a slow client, or
 /// fell in the same batch). Their hosts, to flash. Only jobs new after the
 /// snapshot count; regops passes never have a running state (D7), they do
 /// not flash.
@@ -1196,14 +1196,14 @@ pub fn Jobs() -> impl IntoView {
         list.truncate(500);
         list
     };
-    let abort = move |job_id: String| {
+    let cancel = move |job_id: String| {
         spawn_local(async move {
-            let request = api::AbortJobRequest {
-                command_id: command_id("abort"),
+            let request = api::CancelJobRequest {
+                command_id: command_id("cancel"),
                 job_id,
             };
-            if let Err(status) = client().abort_job(authed(request, &session.token())).await {
-                let _ = error.try_set(Some(format!("abort refused: {}", status.message())));
+            if let Err(status) = client().cancel_job(authed(request, &session.token())).await {
+                let _ = error.try_set(Some(format!("cancel refused: {}", status.message())));
             }
         });
     };
@@ -1219,9 +1219,9 @@ pub fn Jobs() -> impl IntoView {
             <tbody>
                 <For each=sorted key=|j| (j.job_id.clone(), j.state.clone(), j.updated_at) let:job>
                     {
-                        let running = job.state == "PENDING" || job.state == "STARTED";
+                        let running = job.state == "PENDING" || job.state == "RUNNING";
                         let live = crate::live::is_running(&job.state);
-                        let has_outcome = !job.outcome_month.is_empty();
+                        let has_report = !job.report_month.is_empty();
                         let job_id = job.job_id.clone();
                         let is_open = Memo::new({
                             let job_id = job_id.clone();
@@ -1240,12 +1240,12 @@ pub fn Jobs() -> impl IntoView {
                             <tr>
                                 <td><span class="ts">{format_ms(job.created_at)}</span></td>
                                 <td><a href=format!("/hosts/{}", job.host_id)>{job.host_id.clone()}</a></td>
-                                <td>{job_label(job.job)}</td>
+                                <td>{job_label(job.mode)}</td>
                                 <td>{badge(job.state.clone())}</td>
                                 <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} " " <span class="muted">{job.error.clone()}</span></td>
                                 <td class="muted">{job.origin.clone()}</td>
                                 <td>
-                                    {(live || has_outcome).then(|| view! {
+                                    {(live || has_report).then(|| view! {
                                         <button aria-expanded=move || is_open.get().to_string() on:click=toggle.clone()>
                                             {move || match (is_open.get(), live) {
                                                 (true, _) => "Hide",
@@ -1253,18 +1253,18 @@ pub fn Jobs() -> impl IntoView {
                                                 (false, false) => "Log",
                                             }}</button> " "
                                     })}
-                                    {running.then(|| view! { <button on:click=move |_| abort(job_id.clone())>"Abort"</button> })}
+                                    {running.then(|| view! { <button on:click=move |_| cancel(job_id.clone())>"Cancel"</button> })}
                                 </td>
                             </tr>
                             <Show when=move || is_open.get()>
-                                <tr class="outcome-detail">
+                                <tr class="report-detail">
                                     <td colspan="7">
                                         {
                                             let job = detail_job.clone();
                                             if live {
                                                 view! { <crate::live::LiveJob job=job /> }.into_any()
                                             } else {
-                                                view! { <crate::live::RunLogView job_id=job.job_id.clone() month=job.outcome_month.clone() finished_at=job.updated_at /> }.into_any()
+                                                view! { <crate::live::RunLogView job_id=job.job_id.clone() month=job.report_month.clone() finished_at=job.updated_at /> }.into_any()
                                             }
                                         }
                                     </td>
@@ -1295,39 +1295,39 @@ mod tests {
     #[test]
     fn hosts_of_jobs_only_seen_finished_flash() {
         let mut jobs: BTreeMap<String, api::JobSummary> = [
-            ("seen".to_string(), job("seen", "h1", "STARTED", "c")),
-            ("old".to_string(), job("old", "h2", "FINISHED", "c")),
+            ("seen".to_string(), job("seen", "h1", "RUNNING", "c")),
+            ("old".to_string(), job("old", "h2", "COMPLETED", "c")),
         ]
         .into();
         let hosts = finished_unseen(
             &mut jobs,
             vec![
                 // in the snapshot: never flashes
-                (job("snap", "h0", "FINISHED", "c"), false),
+                (job("snap", "h0", "COMPLETED", "c"), false),
                 // drawn running before: no flash
-                (job("seen", "h1", "FINISHED", "c"), true),
+                (job("seen", "h1", "COMPLETED", "c"), true),
                 // already known finished (resent): no flash
-                (job("old", "h2", "FINISHED", "c"), true),
-                // PENDING and FINISHED in one batch: never drawn running
+                (job("old", "h2", "COMPLETED", "c"), true),
+                // PENDING and COMPLETED in one batch: never drawn running
                 (job("quick", "h3", "PENDING", "c"), true),
-                (job("quick", "h3", "FINISHED", "c"), true),
+                (job("quick", "h3", "COMPLETED", "c"), true),
                 // only seen finished
-                (job("merged", "h4", "FINISHED", "c"), true),
+                (job("merged", "h4", "COMPLETED", "c"), true),
                 // still running: drawn running anyway
-                (job("new", "h5", "STARTED", "c"), true),
+                (job("new", "h5", "RUNNING", "c"), true),
                 // regops passes never run visibly
-                (job("pass", "h6", "FINISHED", "regops"), true),
+                (job("pass", "h6", "COMPLETED", "regops"), true),
             ],
         );
         assert_eq!(hosts, ["h3", "h4"]);
         assert_eq!(jobs.len(), 7);
-        assert_eq!(jobs["seen"].state, "FINISHED");
+        assert_eq!(jobs["seen"].state, "COMPLETED");
     }
 
     fn host() -> api::HostSummary {
         api::HostSummary {
             host_id: "web-01".into(),
-            compliance: "not_compliant".into(),
+            compliance: "non_compliant".into(),
             labels: [("env".to_string(), "prod".to_string())]
                 .into_iter()
                 .collect(),
@@ -1346,7 +1346,7 @@ mod tests {
         assert!(ok("WEB"));
         assert!(ok("prod web-01"));
         assert!(ok("env=prod"));
-        assert!(ok("not compliant"));
+        assert!(ok("non compliant"));
         assert!(ok("git/web"));
         assert!(!ok("staging"));
         assert!(!ok("web staging"));

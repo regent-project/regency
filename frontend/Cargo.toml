@@ -27,7 +27,7 @@ console_error_panic_hook = "0.1"
 [build-dependencies]
 tonic-prost-build = "0.14"
 
-# Packages (D20): web client files for backend's frontend_dir. Build the files
+# Packages (D20): web client files for api's frontend_dir. Build the files
 # first (trunk build --release), then: cargo deb -p frontend --no-build /
 # cargo generate-rpm -p frontend
 [package.metadata.deb]
@@ -35,7 +35,7 @@ name = "regency-frontend"
 maintainer = "Romain SUZANNE <romzorus591@gmail.com>"
 copyright = "2026, Romain SUZANNE"
 license-file = ["../LICENSE", "0"]
-extended-description = "regency web client (static files), served by regency-backend (frontend_dir) or any web server."
+extended-description = "regency web client (static files), served by regency-api (frontend_dir) or any web server."
 depends = ""
 section = "admin"
 priority = "optional"

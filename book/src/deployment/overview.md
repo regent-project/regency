@@ -17,8 +17,8 @@ Kubernetes).
 
 - RabbitMQ (≥ 3 nodes, quorum queues, streams) and CouchDB (≥ 3 nodes): see
   [RabbitMQ and CouchDB](infrastructure.md).
-- TLS material: a CA for internal links, certificates for backend and the
-  endpoint, client certificates at security level 3.
+- TLS material: a CA for internal links, certificates for api and the
+  agent gateway, client certificates at security level 3.
 - Run `regencyctl init` once (and after upgrades); it is idempotent.
 - Decide your [security levels](../operations/security.md): production
   should run at 3 inside and outside.

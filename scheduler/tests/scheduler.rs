@@ -1,4 +1,4 @@
-//! End-to-end: the scheduler binary fires an order and expands a run command.
+//! End-to-end: the scheduler binary fires a schedule and expands a run command.
 //! `cargo test -p scheduler -- --ignored` (docker; or REGENCY_TEST_EXTERNAL=1).
 
 use std::collections::BTreeMap;
@@ -11,14 +11,14 @@ use regencylib::amqp::Publisher;
 use regencylib::couch::Couch;
 use regencylib::messages::*;
 use regencylib::model::*;
-use regencylib::schedule::Schedule;
+use regencylib::recurrence::Recurrence;
 use regencylib::selector::HostSelector;
 use regencylib::testing::{infra, unique};
 use regencylib::topology::{self, EX_COMMANDS, EX_TASKS};
-use regent_sdk::ExpectedState;
-use regent_sdk::hosts::handlers::{ConnectionMethod, TargetUser};
+use regent_sdk::DesiredState;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
-use regent_sdk::task::Job;
+use regent_sdk::hosts::transports::{Connection, TargetUser};
+use regent_sdk::task::Mode;
 
 async fn put<T: serde::Serialize>(couch: &Couch, db: &str, id: &str, doc: T) {
     couch.put(db, &Stored::new(id, doc)).await.unwrap();
@@ -26,7 +26,7 @@ async fn put<T: serde::Serialize>(couch: &Couch, db: &str, id: &str, doc: T) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker"]
-async fn scheduler_fires_orders_and_runs() {
+async fn scheduler_fires_schedules_and_runs() {
     let infra = infra().await;
     let couch = Couch::from_config(&infra.couchdb, &infra.secrets)
         .await
@@ -56,15 +56,15 @@ async fn scheduler_fires_orders_and_runs() {
         builder: ManagedHostBuilder::new(
             &host,
             "localhost",
-            Some(ConnectionMethod::Localhost(TargetUser::current_user())),
+            Some(Connection::Localhost(TargetUser::current_user())),
         ),
         labels: BTreeMap::from([("role".to_string(), "web".to_string())]),
         pool: Some(pool.clone()),
     }));
-    let state = item(CatalogBody::ExpectedState(ExpectedStateDef {
+    let state = item(CatalogBody::DesiredState(DesiredStateDef {
         source_id: source.clone(),
         name: "base".into(),
-        state: ExpectedState::new(),
+        state: DesiredState::new(),
     }));
     let assignment = item(CatalogBody::Assignment(AssignmentDef {
         source_id: source.clone(),
@@ -72,16 +72,16 @@ async fn scheduler_fires_orders_and_runs() {
         // D29: the assignment selects its hosts by labels
         selector: regencylib::labels::LabelSelector::parse(r#"{role="web"}"#).unwrap(),
         priority: 0,
-        expected_states: vec![format!("{source}/base")],
+        desired_states: vec![format!("{source}/base")],
     }));
     for doc in [&source_item, &hostdef, &state, &assignment] {
         put(&couch, DB_CATALOG, &doc.doc_id(), doc).await;
     }
-    let order = |id: &str, author: &str| Order {
-        order_id: id.to_string(),
-        schedule: Schedule::Every { seconds: 2 },
+    let schedule = |id: &str, author: &str| Schedule {
+        schedule_id: id.to_string(),
+        recurrence: Recurrence::Every { seconds: 2 },
         assignment: format!("{source}/web"),
-        job: Job::Assess,
+        mode: Mode::Assess,
         pool: None,
         author: author.to_string(),
         author_groups: vec![],
@@ -92,15 +92,15 @@ async fn scheduler_fires_orders_and_runs() {
     put(
         &couch,
         DB_ORDERS,
-        &order_doc_id(&allowed),
-        order(&allowed, "User::\"admin\""),
+        &schedule_doc_id(&allowed),
+        schedule(&allowed, "User::\"admin\""),
     )
     .await;
     put(
         &couch,
         DB_ORDERS,
-        &order_doc_id(&denied),
-        order(&denied, "User::\"nobody\""),
+        &schedule_doc_id(&denied),
+        schedule(&denied, "User::\"nobody\""),
     )
     .await;
 
@@ -170,7 +170,7 @@ external = 1
 shards = 4
 lock_retry_sec = 1
 [topology]
-reach_partitions = 2
+apply_partitions = 2
 "#,
         amqp = infra.rabbitmq.url,
         couch = infra.couchdb.url,
@@ -185,7 +185,7 @@ reach_partitions = 2
         .spawn()
         .unwrap();
 
-    // the allowed order fires (with a TTL), the denied one never does
+    // the allowed schedule fires (with a TTL), the denied one never does
     let delivery = tokio::time::timeout(Duration::from_secs(20), tasks.next())
         .await
         .expect("a task")
@@ -198,22 +198,18 @@ reach_partitions = 2
     assert!(key.ends_with(&format!(":{host}")));
     assert_eq!(envelope.header.origin, allowed);
     assert!(
-        envelope.header.state_revision.is_some() && !envelope.header.one_shot,
+        envelope.header.state_revision.is_some() && !envelope.header.ad_hoc,
         "effective state (D23)"
     );
-    // D30: the order's assignment only
+    // D30: the schedule's assignment only
     assert_eq!(
         envelope.header.assignment.as_deref(),
         Some(format!("{source}/web").as_str())
     );
     assert!(delivery.properties.expiration().is_some());
     assert!(
-        envelope
-            .task
-            .managed_host_builder()
-            .host_connection_method
-            .is_some(),
-        "the host's connection method"
+        envelope.task.managed_host_builder().connection.is_some(),
+        "the host's connection"
     );
 
     // a run command
@@ -224,8 +220,8 @@ reach_partitions = 2
         "User::\"admin\"",
         CommandBody::Run(RunCommand {
             selector: HostSelector::hosts([host.clone()]),
-            one_shot: None,
-            job: Job::Reach,
+            ad_hoc: None,
+            mode: Mode::Apply,
             pool: None,
         }),
     );
@@ -246,7 +242,7 @@ reach_partitions = 2
         let key = envelope.task.idempotency_key();
         assert!(
             !key.starts_with(&format!("rec:{denied}:")),
-            "denied order fired"
+            "denied schedule fired"
         );
         // D30: one task per assignment of the host
         if key == run_key(&command_id, &host, Some(&format!("{source}/web"))) {
@@ -254,7 +250,7 @@ reach_partitions = 2
                 envelope.header.assignment.as_deref(),
                 Some(format!("{source}/web").as_str())
             );
-            assert_eq!(envelope.task.job(), Job::Reach);
+            assert_eq!(envelope.task.mode(), Mode::Apply);
             assert!(
                 delivery
                     .routing_key
@@ -269,14 +265,14 @@ reach_partitions = 2
     child.kill().await.unwrap();
     for q in [
         topology::assess_queue(&pool),
-        topology::reach_queue(&pool, 2, 0),
-        topology::reach_queue(&pool, 2, 1),
+        topology::apply_queue(&pool, 2, 0),
+        topology::apply_queue(&pool, 2, 1),
     ] {
         let _ = channel
             .queue_delete(q.as_str().into(), Default::default())
             .await;
     }
-    for id in [order_doc_id(&allowed), order_doc_id(&denied)] {
+    for id in [schedule_doc_id(&allowed), schedule_doc_id(&denied)] {
         if let Some(stored) = couch
             .get::<serde_json::Value>(DB_ORDERS, &id)
             .await

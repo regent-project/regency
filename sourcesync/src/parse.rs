@@ -2,15 +2,15 @@
 //! `path`:
 //!
 //! - `hosts/<file>.yaml`: hosts, in regent-sdk inventory YAML (`Hosts`,
-//!   `DefaultConnectionMethod`, `GlobalVars`), plus regency keys `Labels`
+//!   `DefaultConnection`, `GlobalVars`), plus regency keys `Labels`
 //!   and `Pool` at the top and on each host. Top-level values are copied
 //!   into each host of the file (conveniences of the file: regency has no
 //!   inventory defaults, D26); a host's own values win.
-//! - `expected_states/<name>.yaml`: a regent-sdk `ExpectedState`;
+//! - `desired_states/<name>.yaml`: a regent-sdk `DesiredState`;
 //! - `assignments/<name>.yaml` (D23, D27, D29): `Selector` (a label
 //!   selector, `{env="prod", role=~"web|api"}`; `{}` = every host),
-//!   `ExpectedStates` (names of this source or `<source>/<name>`, base
-//!   first, last wins; `ExpectedState` for one) and `Priority` (integer,
+//!   `DesiredStates` (names of this source or `<source>/<name>`, base
+//!   first, last wins; `DesiredState` for one) and `Priority` (integer,
 //!   default 0: order among a host's assignments, lower first).
 //! - `inventories/` is gone (D29): its files are errors.
 //!
@@ -20,11 +20,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use regencylib::labels::LabelSelector;
-use regencylib::model::{AssignmentDef, CatalogBody, CatalogItem, ExpectedStateDef, HostDef};
+use regencylib::model::{AssignmentDef, CatalogBody, CatalogItem, DesiredStateDef, HostDef};
 use regencylib::validate::reject_inline_secrets;
-use regent_sdk::hosts::handlers::ConnectionMethod;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
-use regent_sdk::state::ExpectedState;
+use regent_sdk::hosts::transports::Connection;
+use regent_sdk::state::DesiredState;
 use yaml_serde::Value;
 
 /// A file of the tree: path relative to the source's `path`, content.
@@ -54,16 +54,16 @@ fn stem<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
         .or_else(|| rest.strip_suffix(".yml"))
 }
 
-/// `assignments/<name>.yaml` (D23, D27, D29): a selector, `ExpectedStates`
-/// base first (last wins) or `ExpectedState` for one, a priority.
+/// `assignments/<name>.yaml` (D23, D27, D29): a selector, `DesiredStates`
+/// base first (last wins) or `DesiredState` for one, a priority.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct AssignmentFile {
     selector: String,
     #[serde(default)]
-    expected_states: Vec<String>,
+    desired_states: Vec<String>,
     #[serde(default)]
-    expected_state: Option<String>,
+    desired_state: Option<String>,
     #[serde(default)]
     priority: i32,
 }
@@ -89,18 +89,18 @@ fn parse_assignment(source_id: &str, name: &str, text: &str) -> Result<Assignmen
             e
         }
     })?;
-    if file.expected_state.is_some() && !file.expected_states.is_empty() {
-        return Err("`ExpectedState` and `ExpectedStates` together: keep one".to_string());
+    if file.desired_state.is_some() && !file.desired_states.is_empty() {
+        return Err("`DesiredState` and `DesiredStates` together: keep one".to_string());
     }
     let def = AssignmentDef {
         source_id: source_id.to_string(),
         name: name.to_string(),
         selector: LabelSelector::parse(&file.selector).map_err(|e| format!("Selector: {e}"))?,
         priority: file.priority,
-        expected_states: file
-            .expected_states
+        desired_states: file
+            .desired_states
             .iter()
-            .chain(&file.expected_state)
+            .chain(&file.desired_state)
             .map(|state| qualify(source_id, state))
             .collect(),
     };
@@ -115,8 +115,7 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
     let _name: Option<String> = take(mapping, "Name")?;
     let pool: Option<String> = take(mapping, "Pool")?;
     let labels: BTreeMap<String, String> = take(mapping, "Labels")?.unwrap_or_default();
-    let default_connection_method: Option<ConnectionMethod> =
-        take(mapping, "DefaultConnectionMethod")?;
+    let default_connection: Option<Connection> = take(mapping, "DefaultConnection")?;
     let global_vars: Option<HashMap<String, String>> = take(mapping, "GlobalVars")?;
     let raw_hosts: Vec<Value> = take(mapping, "Hosts")?.unwrap_or_default();
     if let Some((key, _)) = mapping.iter().next() {
@@ -129,10 +128,10 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
         let host_pool: Option<String> = take(host, "Pool")?;
         let mut builder: ManagedHostBuilder =
             yaml_serde::from_value(raw).map_err(|e| format!("host: {e}"))?;
-        if builder.host_connection_method.is_none()
-            && let Some(method) = &default_connection_method
+        if builder.connection.is_none()
+            && let Some(method) = &default_connection
         {
-            builder.set_connection_method(method.clone());
+            builder.set_connection(method.clone());
         }
         if let Some(global) = &global_vars {
             let mut vars = global.clone();
@@ -173,9 +172,9 @@ pub fn parse(source_id: &str, sha: &str, files: &[File]) -> (Vec<CatalogItem>, V
                 continue;
             }
         };
-        if let Some(name) = stem(&file.path, "expected_states") {
-            match yaml_serde::from_str::<ExpectedState>(text) {
-                Ok(state) => items.push(item(CatalogBody::ExpectedState(ExpectedStateDef {
+        if let Some(name) = stem(&file.path, "desired_states") {
+            match yaml_serde::from_str::<DesiredState>(text) {
+                Ok(state) => items.push(item(CatalogBody::DesiredState(DesiredStateDef {
                     source_id: source_id.to_string(),
                     name: name.to_string(),
                     state,
@@ -254,7 +253,7 @@ mod tests {
                 r#"
 Pool: dmz
 Labels: { role: web }
-DefaultConnectionMethod: !Ssh2
+DefaultConnection: !Ssh2
   AuthMethod: !UsernamePassword
     SecRef: web_creds
     Provider: files
@@ -267,10 +266,10 @@ Hosts:
     Pool: edge
 "#,
             ),
-            file("expected_states/base.yaml", "Attributes: []\n"),
+            file("desired_states/base.yaml", "Attributes: []\n"),
             file(
                 "assignments/front.yaml",
-                "Selector: '{role=\"web\"}'\nPriority: 10\nExpectedStates: [base, other/web]\n",
+                "Selector: '{role=\"web\"}'\nPriority: 10\nDesiredStates: [base, other/web]\n",
             ),
             file("README.md", "ignored"),
             file("hosts/nested/x.yaml", "ignored"),
@@ -284,7 +283,7 @@ Hosts:
                 [
                     "hostdef:git1:web-01",
                     "hostdef:git1:web-02",
-                    "expected_state:git1:base",
+                    "desired_state:git1:base",
                     "assignment:git1:front"
                 ]
                 .map(String::from)
@@ -303,10 +302,7 @@ Hosts:
         assert_eq!(web01.labels.get("role").map(String::as_str), Some("web"));
         assert_eq!(web01.labels.get("env").map(String::as_str), Some("prod"));
         assert_eq!(web01.pool.as_deref(), Some("dmz"));
-        assert!(
-            web01.builder.host_connection_method.is_some(),
-            "file default copied"
-        );
+        assert!(web01.builder.connection.is_some(), "file default copied");
         assert_eq!(host("web-02").pool.as_deref(), Some("edge"));
         let front = items
             .iter()
@@ -315,7 +311,7 @@ Hosts:
                 _ => None,
             })
             .unwrap();
-        assert_eq!(front.expected_states, ["git1/base", "other/web"]);
+        assert_eq!(front.desired_states, ["git1/base", "other/web"]);
         assert_eq!(front.selector.to_string(), r#"{role="web"}"#);
         assert_eq!(front.priority, 10);
     }
@@ -325,29 +321,29 @@ Hosts:
         let files = [
             file(
                 "hosts/raw.yaml",
-                "Hosts:\n  - Id: h\n    Endpoint: localhost\n    HostConnectionMethod: !Localhost\n      UserKind: !RawUser\n        Username: u\n        Password: p\n",
+                "Hosts:\n  - Id: h\n    Endpoint: localhost\n    Connection: !Localhost\n      UserKind: !RawUser\n        Username: u\n        Password: p\n",
             ),
-            file("expected_states/broken.yaml", "Attributes: 3\n"),
+            file("desired_states/broken.yaml", "Attributes: 3\n"),
             file(
                 "inventories/old.yaml",
                 "Hosts:\n  - Id: x\n    Endpoint: x:22\n",
             ),
             file(
                 "assignments/bad.yaml",
-                "Selector: '{env=prod}'\nExpectedState: base\n",
+                "Selector: '{env=prod}'\nDesiredState: base\n",
             ),
-            file("assignments/old.yaml", "ExpectedState: base\nHosts: [a]\n"),
+            file("assignments/old.yaml", "DesiredState: base\nHosts: [a]\n"),
             file(
                 "hosts/reserved.yaml",
                 "Hosts:\n  - Id: r\n    Endpoint: r:22\n    Labels: { host: other }\n",
             ),
             file(
                 "assignments/inventory.yaml",
-                "ExpectedState: base\nInventory: web\n",
+                "DesiredState: base\nInventory: web\n",
             ),
             file(
                 "assignments/empty.yaml",
-                "ExpectedStates: []\nSelector: '{}'\n",
+                "DesiredStates: []\nSelector: '{}'\n",
             ),
         ];
         let (items, errors) = parse("git1", "abc", &files);
@@ -366,7 +362,7 @@ Hosts:
         assert!(
             errors
                 .iter()
-                .any(|e| e.contains("at least one expected state"))
+                .any(|e| e.contains("at least one desired state"))
         );
         assert!(errors.iter().any(|e| e.contains("D9")));
         assert!(

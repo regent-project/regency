@@ -3,8 +3,8 @@
 //! - [`config`], [`logging`], [`telemetry`]: service conventions (D15);
 //! - [`messages`], [`proto`]: message formats on RabbitMQ (D2, D6, D7, D10);
 //! - [`model`]: CouchDB documents and their merges (D8, D11, D12, D16);
-//! - [`schedule`], [`selector`]: orders (D16);
-//! - [`assignment`]: effective expected state of a host (D23);
+//! - [`recurrence`], [`selector`]: schedules (D16);
+//! - [`assignment`]: effective desired state of a host (D23);
 //! - [`validate`]: inline-secret rejection (D9);
 //! - [`hashing`], [`amqp`], [`topology`], [`shard`]: RabbitMQ (D3, D4);
 //! - [`couch`]: thin CouchDB client (D18);
@@ -26,7 +26,7 @@ pub mod model;
 pub mod passwords;
 pub mod policy;
 pub mod process;
-pub mod schedule;
+pub mod recurrence;
 pub mod security;
 pub mod selector;
 pub mod services;
@@ -48,7 +48,7 @@ pub mod proto {
     ));
 }
 
-/// backend gRPC service stubs (feature `api`).
+/// api gRPC service stubs (feature `api`).
 #[cfg(feature = "api")]
 #[allow(clippy::all)]
 pub mod api {

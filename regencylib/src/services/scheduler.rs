@@ -17,7 +17,7 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchedulerSection {
-    /// Order shards (D3); part of the lock queue names.
+    /// Schedule shards (D3); part of the lock queue names.
     #[serde(default = "default_shards")]
     pub shards: u32,
     #[serde(default = "default_lock_retry")]

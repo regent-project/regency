@@ -2,9 +2,9 @@
 # Run your local regency build on the homelab (development only): regency
 # (every service, RabbitMQ, CouchDB) runs on a dedicated machine, installed
 # as the all-in-one package; the dataset's managed hosts are THIS machine,
-# through the real network: two thirds are passive hosts, reached by the
-# homelab's runner over SSH; one third are proactive hosts, each with its own
-# regops agent running here and reporting to the homelab's endpoint.
+# through the real network: two thirds are agentless hosts, reached by the
+# homelab's runner over SSH; one third are agent-based hosts, each with its own
+# regops agent running here and reporting to the homelab's agent gateway.
 #
 #   1. build the release binaries, the web client and the
 #      regency-all-in-one .deb of this checkout;
@@ -14,13 +14,13 @@
 #   3. give the homelab's runner an SSH key (generated there, never leaves
 #      it) and authorize it in ~/.ssh/authorized_keys here, restricted to the
 #      homelab's address;
-#   4. load the dataset (backend/examples/dataset.rs) into the homelab's
+#   4. load the dataset (api/examples/dataset.rs) into the homelab's
 #      regency: hosts reached over SSH (host key fingerprints checked), their
 #      files under /tmp/regency-dev on this machine, one runner pool;
 #   5. prepare the regops agents (enrollment tokens of the homelab's built-in
-#      CA, their expected states in a local Git repository) and run them here,
+#      CA, their desired states in a local Git repository) and run them here,
 #      logs in dev/logs/agents/; Ctrl-C stops them. Until regops can take its
-#      expected state from regency (D23), they show as unassigned hosts.
+#      desired state from regency (D23), they show as unassigned hosts.
 #
 #   dev/run_homelab [options]          (from anywhere)
 #
@@ -28,10 +28,10 @@
 #                     [REGENCY_HOMELAB_INVENTORY]
 #                     (default: ../homelab/homelab_inventory.yaml next to regency/)
 #   --homelab ADDR    the homelab's address (default: its Endpoint in the inventory)
-#   --privilege P     reg privilege escalation on the homelab: WithSudo or
-#                     WithSudoRs (default WithSudoRs: Ubuntu 25.10+'s sudo)
+#   --privilege P     reg privilege escalation on the homelab: Sudo or
+#                     SudoRs (default SudoRs: Ubuntu 25.10+'s sudo)
 #                     [REGENCY_HOMELAB_PRIVILEGE]
-#   --hosts N         hosts of the dataset (default 300; each run of a passive
+#   --hosts N         hosts of the dataset (default 300; each run of an agentless
 #                     host is one SSH connection to this machine)
 #   --agents N        how many of them are regops agents (default a third;
 #                     one regops process each here)
@@ -54,7 +54,7 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 inventory="${REGENCY_HOMELAB_INVENTORY:-$root/../homelab/homelab_inventory.yaml}"
-privilege="${REGENCY_HOMELAB_PRIVILEGE:-WithSudoRs}"
+privilege="${REGENCY_HOMELAB_PRIVILEGE:-SudoRs}"
 homelab=""
 hosts=1000
 agents=""
@@ -97,12 +97,12 @@ while (($#)); do
   esac
 done
 case "$privilege" in
-  WithSudo|WithSudoRs) ;;
-  *) echo "--privilege: WithSudo or WithSudoRs" >&2; exit 2 ;;
+  Sudo|SudoRs) ;;
+  *) echo "--privilege: Sudo or SudoRs" >&2; exit 2 ;;
 esac
 [[ -n $agents ]] || agents=$((hosts / 3))
 (( agents < hosts )) || { echo "--agents must be less than --hosts" >&2; exit 2; }
-passive=$((hosts - agents))
+agentless=$((hosts - agents))
 
 cd "$root"
 logs=dev/logs
@@ -151,8 +151,8 @@ reg_homelab() {
   # relative to where reg starts
   local log
   log="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
-  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$1" -m enforce) > "$log" 2>&1 || true
-  if ! grep -q "Compliance reached" "$2" || grep -q "Failed to reach compliance" "$2"; then
+  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$1" -m apply) > "$log" 2>&1 || true
+  if ! grep -q "Desired state applied" "$2" || grep -q "Failed to apply the desired state" "$2"; then
     sed 's/\x1b\[[0-9;]*m//g' "$2" | grep -E '^\[|ERROR' | tail -n 30 >&2
     die "reg could not apply $(basename "$1") on the homelab (full output: $2)"
   fi
@@ -179,7 +179,7 @@ package=target/debian/regency-all-in-one-dev.deb
 if [[ $build == 1 ]]; then
   say "building the services, regencyctl and regency-aio (release, $jobs jobs)"
   cargo build --release -j "$jobs" -p regency-aio -p regencyctl -p scheduler -p runner \
-    -p dbwriter -p backend -p endpoint -p sourcesync
+    -p recorder -p api -p agent-gateway -p sourcesync
   say "building the web client (trunk)"
   # trunk needs a toolchain with the wasm32 std (rustup's stable here)
   wasm_path="$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"
@@ -188,7 +188,7 @@ if [[ $build == 1 ]]; then
   cargo deb --no-build -p regency-aio -o "$package"
 fi
 if [[ $dataset == 1 ]]; then
-  cargo build --release -j "$jobs" -p backend --example dataset
+  cargo build --release -j "$jobs" -p api --example dataset
 fi
 if (( agents > 0 )) && [[ $build == 1 || ! -x $regops ]]; then
   if [[ $regops == "$root/../regops/target/release/regops" ]]; then
@@ -213,7 +213,7 @@ if [[ $deploy == 1 ]]; then
   cat > "$work/deploy.yaml" <<EOF
 Attributes:
   - Name: regency dev build is installed
-    Privilege: !$privilege
+    Become: !$privilege
     Timeout: 20m
     Detail: !Command
       Cmd: |
@@ -227,7 +227,7 @@ Attributes:
         fi
         sh "\$d/install.sh" --package "\$d/regency-all-in-one.deb"
   - Name: the runner has an SSH key for the dev hosts
-    Privilege: !$privilege
+    Become: !$privilege
     Timeout: 30s
     Detail: !Command
       Cmd: |
@@ -256,14 +256,14 @@ EOF
   fi
 fi
 
-# --- the endpoint's CA (agents) -------------------------------------------------
+# --- the agent gateway's CA (agents) -------------------------------------------------
 agents_root=/tmp/regency-dev/agents
 if (( agents > 0 )); then
   mkdir -p "$agents_root"
   cat > "$work/ca.yaml" <<EOF
 Attributes:
-  - Name: the endpoint's CA certificate is shown
-    Privilege: !$privilege
+  - Name: the agent gateway's CA certificate is shown
+    Become: !$privilege
     Timeout: 30s
     Detail: !Command
       Cmd: echo CA-BEGIN; cat /var/lib/regency/tls/ca.pem; echo CA-END
@@ -272,7 +272,7 @@ EOF
   # reg's live view: "[host]     | line"
   sed 's/\x1b\[[0-9;]*m//g' "$logs/homelab-ca.log" | sed -n 's/^\[[^]]*\] *| //p' \
     | sed -n '/^CA-BEGIN$/,/^CA-END$/p' | sed '1d;$d' > "$work/ca.pem"
-  grep -q "BEGIN CERTIFICATE" "$work/ca.pem" || die "the endpoint's CA was not found in $logs/homelab-ca.log"
+  grep -q "BEGIN CERTIFICATE" "$work/ca.pem" || die "the agent gateway's CA was not found in $logs/homelab-ca.log"
   cp "$work/ca.pem" "$agents_root/ca.pem"
 fi
 
@@ -284,14 +284,14 @@ for _ in $(seq 60); do
 done
 curl -fsS -o /dev/null --max-time 5 "$url/" || die "the homelab's web UI does not answer at $url"
 if [[ $dataset == 1 ]]; then
-  say "loading the dataset ($passive hosts over SSH at $self:22, $agents regops agents)"
+  say "loading the dataset ($agentless hosts over SSH at $self:22, $agents regops agents)"
   host_keys=()
   for fp in "${fingerprints[@]}"; do host_keys+=(--host-key "$fp"); done
   agent_args=(--agents "$agents")
   if (( agents > 0 )); then
-    agent_args+=(--endpoint "https://$homelab:8443" --ca-file "$agents_root/ca.pem" --server-name regency)
+    agent_args+=(--agent-gateway "https://$homelab:8443" --ca-file "$agents_root/ca.pem" --server-name regency)
   fi
-  target/release/examples/dataset --url "$url" --hosts "$passive" \
+  target/release/examples/dataset --url "$url" --hosts "$agentless" \
     --password-file dev/secrets/homelab-admin --single-pool \
     --ssh "$self:22" --ssh-user "$USER" --ssh-key /var/lib/regency/secrets/dev-hosts-ssh-key \
     "${host_keys[@]}" "${agent_args[@]}" 2>&1 | tee -a "$logs/dataset.log"
@@ -305,12 +305,12 @@ if (( agents == 0 )); then
 fi
 repo=/tmp/regency-dev/agents-repo
 [[ -d $repo/states ]] || die "no agent states in $repo: run without --no-dataset once"
-# the agents pull their expected state from this repository (regops is GitOps)
+# the agents pull their desired state from this repository (regops is GitOps)
 [[ -d $repo/.git ]] || git -C "$repo" init -q -b main
 git -C "$repo" add -A
 if ! git -C "$repo" rev-parse -q --verify HEAD >/dev/null || ! git -C "$repo" diff --cached --quiet; then
   git -C "$repo" -c user.name=regency-dev -c user.email=regency-dev@localhost \
-    commit -q -m "dev dataset: the agents' expected states"
+    commit -q -m "dev dataset: the agents' desired states"
 fi
 mkdir -p "$logs/agents"
 configs=("$agents_root"/*/config.toml)

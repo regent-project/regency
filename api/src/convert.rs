@@ -1,0 +1,449 @@
+//! Model ↔ API messages.
+
+use regencylib::assignment::Effective;
+use regencylib::model::{HostDoc, JobDoc, ReportDoc, Schedule};
+use regencylib::proto as api;
+use regencylib::recurrence::Recurrence;
+use regencylib::selector::HostSelector;
+use regent_sdk::state::DesiredState;
+use regent_sdk::state::attribute::Attribute;
+use regent_sdk::task::Mode;
+use tonic::Status;
+
+pub fn selector_from(message: api::HostSelectorView<'_>) -> HostSelector {
+    HostSelector {
+        hosts: message.hosts().iter().map(|h| h.to_string()).collect(),
+        assignments: message
+            .assignments()
+            .iter()
+            .map(|i| i.to_string())
+            .collect(),
+        labels: message
+            .labels()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        selector: None,
+    }
+}
+
+/// [`selector_from`], with its label selector (refused when unreadable).
+pub fn selector_checked(message: api::HostSelectorView<'_>) -> Result<HostSelector, Status> {
+    let mut selector = selector_from(message);
+    let text = message.selector().to_string();
+    if !text.trim().is_empty() {
+        selector.selector = Some(
+            regencylib::labels::LabelSelector::parse(&text)
+                .map_err(|e| Status::invalid_argument(format!("selector: {e}")))?,
+        );
+    }
+    Ok(selector)
+}
+
+pub fn mode_from(kind: api::Mode) -> Result<Mode, Status> {
+    match kind {
+        api::Mode::Assess => Ok(Mode::Assess),
+        api::Mode::Apply => Ok(Mode::Apply),
+        _ => Err(Status::invalid_argument("job must be ASSESS or APPLY")),
+    }
+}
+
+pub fn mode_to(job: Mode) -> api::Mode {
+    match job {
+        Mode::Assess => api::Mode::Assess,
+        Mode::Apply => api::Mode::Apply,
+    }
+}
+
+fn ms(at: chrono::DateTime<chrono::Utc>) -> i64 {
+    at.timestamp_millis()
+}
+
+/// What the catalog says about a host (D11, D23).
+pub struct HostMeta {
+    pub labels: Vec<(String, String)>,
+    pub conflicting: bool,
+    pub effective: Effective,
+    /// D30: the current revision of each assignment selecting the host.
+    pub revisions: Vec<(String, Option<String>)>,
+    /// D28: an agent-based host's repository freshness and drift.
+    pub agent: Option<AgentMeta>,
+}
+
+/// D28: how an agent-based host's state source compares with regency's.
+pub struct AgentMeta {
+    /// `up_to_date`, `behind` or `unknown`
+    pub repo_status: &'static str,
+    pub repo_head: String,
+    pub repo_source: String,
+    pub drift: Option<String>,
+}
+
+pub fn host_summary(doc: &HostDoc, meta: &HostMeta) -> api::HostSummary {
+    let HostMeta {
+        labels,
+        conflicting,
+        effective,
+        revisions,
+        agent,
+    } = meta;
+    let mut summary = api::HostSummary::new();
+    summary.set_host_id(doc.host_id.as_str());
+    summary.set_compliance(doc.state.compliance.as_str());
+    summary.set_state_at(doc.state_at.map(ms).unwrap_or(0));
+    summary.set_first_seen(ms(doc.first_seen));
+    summary.set_last_seen(ms(doc.last_seen));
+    summary.set_error(doc.state.error.clone().unwrap_or_default());
+    summary.set_items_json(serde_json::to_string(&doc.state.items).unwrap_or_default());
+    if let Some(r) = &doc.last_assess {
+        summary.set_last_assess_job(r.id.trim_start_matches("report:"));
+    }
+    if let Some(r) = &doc.last_apply {
+        summary.set_last_apply_job(r.id.trim_start_matches("report:"));
+    }
+    // D24: the newest of the two, for its run log
+    let newest = [&doc.last_assess, &doc.last_apply]
+        .into_iter()
+        .flatten()
+        .filter(|r| !r.cleared)
+        .max_by_key(|r| r.finished_at);
+    if let Some(r) = newest {
+        summary.set_last_job(r.id.trim_start_matches("report:"));
+        summary.set_last_job_month(r.month.as_str());
+    }
+    for fingerprint in &doc.certs.pending {
+        summary
+            .pending_fingerprints_mut()
+            .push(fingerprint.as_str());
+    }
+    if let Some((fingerprint, _)) = &doc.certs.pinned {
+        summary.set_pinned_fingerprint(fingerprint.as_str());
+    }
+    for (k, v) in labels {
+        summary.labels_mut().insert(k.as_str(), v.as_str());
+    }
+    summary.set_conflicting(*conflicting);
+    // D29: every assignment selecting the host, in schedule
+    for assignment in effective.assignments() {
+        summary.assignments_mut().push(assignment.as_str());
+    }
+    summary.set_effective_revision(effective.revision().unwrap_or_default());
+    summary.set_state_revision(doc.state_revision.as_deref().unwrap_or_default());
+    if let Effective::Invalid { reason, .. } = effective {
+        summary.set_assignment_error(reason.as_str());
+    }
+    for (assignment, revision) in revisions {
+        summary.assignment_states_mut().push(assignment_status(
+            doc,
+            assignment,
+            revision.as_deref(),
+            effective,
+        ));
+    }
+    if let Some(report) = &doc.agent {
+        summary.set_agent(report.agent.as_str());
+        summary.set_agent_version(report.agent_version.as_str());
+        summary.set_agent_repo(report.repo.as_str());
+        summary.set_agent_branch(report.branch.as_str());
+        summary.set_agent_path(report.path.as_str());
+        summary.set_agent_revision(report.revision.as_str());
+    }
+    if let Some(agent) = agent {
+        summary.set_repo_status(agent.repo_status);
+        summary.set_repo_head(agent.repo_head.as_str());
+        summary.set_repo_source(agent.repo_source.as_str());
+        if let Some(drift) = &agent.drift {
+            summary.set_state_drift(drift.as_str());
+        }
+    }
+    summary
+}
+
+/// D30: a host's state for one assignment: from the newest job of that
+/// assignment, else from an older job that checked the whole effective state
+/// while it is unchanged (before D30), else unknown.
+pub fn assignment_status(
+    doc: &HostDoc,
+    assignment: &str,
+    revision: Option<&str>,
+    effective: &Effective,
+) -> api::AssignmentStatus {
+    let mut status = api::AssignmentStatus::new();
+    status.set_assignment(assignment);
+    status.set_revision(revision.unwrap_or_default());
+    if let Some(own) = doc.assignments.get(assignment) {
+        status.set_compliance(own.state.compliance.as_str());
+        status.set_error(own.state.error.clone().unwrap_or_default());
+        if !own.cleared {
+            status.set_state_at(ms(own.at));
+            status.set_state_revision(own.revision.as_deref().unwrap_or_default());
+            status.set_job_id(own.report.id.trim_start_matches("report:"));
+            status.set_job_month(own.report.month.as_str());
+        }
+        return status;
+    }
+    // the newest check of the whole effective state (reports without
+    // assignment), while that state is still the current one
+    if let Some(whole) = doc.assignments.get(regencylib::model::WHOLE_STATE) {
+        if !whole.cleared
+            && effective.revision().is_some()
+            && whole.revision.as_deref() == effective.revision()
+        {
+            status.set_compliance(whole.state.compliance.as_str());
+            status.set_error(whole.state.error.clone().unwrap_or_default());
+            status.set_state_at(ms(whole.at));
+            // checked in full: up to date for this assignment
+            status.set_state_revision(revision.unwrap_or_default());
+            status.set_job_id(whole.report.id.trim_start_matches("report:"));
+            status.set_job_month(whole.report.month.as_str());
+        } else {
+            status.set_compliance("unknown");
+        }
+        return status;
+    }
+    // a doc from before D30: its latest state is a whole-state check
+    let whole = doc.assignments.is_empty()
+        && effective.revision().is_some()
+        && doc.state_revision.as_deref() == effective.revision()
+        && !doc.state_cleared
+        && doc.state_at.is_some();
+    if whole {
+        status.set_compliance(doc.state.compliance.as_str());
+        status.set_error(doc.state.error.clone().unwrap_or_default());
+        status.set_state_at(doc.state_at.map(ms).unwrap_or(0));
+        // checked in full: up to date for this assignment
+        status.set_state_revision(revision.unwrap_or_default());
+        let newest = [&doc.last_assess, &doc.last_apply]
+            .into_iter()
+            .flatten()
+            .find(|r| Some(r.finished_at) == doc.state_at);
+        if let Some(r) = newest {
+            status.set_job_id(r.id.trim_start_matches("report:"));
+            status.set_job_month(r.month.as_str());
+        }
+    } else {
+        status.set_compliance("unknown");
+    }
+    status
+}
+
+/// An ad hoc state from YAML (D23): one attribute, a list of attributes,
+/// or a whole desired state.
+pub fn ad_hoc_from_yaml(yaml: &str) -> Result<DesiredState, String> {
+    // the error reported is the one of the form the YAML looks like
+    let shape: yaml_serde::Value = yaml_serde::from_str(yaml).map_err(|e| e.to_string())?;
+    if shape.is_sequence() {
+        let attributes = yaml_serde::from_str::<Vec<Attribute>>(yaml).map_err(|e| e.to_string())?;
+        let mut state = DesiredState::new();
+        state.attributes = attributes;
+        return Ok(state);
+    }
+    if shape.get("Attributes").is_some() {
+        return yaml_serde::from_str::<DesiredState>(yaml).map_err(|e| e.to_string());
+    }
+    let attribute = yaml_serde::from_str::<Attribute>(yaml).map_err(|e| e.to_string())?;
+    let mut state = DesiredState::new();
+    state.attributes = vec![attribute];
+    Ok(state)
+}
+
+/// Input of the attribute builder (D23 ad hoc): YAML as written by hand,
+/// or the builder's JSON.
+pub enum AttributesInput<'a> {
+    Yaml(&'a str),
+    Json(&'a str),
+}
+
+/// Attributes in both forms, read and written by the SDK: `(yaml, json)`,
+/// each a list of attributes. JSON is a list or a single attribute.
+pub fn convert_attributes(input: AttributesInput) -> Result<(String, String), String> {
+    let attributes: Vec<Attribute> = match input {
+        AttributesInput::Yaml(yaml) => ad_hoc_from_yaml(yaml)?.attributes,
+        AttributesInput::Json(json) => match serde_json::from_str::<Vec<Attribute>>(json) {
+            Ok(list) => list,
+            Err(list_error) => match serde_json::from_str::<Attribute>(json) {
+                Ok(one) => vec![one],
+                Err(_) => return Err(list_error.to_string()),
+            },
+        },
+    };
+    let yaml = yaml_serde::to_string(&attributes).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&attributes).map_err(|e| e.to_string())?;
+    Ok((yaml, json))
+}
+
+pub fn job_summary(doc: &JobDoc) -> api::JobSummary {
+    let mut summary = api::JobSummary::new();
+    summary.set_job_id(doc.job_id.as_str());
+    summary.set_host_id(doc.host_id.as_str());
+    summary.set_mode(mode_to(doc.mode));
+    summary.set_origin(doc.origin.as_str());
+    summary.set_state(doc.state.as_str());
+    summary.set_created_at(ms(doc.created_at));
+    summary.set_updated_at(doc.states.values().max().copied().map(ms).unwrap_or(0));
+    if let Some(result) = &doc.result {
+        summary.set_compliance(result.compliance.as_str());
+        summary.set_error(result.error.clone().unwrap_or_default());
+    }
+    if let Some(report) = &doc.report {
+        summary.set_report_month(report.month.as_str());
+    }
+    summary.set_states_json(serde_json::to_string(&doc.states).unwrap_or_default());
+    summary
+}
+
+pub fn report_summary(doc: &ReportDoc, month: &str) -> api::ReportSummary {
+    let mut summary = api::ReportSummary::new();
+    summary.set_job_id(doc.job_id.as_str());
+    summary.set_host_id(doc.host_id.as_str());
+    summary.set_mode(mode_to(doc.mode));
+    summary.set_origin(doc.origin.as_str());
+    summary.set_started_at(ms(doc.started_at));
+    summary.set_finished_at(ms(doc.finished_at));
+    summary.set_compliance(doc.state.compliance.as_str());
+    summary.set_error(doc.state.error.clone().unwrap_or_default());
+    summary.set_month(month);
+    summary.set_ad_hoc(doc.ad_hoc);
+    summary.set_state_revision(doc.state_revision.as_deref().unwrap_or_default());
+    if let Some(run_log) = &doc.run_log {
+        summary.set_run_log(crate::live::run_log_info(run_log));
+    }
+    summary
+}
+
+pub fn schedule_to(schedule: &Schedule, rev: &str) -> api::Schedule {
+    let mut message = api::Schedule::new();
+    message.set_schedule_id(schedule.schedule_id.as_str());
+    match &schedule.recurrence {
+        Recurrence::Every { seconds } => message.set_every_seconds(*seconds),
+        Recurrence::Cron {
+            expression,
+            timezone,
+        } => {
+            let mut cron = api::CronRecurrence::new();
+            cron.set_expression(expression.as_str());
+            cron.set_timezone(timezone.as_str());
+            message.set_cron(cron);
+        }
+    }
+    message.set_assignment(schedule.assignment.as_str());
+    message.set_mode(mode_to(schedule.mode));
+    message.set_pool(schedule.pool.clone().unwrap_or_default());
+    message.set_enabled(schedule.enabled);
+    message.set_author(schedule.author.as_str());
+    message.set_rev(rev);
+    message
+}
+
+/// Schedule from the API; `author` is set by the caller (never from the client).
+pub fn schedule_from(
+    message: api::ScheduleView<'_>,
+    author: String,
+    author_groups: Vec<String>,
+) -> Result<Schedule, Status> {
+    use api::schedule::RecurrenceOneof;
+    let recurrence = match message.recurrence() {
+        RecurrenceOneof::EverySeconds(seconds) => Recurrence::Every { seconds },
+        RecurrenceOneof::Cron(cron) => Recurrence::Cron {
+            expression: cron.expression().to_string(),
+            timezone: if cron.timezone().is_empty() {
+                "UTC".to_string()
+            } else {
+                cron.timezone().to_string()
+            },
+        },
+        _ => {
+            return Err(Status::invalid_argument(
+                "schedule needs every_seconds or cron",
+            ));
+        }
+    };
+    let pool = message.pool().to_string();
+    Ok(Schedule {
+        schedule_id: message.schedule_id().to_string(),
+        recurrence,
+        assignment: message.assignment().to_string(),
+        mode: mode_from(message.mode())?,
+        pool: (!pool.is_empty()).then_some(pool),
+        author,
+        author_groups,
+        enabled: message.enabled(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attributes_convert_both_ways() {
+        let yaml = "Name: motd\nBecome: !None\nDetail: !LineInFile\n  FilePath: /etc/motd\n  State: !Present\n    Create: true\n  Line: !Raw hello\n";
+        let (list_yaml, json) = convert_attributes(AttributesInput::Yaml(yaml)).unwrap();
+        assert!(list_yaml.starts_with("- Name: motd"), "{list_yaml}");
+        assert!(list_yaml.contains("!LineInFile"));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value[0]["Detail"]["LineInFile"]["FilePath"], "/etc/motd");
+        // and back: the builder's JSON gives the same YAML
+        let (again, _) = convert_attributes(AttributesInput::Json(&json)).unwrap();
+        assert_eq!(again, list_yaml);
+        // a single JSON attribute is accepted too
+        let one = value[0].to_string();
+        assert!(convert_attributes(AttributesInput::Json(&one)).is_ok());
+        assert!(convert_attributes(AttributesInput::Yaml("Detail: !Nope {}")).is_err());
+        // a list reports the list's error, not a single attribute's
+        let error = convert_attributes(AttributesInput::Yaml("- Name: x\n  Detail: !Nope {}\n"))
+            .unwrap_err();
+        assert!(!error.contains("expected struct Attribute"), "{error}");
+    }
+
+    /// D30 upgrade: a whole-state check counts for an assignment never
+    /// checked alone, even once another assignment was, while the effective
+    /// revision is unchanged.
+    #[test]
+    fn whole_state_check_counts_while_current() {
+        use chrono::TimeZone;
+        use regencylib::model::{AssignmentState, HostState, ReportRef, WHOLE_STATE};
+        let state = |compliance: &str, t: i64, revision: &str, id: &str| AssignmentState {
+            state: HostState {
+                compliance: compliance.into(),
+                items: Vec::new(),
+                error: None,
+            },
+            at: chrono::Utc.timestamp_opt(t, 0).unwrap(),
+            revision: Some(revision.into()),
+            mode: regent_sdk::task::Mode::Assess,
+            report: ReportRef {
+                id: format!("report:{id}"),
+                month: "202611".into(),
+                finished_at: chrono::Utc.timestamp_opt(t, 0).unwrap(),
+                cleared: false,
+            },
+            cleared: false,
+        };
+        let mut doc = HostDoc::empty("h", chrono::Utc.timestamp_opt(1, 0).unwrap());
+        doc.assignments.insert(
+            WHOLE_STATE.into(),
+            state("non_compliant", 10, "eff-1", "whole"),
+        );
+        doc.assignments
+            .insert("s/web".into(), state("compliant", 20, "web-1", "web"));
+        let ready = |revision: &str| Effective::Ready {
+            layers: Vec::new(),
+            state: DesiredState::new(),
+            blame: Vec::new(),
+            warnings: Vec::new(),
+            revision: revision.into(),
+        };
+        // never checked alone: the whole-state check
+        let edge = assignment_status(&doc, "s/edge", Some("edge-1"), &ready("eff-1"));
+        assert_eq!(edge.compliance(), "non_compliant");
+        assert_eq!(edge.job_id(), "whole");
+        assert_eq!(edge.state_revision(), "edge-1", "up to date");
+        // its own check wins
+        let web = assignment_status(&doc, "s/web", Some("web-1"), &ready("eff-1"));
+        assert_eq!(web.compliance(), "compliant");
+        // the effective state changed since: not checked
+        let edge = assignment_status(&doc, "s/edge", Some("edge-2"), &ready("eff-2"));
+        assert_eq!(edge.compliance(), "unknown");
+    }
+}

@@ -5,9 +5,9 @@
 #   - "inference" (default 10.23.6.40): regency, installed as the
 #     all-in-one package (every service, RabbitMQ, CouchDB);
 #   - "managed" (default 10.23.6.50): every simulated managed host of the
-#     dataset. Two thirds are passive hosts, reached by inference's runner
-#     over SSH; one third are proactive hosts, each with its own regops agent
-#     running on "managed" and reporting to inference's endpoint;
+#     dataset. Two thirds are agentless hosts, reached by inference's runner
+#     over SSH; one third are agent-based hosts, each with its own regops agent
+#     running on "managed" and reporting to inference's agent gateway;
 #   - this machine: builds, deploys, drives both over SSH; you use the web UI
 #     from here (http://<inference>:8080).
 #
@@ -24,14 +24,14 @@
 #      (/tmp/regency-dev/bin/) and run the loader THERE, so the hosts' files,
 #      locks, the agents' configurations and their Git repository are all
 #      under /tmp/regency-dev/ on "managed"; it loads the dataset
-#      (backend/examples/dataset.rs) into inference's regency: passive hosts
+#      (api/examples/dataset.rs) into inference's regency: agentless hosts
 #      at <managed>:22 (host key fingerprints checked by the runner), one
 #      runner pool;
 #   5. start the regops agents on "managed", detached (logs there, in
 #      /tmp/regency-dev/logs/agents/): they keep running once this script
 #      has exited, without this machine, until `--no-agents` (or the next
 #      run, which restarts them) stops them. Until
-#      regops can take its expected state from regency (D23), they show as
+#      regops can take its desired state from regency (D23), they show as
 #      unassigned hosts.
 #
 #   dev/run_managed [options]          (from anywhere)
@@ -46,17 +46,17 @@
 #                     machine logs in as U with your SSH key, so does
 #                     inference's runner with its own (default: managed)
 #                     [REGENCY_MANAGED_USER]
-#   --privilege P     reg privilege escalation on inference: WithSudo or
-#                     WithSudoRs (default WithSudoRs: Ubuntu 25.10+'s sudo)
+#   --privilege P     reg privilege escalation on inference: Sudo or
+#                     SudoRs (default SudoRs: Ubuntu 25.10+'s sudo)
 #                     [REGENCY_INFERENCE_PRIVILEGE]
 #   --hosts N         hosts of the dataset (default: the most "managed" can
-#                     run, measured, see --capacity; each run of a passive
+#                     run, measured, see --capacity; each run of an agentless
 #                     host is one SSH connection to "managed")
 #   --agents N        how many of them are regops agents (default a third;
 #                     one regops process each on "managed")
 #   --capacity        only measure what "managed" can run and print it (one
 #                     regops agent and a few SSH sessions for about a minute):
-#                     the most hosts with a third of agents, the most passive
+#                     the most hosts with a third of agents, the most agentless
 #                     hosts besides --agents N, and the limiting resource
 #   --no-capacity     skip that measurement (default --hosts: 1000)
 #   --regops FILE     regops binary (default: built from ../regops)
@@ -89,7 +89,7 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 inventory="${REGENCY_INFERENCE_INVENTORY:-$root/../homelab/homelab_inventory.yaml}"
-privilege="${REGENCY_INFERENCE_PRIVILEGE:-WithSudoRs}"
+privilege="${REGENCY_INFERENCE_PRIVILEGE:-SudoRs}"
 managed="${REGENCY_MANAGED:-10.23.6.50}"
 managed_user="${REGENCY_MANAGED_USER:-managed}"
 inference=""
@@ -146,8 +146,8 @@ while (($#)); do
   esac
 done
 case "$privilege" in
-  WithSudo|WithSudoRs) ;;
-  *) echo "--privilege: WithSudo or WithSudoRs" >&2; exit 2 ;;
+  Sudo|SudoRs) ;;
+  *) echo "--privilege: Sudo or SudoRs" >&2; exit 2 ;;
 esac
 if [[ -n $hosts && -n $agents ]] && (( agents >= hosts )); then
   echo "--agents must be less than --hosts" >&2; exit 2
@@ -166,7 +166,7 @@ mkdir -p "$logs"
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
-# on "managed": the dataset's fixed root (backend/examples/dataset.rs)
+# on "managed": the dataset's fixed root (api/examples/dataset.rs)
 remote=/tmp/regency-dev
 
 work=$(mktemp -d)
@@ -208,12 +208,12 @@ ensure_regops() {
 
 # --- capacity of "managed" ------------------------------------------------------
 # What one simulated host costs there, measured, against what the machine has:
-#   - a proactive host = one regops process: peak memory, threads, CPU per
+#   - an agent-based host = one regops process: peak memory, threads, CPU per
 #     pass, disk (clone, spool) and log growth, from one real agent running
 #     standalone for a while (5 s passes) on a host like the dataset's;
-#   - a passive host = files + the SSH sessions of inference's runner: CPU
+#   - an agentless host = files + the SSH sessions of inference's runner: CPU
 #     per session (a full SSH connection, the host lock, a few commands),
-#     memory per open session, times the dataset's order rates.
+#     memory per open session, times the dataset's schedule rates.
 # Budgets keep a margin for the rest of the machine (see `capacity_report`).
 # Prints the report; sets cap_hosts (a third of agents, or besides --agents)
 # and cap_agents.
@@ -226,7 +226,7 @@ capacity_probe='
   rm -rf "$root/capacity"
   mkdir -p "$p/host/etc/ssh" "$p/host/etc/nginx" "$p/host/etc/postgresql" "$p/repo/states" \
     "$p/agent/spool" "$p/locks"
-  # one host'"'"'s files, as backend/examples/dataset.rs writes them
+  # one host'"'"'s files, as api/examples/dataset.rs writes them
   h=$p/host/etc
   printf "Managed by regency: unauthorized access is prohibited\n" > "$h/motd"
   printf "Port 22\nPasswordAuthentication no\n" > "$h/ssh/sshd_config"
@@ -234,8 +234,8 @@ capacity_probe='
   printf "worker_processes auto;\nserver_tokens off;\n" > "$h/nginx/nginx.conf"
   printf "max_connections = 200\nshared_buffers = 1GB\n" > "$h/postgresql/postgresql.conf"
   printf -- "-A INPUT -p tcp --dport 22 -j ACCEPT\n" > "$h/firewall.rules"
-  echo "passive_disk_kb=$(du -sk "$p/host" | cut -f1)"
-  echo "passive_inodes=$(find "$p/host" | wc -l)"
+  echo "agentless_disk_kb=$(du -sk "$p/host" | cut -f1)"
+  echo "agentless_inodes=$(find "$p/host" | wc -l)"
 
   # the machine
   echo "nproc=$(nproc)"
@@ -255,7 +255,7 @@ capacity_probe='
 ---
 Attributes:
   - Name: login banner
-    Privilege: !None
+    Become: !None
     Timeout: 20s
     Detail: !LineInFile
       FilePath: "$h/motd"
@@ -263,7 +263,7 @@ Attributes:
         Create: true
       Line: !Raw "Managed by regency: unauthorized access is prohibited"
   - Name: no root login over SSH
-    Privilege: !None
+    Become: !None
     Timeout: 20s
     Detail: !LineInFile
       FilePath: "$h/ssh/sshd_config"
@@ -271,7 +271,7 @@ Attributes:
         FileMustExistAnyway: false
       Line: !Raw "PermitRootLogin yes"
   - Name: swappiness
-    Privilege: !None
+    Become: !None
     Timeout: 20s
     Detail: !LineInFile
       FilePath: "$h/sysctl.conf"
@@ -279,7 +279,7 @@ Attributes:
         Create: true
       Line: !Raw "vm.swappiness = 10"
   - Name: nginx workers
-    Privilege: !None
+    Become: !None
     Timeout: 20s
     Detail: !LineInFile
       FilePath: "$h/nginx/nginx.conf"
@@ -287,7 +287,7 @@ Attributes:
         Create: true
       Line: !Raw "worker_processes auto;"
   - Name: hide nginx version
-    Privilege: !None
+    Become: !None
     Timeout: 20s
     Detail: !LineInFile
       FilePath: "$h/nginx/nginx.conf"
@@ -305,7 +305,7 @@ Reporting = "None"
 repo = "$p/repo"
 branch = "main"
 local_path = "$p/agent/repo"
-expected_state_path = "states/probe.yaml"
+desired_state_path = "states/probe.yaml"
 
 [SystemIntegration]
 log_level = "Info"
@@ -353,9 +353,9 @@ assess_capacity() {
     die "capacity: $(sed -n 's/^probe_error=//p' "$facts")"
   fi
 
-  # passive hosts: what inference's runner does, one full connection per job
+  # agentless hosts: what inference's runner does, one full connection per job
   local p=$remote/capacity cmd b0 b1 b2 t0 t1 r0 r1 i
-  cmd="flock -s $p/locks/passive sh -c 'for f in motd ssh/sshd_config sysctl.conf nginx/nginx.conf postgresql/postgresql.conf firewall.rules; do sh -c \"grep -c . $p/host/etc/\$f\" >/dev/null; done'"
+  cmd="flock -s $p/locks/agentless sh -c 'for f in motd ssh/sshd_config sysctl.conf nginx/nginx.conf postgresql/postgresql.conf firewall.rules; do sh -c \"grep -c . $p/host/etc/\$f\" >/dev/null; done'"
   ssh_full() {
     ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=no -o ControlPath=none \
       "$managed_user@$managed" "$1"
@@ -409,10 +409,10 @@ def num(key):
     except (KeyError, ValueError):
         return None
 
-# Assumptions (dev/run_managed, backend/examples/dataset.rs)
+# Assumptions (dev/run_managed, api/examples/dataset.rs)
 RUNNER_CONCURRENCY = 16      # jobs inference's runner runs at once (SSH sessions)
 AGENT_INTERVAL = 60.0        # the dataset's agents: one pass a minute
-# passive host: SSH sessions an hour from the dataset's orders: baseline every
+# agentless host: SSH sessions an hour from the dataset's schedules: baseline every
 # 600 s (every host), web every 300 s (web + api: 38 % of hosts), db every
 # 15 min (5 %)
 SESSIONS_PER_HOUR = 3600 / 600 + 0.38 * 3600 / 300 + 0.05 * 4
@@ -424,7 +424,7 @@ tck = num("clk_tck") or 100
 nproc = num("nproc")
 tmpfs = f.get("tmp_fstype") == "tmpfs"
 
-# a proactive host (one regops agent)
+# an agent-based host (one regops agent)
 agent_rss = num("agent_rss_kb") * REGENCY_FACTOR
 passes = max(num("agent_passes"), 1)
 agent_cpu = num("agent_cpu_ticks") / tck / passes * REGENCY_FACTOR / AGENT_INTERVAL
@@ -433,31 +433,31 @@ agent_disk = num("agent_disk_kb") + log_day_kb + 64   # + certificate, spool, st
 agent_inodes = num("agent_inodes") + 8
 agent_threads = num("agent_threads")
 
-# a passive host (files + the runner's SSH sessions)
+# an agentless host (files + the runner's SSH sessions)
 idle_rate = num("idle_busy_ticks") / num("idle_seconds")
 wall = num("session_wall")
 session_cpu = max((num("session_busy_ticks") - idle_rate * wall) / tck / num("sessions"), 0.002)
 session_wall = wall / num("sessions")
 session_rss = max(num("session_rss_kb"), 1024)
-passive_cpu = session_cpu * SESSIONS_PER_HOUR / 3600
-passive_disk = num("passive_disk_kb")
-passive_inodes = num("passive_inodes")
+agentless_cpu = session_cpu * SESSIONS_PER_HOUR / 3600
+agentless_disk = num("agentless_disk_kb")
+agentless_inodes = num("agentless_inodes")
 
 # budgets
-budgets = {}   # name -> (budget, per agent, per passive host, note)
+budgets = {}   # name -> (budget, per agent, per agentless host, note)
 mem_budget = num("mem_avail_kb") * MEM_SHARE - MEM_RESERVE_KB - RUNNER_CONCURRENCY * session_rss
 budgets["memory"] = (mem_budget,
                      agent_rss + (agent_disk if tmpfs else 0),
-                     passive_disk if tmpfs else 0,
+                     agentless_disk if tmpfs else 0,
                      f"{num('mem_avail_kb') / 1048576:.1f} GiB available"
                      + (", /tmp in RAM (tmpfs)" if tmpfs else ""))
 busy_idle = idle_rate / tck
-budgets["CPU"] = (nproc * CPU_SHARE - busy_idle, agent_cpu, passive_cpu,
+budgets["CPU"] = (nproc * CPU_SHARE - busy_idle, agent_cpu, agentless_cpu,
                   f"{nproc:.0f} CPUs, {busy_idle:.2f} busy at rest")
-budgets["disk"] = (num("tmp_avail_kb") * DISK_SHARE, agent_disk, passive_disk,
+budgets["disk"] = (num("tmp_avail_kb") * DISK_SHARE, agent_disk, agentless_disk,
                    f"{num('tmp_avail_kb') / 1048576:.1f} GiB free on /tmp ({f.get('tmp_fstype')}), agents' logs: 1 day")
 if num("tmp_inodes_avail"):
-    budgets["inodes"] = (num("tmp_inodes_avail") * DISK_SHARE, agent_inodes, passive_inodes,
+    budgets["inodes"] = (num("tmp_inodes_avail") * DISK_SHARE, agent_inodes, agentless_inodes,
                          f"{num('tmp_inodes_avail'):.0f} free on /tmp")
 limits = [num("threads_max") / 2]
 for key in ("ulimit_u", "tasks_max"):
@@ -484,9 +484,9 @@ def nice(n):
 
 print(f"  one regops agent: {agent_rss / 1024:.0f} MiB (peak, x{REGENCY_FACTOR} for reporting), "
       f"{agent_threads:.0f} threads, {agent_cpu * 1000:.1f} ms CPU/s, {agent_disk / 1024:.1f} MiB on disk a day")
-print(f"  one passive host: {session_cpu * 1000:.0f} ms CPU per SSH session, "
+print(f"  one agentless host: {session_cpu * 1000:.0f} ms CPU per SSH session, "
       f"{SESSIONS_PER_HOUR:.1f} sessions/h, {session_rss / 1024:.1f} MiB per open session, "
-      f"{passive_disk:.0f} KiB of files")
+      f"{agentless_disk:.0f} KiB of files")
 for name, (budget, *_ , note) in budgets.items():
     print(f"  {name:7} {note}")
 if num("agent_errors"):
@@ -498,14 +498,14 @@ if fixed:
     over = [name for name, (budget, a, _, _) in budgets.items() if agents * a > budget]
     if over:
         print(f"  {agents} agents exceed: {', '.join(over)}")
-        hosts = agents   # no room for passive hosts
+        hosts = agents   # no room for agentless hosts
     else:
         for name in budgets:
             budget, a, p, note = budgets[name]
             budgets[name] = (budget - agents * a, a, p, note)
         n, limit = most(lambda a, p: p)
         hosts = agents + nice(n)
-        print(f"  => besides {agents} agents: at most {nice(n)} passive hosts (limited by {limit})")
+        print(f"  => besides {agents} agents: at most {nice(n)} agentless hosts (limited by {limit})")
 else:
     n, limit = most(lambda a, p: a / 3 + p * 2 / 3)
     hosts = nice(n)
@@ -515,7 +515,7 @@ else:
     print(f"     (agents only: {nice(na)}, limited by {la})")
 throughput = RUNNER_CONCURRENCY / session_wall * 3600 / SESSIONS_PER_HOUR
 print(f"  note: inference's runner ({RUNNER_CONCURRENCY} jobs at once, {session_wall:.2f} s a session "
-      f"from here) keeps up with at most about {nice(throughput)} passive hosts at these order rates")
+      f"from here) keeps up with at most about {nice(throughput)} agentless hosts at these schedule rates")
 print(f"CAPACITY {hosts} {agents}")
 PY
 }
@@ -592,8 +592,8 @@ reg_inference() {
   # relative to where reg starts
   local log
   log="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
-  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$1" -m enforce) > "$log" 2>&1 || true
-  if ! grep -q "Compliance reached" "$2" || grep -q "Failed to reach compliance" "$2"; then
+  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$1" -m apply) > "$log" 2>&1 || true
+  if ! grep -q "Desired state applied" "$2" || grep -q "Failed to apply the desired state" "$2"; then
     sed 's/\x1b\[[0-9;]*m//g' "$2" | grep -E '^\[|ERROR' | tail -n 30 >&2
     die "reg could not apply $(basename "$1") on inference (full output: $2)"
   fi
@@ -604,7 +604,7 @@ package=target/debian/regency-all-in-one-dev.deb
 if [[ $build == 1 ]]; then
   say "building the services, regencyctl and regency-aio (release, $jobs jobs)"
   cargo build --release -j "$jobs" -p regency-aio -p regencyctl -p scheduler -p runner \
-    -p dbwriter -p backend -p endpoint -p sourcesync
+    -p recorder -p api -p agent-gateway -p sourcesync
   say "building the web client (trunk)"
   # trunk needs a toolchain with the wasm32 std (rustup's stable here)
   wasm_path="$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"
@@ -613,7 +613,7 @@ if [[ $build == 1 ]]; then
   cargo deb --no-build -p regency-aio -o "$package"
 fi
 if [[ $dataset == 1 ]]; then
-  cargo build --release -j "$jobs" -p backend --example dataset
+  cargo build --release -j "$jobs" -p api --example dataset
 fi
 measure=0
 [[ $dataset == 1 && $capacity == 1 ]] && measure=1
@@ -626,7 +626,7 @@ fi
 if [[ $measure == 1 ]]; then
   assess_capacity
   if [[ -z $hosts ]]; then
-    (( cap_hosts > ${agents:-0} )) || die "\"managed\" cannot run ${agents:-0} agents and any passive host (see above; --hosts forces a size)"
+    (( cap_hosts > ${agents:-0} )) || die "\"managed\" cannot run ${agents:-0} agents and any agentless host (see above; --hosts forces a size)"
     hosts=$cap_hosts
     [[ -n $agents ]] || agents=$cap_agents
     say "dataset sized to $managed: $hosts hosts ($agents regops agents)"
@@ -638,7 +638,7 @@ fi
 [[ -n $hosts ]] || hosts=1000
 [[ -n $agents ]] || agents=$((hosts / 3))
 (( agents < hosts )) || die "--agents must be less than --hosts"
-passive=$((hosts - agents))
+agentless=$((hosts - agents))
 
 # --- wipe ---------------------------------------------------------------------------
 if [[ $wipe == 1 ]]; then
@@ -648,7 +648,7 @@ if [[ $wipe == 1 ]]; then
   cat > "$work/wipe.yaml" <<'EOF'
 Attributes:
   - Name: regency, RabbitMQ and CouchDB are gone
-    Privilege: !PRIVILEGE
+    Become: !PRIVILEGE
     Timeout: 10m
     Detail: !Command
       Cmd: |
@@ -700,7 +700,7 @@ if [[ $deploy == 1 ]]; then
   cat > "$work/deploy.yaml" <<EOF
 Attributes:
   - Name: regency dev build is installed
-    Privilege: !$privilege
+    Become: !$privilege
     Timeout: 20m
     Detail: !Command
       Cmd: |
@@ -728,7 +728,7 @@ if [[ $wipe == 1 || ( $dataset == 1 && ! -s dev/secrets/homelab-admin ) ]]; then
   cat > "$work/password.yaml" <<EOF
 Attributes:
   - Name: the initial admin password is shown
-    Privilege: !$privilege
+    Become: !$privilege
     Timeout: 30s
     Detail: !Command
       Cmd: echo PW-BEGIN; cat /var/lib/regency/secrets/bootstrap-admin; echo; echo PW-END
@@ -750,7 +750,7 @@ fi
 cat > "$work/access.yaml" <<EOF
 Attributes:
   - Name: the runner has an SSH key for the dev hosts
-    Privilege: !$privilege
+    Become: !$privilege
     Timeout: 30s
     Detail: !Command
       Cmd: |
@@ -759,8 +759,8 @@ Attributes:
         [ -f "\$k" ] || ssh-keygen -q -t ed25519 -N '' -C regency-dev-hosts -f "\$k"
         chown regency:regency "\$k" "\$k.pub"; chmod 0600 "\$k"
         echo "PUBKEY \$(cat "\$k.pub")"
-  - Name: the endpoint's CA certificate is shown
-    Privilege: !$privilege
+  - Name: the agent gateway's CA certificate is shown
+    Become: !$privilege
     Timeout: 30s
     Detail: !Command
       Cmd: echo CA-BEGIN; cat /var/lib/regency/tls/ca.pem; echo CA-END
@@ -773,7 +773,7 @@ pubkey=$(sed -n 's/.*PUBKEY \(ssh-ed25519 [A-Za-z0-9+\/=]* regency-dev-hosts\).*
 # reg's live view: "[host]     | line"
 sed -n 's/^\[[^]]*\] *| //p' "$work/access.log" \
   | sed -n '/^CA-BEGIN$/,/^CA-END$/p' | sed '1d;$d' > "$work/ca.pem"
-grep -q "BEGIN CERTIFICATE" "$work/ca.pem" || die "the endpoint's CA was not found in $logs/inference-access.log"
+grep -q "BEGIN CERTIFICATE" "$work/ca.pem" || die "the agent gateway's CA was not found in $logs/inference-access.log"
 
 # the runner's key on "managed": from inference only, commands only
 line="from=\"$inference\",no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty $pubkey"
@@ -816,13 +816,13 @@ for _ in $(seq 60); do
 done
 curl -fsS -o /dev/null --max-time 5 "$url/" || die "inference's web UI does not answer at $url"
 if [[ $dataset == 1 ]]; then
-  say "loading the dataset ($passive hosts over SSH at $managed:22, $agents regops agents), from $managed"
-  dataset_args=(--url "$url" --hosts "$passive" --password-file /dev/stdin --single-pool
+  say "loading the dataset ($agentless hosts over SSH at $managed:22, $agents regops agents), from $managed"
+  dataset_args=(--url "$url" --hosts "$agentless" --password-file /dev/stdin --single-pool
     --ssh "$managed:22" --ssh-user "$managed_user" --ssh-key /var/lib/regency/secrets/dev-hosts-ssh-key
     --agents "$agents")
   for fp in "${fingerprints[@]}"; do dataset_args+=(--host-key "$fp"); done
   if (( agents > 0 )); then
-    dataset_args+=(--endpoint "https://$inference:8443" --ca-file "$remote/agents/ca.pem" --server-name regency)
+    dataset_args+=(--agent-gateway "https://$inference:8443" --ca-file "$remote/agents/ca.pem" --server-name regency)
   fi
   # the admin password goes through SSH's stdin, never on a command line
   if ! m "$remote/bin/dataset" "${dataset_args[@]}" < dev/secrets/homelab-admin 2>&1 \
@@ -837,7 +837,7 @@ stop_agents   # those of a previous run, if it did not stop them
 if (( agents == 0 )) || [[ $start_agents == 0 ]]; then
   exit 0
 fi
-# the agents pull their expected state from this repository (regops is GitOps)
+# the agents pull their desired state from this repository (regops is GitOps)
 m_sh '
   set -e
   repo=$1/agents-repo
@@ -846,7 +846,7 @@ m_sh '
   git -C "$repo" add -A
   if ! git -C "$repo" rev-parse -q --verify HEAD >/dev/null || ! git -C "$repo" diff --cached --quiet; then
     git -C "$repo" -c user.name=regency-dev -c user.email=regency-dev@localhost \
-      commit -q -m "dev dataset: the agents'"'"' expected states"
+      commit -q -m "dev dataset: the agents'"'"' desired states"
   fi' "$remote" || die "the agents' Git repository on $managed could not be prepared"
 
 # Runs on "managed": starts one regops per configuration, detached from the

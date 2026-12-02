@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
       - name: build (D22)
-        run: cargo build --locked -p scheduler -p runner -p dbwriter -p backend -p endpoint -p sourcesync -p regencyctl
+        run: cargo build --locked -p scheduler -p runner -p recorder -p api -p agent-gateway -p sourcesync -p regencyctl
       - name: unit tests
         run: cargo test --locked -p regencylib --lib
 

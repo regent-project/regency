@@ -42,21 +42,21 @@ fn find(value: &serde_json::Value, path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regent_sdk::hosts::handlers::{ConnectionMethod, TargetUser};
     use regent_sdk::hosts::managed_host::ManagedHostBuilder;
+    use regent_sdk::hosts::transports::{Connection, TargetUser};
 
     #[test]
     fn raw_user_is_refused_references_pass() {
         let raw = ManagedHostBuilder::new(
             "h",
             "localhost",
-            Some(ConnectionMethod::Localhost(TargetUser::user_raw("u", "p"))),
+            Some(Connection::Localhost(TargetUser::user_raw("u", "p"))),
         );
         assert!(reject_inline_secrets(&raw).unwrap_err().contains("RawUser"));
         let reference = ManagedHostBuilder::new(
             "h",
             "localhost",
-            Some(ConnectionMethod::Localhost(TargetUser::user("creds", None))),
+            Some(Connection::Localhost(TargetUser::user("creds", None))),
         );
         reject_inline_secrets(&reference).unwrap();
     }

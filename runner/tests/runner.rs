@@ -8,23 +8,22 @@ use futures::StreamExt;
 use lapin::options::{BasicAckOptions, BasicConsumeOptions, QueueBindOptions, QueueDeclareOptions};
 use lapin::types::FieldTable;
 use regencylib::amqp::Publisher;
-use regencylib::control::{AbortPublisher, environment};
+use regencylib::control::{CancelPublisher, environment};
 use regencylib::hashing::bucket;
 use regencylib::messages::*;
 use regencylib::testing::{infra, unique};
 use regencylib::topology::{self, EX_LIFECYCLE, EX_OUTCOMES, EX_TASKS, TopologyConfig};
-use regent_sdk::ExpectedState;
-use regent_sdk::hosts::handlers::{ConnectionMethod, TargetUser};
+use regent_sdk::DesiredState;
 use regent_sdk::hosts::live::{LiveEvent, LiveUpdate};
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
-use regent_sdk::task::{Job, RegentTask};
+use regent_sdk::hosts::transports::{Connection, TargetUser};
+use regent_sdk::task::{Mode, RegentTask};
 
 const PARTITIONS: u32 = 4;
 
-fn task(host: &str, job: Job, key: &str, user: TargetUser) -> TaskEnvelope {
-    let builder =
-        ManagedHostBuilder::new(host, "localhost", Some(ConnectionMethod::Localhost(user)));
-    let task = RegentTask::from(builder, ExpectedState::new(), job).with_idempotency_key(key);
+fn task(host: &str, job: Mode, key: &str, user: TargetUser) -> TaskEnvelope {
+    let builder = ManagedHostBuilder::new(host, "localhost", Some(Connection::Localhost(user)));
+    let task = RegentTask::from(builder, DesiredState::new(), job).with_idempotency_key(key);
     TaskEnvelope::new(task, chrono::Utc::now(), "c-test")
 }
 
@@ -33,33 +32,33 @@ fn live_task(host: &str, key: &str) -> TaskEnvelope {
     let builder = ManagedHostBuilder::new(
         host,
         "localhost",
-        Some(ConnectionMethod::Localhost(TargetUser::current_user())),
+        Some(Connection::Localhost(TargetUser::current_user())),
     );
-    let state = ExpectedState::from_raw_yaml(
-        "Attributes:\n  - Name: hello\n    Privilege: !None\n    Detail: !Command\n      Cmd: \"echo 'hello from regency'\"\n",
+    let state = DesiredState::from_raw_yaml(
+        "Attributes:\n  - Name: hello\n    Become: !None\n    Detail: !Command\n      Cmd: \"echo 'hello from regency'\"\n",
     )
     .unwrap();
-    // Reach: an assessment does not run a command, its remediation does
-    let task = RegentTask::from(builder, state, Job::Reach).with_idempotency_key(key);
+    // Apply: an assessment does not run a command, its remediation does
+    let task = RegentTask::from(builder, state, Mode::Apply).with_idempotency_key(key);
     TaskEnvelope::new(task, chrono::Utc::now(), "c-test")
 }
 
 // multi-thread: rabbitmq-stream-client stalls on a current-thread runtime
 fn ssh_task(key: &str) -> TaskEnvelope {
-    use regent_sdk::hosts::handlers::ssh2::Ssh2Auth;
-    let method = ConnectionMethod::Ssh2(Ssh2Auth::key(
+    use regent_sdk::hosts::transports::ssh2::Ssh2Auth;
+    let method = Connection::Ssh2(Ssh2Auth::key(
         "ops",
         regent_sdk::secrets::SecretReference::from("id_ed25519", None),
     ));
     let builder = ManagedHostBuilder::new("ssh-host", "127.0.0.1:1", Some(method));
     let task =
-        RegentTask::from(builder, ExpectedState::new(), Job::Assess).with_idempotency_key(key);
+        RegentTask::from(builder, DesiredState::new(), Mode::Assess).with_idempotency_key(key);
     TaskEnvelope::new(task, chrono::Utc::now(), "c-test")
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker"]
-async fn runner_executes_and_honours_aborts() {
+async fn runner_executes_and_honours_cancels() {
     let infra = infra().await;
     let pool = unique("p");
     let dir = std::env::temp_dir().join(unique("runner-test-"));
@@ -91,7 +90,7 @@ external = 2
 pool = "{pool}"
 lock_retry_sec = 1
 [topology]
-reach_partitions = {PARTITIONS}
+apply_partitions = {PARTITIONS}
 "#,
         amqp = infra.rabbitmq.url,
         stream_port = infra.rabbitmq.stream_port,
@@ -108,7 +107,7 @@ reach_partitions = {PARTITIONS}
         .unwrap();
     let channel = connection.create_channel().await.unwrap();
     let topology_config = TopologyConfig {
-        reach_partitions: PARTITIONS,
+        apply_partitions: PARTITIONS,
         ..Default::default()
     };
     topology::declare_exchanges(&channel).await.unwrap();
@@ -121,7 +120,7 @@ reach_partitions = {PARTITIONS}
     topology::declare_live_stream(&channel, &topology_config)
         .await
         .unwrap();
-    // D24: follow regency.live like backend does
+    // D24: follow regency.live like api does
     let live_batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
     let live_cancel = tokio_util::sync::CancellationToken::new();
     {
@@ -172,7 +171,7 @@ reach_partitions = {PARTITIONS}
         );
     }
     let mut lifecycle = streams.pop().unwrap();
-    let mut outcomes = streams.pop().unwrap();
+    let mut reports = streams.pop().unwrap();
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_regency-runner"))
         .args(["--config", config_path.to_str().unwrap()])
@@ -193,50 +192,60 @@ reach_partitions = {PARTITIONS}
     assert!(ready, "runner not ready");
     tokio::time::sleep(Duration::from_secs(2)).await; // partitions acquired
 
-    // an abort before the task is queued
-    let aborted_key = unique("run:c:");
+    // a cancellation before the task is queued
+    let cancelled_key = unique("run:c:");
     let environment = environment(&infra.rabbitmq, &infra.secrets).await.unwrap();
-    let abort_publisher =
-        tokio::time::timeout(Duration::from_secs(10), AbortPublisher::new(&environment))
+    let cancel_publisher =
+        tokio::time::timeout(Duration::from_secs(10), CancelPublisher::new(&environment))
             .await
             .expect("producer timeout")
             .unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
-        abort_publisher.publish(&AbortRequest::new(&aborted_key, "User::\"admin\"")),
+        cancel_publisher.publish(&CancelRequest::new(&cancelled_key, "User::\"admin\"")),
     )
     .await
-    .expect("abort publish timeout")
+    .expect("cancel publish timeout")
     .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let publisher = Publisher::new(&connection).await.unwrap();
     let assess_key = unique("run:c:");
-    let reach_key = unique("run:c:");
+    let apply_key = unique("run:c:");
     let raw_key = unique("run:c:");
     let ssh_key = unique("run:c:");
     let other_sdk_key = unique("run:c:");
     let live_key = unique("run:c:");
     let live_host = unique("h");
-    let live_route = topology::reach_key(&pool, PARTITIONS, bucket(&live_host, PARTITIONS));
+    let live_route = topology::apply_key(&pool, PARTITIONS, bucket(&live_host, PARTITIONS));
     let host = unique("h");
-    let reach_route = topology::reach_key(&pool, PARTITIONS, bucket(&host, PARTITIONS));
+    let apply_route = topology::apply_key(&pool, PARTITIONS, bucket(&host, PARTITIONS));
     let assess_route = topology::assess_key(&pool);
     for (envelope, route) in [
         (
-            task(&host, Job::Assess, &assess_key, TargetUser::current_user()),
+            task(&host, Mode::Assess, &assess_key, TargetUser::current_user()),
             &assess_route,
         ),
         (
-            task(&host, Job::Reach, &reach_key, TargetUser::current_user()),
-            &reach_route,
+            task(&host, Mode::Apply, &apply_key, TargetUser::current_user()),
+            &apply_route,
         ),
         (
-            task(&host, Job::Assess, &aborted_key, TargetUser::current_user()),
+            task(
+                &host,
+                Mode::Assess,
+                &cancelled_key,
+                TargetUser::current_user(),
+            ),
             &assess_route,
         ),
         (
-            task(&host, Job::Assess, &raw_key, TargetUser::user_raw("u", "p")),
+            task(
+                &host,
+                Mode::Assess,
+                &raw_key,
+                TargetUser::user_raw("u", "p"),
+            ),
             &assess_route,
         ),
         (ssh_task(&ssh_key), &assess_route),
@@ -250,7 +259,7 @@ reach_partitions = {PARTITIONS}
     // D20: a task serialized by another regent-sdk is refused, not misread
     let mut other_sdk = serde_json::to_value(task(
         &host,
-        Job::Assess,
+        Mode::Assess,
         &other_sdk_key,
         TargetUser::current_user(),
     ))
@@ -268,13 +277,13 @@ reach_partitions = {PARTITIONS}
 
     let mut results = HashMap::new();
     while results.len() < 6 {
-        let delivery = tokio::time::timeout(Duration::from_secs(30), outcomes.next())
+        let delivery = tokio::time::timeout(Duration::from_secs(30), reports.next())
             .await
-            .expect("outcome")
+            .expect("report")
             .unwrap()
             .unwrap();
         delivery.ack(BasicAckOptions::default()).await.unwrap();
-        let decoded = decode_outcome(&delivery.data).unwrap();
+        let decoded = decode_report(&delivery.data).unwrap();
         assert_eq!(decoded.origin, "c-test");
         results.insert(decoded.result.idempotency_key().to_string(), decoded);
     }
@@ -283,14 +292,14 @@ reach_partitions = {PARTITIONS}
             .result
             .host_status()
             .unwrap()
-            .is_already_compliant()
+            .is_compliant()
     );
     assert!(
-        results[&reach_key]
+        results[&apply_key]
             .result
             .host_status()
             .unwrap()
-            .is_already_compliant()
+            .is_compliant()
     );
     assert!(
         results[&raw_key]
@@ -300,14 +309,14 @@ reach_partitions = {PARTITIONS}
             .to_string()
             .contains("D9")
     );
-    assert!(!results.contains_key(&aborted_key));
+    assert!(!results.contains_key(&cancelled_key));
     // D19: external level 2 refuses SSH without a HostKey (unverified server)
     let refusal = results[&ssh_key].result.error().unwrap().to_string();
     assert!(refusal.contains("security level"), "{refusal}");
     let refusal = results[&other_sdk_key].result.error().unwrap().to_string();
     assert!(refusal.contains("regent-sdk 0.0.1"), "{refusal}");
 
-    // D24: the run's log travels with its outcome…
+    // D24: the run's log travels with its report…
     let log = regent_sdk::hosts::live::RunLog::from_proto_bytes(
         results[&live_key].run_log_bytes.as_ref().expect("run log"),
     )
@@ -343,8 +352,8 @@ reach_partitions = {PARTITIONS}
     live_cancel.cancel();
 
     let mut states: HashMap<(String, JobState), ()> = HashMap::new();
-    while !(states.contains_key(&(aborted_key.clone(), JobState::Aborted))
-        && states.contains_key(&(assess_key.clone(), JobState::Started)))
+    while !(states.contains_key(&(cancelled_key.clone(), JobState::Cancelled))
+        && states.contains_key(&(assess_key.clone(), JobState::Running)))
     {
         let delivery = tokio::time::timeout(Duration::from_secs(10), lifecycle.next())
             .await
@@ -360,7 +369,7 @@ reach_partitions = {PARTITIONS}
     for partition in 0..PARTITIONS {
         let _ = channel
             .queue_delete(
-                topology::reach_queue(&pool, PARTITIONS, partition)
+                topology::apply_queue(&pool, PARTITIONS, partition)
                     .as_str()
                     .into(),
                 Default::default(),
@@ -375,27 +384,27 @@ reach_partitions = {PARTITIONS}
         .await;
 }
 
-/// A Reach that takes about a second (its remediation sleeps).
-fn slow_reach(host: &str, key: &str) -> TaskEnvelope {
+/// An Apply that takes about a second (its remediation sleeps).
+fn slow_apply(host: &str, key: &str) -> TaskEnvelope {
     let builder = ManagedHostBuilder::new(
         host,
         "localhost",
-        Some(ConnectionMethod::Localhost(TargetUser::current_user())),
+        Some(Connection::Localhost(TargetUser::current_user())),
     );
-    let state = ExpectedState::from_raw_yaml(
-        "Attributes:\n  - Name: nap\n    Privilege: !None\n    Detail: !Command\n      Cmd: \"sleep 1\"\n",
+    let state = DesiredState::from_raw_yaml(
+        "Attributes:\n  - Name: nap\n    Become: !None\n    Detail: !Command\n      Cmd: \"sleep 1\"\n",
     )
     .unwrap();
-    let task = RegentTask::from(builder, state, Job::Reach).with_idempotency_key(key);
+    let task = RegentTask::from(builder, state, Mode::Apply).with_idempotency_key(key);
     TaskEnvelope::new(task, chrono::Utc::now(), "c-test")
 }
 
-// `[runner] reach_concurrency` caps the Reaches run at once, every partition
-// together (a Reach of thousands of hosts would otherwise open
-// reach_prefetch × partitions connections at once).
+// `[runner] apply_concurrency` caps the Apply runs run at once, every partition
+// together (an Apply of thousands of hosts would otherwise open
+// apply_prefetch × partitions connections at once).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker"]
-async fn reach_concurrency_caps_reaches_across_partitions() {
+async fn apply_concurrency_caps_reaches_across_partitions() {
     const CAP: usize = 2;
     let infra = infra().await;
     let pool = unique("p");
@@ -427,11 +436,11 @@ external = 2
 [runner]
 pool = "{pool}"
 lock_retry_sec = 1
-reach_prefetch = 4
-reach_concurrency = {CAP}
+apply_prefetch = 4
+apply_concurrency = {CAP}
 live = false
 [topology]
-reach_partitions = {PARTITIONS}
+apply_partitions = {PARTITIONS}
 "#,
         amqp = infra.rabbitmq.url,
         stream_port = infra.rabbitmq.stream_port,
@@ -448,7 +457,7 @@ reach_partitions = {PARTITIONS}
         .unwrap();
     let channel = connection.create_channel().await.unwrap();
     let topology_config = TopologyConfig {
-        reach_partitions: PARTITIONS,
+        apply_partitions: PARTITIONS,
         ..Default::default()
     };
     topology::declare_exchanges(&channel).await.unwrap();
@@ -461,7 +470,7 @@ reach_partitions = {PARTITIONS}
     topology::declare_live_stream(&channel, &topology_config)
         .await
         .unwrap();
-    // outcomes read below; lifecycle events need a queue too (published
+    // reports read below; lifecycle events need a queue too (published
     // with `mandatory`: unroutable = refused)
     let queue = unique("test.runner.");
     let lifecycle_queue = unique("test.runner.");
@@ -488,7 +497,7 @@ reach_partitions = {PARTITIONS}
             .await
             .unwrap();
     }
-    let mut outcomes = channel
+    let mut reports = channel
         .basic_consume(
             queue.as_str().into(),
             "".into(),
@@ -524,12 +533,12 @@ reach_partitions = {PARTITIONS}
         let host = unique("h");
         let partition = bucket(&host, PARTITIONS);
         partitions.insert(partition);
-        let route = topology::reach_key(&pool, PARTITIONS, partition);
+        let route = topology::apply_key(&pool, PARTITIONS, partition);
         publisher
             .publish_json(
                 EX_TASKS,
                 &route,
-                &slow_reach(&host, &unique("run:c:")).to_bytes().unwrap(),
+                &slow_apply(&host, &unique("run:c:")).to_bytes().unwrap(),
             )
             .await
             .unwrap();
@@ -541,17 +550,17 @@ reach_partitions = {PARTITIONS}
 
     let mut spans = Vec::new();
     while spans.len() < total {
-        let delivery = tokio::time::timeout(Duration::from_secs(60), outcomes.next())
+        let delivery = tokio::time::timeout(Duration::from_secs(60), reports.next())
             .await
-            .expect("outcome")
+            .expect("report")
             .unwrap()
             .unwrap();
         delivery.ack(BasicAckOptions::default()).await.unwrap();
-        let result = decode_outcome(&delivery.data).unwrap().result;
+        let result = decode_report(&delivery.data).unwrap().result;
         assert!(result.task_ran_to_completion(), "{:?}", result.outcome());
         spans.push((result.started_at(), result.finished_at()));
     }
-    // most Reaches running at the same instant
+    // most Apply runs running at the same instant
     let most = spans
         .iter()
         .map(|(start, _)| {
@@ -562,6 +571,9 @@ reach_partitions = {PARTITIONS}
         })
         .max()
         .unwrap();
-    assert!(most <= CAP, "{most} Reaches at once (cap {CAP}): {spans:?}");
+    assert!(
+        most <= CAP,
+        "{most} Apply runs at once (cap {CAP}): {spans:?}"
+    );
     assert_eq!(most, CAP, "the cap is also the parallelism: {spans:?}");
 }

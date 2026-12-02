@@ -16,9 +16,9 @@ use crate::pages::spawn_scoped;
 const SERVICES: [&str; 6] = [
     "scheduler",
     "runner",
-    "dbwriter",
-    "backend",
-    "endpoint",
+    "recorder",
+    "api",
+    "agent-gateway",
     "sourcesync",
 ];
 
@@ -38,15 +38,15 @@ const LOCAL_ONLY: [&str; 9] = [
 /// What the external level means for each service (D19).
 fn external_meaning(service: &str, level: u32) -> &'static str {
     match (service, level) {
-        ("backend", 0) => "callers without credentials act as the bootstrap admin; plain HTTP/2",
-        ("backend", 1) => "authentication required (sessions, API tokens, OIDC), Cedar",
-        ("backend", 2) => "+ TLS (own certificate or tls_offloaded), OIDC issuers https://",
-        ("backend", _) => "+ TLS 1.3, password login only for the bootstrap admin, sessions <= 1 h",
-        ("endpoint", 0) => "any client certificate, unverified",
-        ("endpoint", 1) => "CA-issued or pinned self-signed; trust on first use allowed",
-        ("endpoint", 2) => "trust on first use forbidden (admin approval)",
-        ("endpoint", _) => "CA-issued only (<= 30-day built-in certificates), TLS 1.3",
-        ("runner", 0 | 1) => "any connection method to hosts",
+        ("api", 0) => "callers without credentials act as the bootstrap admin; plain HTTP/2",
+        ("api", 1) => "authentication required (sessions, API tokens, OIDC), Cedar",
+        ("api", 2) => "+ TLS (own certificate or tls_offloaded), OIDC issuers https://",
+        ("api", _) => "+ TLS 1.3, password login only for the bootstrap admin, sessions <= 1 h",
+        ("agent-gateway", 0) => "any client certificate, unverified",
+        ("agent-gateway", 1) => "CA-issued or pinned self-signed; trust on first use allowed",
+        ("agent-gateway", 2) => "trust on first use forbidden (admin approval)",
+        ("agent-gateway", _) => "CA-issued only (<= 30-day built-in certificates), TLS 1.3",
+        ("runner", 0 | 1) => "any connection to hosts",
         ("runner", 2) => "host identity verified: SSH with a HostKey, SSHOQ without Insecure TLS",
         ("runner", _) => "+ no password authentication (keys or tokens)",
         ("sourcesync", 0 | 1) => "any Git URL",
@@ -490,13 +490,13 @@ fn instance_state(i: &api::Instance) -> (&'static str, String) {
     if i.gone {
         ("unknown", "gone".into())
     } else if i.restart_pending {
-        ("aborted", "restarting".into())
+        ("cancelled", "restarting".into())
     } else if !i.config_error.is_empty() {
         ("error", "config refused".into())
     } else if i.ready {
         ("compliant", "ready".into())
     } else {
-        ("not_compliant", "not ready".into())
+        ("non_compliant", "not ready".into())
     }
 }
 
@@ -725,7 +725,7 @@ pub fn SecurityConfig() -> impl IntoView {
         let mut list = Vec::new();
         for i in instances.get().iter().filter(|i| !i.summary.gone) {
             let s = &i.summary;
-            if s.security_external == 0 && matches!(s.service.as_str(), "backend" | "endpoint") {
+            if s.security_external == 0 && matches!(s.service.as_str(), "api" | "agent-gateway") {
                 list.push(format!(
                     "{}/{}: external level 0 (open) — reachable without authentication",
                     s.service, s.instance
@@ -758,7 +758,7 @@ pub fn SecurityConfig() -> impl IntoView {
                         let externals: std::collections::BTreeSet<u32> = live.iter().map(|i| i.summary.security_external).collect();
                         let pinned = live.iter().any(|i| matches!(i.status["origins"]["security.external"].as_str(), Some("file" | "env")));
                         let current = externals.iter().next().copied().unwrap_or(3);
-                        let surface = matches!(service.as_str(), "backend" | "endpoint" | "runner" | "sourcesync");
+                        let surface = matches!(service.as_str(), "api" | "agent-gateway" | "runner" | "sourcesync");
                         let set_service = service.clone();
                         view! {
                             <tr>
@@ -803,8 +803,8 @@ pub fn SettingsConfig() -> impl IntoView {
     let retention = RwSignal::new(String::new());
     // D24: size limit of the log kept with each job, shown in KiB
     let run_log_kib = RwSignal::new(String::new());
-    // D25: endpoint URL shown to regops agents (empty = derived)
-    let endpoint_url = RwSignal::new(String::new());
+    // D25: agent gateway URL shown to regops agents (empty = derived)
+    let agent_gateway_url = RwSignal::new(String::new());
     let message = RwSignal::new(None::<(bool, String)>);
     spawn_scoped(async move {
         if let Ok(response) = client()
@@ -823,13 +823,13 @@ pub fn SettingsConfig() -> impl IntoView {
                 .as_u64()
                 .unwrap_or(DEFAULT_RUN_LOG_MAX_BYTES);
             let _ = run_log_kib.try_set((bytes / 1024).to_string());
-            let _ = endpoint_url.try_set(str_of(&values, "endpoint_url"));
+            let _ = agent_gateway_url.try_set(str_of(&values, "agent_gateway_url"));
         }
     });
     let save = move || {
         let months = retention.get_untracked().trim().to_string();
         let kib = run_log_kib.get_untracked().trim().to_string();
-        let url = endpoint_url.get_untracked().trim().to_string();
+        let url = agent_gateway_url.get_untracked().trim().to_string();
         spawn_local(async move {
             let bytes = match kib.parse::<u64>() {
                 Ok(kib) => kib.saturating_mul(1024),
@@ -845,7 +845,7 @@ pub fn SettingsConfig() -> impl IntoView {
                 ("retention_months", months, "retention accepted"),
                 (RUN_LOG_MAX_BYTES, bytes.to_string(), "settings accepted"),
                 (
-                    "endpoint_url",
+                    "agent_gateway_url",
                     Value::String(url.clone()).to_string(),
                     "settings accepted",
                 ),
@@ -871,14 +871,14 @@ pub fn SettingsConfig() -> impl IntoView {
         <h1>"Settings"</h1>
         {message_view(message)}
         <div class="card form">
-            <label>"Retention (months of jobs and outcomes kept, D8; hosts are never removed by retention)"
+            <label>"Retention (months of jobs and reports kept, D8; hosts are never removed by retention)"
                 <input type="number" min="1" prop:value=move || retention.get() on:input=move |ev| retention.set(event_target_value(&ev)) />
             </label>
-            <label>"Job log size limit, KiB (the live view of each job is kept with its outcome up to this size, D24; beyond it the log is cropped and marked ⚠; 0 = no log kept)"
+            <label>"Job log size limit, KiB (the live view of each job is kept with its report up to this size, D24; beyond it the log is cropped and marked ⚠; 0 = no log kept)"
                 <input type="number" min="0" prop:value=move || run_log_kib.get() on:input=move |ev| run_log_kib.set(event_target_value(&ev)) />
             </label>
-            <label>"Endpoint URL for regops agents (https://…; empty = the web client's host with the endpoint's port; shown by Hosts → Add host)"
-                <input placeholder="https://regency.example.com:8443" prop:value=move || endpoint_url.get() on:input=move |ev| endpoint_url.set(event_target_value(&ev)) />
+            <label>"Agent gateway URL for regops agents (https://…; empty = the web client's host with the agent gateway's port; shown by Hosts → Add host)"
+                <input placeholder="https://regency.example.com:8443" prop:value=move || agent_gateway_url.get() on:input=move |ev| agent_gateway_url.set(event_target_value(&ev)) />
             </label>
             <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
         </div>

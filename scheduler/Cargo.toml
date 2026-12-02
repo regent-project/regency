@@ -1,6 +1,6 @@
 [package]
 name = "scheduler"
-description = "regency scheduler: turns orders and run commands into RegentTasks"
+description = "regency scheduler: turns schedules and run commands into RegentTasks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -36,7 +36,7 @@ name = "regency-scheduler"
 maintainer = "Romain SUZANNE <romzorus591@gmail.com>"
 copyright = "2026, Romain SUZANNE"
 license-file = ["../LICENSE", "0"]
-extended-description = "regency scheduler: fires recurring orders and expands run commands into tasks."
+extended-description = "regency scheduler: fires schedules and expands run commands into tasks."
 depends = "$auto, systemd, adduser"
 section = "admin"
 priority = "optional"
@@ -51,7 +51,7 @@ assets = [
 
 [package.metadata.generate-rpm]
 name = "regency-scheduler"
-summary = "regency scheduler: fires recurring orders and expands run commands into tasks"
+summary = "regency scheduler: fires schedules and expands run commands into tasks"
 release = "1"
 assets = [
     { source = "target/release/regency-scheduler", dest = "/usr/bin/regency-scheduler", mode = "755" },

@@ -1,0 +1,24 @@
+# recorder against dev/compose.yaml, with its own least-privilege accounts:
+#   cargo run -p recorder -- --config dev/recorder.toml      (from regency/)
+instance = "dev-recorder"
+
+# D19: the dev stack is plain (no TLS) with credentials
+[security]
+internal = 1
+external = 1
+
+[rabbitmq]
+url = "amqp://localhost:5672"
+username = "regency-recorder"
+password = { SecRef = "dev/secrets/recorder.rabbitmq" }
+
+[couchdb]
+url = "http://localhost:5984"
+username = "regency-recorder"
+password = { SecRef = "dev/secrets/recorder.couchdb" }
+
+[health]
+listen = "127.0.0.1:9092"
+
+[log]
+format = "text"

@@ -4,22 +4,22 @@ entity ServiceAccount in [Group];
 entity Source;
 entity Assignment in [Source];
 entity Host in [Assignment, Source];
-entity ExpectedState in [Source];
-entity Order;
+entity DesiredState in [Source];
+entity Schedule;
 entity Settings;
 entity Policy;
 
 action "read" appliesTo {
   principal: [User, ServiceAccount],
-  resource: [Host, Source, Assignment, ExpectedState, Order, Settings, Policy],
+  resource: [Host, Source, Assignment, DesiredState, Schedule, Settings, Policy],
 };
-action "assess", "reach", "abort", "host.delete", "host.approve_cert", "host.enroll" appliesTo {
+action "assess", "apply", "cancel", "host.delete", "host.approve_cert", "host.enroll" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host],
 };
-action "order.upsert", "order.delete" appliesTo {
+action "schedule.upsert", "schedule.delete" appliesTo {
   principal: [User, ServiceAccount],
-  resource: [Order],
+  resource: [Schedule],
 };
 action "settings.set", "config.set", "user.upsert", "user.delete" appliesTo {
   principal: [User, ServiceAccount],
@@ -27,7 +27,7 @@ action "settings.set", "config.set", "user.upsert", "user.delete" appliesTo {
 };
 action "catalog.upsert", "catalog.delete" appliesTo {
   principal: [User, ServiceAccount],
-  resource: [Source, Assignment, Host, ExpectedState],
+  resource: [Source, Assignment, Host, DesiredState],
 };
 action "source.refresh" appliesTo {
   principal: [User, ServiceAccount],

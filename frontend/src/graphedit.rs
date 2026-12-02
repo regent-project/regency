@@ -705,7 +705,7 @@ pub fn DeleteAssignmentDialog(
             <form class="dialog" on:click=|ev| { ev.stop_propagation(); }
                 on:submit=move |ev| { ev.prevent_default(); remove(); }>
                 <h2>{format!("Delete assignment {assignment}?")}</h2>
-                <p>{format!("Its {hosts} host(s) no longer get its expected states (nothing is changed on them).")}</p>
+                <p>{format!("Its {hosts} host(s) no longer get its desired states (nothing is changed on them).")}</p>
                 {move || failed.get().map(|e| view! { <p class="error">{e}</p> })}
                 <div class="actions">
                     <button type="button" on:click=move |_| on_close.run(())>"Cancel"</button>

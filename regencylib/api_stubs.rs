@@ -1,4 +1,4 @@
-// Included by build.rs (feature `api`): backend service stubs.
+// Included by build.rs (feature `api`): api service stubs.
 pub fn stubs() {
     use tonic_build::manual::{Builder, Method, Service};
 
@@ -14,16 +14,16 @@ pub fn stubs() {
     let service = Service::builder()
         .name("Regency")
         .package("regency.v1")
-        .comment("regency backend API (D17), see proto/regency/v1/api.proto.")
+        .comment("regency api API (D17), see proto/regency/v1/api.proto.")
         .method(method("login", "Login", "LoginRequest", "LoginResponse", false))
         .method(method("who_am_i", "WhoAmI", "WhoAmIRequest", "WhoAmIResponse", false))
         .method(method("watch_hosts", "WatchHosts", "WatchHostsRequest", "HostEvent", true))
         .method(method("watch_jobs", "WatchJobs", "WatchJobsRequest", "JobEvent", true))
         .method(method("watch_live", "WatchLive", "WatchLiveRequest", "LiveEvent", true))
         .method(method("get_run_log", "GetRunLog", "GetRunLogRequest", "GetRunLogResponse", false))
-        .method(method("list_outcomes", "ListOutcomes", "ListOutcomesRequest", "ListOutcomesResponse", false))
-        .method(method("get_outcome", "GetOutcome", "GetOutcomeRequest", "GetOutcomeResponse", false))
-        .method(method("list_orders", "ListOrders", "ListOrdersRequest", "ListOrdersResponse", false))
+        .method(method("list_reports", "ListReports", "ListReportsRequest", "ListReportsResponse", false))
+        .method(method("get_report", "GetReport", "GetReportRequest", "GetReportResponse", false))
+        .method(method("list_schedules", "ListSchedules", "ListSchedulesRequest", "ListSchedulesResponse", false))
         .method(method("list_catalog", "ListCatalog", "ListCatalogRequest", "ListCatalogResponse", false))
         .method(method("get_effective_state", "GetEffectiveState", "GetEffectiveStateRequest", "GetEffectiveStateResponse", false))
         .method(method("compose_states", "ComposeStates", "ComposeStatesRequest", "ComposeStatesResponse", false))
@@ -33,9 +33,9 @@ pub fn stubs() {
         .method(method("list_policies", "ListPolicies", "ListPoliciesRequest", "ListPoliciesResponse", false))
         .method(method("list_users", "ListUsers", "ListUsersRequest", "ListUsersResponse", false))
         .method(method("run_now", "RunNow", "RunNowRequest", "Accepted", false))
-        .method(method("abort_job", "AbortJob", "AbortJobRequest", "Accepted", false))
-        .method(method("upsert_order", "UpsertOrder", "UpsertOrderRequest", "Accepted", false))
-        .method(method("delete_order", "DeleteOrder", "DeleteOrderRequest", "Accepted", false))
+        .method(method("cancel_job", "CancelJob", "CancelJobRequest", "Accepted", false))
+        .method(method("upsert_schedule", "UpsertSchedule", "UpsertScheduleRequest", "Accepted", false))
+        .method(method("delete_schedule", "DeleteSchedule", "DeleteScheduleRequest", "Accepted", false))
         .method(method("set_settings", "SetSettings", "SetSettingsRequest", "Accepted", false))
         .method(method("delete_host", "DeleteHost", "DeleteHostRequest", "Accepted", false))
         .method(method("approve_certificate", "ApproveCertificate", "ApproveCertificateRequest", "Accepted", false))
