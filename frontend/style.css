@@ -209,6 +209,21 @@ td:has(> button) { white-space: nowrap; width: 1%; text-align: right; }
 .badge.compliant, .badge.remediated, .badge.COMPLETED { --tone: var(--ok); }
 .badge.non_compliant, .badge.failed, .badge.error, .badge.FAILED { --tone: var(--bad); margin: 0; }
 .badge.cancelled, .badge.CANCELLED, .badge.CANCELLING, .badge.EXPIRED { --tone: var(--warn); }
+/* D33: nothing to change found, some steps not checked: compliant colour, hatched */
+.badge.partially_assessed {
+  --tone: var(--ok);
+  background-image: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--ok) 22%, transparent) 4px 6px);
+}
+/* D33: engine badges, first letter in the engine logo's colours */
+.engine-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 1.25em; height: 1.25em; border-radius: 50%;
+  font-size: .8em; font-weight: 700; line-height: 1; vertical-align: middle;
+}
+.engine-badge.regent { background: #1f4558; color: #b76d50; }
+.engine-badge.ansible { background: #000; color: #fff; }
+.tip-head .engine-badge, dd .engine-badge { font-size: .95em; }
+.matching-list li.other-engine { opacity: .45; }
 .badge.PENDING, .badge.RUNNING { --tone: var(--job); }
 .badge.ready { --tone: var(--ok); }
 .badge.unassigned, .badge.never_run { --tone: var(--muted); background: transparent; border-color: var(--line); }
@@ -708,3 +723,11 @@ button.primary.danger, button.primary.danger:hover { background: var(--bad); bor
 .cluster-panel .label-rows { display: flex; flex-direction: column; gap: .35rem; align-items: flex-start; }
 .cluster-panel .label-row { display: grid; grid-template-columns: 1fr auto 1fr auto; gap: .35rem; align-items: center; width: 100%; }
 .cluster-panel .toolbar { flex-wrap: wrap; }
+
+/* D33: engines */
+.engine-switch { display: flex; gap: 1.2rem; margin: .3rem 0 .6rem; }
+.engine-switch label { display: inline-flex; align-items: center; gap: .35rem; }
+.ansible-state { margin: .6rem 0; }
+.ansible-state h4 { display: flex; align-items: center; gap: .35rem; margin: .3rem 0; }
+.ansible-state ol.roles { margin: .2rem 0 .5rem 1.2rem; }
+.ansible-state table.vars td { vertical-align: top; }

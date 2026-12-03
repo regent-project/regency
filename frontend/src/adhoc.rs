@@ -65,6 +65,31 @@ fn remember(run: PastRun) {
 enum Mode {
     Builder,
     Code,
+    /// D33: an Ansible role of a Git source.
+    Ansible,
+}
+
+/// D33: the ad hoc YAML of an Ansible role (`Ansible: {Role, Vars,
+/// Content}`), or why it is not complete.
+fn ansible_yaml(role: &str, vars: &str, content: &str) -> Result<String, String> {
+    let role = role.trim();
+    if role.is_empty() {
+        return Err("a role is required".into());
+    }
+    if content.trim().is_empty() {
+        return Err("the Git source holding the role is required".into());
+    }
+    let vars: Value = if vars.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        yaml_serde::from_str(vars).map_err(|e| format!("vars: {e}"))?
+    };
+    if !vars.is_object() {
+        return Err("vars must be a mapping (key: value)".into());
+    }
+    let state =
+        serde_json::json!({ "Ansible": { "Role": role, "Vars": vars, "Content": content.trim() } });
+    yaml_serde::to_string(&state).map_err(|e| e.to_string())
 }
 
 pub(crate) enum Input {
@@ -107,9 +132,28 @@ pub(crate) async fn convert(
 
 /// The dialog, for `target` (its host count on the map: `hosts`).
 #[component]
-pub fn AdHocDialog(target: GroupTarget, hosts: usize, on_close: Callback<()>) -> impl IntoView {
+pub fn AdHocDialog(
+    target: GroupTarget,
+    hosts: usize,
+    /// D33: the engines of those hosts (`embedded`, `ansible`).
+    #[prop(optional)]
+    engines: Vec<String>,
+    on_close: Callback<()>,
+) -> impl IntoView {
     let session = expect_context::<Session>();
     let mode = RwSignal::new(Mode::Code);
+    let role = RwSignal::new(String::new());
+    let vars = RwSignal::new(String::new());
+    let content = RwSignal::new(String::new());
+    // D33: allowed, with a short warning, on hosts of another engine
+    let other_engine = move || {
+        let engine = if mode.get() == Mode::Ansible {
+            "ansible"
+        } else {
+            "embedded"
+        };
+        engines.iter().any(|e| e != engine)
+    };
     // the user starts from nothing: no example, nothing of the assignment
     let yaml = RwSignal::new(String::new());
     let data = RwSignal::new(Value::Array(Vec::new()));
@@ -247,7 +291,20 @@ pub fn AdHocDialog(target: GroupTarget, hosts: usize, on_close: Callback<()>) ->
             error.set(None);
             spawn_local(async move {
                 // the builder's attributes go through api's YAML first
-                let text = if mode.get_untracked() == Mode::Builder {
+                let text = if mode.get_untracked() == Mode::Ansible {
+                    match ansible_yaml(
+                        &role.get_untracked(),
+                        &vars.get_untracked(),
+                        &content.get_untracked(),
+                    ) {
+                        Ok(text) => text,
+                        Err(problem) => {
+                            let _ = error.try_set(Some(problem));
+                            let _ = busy.try_set(false);
+                            return;
+                        }
+                    }
+                } else if mode.get_untracked() == Mode::Builder {
                     match convert(session, Input::Json(data.with_untracked(|d| d.to_string())))
                         .await
                     {
@@ -296,6 +353,7 @@ pub fn AdHocDialog(target: GroupTarget, hosts: usize, on_close: Callback<()>) ->
     let empty = move || match mode.get() {
         Mode::Code => yaml.with(|y| y.trim().is_empty()),
         Mode::Builder => !matches!(check.get(), Some(Ok(_))),
+        Mode::Ansible => ansible_yaml(&role.get(), &vars.get(), &content.get()).is_err(),
     };
     // what is still blank, from the schema (clearer than serde's complaint)
     let to_fill = Memo::new(move |_| {
@@ -346,22 +404,57 @@ pub fn AdHocDialog(target: GroupTarget, hosts: usize, on_close: Callback<()>) ->
             <form class="dialog wide" on:click=|ev| { ev.stop_propagation(); }
                 on:submit=move |ev| { ev.prevent_default(); run(); }>
                 <div class="dialog-head">
-                    <h2>{format!("Run an attribute on {description}")}</h2>
+                    <h2>{format!("Run ad hoc on {description}")}</h2>
                     <div class="modes" role="tablist">
                         <button type="button" role="tab" title=builder_title
                             class:active=move || mode.get() == Mode::Builder
                             disabled=move || schema.with(Option::is_none)
-                            on:click=move |_| if mode.get_untracked() == Mode::Code { to_builder() }>"Builder"</button>
+                            on:click=move |_| match mode.get_untracked() {
+                                Mode::Code => to_builder(),
+                                Mode::Ansible => mode.set(Mode::Builder),
+                                Mode::Builder => {}
+                            }>"Builder"</button>
                         <button type="button" role="tab" title="Write the attribute as YAML"
                             class:active=move || mode.get() == Mode::Code
-                            on:click=move |_| if mode.get_untracked() == Mode::Builder { to_code() }>"Code"</button>
+                            on:click=move |_| match mode.get_untracked() {
+                                Mode::Builder => to_code(),
+                                Mode::Ansible => mode.set(Mode::Code),
+                                Mode::Code => {}
+                            }>"Code"</button>
+                        <button type="button" role="tab" title="Run an Ansible role of a Git source (D33)"
+                            class:active=move || mode.get() == Mode::Ansible
+                            on:click=move |_| mode.set(Mode::Ansible)>"Ansible"</button>
                     </div>
                 </div>
                 <p class="muted">{format!("{hosts} hosts on the map. Ad hoc: the results are kept in each host's history but do not change its state on the map.")}</p>
                 {move || no_builder.get().map(|why| view! {
                     <p class="muted small">{format!("Builder unavailable ({why}): write the attribute as YAML.")}</p>
                 })}
+                <Show when=other_engine>
+                    <p class="warn small">"Some of these hosts are bound to another engine: the run is allowed (ad hoc, history only)."</p>
+                </Show>
                 {move || match (mode.get(), schema.get()) {
+                    (Mode::Ansible, _) => view! {
+                        <div class="form-row">
+                            <label>"Role"
+                                <input placeholder="nginx" prop:value=move || role.get()
+                                    on:input=move |ev| role.set(event_target_value(&ev)) />
+                            </label>
+                            <label title="The Git source whose roles/ holds the role; its last synced commit is used">"Roles from (Git source)"
+                                <input placeholder="infra" prop:value=move || content.get()
+                                    on:input=move |ev| content.set(event_target_value(&ev)) />
+                            </label>
+                        </div>
+                        <label>"Vars (YAML mapping)"
+                            <textarea class="yaml" rows="8" spellcheck="false" placeholder="nginx_port: 8080"
+                                prop:value=move || vars.get()
+                                on:input=move |ev| vars.set(event_target_value(&ev))></textarea>
+                        </label>
+                        <p class="b-check">{move || match ansible_yaml(&role.get(), &vars.get(), &content.get()) {
+                            Ok(_) => view! { <span class="notice">"✓ valid Ansible role"</span> }.into_any(),
+                            Err(problem) => view! { <span class="muted">{problem}</span> }.into_any(),
+                        }}</p>
+                    }.into_any(),
                     (Mode::Builder, Some(schema)) => view! {
                         <AttributeBuilder schema data />
                         <p class="b-check">{move || match check.get() {

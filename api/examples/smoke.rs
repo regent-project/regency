@@ -57,11 +57,12 @@ async fn main() -> anyhow::Result<()> {
             ),
             labels: [("env".to_string(), "dev".to_string())].into(),
             pool: None,
+            engine: regent_sdk::engine::EngineKind::Embedded,
         }),
         CatalogBody::DesiredState(DesiredStateDef {
             source_id: "smoke".into(),
             name: "empty".into(),
-            state: DesiredState::new(),
+            state: DesiredState::new().into(),
         }),
         // D29: the assignment selects its hosts by labels
         CatalogBody::Assignment(AssignmentDef {

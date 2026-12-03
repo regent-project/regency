@@ -1,7 +1,16 @@
 {{- $root := . }}
 {{- $full := include "regency.fullname" . }}
-{{- range $svc := list "scheduler" "runner" "recorder" "api" "agent-gateway" "sourcesync" }}
-{{- $v := index $root.Values.services $svc }}
+{{- $names := list "scheduler" "runner" "recorder" "api" "agent-gateway" "sourcesync" }}
+{{- /* D33: runners of the Ansible image (pool ansible), when enabled */}}
+{{- if $root.Values.services.runnerAnsible.enabled }}
+{{- $names = append $names "runner-ansible" }}
+{{- end }}
+{{- range $svc := $names }}
+{{- $key := get (dict "agent-gateway" "agentGateway" "runner-ansible" "runnerAnsible") $svc | default $svc }}
+{{- $v := index $root.Values.services $key }}
+{{- $runner := hasPrefix "runner" $svc }}
+{{- /* the Ansible runners read the runners' configuration */}}
+{{- $conf := ternary "runner" $svc (eq $svc "runner-ansible") }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,7 +53,7 @@ spec:
                     app.kubernetes.io/name: regency-{{ $svc }}
       # D21: a service exits (status 3) to apply a new central configuration;
       # Kubernetes restarts the container
-      terminationGracePeriodSeconds: {{ if eq $svc "runner" }}90{{ else }}30{{ end }}
+      terminationGracePeriodSeconds: {{ if $runner }}90{{ else }}30{{ end }}
       containers:
         - name: {{ $svc }}
           image: "{{ $root.Values.image.registry }}/regency-{{ $svc }}:{{ $v.tag }}"
@@ -79,14 +88,14 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
           volumeMounts:
-            - { name: config, mountPath: /etc/regency/{{ $svc }}.toml, subPath: {{ $svc }}.toml, readOnly: true }
+            - { name: config, mountPath: /etc/regency/{{ $conf }}.toml, subPath: {{ $conf }}.toml, readOnly: true }
             - { name: secrets, mountPath: /etc/regency/secrets, readOnly: true }
             - { name: state, mountPath: /var/lib/regency }
             - { name: tmp, mountPath: /tmp }
             {{- if eq $svc "agent-gateway" }}
             - { name: tls, mountPath: /etc/regency/tls, readOnly: true }
             {{- end }}
-            {{- if and (eq $svc "runner") $v.hostSecrets }}
+            {{- if and $runner $v.hostSecrets }}
             - { name: host-secrets, mountPath: /etc/regency/host-secrets, readOnly: true }
             {{- end }}
       volumes:
@@ -114,7 +123,7 @@ spec:
               - secret: { name: {{ $full }}-agent-gateway-tls }
               {{- end }}
         {{- end }}
-        {{- if and (eq $svc "runner") $v.hostSecrets }}
+        {{- if and $runner $v.hostSecrets }}
         - name: host-secrets
           secret: { secretName: {{ $v.hostSecrets }}, defaultMode: 0400 }
         {{- end }}

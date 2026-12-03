@@ -32,6 +32,14 @@ pub struct SchedulerSection {
     /// Bootstrap admin name (always authorized, D12).
     #[serde(default = "default_admin")]
     pub bootstrap_admin: String,
+    /// D33: runner pool of the Ansible-bound hosts whose definition names
+    /// none (runners of the Ansible image).
+    #[serde(default = "default_ansible_pool")]
+    pub ansible_pool: String,
+}
+
+fn default_ansible_pool() -> String {
+    crate::selector::DEFAULT_ANSIBLE_POOL.to_string()
 }
 
 fn default_shards() -> u32 {
@@ -58,6 +66,7 @@ impl Default for SchedulerSection {
             watchdog_timeout_sec: default_watchdog(),
             command_prefetch: default_prefetch(),
             bootstrap_admin: default_admin(),
+            ansible_pool: default_ansible_pool(),
         }
     }
 }

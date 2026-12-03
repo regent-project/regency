@@ -21,11 +21,13 @@ A **source** is where catalog items come from:
   assignments/
     base.yaml
     web.yaml
+  roles/                # Ansible roles (optional, see Automation engines)
+  requirements.yml      # collections and Galaxy roles they need
 ```
 
 A hosts file is a regent-sdk inventory file (the format `reg` reads), with
-regency's optional `Labels` and `Pool`, for the whole file and on each
-host. Values at the top of the file (connection, variables, labels,
+regency's optional `Labels`, `Pool` and `Engine` (`Embedded`, the default,
+or `Ansible`), for the whole file and on each host. Values at the top of the file (connection, variables, labels,
 pool) are copied into each of its hosts; a host's own values win. The
 file name means nothing.
 
@@ -50,7 +52,15 @@ Hosts:
 ```
 
 Desired states are regent-sdk desired states, named after their file
-(`infra/nginx` for `desired_states/nginx.yaml` in source `infra`).
+(`infra/nginx` for `desired_states/nginx.yaml` in source `infra`), or
+Ansible roles with their vars, taken from this source's `roles/`:
+
+```yaml
+# desired_states/nginx.yaml
+!Ansible
+Role: nginx
+Vars: { nginx_port: 8080 }
+```
 
 An assignment ([Assignments](assignments.md)) gives the hosts its label
 selector matches ([Labels](hosts.md#labels)) a stack of desired states,

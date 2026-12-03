@@ -3,8 +3,8 @@
 #
 #   docker build -f deploy/docker/Dockerfile --target <image> -t regency-<image> .
 #
-# targets: scheduler runner recorder api agent-gateway sourcesync regencyctl
-#          frontend aio
+# targets: scheduler runner runner-ansible recorder api agent-gateway
+#          sourcesync regencyctl frontend aio
 #
 # Every image runs as the unprivileged user `regency` (uid 10001), reads
 # /etc/regency/<service>.toml when present, and takes every key from
@@ -70,6 +70,35 @@ ENTRYPOINT ["/usr/bin/regency-scheduler", "--config", "/etc/regency/scheduler.to
 
 FROM runtime AS runner
 COPY --from=build /out/regency-runner /usr/bin/
+EXPOSE 9090
+ENTRYPOINT ["/usr/bin/regency-runner", "--config", "/etc/regency/runner.toml"]
+
+# ---------------------------------------------------------------- Ansible runner
+# D33: a runner able to run Ansible tasks (hosts bound to the Ansible engine
+# use a pool of these, `ansible` by default): ansible-core, run as a separate
+# process by regent-sdk, plus the ansible.posix and community.general
+# collections. Collections a repository needs beyond these come from its
+# requirements.yml (installed per revision); their Python dependencies, from
+# an image built FROM this one (no pip at run time).
+#
+# ansible-core and the collections are GPLv3: their sources are those of
+# the versions installed (PyPI, Ansible Galaxy).
+FROM runtime AS runner-ansible
+ARG ANSIBLE_CORE_VERSION=2.19.*
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv openssh-client sshpass git \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/ansible \
+ && /opt/ansible/bin/pip install --no-cache-dir "ansible-core==${ANSIBLE_CORE_VERSION}" \
+ && /opt/ansible/bin/ansible-galaxy collection install --collections-path /usr/share/ansible/collections \
+      ansible.posix community.general \
+ && mkdir -p /var/lib/regency/runner/ansible-cache \
+ && chown regency:regency /var/lib/regency/runner/ansible-cache
+COPY --from=build /out/regency-runner /usr/bin/
+ENV PATH=/opt/ansible/bin:$PATH \
+    REGENCY_RUNNER_POOL=ansible
+USER regency
 EXPOSE 9090
 ENTRYPOINT ["/usr/bin/regency-runner", "--config", "/etc/regency/runner.toml"]
 

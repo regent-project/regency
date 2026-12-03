@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use regent_sdk::engine::EngineKind;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -93,10 +94,17 @@ impl HostSelector {
 }
 
 /// A host's labels (D26): the merged own labels of its definitions plus the
-/// built-in `host` and `source`.
+/// built-in `host`, `source` and `engine` (D33; definitions disagreeing on
+/// it are conflicting, the first one's is shown).
 pub fn host_labels(host_id: &str, defs: &[&HostDef]) -> HostLabels {
     let labels: BTreeMap<String, String> = defs.iter().flat_map(|d| d.labels.clone()).collect();
-    HostLabels::new(host_id, defs.iter().map(|d| d.source_id.as_str()), &labels)
+    let engine = defs.first().map_or(EngineKind::Embedded, |d| d.engine);
+    HostLabels::new(
+        host_id,
+        defs.iter().map(|d| d.source_id.as_str()),
+        engine.as_str(),
+        &labels,
+    )
 }
 
 /// The assignments (`{source_id}/{name}`) whose selector matches `labels`.
@@ -117,6 +125,10 @@ pub struct ResolvedHost {
     pub host_id: String,
     pub builder: ManagedHostBuilder,
     pub pool: String,
+    /// The pool is the engine's default ([`DefaultPools`]): neither the
+    /// definition nor the caller named one.
+    pub default_pool: bool,
+    pub engine: EngineKind,
     /// Own and built-in labels.
     pub labels: HostLabels,
     /// The assignments selecting it (`{source_id}/{name}`).
@@ -134,14 +146,48 @@ pub struct Resolution {
 }
 
 pub const DEFAULT_POOL: &str = "default";
+pub const DEFAULT_ANSIBLE_POOL: &str = "ansible";
 
-/// What a definition gives a task: its builder (id set) and pool (D26: no
-/// inventory defaults, the host carries everything).
-fn effective(def: &HostDef) -> (ManagedHostBuilder, String) {
+/// Runner pool of a host whose definition names none, per engine (D33:
+/// Ansible hosts go to runners able to run it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultPools {
+    pub embedded: String,
+    pub ansible: String,
+}
+
+impl Default for DefaultPools {
+    fn default() -> Self {
+        Self {
+            embedded: DEFAULT_POOL.to_string(),
+            ansible: DEFAULT_ANSIBLE_POOL.to_string(),
+        }
+    }
+}
+
+impl DefaultPools {
+    pub fn of(&self, engine: EngineKind) -> &str {
+        match engine {
+            EngineKind::Embedded => &self.embedded,
+            EngineKind::Ansible => &self.ansible,
+        }
+    }
+}
+
+/// What a definition gives a task: its builder (id set), pool and engine
+/// (D26: no inventory defaults, the host carries everything).
+fn effective(def: &HostDef, pools: &DefaultPools) -> (ManagedHostBuilder, String, EngineKind) {
     let mut builder = def.builder.clone();
     builder.id = def.host_id.clone();
-    let pool = def.pool.clone().unwrap_or_else(|| DEFAULT_POOL.to_string());
-    (builder, pool)
+    let pool = def
+        .pool
+        .clone()
+        .unwrap_or_else(|| pools.of(def.engine).to_string());
+    (builder, pool, def.engine)
+}
+
+fn names_pool(def: &HostDef) -> bool {
+    def.pool.is_some()
 }
 
 /// Resolve `selector` against every host definition and assignment of the
@@ -150,6 +196,7 @@ pub fn resolve(
     selector: &HostSelector,
     hostdefs: &[HostDef],
     assignments: &[AssignmentDef],
+    pools: &DefaultPools,
     pool_override: Option<&str>,
 ) -> Resolution {
     let mut by_host: BTreeMap<&str, Vec<&HostDef>> = BTreeMap::new();
@@ -170,8 +217,8 @@ pub fn resolve(
             continue;
         }
         // identical effective definitions merge; different ones conflict
-        let mut variants: Vec<(ManagedHostBuilder, String)> =
-            defs.iter().map(|d| effective(d)).collect();
+        let mut variants: Vec<(ManagedHostBuilder, String, EngineKind)> =
+            defs.iter().map(|d| effective(d, pools)).collect();
         let first = serde_json::to_value(&variants[0]).ok();
         if variants
             .iter()
@@ -181,11 +228,13 @@ pub fn resolve(
             resolution.conflicting.push(host_id.to_string());
             continue;
         }
-        let (builder, pool) = variants.swap_remove(0);
+        let (builder, pool, engine) = variants.swap_remove(0);
         resolution.targets.push(ResolvedHost {
             host_id: host_id.to_string(),
             builder,
+            default_pool: pool_override.is_none() && !names_pool(defs[0]),
             pool: pool_override.map(str::to_string).unwrap_or(pool),
+            engine,
             labels,
             assignments: host_assignments,
         });
@@ -199,7 +248,7 @@ pub fn conflicting_hosts(hostdefs: &[HostDef]) -> Vec<String> {
         hosts: hostdefs.iter().map(|d| d.host_id.clone()).collect(),
         ..HostSelector::default()
     };
-    resolve(&all, hostdefs, &[], None).conflicting
+    resolve(&all, hostdefs, &[], &DefaultPools::default(), None).conflicting
 }
 
 #[cfg(test)]
@@ -216,6 +265,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             pool: None,
+            engine: EngineKind::Embedded,
         }
     }
 
@@ -250,7 +300,13 @@ mod tests {
             "zz",
         ])
         .unwrap();
-        let resolution = resolve(&selector, &defs, &assignments, None);
+        let resolution = resolve(
+            &selector,
+            &defs,
+            &assignments,
+            &DefaultPools::default(),
+            None,
+        );
         let ids: Vec<_> = resolution
             .targets
             .iter()
@@ -269,6 +325,7 @@ mod tests {
             &HostSelector::assignment("ui/prod_from_ui"),
             &defs,
             &assignments,
+            &DefaultPools::default(),
             None,
         );
         assert_eq!(c.targets.len(), 1);
@@ -276,22 +333,73 @@ mod tests {
         // a label selector
         let by_selector =
             HostSelector::parse_terms([r#"selector:{env="prod", tier!="db"}"#]).unwrap();
-        let found = resolve(&by_selector, &defs, &assignments, None);
+        let found = resolve(
+            &by_selector,
+            &defs,
+            &assignments,
+            &DefaultPools::default(),
+            None,
+        );
         assert_eq!(found.targets.len(), 1);
         assert_eq!(found.targets[0].host_id, "c");
     }
 
     #[test]
+    fn engine_label_pool_and_conflict() {
+        let mut ansible = def("git", "a", &[], "a:22");
+        ansible.engine = EngineKind::Ansible;
+        let plain = def("git", "b", &[], "b:22");
+        let only_ansible = [assignment("git", "a", r#"{engine="ansible"}"#)];
+        let pools = DefaultPools {
+            embedded: "e".into(),
+            ansible: "x".into(),
+        };
+        let all = HostSelector::hosts(["a", "b"]);
+        let resolution = resolve(&all, &[ansible.clone(), plain], &only_ansible, &pools, None);
+        assert_eq!(resolution.targets[0].engine, EngineKind::Ansible);
+        assert_eq!(resolution.targets[0].pool, "x");
+        assert_eq!(resolution.targets[0].assignments.len(), 1);
+        assert_eq!(resolution.targets[1].pool, "e");
+        assert!(resolution.targets[1].assignments.is_empty());
+        let mut pinned = ansible.clone();
+        pinned.pool = Some("mine".into());
+        let resolution = resolve(&all, &[pinned], &[], &pools, None);
+        assert_eq!(resolution.targets[0].pool, "mine");
+        let mut embedded_copy = ansible.clone();
+        embedded_copy.source_id = "ui".into();
+        embedded_copy.engine = EngineKind::Embedded;
+        assert_eq!(conflicting_hosts(&[ansible, embedded_copy]), ["a"]);
+    }
+
+    #[test]
     fn same_host_from_two_sources() {
         let same = vec![def("s1", "a", &[], "a:22"), def("s2", "a", &[], "a:22")];
-        let resolution = resolve(&HostSelector::hosts(["a"]), &same, &[], Some("p"));
+        let resolution = resolve(
+            &HostSelector::hosts(["a"]),
+            &same,
+            &[],
+            &DefaultPools::default(),
+            Some("p"),
+        );
         assert_eq!(resolution.targets.len(), 1);
         assert_eq!(resolution.targets[0].pool, "p");
         let both = [assignment("x", "s2", r#"{source="s2"}"#)];
-        let in_s2 = resolve(&HostSelector::assignment("x/s2"), &same, &both, None);
+        let in_s2 = resolve(
+            &HostSelector::assignment("x/s2"),
+            &same,
+            &both,
+            &DefaultPools::default(),
+            None,
+        );
         assert_eq!(in_s2.targets.len(), 1, "source matches any of its sources");
         let different = vec![def("s1", "a", &[], "a:22"), def("s2", "a", &[], "other:22")];
-        let resolution = resolve(&HostSelector::hosts(["a"]), &different, &[], None);
+        let resolution = resolve(
+            &HostSelector::hosts(["a"]),
+            &different,
+            &[],
+            &DefaultPools::default(),
+            None,
+        );
         assert_eq!(resolution.conflicting, ["a"]);
         assert!(resolution.targets.is_empty());
         assert_eq!(conflicting_hosts(&different), ["a"]);

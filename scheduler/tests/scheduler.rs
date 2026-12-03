@@ -60,11 +60,12 @@ async fn scheduler_fires_schedules_and_runs() {
         ),
         labels: BTreeMap::from([("role".to_string(), "web".to_string())]),
         pool: Some(pool.clone()),
+        engine: regent_sdk::engine::EngineKind::Embedded,
     }));
     let state = item(CatalogBody::DesiredState(DesiredStateDef {
         source_id: source.clone(),
         name: "base".into(),
-        state: DesiredState::new(),
+        state: DesiredState::new().into(),
     }));
     let assignment = item(CatalogBody::Assignment(AssignmentDef {
         source_id: source.clone(),

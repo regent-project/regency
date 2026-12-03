@@ -200,6 +200,8 @@ pub struct SshHostForm {
     /// `insecure` (refused by runners from security level 2).
     pub tls: String,
     pub known_hosts: String,
+    /// D33: checked by Ansible (SSH only) instead of Regent.
+    pub ansible: bool,
 }
 
 impl SshHostForm {
@@ -283,6 +285,9 @@ impl SshHostForm {
         });
         if !self.pool.is_empty() && self.pool != "default" {
             item["pool"] = json!(self.pool);
+        }
+        if self.ansible && !self.sshoq {
+            item["engine"] = json!("Ansible");
         }
         Ok(item)
     }
@@ -573,6 +578,14 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
                 </label>
                 {ssh_input("Labels", |f| f.labels.clone(), |f, v| f.labels = v, "env=prod, role=web")}
                 <Show when=move || way.get() == Way::Ssh>
+                    <label title="The automation engine checking this host (built-in label engine); Ansible hosts are run by the Ansible runners (pool ansible unless another is picked)">"Engine"
+                        <select on:change=move |ev| { let v = event_target_value(&ev); ssh.update(|f| f.ansible = v == "ansible"); }>
+                            <option value="embedded" selected=move || ssh.with(|f| !f.ansible)>"Regent"</option>
+                            <option value="ansible" selected=move || ssh.with(|f| f.ansible)>"Ansible"</option>
+                        </select>
+                    </label>
+                </Show>
+                <Show when=move || way.get() == Way::Ssh>
                     {ssh_input("Host key fingerprints", |f| f.fingerprints.clone(), |f, v| f.fingerprints = v, "SHA256:…")}
                 </Show>
                 <Show when=move || way.get() == Way::Sshoq>
@@ -748,6 +761,14 @@ mod tests {
         );
         assert_eq!(ssh["HostKey"]["Fingerprints"], json!(["SHA256:abc"]));
         assert_eq!(item["pool"], "dmz");
+        assert!(item.get("engine").is_none());
+        let ansible = SshHostForm {
+            ansible: true,
+            ..form.clone()
+        }
+        .to_item("ui", "/k")
+        .unwrap();
+        assert_eq!(ansible["engine"], "Ansible");
         let plain = SshHostForm {
             fingerprints: String::new(),
             pool: "default".into(),

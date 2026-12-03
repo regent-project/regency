@@ -1,7 +1,13 @@
 //! `/etc/regency/runner.toml`.
 
+use std::path::PathBuf;
+use std::time::Duration;
+
 use crate::config::CommonConfig;
+use crate::security::Level;
 use crate::topology::TopologyConfig;
+use regent_sdk::engine::EngineSettings;
+use regent_sdk::engine::ansible::{AnsibleSettings, GalaxyPolicy};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -12,6 +18,137 @@ pub struct Config {
     pub runner: RunnerSection,
     #[serde(default)]
     pub topology: TopologyConfig,
+    /// D33: the Ansible engine, used when `ansible-playbook` is found.
+    #[serde(default)]
+    pub ansible: AnsibleSection,
+}
+
+/// `[ansible]`: regent-sdk's Ansible engine settings on this runner. Galaxy
+/// rules come from the external security level (D19, D33).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnsibleSection {
+    /// Folder of `ansible-playbook` and `ansible-galaxy` (unset: `PATH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_dir: Option<String>,
+    /// Repository mirrors and prepared revisions (roles, installed
+    /// collections) of the Git sources.
+    #[serde(default = "default_content_cache")]
+    pub content_cache: String,
+    /// Prepared revisions kept (least recently used removed first).
+    #[serde(default = "default_cache_revisions")]
+    pub cache_revisions: usize,
+    /// Galaxy servers `requirements.yml` installs from, in order (unset:
+    /// galaxy.ansible.com).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub galaxy_servers: Vec<GalaxyServer>,
+    /// GPG keyring checking collection signatures, required at external
+    /// level 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring: Option<String>,
+    /// How long a cancelled run may take to stop between tasks before it is
+    /// interrupted.
+    #[serde(default = "default_cancel_grace")]
+    pub cancel_grace_sec: u64,
+    /// Size limit of a task's diff in a report.
+    #[serde(default = "default_diff_max_bytes")]
+    pub diff_max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GalaxyServer {
+    /// Letters, digits and `_`.
+    pub name: String,
+    pub url: String,
+    /// API token (D9: a reference only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<regent_sdk::secrets::SecretReference>,
+    /// SSO token endpoint (Automation Hub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+}
+
+fn default_content_cache() -> String {
+    "/var/lib/regency/runner/ansible-cache".to_string()
+}
+fn default_cache_revisions() -> usize {
+    32
+}
+fn default_cancel_grace() -> u64 {
+    30
+}
+fn default_diff_max_bytes() -> usize {
+    64 * 1024
+}
+
+impl Default for AnsibleSection {
+    fn default() -> Self {
+        Self {
+            program_dir: None,
+            content_cache: default_content_cache(),
+            cache_revisions: default_cache_revisions(),
+            galaxy_servers: Vec::new(),
+            keyring: None,
+            cancel_grace_sec: default_cancel_grace(),
+            diff_max_bytes: default_diff_max_bytes(),
+        }
+    }
+}
+
+impl AnsibleSection {
+    /// regent-sdk's settings, with the Galaxy rules of the runner's external
+    /// level: `https` servers and pinned versions from 2, signatures at 3.
+    pub fn engine_settings(&self, level: Level) -> EngineSettings {
+        EngineSettings {
+            ansible: AnsibleSettings {
+                program_dir: self.program_dir.as_ref().map(PathBuf::from),
+                cache_dir: PathBuf::from(&self.content_cache),
+                cache_revisions: self.cache_revisions,
+                galaxy_servers: self
+                    .galaxy_servers
+                    .iter()
+                    .map(|server| regent_sdk::engine::ansible::GalaxyServer {
+                        name: server.name.clone(),
+                        url: server.url.clone(),
+                        token: server.token.clone(),
+                        auth_url: server.auth_url.clone(),
+                    })
+                    .collect(),
+                galaxy_policy: GalaxyPolicy {
+                    require_https: level >= Level::Encrypted,
+                    require_pinned_versions: level >= Level::Encrypted,
+                    verify_signatures: level >= Level::Hardened,
+                    keyring: self.keyring.as_ref().map(PathBuf::from),
+                },
+                cancel_grace: Duration::from_secs(self.cancel_grace_sec),
+                diff_max_bytes: self.diff_max_bytes,
+            },
+        }
+    }
+
+    /// D19 checks of an Ansible runner (`ansible-playbook` found).
+    pub fn checks(&self, level: Level) -> Vec<Result<(), String>> {
+        let mut checks = Vec::new();
+        if level >= Level::Hardened && self.keyring.is_none() {
+            checks.push(Err(format!(
+                "[ansible] keyring is required at external level {} (collection signatures)",
+                level.name()
+            )));
+        }
+        if level >= Level::Encrypted {
+            for server in &self.galaxy_servers {
+                if !server.url.starts_with("https://") {
+                    checks.push(Err(format!(
+                        "[ansible] galaxy server {}: https required at external level {}",
+                        server.name,
+                        level.name()
+                    )));
+                }
+            }
+        }
+        checks
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

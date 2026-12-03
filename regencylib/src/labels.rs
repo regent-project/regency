@@ -2,8 +2,9 @@
 //! labels match its selector, written like a Loki stream selector:
 //! `{env="prod", role=~"web|api", tier!="db"}`; `{}` selects every host.
 //!
-//! Every host has the built-in labels `host` (its id) and `source` (the
-//! sources defining it, possibly several), next to its own labels.
+//! Every host has the built-in labels `host` (its id), `source` (the
+//! sources defining it, possibly several) and `engine` (the automation
+//! engine checking it, D33: `embedded`, `ansible`), next to its own labels.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -15,8 +16,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const HOST: &str = "host";
 /// Built-in label: the sources defining the host.
 pub const SOURCE: &str = "source";
+/// Built-in label: the host's automation engine (D33).
+pub const ENGINE: &str = "engine";
 /// Keys a user label cannot use.
-pub const RESERVED: [&str; 2] = [HOST, SOURCE];
+pub const RESERVED: [&str; 3] = [HOST, SOURCE, ENGINE];
 
 /// `[a-zA-Z_][a-zA-Z0-9_]*` (as in Loki/Prometheus).
 pub fn valid_key(key: &str) -> bool {
@@ -49,10 +52,11 @@ pub struct HostLabels(BTreeMap<String, BTreeSet<String>>);
 
 impl HostLabels {
     /// `labels`: the host's own labels (several sources: merged);
-    /// `sources`: the sources defining it.
+    /// `sources`: the sources defining it; `engine`: its engine's label value.
     pub fn new<'a>(
         host_id: &str,
         sources: impl IntoIterator<Item = &'a str>,
+        engine: &str,
         labels: &BTreeMap<String, String>,
     ) -> Self {
         let mut map: BTreeMap<String, BTreeSet<String>> = labels
@@ -65,6 +69,7 @@ impl HostLabels {
             SOURCE.to_string(),
             sources.into_iter().map(str::to_string).collect(),
         );
+        map.insert(ENGINE.to_string(), BTreeSet::from([engine.to_string()]));
         Self(map)
     }
 
@@ -83,6 +88,15 @@ impl HostLabels {
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &BTreeSet<String>)> {
         self.0.iter()
+    }
+
+    /// The `engine` label's value.
+    pub fn engine(&self) -> &str {
+        self.0
+            .get(ENGINE)
+            .and_then(|values| values.iter().next())
+            .map(String::as_str)
+            .unwrap_or_default()
     }
 }
 
@@ -316,7 +330,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        HostLabels::new(id, sources.iter().copied(), &labels)
+        HostLabels::new(id, sources.iter().copied(), "embedded", &labels)
     }
 
     fn sel(text: &str) -> LabelSelector {
@@ -385,7 +399,7 @@ mod tests {
         }
         // a stored reserved key never overrides the built-in value
         let labels = BTreeMap::from([("host".to_string(), "other".to_string())]);
-        let h = HostLabels::new("h1", ["s"], &labels);
+        let h = HostLabels::new("h1", ["s"], "embedded", &labels);
         assert!(sel(r#"{host="h1"}"#).matches(&h));
     }
 

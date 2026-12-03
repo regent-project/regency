@@ -106,6 +106,27 @@ impl Converter {
                 }
                 "command_finished"
             }
+            // D33: engine-neutral steps (an Ansible task), in the same fields
+            LiveEvent::StepStarted { index: i, name } => {
+                self.names.insert(*i, name.clone());
+                self.current = Some(*i);
+                index = Some(*i);
+                "step_started"
+            }
+            LiveEvent::StepFinished {
+                index: i,
+                status,
+                change,
+                outcome,
+            } => {
+                index = Some(*i);
+                entry.set_verdict(status.as_str());
+                let details = serde_json::json!({ "change": change, "outcome": outcome });
+                if change.is_some() || outcome.is_some() {
+                    entry.set_text(details.to_string());
+                }
+                "step_finished"
+            }
             LiveEvent::Cancelled => "cancelled",
             LiveEvent::Dropped { updates } => {
                 entry.set_count(*updates);
@@ -382,6 +403,46 @@ mod tests {
             },
         ));
         assert!(!lost.has_return_code());
+    }
+
+    #[test]
+    fn steps_use_the_attribute_fields() {
+        let mut converter = Converter::default();
+        let started = converter.entry(&update(
+            "j",
+            1,
+            LiveEvent::StepStarted {
+                index: 3,
+                name: "nginx : install".into(),
+            },
+        ));
+        assert_eq!(started.kind(), "step_started");
+        let finished = converter.entry(&update(
+            "j",
+            2,
+            LiveEvent::StepFinished {
+                index: 3,
+                status: regent_sdk::engine::StepStatus::WouldChange,
+                change: None,
+                outcome: None,
+            },
+        ));
+        assert_eq!(
+            (
+                finished.kind().to_string(),
+                finished.verdict().to_string(),
+                finished.attribute_index(),
+                finished.attribute().to_string(),
+                finished.text().to_string()
+            ),
+            (
+                "step_finished".to_string(),
+                "would_change".to_string(),
+                3,
+                "nginx : install".to_string(),
+                String::new()
+            )
+        );
     }
 
     #[test]

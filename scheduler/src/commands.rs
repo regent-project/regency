@@ -29,7 +29,20 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
         // D30: a run selecting assignments runs those only; otherwise every
         // assignment of each host
         let scope: BTreeSet<String> = run.selector.assignments.iter().cloned().collect();
-        let body = match &run.ad_hoc {
+        // D33: an ad hoc Ansible role runs at its Git source's synced commit
+        let ad_hoc = match run
+            .ad_hoc
+            .as_ref()
+            .map(|state| assignments.ad_hoc_state(state))
+        {
+            Some(Err(reason)) => {
+                warn!(reason, "ad hoc run refused");
+                return Handled::Ack;
+            }
+            Some(Ok(state)) => Some(state),
+            None => None,
+        };
+        let body = match &ad_hoc {
             Some(ad_hoc) => Body::AdHoc(ad_hoc),
             None => Body::Assignments {
                 assignments: &assignments,
@@ -37,7 +50,13 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
             },
         };
         let (hostdefs, assignments) = state.hosts();
-        let resolution = resolve(&run.selector, &hostdefs, &assignments, run.pool.as_deref());
+        let resolution = resolve(
+            &run.selector,
+            &hostdefs,
+            &assignments,
+            &dispatcher.pools,
+            run.pool.as_deref(),
+        );
         for host_id in resolution.conflicting.iter().chain(&resolution.unknown) {
             warn!(host_id = %host_id, "host skipped (conflicting definitions or unknown)");
         }

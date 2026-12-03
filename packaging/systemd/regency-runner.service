@@ -16,6 +16,8 @@ RestartSec=5
 RestartPreventExitStatus=2
 StateDirectory=regency/runner
 WorkingDirectory=/var/lib/regency/runner
+# D33: Ansible (when installed) keeps its own files in ~/.ansible
+Environment=HOME=/var/lib/regency/runner
 ConfigurationDirectory=regency
 NoNewPrivileges=yes
 ProtectSystem=strict

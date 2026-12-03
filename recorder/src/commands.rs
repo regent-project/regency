@@ -9,8 +9,8 @@ use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
     CatalogBody, CatalogItem, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE,
     DB_USERS, HostDoc, JOBS_PREFIX, OUTCOMES_PREFIX, SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc,
-    SourceKind, Stored, UserDoc, host_doc_id, policy_doc_id, schedule_doc_id, source_head_doc_id,
-    user_doc_id,
+    SourceKind, SourceRevision, Stored, UserDoc, host_doc_id, policy_doc_id, schedule_doc_id,
+    source_head_doc_id, user_doc_id,
 };
 use regencylib::policy::Authorizer;
 use regencylib::validate::reject_inline_secrets;
@@ -225,6 +225,9 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             reject_inline_secrets(item).or_else(refuse)?;
             // names, label keys (D26), references
             item.validate().or_else(refuse)?;
+            if matches!(item.body, CatalogBody::SourceRevision(_)) {
+                return refuse("a source's revision is set by its synchronization only");
+            }
             let is_source = matches!(item.body, CatalogBody::Source(_));
             check_owner(couch, item.source_id(), issuer, is_source).await?;
             let id = item.doc_id();
@@ -238,6 +241,9 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             };
             if stored.doc.source_id() != source_id {
                 return refuse(format!("{doc_id} does not belong to source {source_id}"));
+            }
+            if matches!(stored.doc.body, CatalogBody::SourceRevision(_)) {
+                return refuse("a source's revision goes with its source only");
             }
             let is_source = matches!(stored.doc.body, CatalogBody::Source(_));
             check_owner(couch, source_id, issuer, is_source).await?;
@@ -271,6 +277,29 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                     SourceHeadDoc::merge,
                 )
                 .await?;
+            // D33: the commit Ansible tasks take the roles at, in the catalog
+            // scheduler and api follow (written only when it changes)
+            // (the merged head: a late, older sync never moves it back)
+            let source = format!("source:{}", head.source_id);
+            let newest = couch
+                .get::<SourceHeadDoc>(DB_STATE, &source_head_doc_id(&head.source_id))
+                .await?;
+            if let Some(newest) = newest
+                && couch
+                    .get::<CatalogItem>(DB_CATALOG, &source)
+                    .await?
+                    .is_some()
+            {
+                let item = CatalogItem {
+                    body: CatalogBody::SourceRevision(SourceRevision {
+                        source_id: newest.doc.source_id.clone(),
+                    }),
+                    revision: newest.doc.revision.clone(),
+                };
+                if put_if_changed(couch, DB_CATALOG, &item.doc_id(), &item).await? {
+                    info!(source_id = %item.source_id(), revision = %item.revision, "source revision written");
+                }
+            }
         }
         CommandBody::SourceRefresh { .. } | CommandBody::Run(_) => {
             // not routed here (D10); harmless if it ever is

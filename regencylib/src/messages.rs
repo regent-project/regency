@@ -13,6 +13,7 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use protobuf::{Parse, Serialize as _};
+use regent_sdk::engine::EngineKind;
 use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,10 @@ pub struct TaskHeader {
     /// is then its revision); `None` for ad hoc attributes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<String>,
+    /// D33: the engine running the task (embedded in tasks of earlier
+    /// versions), readable by a runner without decoding the task.
+    #[serde(default = "crate::model::embedded")]
+    pub engine: EngineKind,
 }
 
 impl TaskHeader {
@@ -114,6 +119,7 @@ impl TaskEnvelope {
                 state_revision: None,
                 ad_hoc: false,
                 assignment: None,
+                engine: task.engine(),
             },
             task,
         }
@@ -144,6 +150,7 @@ impl TaskEnvelope {
         if envelope.header.job_id != envelope.task.idempotency_key()
             || envelope.header.host_id != envelope.task.host_id()
             || envelope.header.mode != envelope.task.mode()
+            || envelope.header.engine != envelope.task.engine()
         {
             return Err(MessageError::Header);
         }
@@ -403,10 +410,11 @@ impl CancelRequest {
 pub struct RunCommand {
     pub selector: HostSelector,
     /// `None`: every selected host runs its effective desired state (D23).
-    /// `Some`: an ad hoc raw state (hand-written attributes), run as is;
-    /// its reports are history only.
+    /// `Some`: an ad hoc raw state (hand-written attributes, or an Ansible
+    /// role naming its Git source, D33), run as is; its reports are history
+    /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ad_hoc: Option<regent_sdk::DesiredState>,
+    pub ad_hoc: Option<crate::model::CatalogState>,
     pub mode: Mode,
     /// Runner pool override (D16).
     #[serde(default, skip_serializing_if = "Option::is_none")]

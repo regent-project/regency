@@ -36,6 +36,7 @@
 - [Hosts and labels](operations/hosts.md)
 - [Sources (Git)](operations/sources.md)
 - [Assignments and effective desired states](operations/assignments.md)
+- [Automation engines (Ansible)](operations/automation-engines.md)
 - [Running jobs and schedules](operations/jobs-schedules.md)
 - [Agent-based hosts (regops)](operations/agent-based-hosts.md)
 - [Users, API tokens and policies](operations/access.md)

@@ -127,6 +127,7 @@ async fn fire(
         &HostSelector::assignment(assignment.reference()),
         &hostdefs,
         &all_assignments,
+        &dispatcher.pools,
         schedule.pool.as_deref(),
     );
     for host_id in &resolution.conflicting {

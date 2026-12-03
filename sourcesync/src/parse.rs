@@ -2,11 +2,15 @@
 //! `path`:
 //!
 //! - `hosts/<file>.yaml`: hosts, in regent-sdk inventory YAML (`Hosts`,
-//!   `DefaultConnection`, `GlobalVars`), plus regency keys `Labels`
-//!   and `Pool` at the top and on each host. Top-level values are copied
-//!   into each host of the file (conveniences of the file: regency has no
-//!   inventory defaults, D26); a host's own values win.
-//! - `desired_states/<name>.yaml`: a regent-sdk `DesiredState`;
+//!   `DefaultConnection`, `GlobalVars`), plus regency keys `Labels`,
+//!   `Pool` and `Engine` (D33: `Embedded`, the default, or `Ansible`) at the
+//!   top and on each host. Top-level values are copied into each host of
+//!   the file (conveniences of the file: regency has no inventory
+//!   defaults, D26); a host's own values win.
+//! - `desired_states/<name>.yaml`: a regent-sdk `DesiredState`, or an
+//!   Ansible role and its vars (`!Ansible` with `Role`, `Vars`; D33), the
+//!   role coming from this source: `roles/`, `requirements.yml` and
+//!   `collections/` sit next to these folders, as in an Ansible repository;
 //! - `assignments/<name>.yaml` (D23, D27, D29): `Selector` (a label
 //!   selector, `{env="prod", role=~"web|api"}`; `{}` = every host),
 //!   `DesiredStates` (names of this source or `<source>/<name>`, base
@@ -20,11 +24,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use regencylib::labels::LabelSelector;
-use regencylib::model::{AssignmentDef, CatalogBody, CatalogItem, DesiredStateDef, HostDef};
+use regencylib::model::{
+    AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef, HostDef,
+};
 use regencylib::validate::reject_inline_secrets;
+use regent_sdk::engine::EngineKind;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::transports::Connection;
-use regent_sdk::state::DesiredState;
 use yaml_serde::Value;
 
 /// A file of the tree: path relative to the source's `path`, content.
@@ -108,12 +114,29 @@ fn parse_assignment(source_id: &str, name: &str, text: &str) -> Result<Assignmen
     Ok(def)
 }
 
+/// `desired_states/<name>.yaml`: embedded, or an Ansible role of this
+/// source (D33: a Git source's states take their roles from it).
+fn parse_state(text: &str) -> Result<CatalogState, String> {
+    let state: CatalogState = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
+    if let CatalogState::Ansible(ansible) = &state {
+        ansible.validate()?;
+        if ansible.content.is_some() {
+            return Err(
+                "`Content`: a Git source's Ansible states take their roles from the source itself"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(state)
+}
+
 /// `hosts/<file>.yaml`: the file's hosts, file-level values copied in.
 fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
     let mut root: Value = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
     let mapping = root.as_mapping_mut().ok_or("a hosts file is a mapping")?;
     let _name: Option<String> = take(mapping, "Name")?;
     let pool: Option<String> = take(mapping, "Pool")?;
+    let engine: Option<EngineKind> = take(mapping, "Engine")?;
     let labels: BTreeMap<String, String> = take(mapping, "Labels")?.unwrap_or_default();
     let default_connection: Option<Connection> = take(mapping, "DefaultConnection")?;
     let global_vars: Option<HashMap<String, String>> = take(mapping, "GlobalVars")?;
@@ -126,6 +149,7 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
         let host = raw.as_mapping_mut().ok_or("each host is a mapping")?;
         let own_labels: BTreeMap<String, String> = take(host, "Labels")?.unwrap_or_default();
         let host_pool: Option<String> = take(host, "Pool")?;
+        let host_engine: Option<EngineKind> = take(host, "Engine")?;
         let mut builder: ManagedHostBuilder =
             yaml_serde::from_value(raw).map_err(|e| format!("host: {e}"))?;
         if builder.connection.is_none()
@@ -148,6 +172,7 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
             builder,
             labels: host_labels,
             pool: host_pool.or_else(|| pool.clone()),
+            engine: host_engine.or(engine).unwrap_or(EngineKind::Embedded),
         });
     }
     Ok(defs)
@@ -173,7 +198,7 @@ pub fn parse(source_id: &str, sha: &str, files: &[File]) -> (Vec<CatalogItem>, V
             }
         };
         if let Some(name) = stem(&file.path, "desired_states") {
-            match yaml_serde::from_str::<DesiredState>(text) {
+            match parse_state(text) {
                 Ok(state) => items.push(item(CatalogBody::DesiredState(DesiredStateDef {
                     source_id: source_id.to_string(),
                     name: name.to_string(),
@@ -371,5 +396,49 @@ Hosts:
                 .any(|e| e.contains("selects its hosts by their labels"))
         );
         assert!(errors.iter().any(|e| e.contains("built in")));
+    }
+
+    #[test]
+    fn engines_and_ansible_states() {
+        let files = [
+            file(
+                "hosts/play.yaml",
+                "Engine: Ansible\nHosts:\n  - Id: a\n    Endpoint: a:22\n  - Id: b\n    Endpoint: b:22\n    Engine: Embedded\n",
+            ),
+            file(
+                "desired_states/web.yaml",
+                "!Ansible\nRole: nginx\nVars: { port: 8080 }\n",
+            ),
+            file(
+                "desired_states/elsewhere.yaml",
+                "!Ansible\nRole: nginx\nContent: other\n",
+            ),
+            file("desired_states/norole.yaml", "!Ansible\nVars: {}\n"),
+        ];
+        let (items, errors) = parse("git1", "abc", &files);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("elsewhere") && e.contains("Content"))
+        );
+        let engines: BTreeMap<String, EngineKind> = items
+            .iter()
+            .filter_map(|i| match &i.body {
+                CatalogBody::Hostdef(d) => Some((d.host_id.clone(), d.engine)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(engines["a"], EngineKind::Ansible);
+        assert_eq!(engines["b"], EngineKind::Embedded);
+        let web = items
+            .iter()
+            .find_map(|i| match &i.body {
+                CatalogBody::DesiredState(d) if d.name == "web" => d.state.as_ansible().cloned(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(web.role, "nginx");
+        assert_eq!(web.vars["port"], 8080);
     }
 }

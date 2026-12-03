@@ -122,7 +122,9 @@ message WhoAmIResponse {
 
 message HostSummary {
   string host_id = 1;
-  string compliance = 2;  // compliant, non_compliant, remediated, failed, cancelled, error, unknown
+  // compliant, non_compliant, partially_assessed (D33), remediated, failed,
+  // cancelled, error, unknown
+  string compliance = 2;
   int64 state_at = 3;     // Unix ms of the report, 0 if none
   int64 first_seen = 4;
   int64 last_seen = 5;
@@ -171,6 +173,11 @@ message HostSummary {
   // D30: the host's state for each of its assignments (same order as
   // `assignments`).
   repeated AssignmentStatus assignment_states = 31;
+  // D33: the host's engine (its built-in label `engine`: embedded, ansible).
+  string engine = 32;
+  // D33: assignments selecting the host but bound to another engine: never
+  // run on it, shown greyed (not in `assignments`).
+  repeated string incompatible_assignments = 33;
 }
 
 // D30: a host's state for one assignment.
@@ -267,16 +274,21 @@ message LiveEntry {
   int64 at = 5;                // Unix ms
   // attribute_started, attribute_assessed, remediation_started,
   // remediation_finished, command_started, output, command_finished,
-  // cancelled, dropped, unknown (from a newer regent-sdk)
+  // step_started, step_finished (D33), cancelled, dropped, unknown (from a
+  // newer regent-sdk)
   string kind = 6;
-  int64 attribute_index = 7;   // attribute being handled; -1 if none
-  string attribute = 8;        // its name
+  int64 attribute_index = 7;   // attribute (or step, D33) being handled; -1 if none
+  string attribute = 8;        // its name (a step's: `role : task`)
   uint64 exec_id = 9;          // command, on command_* and output
   // command_started: the command; output: the line; attribute_assessed: the
-  // details or error; remediation_*: the remediation / report (SDK JSON)
+  // details or error; remediation_*: the remediation / report (SDK JSON);
+  // step_finished: {"change": Remediation, "outcome": ...} (SDK JSON), if any
   string text = 10;
   string stream = 11;          // output: stdout / stderr
-  string verdict = 12;         // compliant, non_compliant, non_compliant_fatal, failed
+  // compliant, non_compliant, non_compliant_fatal, failed; step_finished:
+  // regent-sdk StepStatus (ok, changed, would_change, failed,
+  // failed_ignored, skipped, skipped_in_check, unreachable)
+  string verdict = 12;
   uint64 count = 13;           // non_compliant: remediations; dropped: updates lost
   optional int64 return_code = 14;  // command_finished; absent if it could not run
 }
@@ -403,10 +415,28 @@ message ComposeStatesRequest {
 }
 
 message ComposeStatesResponse {
-  string state_json = 1;                    // DesiredState (SDK JSON); empty on error
+  string state_json = 1;                    // DesiredState (SDK JSON); empty on error or for Ansible
   repeated AttributeBlame blame = 2;        // one per attribute
   repeated CompositionWarning warnings = 3;
   string error = 4;                         // e.g. an unknown desired state
+  string engine = 5;                        // D33: embedded, ansible
+  AnsibleComposition ansible = 6;           // D33: set for an Ansible stack
+}
+
+// D33: the final state of an Ansible stack: roles in run order (each once,
+// at its first place), vars merged shallow, last wins.
+message AnsibleComposition {
+  string assignment = 1;                    // empty in ComposeStates
+  string content = 2;                       // Git source holding the roles
+  repeated AnsibleRole roles = 3;
+  string vars_json = 4;                     // merged vars (JSON object)
+  map<string, AttributeBlame> var_blame = 5;
+  repeated CompositionWarning warnings = 6; // `attributes` = role positions
+}
+
+message AnsibleRole {
+  string role = 1;
+  AttributeBlame blame = 2;
 }
 
 // JSON Schema of one regent-sdk Attribute (regent_sdk::schema::attribute()).
@@ -440,6 +470,10 @@ message GetEffectiveStateResponse {
   string error = 5;                     // why there is no effective state
   repeated AttributeBlame blame = 6;    // one per attribute (D27)
   repeated CompositionWarning warnings = 7;
+  string engine = 8;                    // D33: the host's engine
+  // D33: an Ansible host: one run per assignment (state_json is empty)
+  repeated AnsibleComposition ansible = 9;
+  repeated string incompatible_assignments = 10;
 }
 
 message GetSettingsRequest {}
@@ -487,6 +521,8 @@ message RunNowRequest {
   // D23 ad hoc: hand-written attributes (YAML: one attribute, a list of
   // attributes, or a desired state) run as is on the selected hosts;
   // history only. Empty = each host runs its effective desired state.
+  // D33: or an Ansible role naming its Git source
+  // (`!Ansible {Role, Vars, Content}`), whatever the hosts' engine.
   string ad_hoc_yaml = 6;
 }
 

@@ -1,0 +1,17 @@
+---
+- name: Configuration directory
+  ansible.builtin.file:
+    path: "/tmp/regency-dev/hosts/{{ host }}/etc/webapp"
+    state: directory
+
+- name: Application configuration
+  ansible.builtin.copy:
+    dest: "/tmp/regency-dev/hosts/{{ host }}/etc/webapp/app.conf"
+    content: |
+      listen = {{ webapp_port }}
+      workers = {{ webapp_workers }}
+
+- name: Health check
+  ansible.builtin.command: "grep -q '^listen = {{ webapp_port }}$' /tmp/regency-dev/hosts/{{ host }}/etc/webapp/app.conf"
+  changed_when: false
+  when: host[-1] in "37"

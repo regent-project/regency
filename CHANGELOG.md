@@ -8,106 +8,122 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.9.0
+# Release v0.10.0
 
-**Standard terminology.** regency now speaks the vocabulary sysadmins know
-from Kubernetes, PowerShell DSC, Ansible, Puppet and Salt: *desired state*
-(was expected state), *Apply* (was Reach), *schedules* (were recurring
-orders / CronJob), *reports* (were outcomes), *Cancel* (was Abort),
-*ad hoc* runs (were one-shot), *agent-based* / *agentless* hosts (were
-proactive / passive). Three services are renamed: **api** (was backend),
-**agent-gateway** (was endpoint) and **recorder** (was dbwriter). Built on
-regent-sdk 0.27.0.
+**Automation engines: Ansible next to Regent.** A host is now checked by
+one automation engine: **Regent** (regent-sdk's attributes, as before) or
+**Ansible**. An Ansible desired state is a role and its vars; an
+assignment stacks them like any desired state (roles run in stack order,
+vars merged shallow, last wins, as Ansible does), and runners run
+`ansible-playbook` against the host: check mode for Assess, a normal run
+for Apply. Roles come from the Git source itself (`roles/`,
+`requirements.yml`, `collections/` next to regency's folders, at the
+source's last synced commit), so an existing Ansible repository only needs
+regency's folders added. Built on regent-sdk 0.28.2 (0.28.0 could not
+prepare a second commit of a source for Ansible; 0.28.1 got the runner's
+address penalized by the hosts' sshd, OpenSSH 9.8+, when it checked their
+host keys).
 
-**Upgrading: this release is a clean break.** Names changed on the wire
-(RabbitMQ exchanges and queues, commands, Cedar actions), in CouchDB
-(databases and documents), in configuration files and in packages, and
-nothing is migrated. A rolling upgrade is not possible:
-
-1. Back up what you want to recreate by hand: schedules, Cedar policies,
-   users and API tokens, settings, API/UI catalog items.
-2. Stop every regency service and remove the 0.8 packages
-   (`regency-backend`, `regency-endpoint`, `regency-dbwriter` and the
-   others, or `regency-all-in-one`).
-3. Delete regency's RabbitMQ vhost and its CouchDB databases (`regency_*`).
-4. Install 0.9.0. Configuration files are renamed: `/etc/regency/api.toml`
-   (was `backend.toml`, section `[api]`, was `[backend]`),
-   `agent-gateway.toml` (was `endpoint.toml`, section `[agent_gateway]`),
-   `recorder.toml` (was `dbwriter.toml`, section `[recorder]`); environment
-   variables follow (`REGENCY_API_*`, `REGENCY_AGENT_GATEWAY_*`,
-   `REGENCY_RECORDER_*`). Runner keys `reach_concurrency` and
-   `reach_prefetch` are now `apply_concurrency` and `apply_prefetch`.
-5. Run `regencyctl init`, then recreate what you backed up.
-6. Update your Git sources: `expected_states/` is now `desired_states/`;
-   in assignments, `ExpectedStates` / `ExpectedState` are now
-   `DesiredStates` / `DesiredState`; in desired states and host files,
-   follow regent-sdk 0.27.0 (`Privilege: !WithSudo` is now `Become: !Sudo`,
-   `HostConnectionMethod` is now `Connection`, `DefaultConnectionMethod` is now
-   `DefaultConnection`).
-7. Upgrade regops agents to 0.18.0: they report with the `ReportRun` RPC
-   (regent-sdk 0.27.0). Older agents cannot report to this release.
-
-Stored Cedar policies use the new action names: `apply` (was `reach`),
-`cancel` (was `abort`), `schedule.upsert` / `schedule.delete` (were
-`order.*`), and the entity `Schedule` (was `Order`).
+**Upgrading:** additive, no migration. Hosts default to the Regent engine.
+To run Ansible, deploy runners with ansible-core (the `runner-ansible`
+image, or `ansible-core` installed next to the runner package): hosts bound
+to Ansible go to the pool `ansible` unless their definition names one.
+Upgrade every service together (tasks and catalog items carry regent-sdk
+0.28's serde layout).
 
 ## scheduler
 
-- Recurring orders are now **schedules** (database `regency_schedules`,
-  commands `schedule.upsert` / `schedule.delete`). A schedule's timing
-  (`every` or cron) is its *recurrence*.
-- Reach is now **Apply**: Apply partitions, routing key `apply`.
+- Builds the task of each (host, assignment) for the assignment's engine:
+  an Ansible task runs the stack's roles at the content source's last
+  synced commit (skipped while that source was never synced).
+- Assignments of another engine than a host's are never run on it
+  (metric label `incompatible_engine`).
+- `[scheduler] ansible_pool` (default `ansible`): pool of Ansible-bound
+  hosts whose definition names none. An ad hoc run of the other engine
+  goes to that engine's default pool.
+- The task header carries the task's engine.
 
 ## runner
 
-- Apply (was Reach) partitions and settings: `apply_concurrency`,
-  `apply_prefetch`; the tasks metric's label is `mode` (was `job`).
-- Cancellations (were aborts) are read from the `regency.control` stream.
-- Reports (were outcomes) are published on `regency.reports`.
+- Runs Ansible tasks when `ansible-playbook` is found (`ansible-playbook
+  --version` at startup); advertises its engines and Ansible version in its
+  instance status. Without it, Ansible tasks get regent-sdk's
+  `EngineUnavailable` report.
+- New `[ansible]` section: `program_dir`, `content_cache` (default
+  `/var/lib/regency/runner/ansible-cache`), `cache_revisions`,
+  `galaxy_servers` (tokens as secret references), `keyring`,
+  `cancel_grace_sec`, `diff_max_bytes`.
+- Galaxy rules from the external security level: `https` servers and
+  pinned `requirements.yml` versions from level 2, collection signatures at
+  level 3 (an Ansible runner refuses to start at level 3 without
+  `[ansible] keyring`).
+- Packages recommend `ansible-core`; the systemd unit sets `HOME` to the
+  runner's state directory (Ansible writes `~/.ansible`).
 
 ## recorder
 
-- Renamed from dbwriter (binary `regency-recorder`, package
-  `regency-recorder`, configuration `recorder.toml`).
-- Reports are stored in `regency_reports_YYYYMM` (`report:` documents);
-  job states are `PENDING`, `RUNNING`, `CANCELLING`, `COMPLETED`,
-  `CANCELLED`, `EXPIRED`, `FAILED` (were `STARTED`, `ABORT_REQUIRED`,
-  `FINISHED`, `ABORTED`). Documents carry `mode` (`Assess` / `Apply`, was
-  `job`).
+- New compliance `partially_assessed`: an Ansible assessment found nothing
+  to change but could not check every task (check mode skips `command` /
+  `shell`); its items are the unchecked tasks.
+- Report documents keep the engine that ran (`engine`: kind and version);
+  agent-based hosts' agent records keep their engine.
+- On each sync of a Git source, writes the catalog item
+  `source_revision:<source>` when the commit changes (scheduler and api
+  read the roles' commit from the catalog).
 
 ## api
 
-- Renamed from backend (binary `regency-api`, package `regency-api`,
-  configuration `api.toml`).
-- gRPC API: `CancelJob` (was `AbortJob`), `ListSchedules` /
-  `UpsertSchedule` / `DeleteSchedule` (were `*Order*`), `ListReports` /
-  `GetReport` (were `*Outcome*`), enum `Mode` (`MODE_ASSESS` / `MODE_APPLY`,
-  was `JobKind`), fields `mode` (were `job`) and `ad_hoc*` (were
-  `one_shot*`). Setting `agent_gateway_url` (was `endpoint_url`).
+- `HostSummary`: `engine`, `incompatible_assignments` (assignments
+  selecting the host but bound to another engine).
+- `GetEffectiveState` / `ComposeStates`: Ansible compositions (roles in run
+  order, merged vars, what each comes from, warnings).
+- `RunNow` ad hoc: an Ansible role (`!Ansible {Role, Vars, Content}`) as
+  well as attributes.
+- Catalog checks: an Ansible desired state names the Git source holding
+  its role; a stack never mixes engines.
+- Live view: Ansible tasks as `step_started` / `step_finished` entries.
+- Fixed: on a busy fleet, live views of hosts (`WatchHosts`: the map, the
+  Hosts page) kept hosts' former assignments and labels after a catalog
+  change (a new assignment, a relabelled host) until the page was
+  reloaded: a host change arriving first hid the catalog change.
 
 ## agent-gateway
 
-- Renamed from endpoint (binary `regency-agent-gateway`, package
-  `regency-agent-gateway`, configuration `agent-gateway.toml`).
-- Serves regent-sdk 0.27.0's `Reporting.ReportRun` (was `ReportOutcome`).
+No change.
 
 ## sourcesync
 
-- Git layout: `desired_states/` (was `expected_states/`); assignments use
-  `DesiredStates` / `DesiredState`.
+- `hosts/*.yaml`: `Engine: Ansible` (file level or per host; default
+  `Embedded`, shown as Regent).
+- `desired_states/*.yaml`: an Ansible role and its vars (`!Ansible` with
+  `Role`, `Vars`), taken from the source's own `roles/`.
 
 ## regencyctl
 
-- `init` creates the renamed accounts, exchanges, queues and databases.
+- Fixed: `init` refused the shipped configurations ("unknown service account
+  [accounts.agent_gateway]") since 0.9.0, so a new all-in-one never became
+  ready. `[accounts.agent_gateway]` and `[accounts.agent-gateway]` now name
+  the same account, and its CouchDB user is created again.
 
 ## frontend
 
-- Wording: desired state, Apply, Cancel, ad hoc run, agent-based /
-  agentless hosts, reports.
-- The CronJob page is now **Schedules** (`/schedules`).
-- Settings: *Agent gateway URL* (was Endpoint URL).
+- Engine badge on every host (map, hover tip, host panel): **R** for
+  Regent, **A** for Ansible.
+- `partially_assessed`: the compliant colour, hatched.
+- Hosts selected by an assignment of another engine: greyed in the
+  matching-hosts lists, faint dashed links on the map.
+- Desired states: Regent attributes or an Ansible role (role, Git source,
+  vars as YAML). Assignments and host panels show Ansible stacks (roles,
+  merged vars, where each comes from).
+- Host definitions and the Add host dialog (SSH): engine selector.
+- Ad hoc dialog: an *Ansible* tab, and a warning when the run's engine
+  differs from some hosts'.
+- Live view and run logs show Ansible tasks with their status.
 
 ## all-in-one
 
-- Runs the renamed services (`api`, `agent-gateway`, `recorder`) with their
-  renamed configuration files.
+- Starts an Ansible runner (pool `ansible`) when `ansible-playbook` is
+  installed; `regencyctl init` declares the pool `ansible`.
+- New image target `runner-ansible` (ansible-core, `ansible.posix`,
+  `community.general`); the Helm chart can deploy those runners
+  (`services.runnerAnsible.enabled`).

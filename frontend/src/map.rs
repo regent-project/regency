@@ -293,6 +293,23 @@ pub struct Placed {
     /// the index of the assignment's node in the layout, and the host's
     /// colour for that assignment (D30).
     pub links: Vec<(usize, Tone)>,
+    /// D33: assignments selecting it but bound to another engine (their
+    /// nodes): drawn as faint dashed links, never coloured.
+    pub incompatible: Vec<usize>,
+    /// D33: its last check could not check every step (`partially_assessed`):
+    /// drawn hatched.
+    pub partial: bool,
+    /// D33: its engine's badge letter (`R` Regent, `A` Ansible).
+    pub badge: char,
+}
+
+/// D33: the badge letter of an engine label (first letter of its display
+/// name).
+pub fn badge_of(engine: &str) -> char {
+    match engine {
+        "ansible" => 'A',
+        _ => 'R',
+    }
 }
 
 /// What a group of the map is (D31).
@@ -554,6 +571,7 @@ impl Layout {
         gx: f64,
         gy: f64,
         links: Vec<(usize, Tone)>,
+        incompatible: Vec<usize>,
     ) {
         self.of_host
             .entry(host.host_id.clone())
@@ -571,6 +589,9 @@ impl Layout {
             gy,
             group,
             links,
+            incompatible,
+            partial: host_state(host) == "partially_assessed",
+            badge: badge_of(crate::pages::engine_of(host)),
         });
     }
 
@@ -1252,7 +1273,12 @@ fn graph_layout(groups: &Groups, collapsed: &BTreeSet<String>) -> Layout {
                 .iter()
                 .filter_map(|r| Some((*index_of.get(r.as_str())?, link_tone(host, r))))
                 .collect();
-            layout.place(index, host, cx + dx, cy + dy, cx, cy, links);
+            let incompatible = host
+                .incompatible_assignments
+                .iter()
+                .filter_map(|r| index_of.get(r.as_str()).copied())
+                .collect();
+            layout.place(index, host, cx + dx, cy + dy, cx, cy, links, incompatible);
         }
         layout.groups.push(Group {
             name: cluster_key(signature),
@@ -1562,7 +1588,12 @@ pub fn Map() -> impl IntoView {
                             from.push(&h.agent);
                         }
                         let own: BTreeMap<String, String> = h.labels.clone().into_iter().collect();
-                        selector.matches(&crate::labels::HostLabels::new(&h.host_id, from, &own))
+                        selector.matches(&crate::labels::HostLabels::new(
+                            &h.host_id,
+                            from,
+                            crate::pages::engine_of(h),
+                            &own,
+                        ))
                     })
                     .map(|h| h.host_id.clone())
                     .collect()
@@ -2951,8 +2982,26 @@ pub fn Map() -> impl IntoView {
                 }
             })}
         </Show>
-        {move || ad_hoc.get().map(|(target, hosts)| view! {
-            <AdHocDialog target hosts on_close=Callback::new(move |_| ad_hoc.set(None)) />
+        {move || ad_hoc.get().map(|(target, hosts_count)| {
+            // D33: the engines of the hosts it runs on (warning when another)
+            let crate::desired::GroupTarget::Assignment(reference, _) = &target;
+            let reference = reference.clone();
+            let engines: Vec<String> = hosts.with_untracked(|all| {
+                all.values()
+                    .filter(|h| {
+                        h.assignments
+                            .iter()
+                            .chain(&h.incompatible_assignments)
+                            .any(|a| *a == reference)
+                    })
+                    .map(|h| crate::pages::engine_of(h).to_string())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            });
+            view! {
+                <AdHocDialog target hosts=hosts_count engines on_close=Callback::new(move |_| ad_hoc.set(None)) />
+            }
         })}
         {move || arrow.get().map(|(assignment, targets, adding)| view! {
             <ArrowDialog edit assignment targets adding on_close=move |()| arrow.set(None) />
@@ -2980,6 +3029,7 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
             {with_name.then(|| view! { <dt>"Host"</dt><dd><b>{host.host_id.clone()}</b></dd> })}
             <dt>"State"</dt><dd>{badge(host_state(&host).to_string())}</dd>
             <dt>"Assignments"</dt><dd>{assignments_line(&host)}{crate::pages::assignment_states(&host)}</dd>
+            {crate::pages::engine_lines(&host)}
             {crate::pages::agent_lines(&host)}
             {job.map(|state| view! { <dt>"Job"</dt><dd>{badge(state)}</dd> })}
             {host.conflicting.then(|| view! { <dt>"Flag"</dt><dd>"conflicting definitions"</dd> })}

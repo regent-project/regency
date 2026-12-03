@@ -8,24 +8,25 @@ use std::time::{Duration, Instant};
 use futures::Stream;
 use regencylib::amqp::PublisherLink;
 use regencylib::api::regency_server::Regency;
-use regencylib::assignment::Effective;
+use regencylib::assignment::{Effective, EffectiveState, FinalState};
 use regencylib::config::RabbitMqConfig;
 use regencylib::control::CancelPublisher;
 use regencylib::messages::{
     CancelRequest, Command, CommandBody, JobState, LifecycleEvent, RunCommand,
 };
 use regencylib::model::{
-    AccountKind, CatalogBody, CatalogItem, DB_ORDERS, DB_SETTINGS, JOBS_PREFIX, JobDoc,
-    OUTCOME_ATTACHMENT, OUTCOMES_PREFIX, PolicyDoc, RUN_LOG_ATTACHMENT, ReportDoc, SETTINGS_DOC_ID,
-    Schedule, SettingsDoc, TokenHash, UserDoc, assignment_doc_id, job_doc_id, jobs_db,
-    month_offset, outcomes_db, report_doc_id,
+    AccountKind, CatalogBody, CatalogItem, CatalogState, DB_ORDERS, DB_SETTINGS, JOBS_PREFIX,
+    JobDoc, OUTCOME_ATTACHMENT, OUTCOMES_PREFIX, PolicyDoc, RUN_LOG_ATTACHMENT, ReportDoc,
+    SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceKind, TokenHash, UserDoc, assignment_doc_id,
+    job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
 };
 use regencylib::policy::{Authorizer, DecisionCache, Resource, TEMPLATES, job_action};
 use regencylib::proto as api;
-use regencylib::selector::{HostSelector, resolve};
+use regencylib::selector::{DefaultPools, HostSelector, resolve};
 use regencylib::tokens::{KeyRing, issue_enrollment};
 use regencylib::topology::{EX_COMMANDS, EX_LIFECYCLE};
 use regencylib::validate::reject_inline_secrets;
+use regent_sdk::engine::EngineKind;
 use regent_sdk::secrets::SecretProvidersPool;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -218,6 +219,77 @@ impl Api {
             }
             // D29: in its source
             CatalogBody::Assignment(d) => Resource::Assignment(d.reference()),
+            CatalogBody::SourceRevision(d) => Resource::Source(d.source_id.clone()),
+        }
+    }
+
+    /// D33 checks of a catalog item before it is saved: a source's revision
+    /// is never written by a client; an Ansible state names the Git source
+    /// holding its role; no stack mixes engines.
+    fn check_engines(&self, item: &CatalogItem) -> Result<(), Status> {
+        let assignments = self.view.assignments();
+        let mixed = |stack: &[String], replaced: Option<(&str, EngineKind)>| {
+            let engines: std::collections::BTreeSet<&str> = stack
+                .iter()
+                .filter_map(|state| match replaced {
+                    Some((reference, engine)) if reference == state => Some(engine),
+                    _ => assignments.state_engine(state),
+                })
+                .map(|engine| engine.as_str())
+                .collect();
+            engines.len() > 1
+        };
+        match &item.body {
+            CatalogBody::SourceRevision(_) => Err(Status::invalid_argument(
+                "a source's revision is set by its synchronization only",
+            )),
+            CatalogBody::Assignment(def) if mixed(&def.desired_states, None) => {
+                Err(Status::failed_precondition(format!(
+                    "assignment {}: its desired states are of different engines; a stack has one engine",
+                    def.reference()
+                )))
+            }
+            CatalogBody::DesiredState(def) => {
+                let reference = format!("{}/{}", def.source_id, def.name);
+                if let CatalogState::Ansible(state) = &def.state {
+                    let content = state.content.as_deref().ok_or_else(|| {
+                        Status::invalid_argument(
+                            "an Ansible desired state names the Git source holding its role (Content)",
+                        )
+                    })?;
+                    let git = self
+                        .view
+                        .catalog_item(&format!("source:{content}"))
+                        .is_some_and(|item| match item.body {
+                            CatalogBody::Source(source) => source.kind == SourceKind::Git,
+                            CatalogBody::Inventory(_)
+                            | CatalogBody::Hostdef(_)
+                            | CatalogBody::DesiredState(_)
+                            | CatalogBody::Assignment(_)
+                            | CatalogBody::SourceRevision(_) => false,
+                        });
+                    if !git {
+                        return Err(Status::failed_precondition(format!(
+                            "{content} is not a Git source of the catalog"
+                        )));
+                    }
+                }
+                let engine = def.state.engine();
+                match assignments
+                    .iter()
+                    .find(|a| mixed(&a.desired_states, Some((&reference, engine))))
+                {
+                    Some(assignment) => Err(Status::failed_precondition(format!(
+                        "assignment {} would mix engines: change it first",
+                        assignment.reference()
+                    ))),
+                    None => Ok(()),
+                }
+            }
+            CatalogBody::Source(_)
+            | CatalogBody::Inventory(_)
+            | CatalogBody::Hostdef(_)
+            | CatalogBody::Assignment(_) => Ok(()),
         }
     }
 
@@ -243,6 +315,32 @@ fn blame_message(blame: &regencylib::assignment::Blame) -> api::AttributeBlame {
         message.also_in_mut().push(assignment.as_str());
     }
     message
+}
+
+/// D33: an Ansible stack's final state; `assignment` empty in ComposeStates.
+fn ansible_message(
+    assignment: &str,
+    composition: &regencylib::assignment::AnsibleComposition,
+) -> Result<api::AnsibleComposition, Status> {
+    let mut message = api::AnsibleComposition::new();
+    message.set_assignment(assignment);
+    message.set_content(composition.content.as_str());
+    for (role, blame) in &composition.roles {
+        let mut entry = api::AnsibleRole::new();
+        entry.set_role(role.as_str());
+        entry.set_blame(blame_message(blame));
+        message.roles_mut().push(entry);
+    }
+    message.set_vars_json(serde_json::to_string(&composition.vars).map_err(internal)?);
+    for (key, blame) in &composition.var_blame {
+        message
+            .var_blame_mut()
+            .insert(key.as_str(), blame_message(blame));
+    }
+    for warning in &composition.warnings {
+        message.warnings_mut().push(warning_message(warning));
+    }
+    Ok(message)
 }
 
 fn warning_message(warning: &regencylib::assignment::Warning) -> api::CompositionWarning {
@@ -501,9 +599,12 @@ impl Regency for Api {
                         }
                         change = changes.recv() => change,
                     };
+                    // a busy fleet's host changes come before the catalog
+                    // check: hosts' labels and assignments changed too
                     if view.catalog_version() != version {
                         version = view.catalog_version();
                         selected = view.selected(&selector);
+                        snapshot = true;
                     }
                     let event = match change {
                         Ok(HostChange::Upsert(doc)) => {
@@ -1039,25 +1140,44 @@ impl Regency for Api {
                 message.set_desired_state(layer.desired_state.as_str());
                 response.layers_mut().push(message);
             }
+            let meta = self.view.host_meta(&host_id);
+            response.set_engine(meta.engine.as_str());
+            for assignment in &meta.incompatible {
+                response
+                    .incompatible_assignments_mut()
+                    .push(assignment.as_str());
+            }
             match &effective {
                 Effective::Ready {
-                    state,
-                    blame,
-                    warnings,
+                    layers: _,
+                    state: EffectiveState::Embedded(composition),
                     revision,
-                    ..
                 } => {
-                    response.set_state_json(serde_json::to_string(state).map_err(internal)?);
+                    response.set_state_json(
+                        serde_json::to_string(&composition.state).map_err(internal)?,
+                    );
                     response.set_revision(revision.as_str());
-                    for b in blame {
+                    for b in &composition.blame {
                         response.origins_mut().push(b.origin.as_str());
                         response.blame_mut().push(blame_message(b));
                     }
-                    for w in warnings {
+                    for w in &composition.warnings {
                         response.warnings_mut().push(warning_message(w));
                     }
                 }
-                Effective::Invalid { reason, .. } => response.set_error(reason.as_str()),
+                Effective::Ready {
+                    layers: _,
+                    state: EffectiveState::Ansible(runs),
+                    revision,
+                } => {
+                    response.set_revision(revision.as_str());
+                    for (assignment, composition) in runs {
+                        response
+                            .ansible_mut()
+                            .push(ansible_message(assignment, composition)?);
+                    }
+                }
+                Effective::Invalid { layers: _, reason } => response.set_error(reason.as_str()),
                 Effective::Unassigned => {}
             }
             Ok(Response::new(response))
@@ -1085,7 +1205,8 @@ impl Regency for Api {
             }
             let mut response = api::ComposeStatesResponse::new();
             match self.view.assignments().compose_refs(&stack) {
-                Ok(composition) => {
+                Ok(FinalState::Embedded(composition)) => {
+                    response.set_engine(EngineKind::Embedded.as_str());
                     response.set_state_json(
                         serde_json::to_string(&composition.state).map_err(internal)?,
                     );
@@ -1095,6 +1216,10 @@ impl Regency for Api {
                     for w in &composition.warnings {
                         response.warnings_mut().push(warning_message(w));
                     }
+                }
+                Ok(FinalState::Ansible(composition)) => {
+                    response.set_engine(EngineKind::Ansible.as_str());
+                    response.set_ansible(ansible_message("", &composition)?);
                 }
                 Err(error) => response.set_error(error.as_str()),
             }
@@ -1284,17 +1409,35 @@ impl Regency for Api {
             let ad_hoc = if yaml.trim().is_empty() {
                 None
             } else {
-                let state = ad_hoc_from_yaml(&yaml).map_err(|e| {
-                    Status::invalid_argument(format!("not an attribute (YAML): {e}"))
+                let state = ad_hoc_state_from_yaml(&yaml).map_err(|e| {
+                    Status::invalid_argument(format!(
+                        "not an attribute or an Ansible role (YAML): {e}"
+                    ))
                 })?;
-                if state.attributes.is_empty() {
-                    return Err(Status::invalid_argument("no attribute to run"));
+                match &state {
+                    CatalogState::Embedded(state) if state.attributes.is_empty() => {
+                        return Err(Status::invalid_argument("no attribute to run"));
+                    }
+                    CatalogState::Embedded(_) => {}
+                    // D33: its Git source must be synced
+                    CatalogState::Ansible(_) => {
+                        self.view
+                            .assignments()
+                            .ad_hoc_state(&state)
+                            .map_err(Status::failed_precondition)?;
+                    }
                 }
                 Some(state)
             };
             // D16: Cedar checks the resolved hosts
             let (hostdefs, assignment_defs) = self.view.hostdefs();
-            let resolution = resolve(&selector, &hostdefs, &assignment_defs, None);
+            let resolution = resolve(
+                &selector,
+                &hostdefs,
+                &assignment_defs,
+                &DefaultPools::default(),
+                None,
+            );
             if resolution.targets.is_empty() {
                 return Err(Status::failed_precondition(
                     "the selector matches no runnable host",
@@ -1302,10 +1445,16 @@ impl Regency for Api {
             }
             if ad_hoc.is_none() {
                 let assignments = self.view.assignments();
-                let ready = resolution
-                    .targets
-                    .iter()
-                    .any(|t| matches!(assignments.effective(&t.labels), Effective::Ready { .. }));
+                let ready = resolution.targets.iter().any(|t| {
+                    matches!(
+                        assignments.effective(&t.labels),
+                        Effective::Ready {
+                            layers: _,
+                            state: _,
+                            revision: _
+                        }
+                    )
+                });
                 if !ready {
                     return Err(Status::failed_precondition(
                         "no selected host has a valid assignment (D29): nothing to run",
@@ -1736,6 +1885,7 @@ impl Regency for Api {
                 .map_err(|e| Status::invalid_argument(format!("item_json: {e}")))?;
             reject_inline_secrets(&item).map_err(Status::invalid_argument)?;
             item.validate().map_err(Status::invalid_argument)?;
+            self.check_engines(&item)?;
             // D29: two assignments with the same priority and name cannot be
             // ordered: the user changes one first
             if let CatalogBody::Assignment(def) = &item.body {

@@ -29,8 +29,9 @@ pub struct Config {
     /// Runner pools whose task queues are declared up front.
     #[serde(default = "default_pools")]
     pub pools: Vec<String>,
-    /// Service accounts: `[accounts.<service>]`.
-    #[serde(default)]
+    /// Service accounts: `[accounts.<service>]`; `agent_gateway` (TOML
+    /// style) and `agent-gateway` (the service's name) are the same account.
+    #[serde(default, deserialize_with = "service_keys")]
     pub accounts: BTreeMap<String, Account>,
     #[serde(default)]
     pub bootstrap: Option<Bootstrap>,
@@ -38,6 +39,23 @@ pub struct Config {
     /// API, CouchDB); `external` is unused.
     #[serde(default)]
     pub security: regencylib::security::SecurityConfig,
+}
+
+fn service_keys<'de, D>(deserializer: D) -> Result<BTreeMap<String, Account>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let accounts = BTreeMap::<String, Account>::deserialize(deserializer)?;
+    let mut normalized = BTreeMap::new();
+    for (service, account) in accounts {
+        let name = service.replace('_', "-");
+        if normalized.insert(name.clone(), account).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "[accounts.{name}] is given twice"
+            )));
+        }
+    }
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,4 +87,33 @@ fn default_pools() -> Vec<String> {
 }
 fn default_admin() -> String {
     "admin".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_configs_name_known_accounts() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        for file in [
+            "deploy/docker/aio/regency/regencyctl.toml",
+            "packaging/config/regencyctl.toml",
+            "packaging/windows/regencyctl.toml",
+            "dev/regencyctl.toml",
+        ] {
+            let text = std::fs::read_to_string(format!("{root}/{file}")).unwrap();
+            let config: Config =
+                regencylib::config::load_from_str(&text, file, Vec::<(String, String)>::new())
+                    .unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(config.accounts.contains_key("agent-gateway"), "{file}");
+            for service in config.accounts.keys() {
+                assert!(
+                    crate::permissions::for_service(service).is_some()
+                        || crate::permissions::couch_role(service).is_some(),
+                    "{file}: [accounts.{service}]"
+                );
+            }
+        }
+    }
 }

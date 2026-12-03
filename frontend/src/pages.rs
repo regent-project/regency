@@ -174,6 +174,37 @@ pub fn agent_lines(host: &api::HostSummary) -> impl IntoView + use<> {
     })
 }
 
+/// D33: an engine's badge (`embedded` / `ansible` label value): its first
+/// letter in its logo's colours, its name as tooltip.
+pub fn engine_badge(engine: &str) -> impl IntoView + use<> {
+    let (class, letter, name) = match engine {
+        "ansible" => ("engine-badge ansible", "A", "Ansible"),
+        _ => ("engine-badge regent", "R", "Regent"),
+    };
+    view! { <span class=class title=name>{letter}</span> }
+}
+
+/// D33: a host's engine and the assignments of another engine selecting it
+/// (`dt`/`dd` pairs of a host's `dl`).
+pub fn engine_lines(host: &api::HostSummary) -> impl IntoView + use<> {
+    let engine = engine_of(host).to_string();
+    let name = if engine == "ansible" {
+        "Ansible"
+    } else {
+        "Regent"
+    };
+    let incompatible = host.incompatible_assignments.join(", ");
+    view! {
+        <dt>"Engine"</dt><dd>{engine_badge(&engine)} " " {name}</dd>
+        {(!incompatible.is_empty()).then(|| view! {
+            <dt>"Other engine"</dt>
+            <dd class="muted" title="selected by these assignments, bound to another engine: never run on this host">
+                {format!("not run: {incompatible}")}
+            </dd>
+        })}
+    }
+}
+
 pub fn badge(state: String) -> impl IntoView {
     let class = format!("badge {state}");
     view! { <span class=class>{humanize(&state)}</span> }
@@ -714,7 +745,16 @@ fn labels_of(host: &api::HostSummary, sources: Option<&Vec<String>>) -> HostLabe
         .flatten()
         .map(String::as_str)
         .chain(agent);
-    HostLabels::new(&host.host_id, sources, &labels)
+    HostLabels::new(&host.host_id, sources, engine_of(host), &labels)
+}
+
+/// D33: a host's engine label (`embedded` from an api that predates it).
+pub fn engine_of(host: &api::HostSummary) -> &str {
+    if host.engine.is_empty() {
+        "embedded"
+    } else {
+        &host.engine
+    }
 }
 
 /// The words of a plain search, lower case.
@@ -952,6 +992,7 @@ pub fn HostPage() -> impl IntoView {
                 <dl>
                     <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} " " <span class="muted">{host.error.clone()}</span></dd>
                     <dt>"Assignments"</dt><dd>{assignments_line(&host)}{assignment_states(&host)}</dd>
+                    {engine_lines(&host)}
                     {agent_lines(&host)}
                     <dt>"Last report"</dt><dd><span class="ts">{format_ms(host.state_at)}</span></dd>
                     <dt>"First seen"</dt><dd><span class="ts">{format_ms(host.first_seen)}</span></dd>

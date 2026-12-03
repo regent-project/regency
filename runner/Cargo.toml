@@ -12,7 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 regencylib = { workspace = true }
-regent-sdk = { workspace = true }
+# D33: the runner runs Ansible when ansible-core is installed (Unix)
+regent-sdk = { workspace = true, features = ["ansible"] }
 lapin = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -37,6 +38,8 @@ copyright = "2026, Romain SUZANNE"
 license-file = ["../LICENSE", "0"]
 extended-description = "regency runner: runs assessment/remediation tasks against agentless hosts."
 depends = "$auto, systemd, adduser"
+# D33: with ansible-core installed, the runner also runs Ansible tasks
+recommends = "ansible-core"
 section = "admin"
 priority = "optional"
 maintainer-scripts = "../packaging/debian/"
@@ -64,3 +67,6 @@ post_uninstall_script = "../packaging/rpm/runner/postun"
 
 [package.metadata.generate-rpm.requires]
 systemd = "*"
+
+[package.metadata.generate-rpm.recommends]
+ansible-core = "*"

@@ -16,7 +16,7 @@ use regencylib::model::{
     HostDoc, JobDoc, PolicyDoc, SourceHeadDoc, UserDoc, jobs_db, month_offset,
 };
 use regencylib::policy::Authorizer;
-use regencylib::selector::{HostSelector, conflicting_hosts, resolve};
+use regencylib::selector::{DefaultPools, HostSelector, conflicting_hosts, resolve};
 use regencylib::telemetry::Health;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -384,12 +384,15 @@ impl View {
                     regencylib::labels::HostLabels::new(
                         host_id,
                         std::iter::empty::<&str>(),
+                        regent_sdk::engine::EngineKind::Embedded.as_str(),
                         &Default::default(),
                     ),
                 )
             }),
         };
         let effective = catalog.assignments.effective(&all_labels);
+        let incompatible = catalog.assignments.incompatible(&all_labels);
+        let engine = all_labels.engine().to_string();
         let revisions = effective
             .assignments()
             .into_iter()
@@ -413,10 +416,16 @@ impl View {
                 }
                 Some(_) => "behind",
             };
+            // D33: drift is checked for embedded states only
             let drift = match (&effective, &report.desired_state) {
-                (regencylib::assignment::Effective::Ready { state, .. }, Some(applied)) => {
-                    regencylib::assignment::drift(state, applied)
-                }
+                (
+                    regencylib::assignment::Effective::Ready {
+                        layers: _,
+                        state: regencylib::assignment::EffectiveState::Embedded(composition),
+                        revision: _,
+                    },
+                    Some(applied),
+                ) => regencylib::assignment::drift(&composition.state, applied),
                 _ => None,
             };
             crate::convert::AgentMeta {
@@ -435,12 +444,15 @@ impl View {
             effective,
             revisions,
             agent,
+            engine,
+            incompatible,
         }
     }
 
     /// An agent-based host's own labels (its agent's, then its definitions',
     /// which win on the same key) and its labels with the built-in ones
-    /// (`source` gains the agent's name), D28.
+    /// (`source` gains the agent's name), D28. Its engine is its
+    /// definitions', else its agent's (D33).
     fn agent_labels(
         catalog: &Catalog,
         host_id: &str,
@@ -460,7 +472,8 @@ impl View {
             .iter()
             .map(|d| d.source_id.as_str())
             .chain([report.agent.as_str()]);
-        let labels = regencylib::labels::HostLabels::new(host_id, sources, &own);
+        let engine = defs.first().map_or(report.engine, |d| d.engine);
+        let labels = regencylib::labels::HostLabels::new(host_id, sources, engine.as_str(), &own);
         (own, labels)
     }
 
@@ -502,7 +515,13 @@ impl View {
             return None;
         }
         let catalog = self.catalog.read().expect("catalog");
-        let resolution = resolve(selector, &catalog.hostdefs, &catalog.assignment_defs, None);
+        let resolution = resolve(
+            selector,
+            &catalog.hostdefs,
+            &catalog.assignment_defs,
+            &DefaultPools::default(),
+            None,
+        );
         let mut ids: HashSet<String> = selector.hosts.iter().cloned().collect();
         ids.extend(resolution.targets.into_iter().map(|t| t.host_id));
         ids.extend(resolution.conflicting);

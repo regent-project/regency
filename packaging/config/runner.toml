@@ -51,3 +51,20 @@ ssh_key = "/var/lib/regency/runner/ssh-key"
 # secret providers of this runner: credentials of the hosts it reaches (D9)
 # [secrets]
 # default = "files"
+
+# Ansible (D33): used when ansible-playbook is found (install ansible-core,
+# or use the runner-ansible image); hosts bound to Ansible go to the pool
+# `ansible` unless their definition names one, so set `pool = "ansible"`
+# above on the runners meant for them. Galaxy rules follow the external
+# security level: https servers and pinned versions from 2, signatures at 3
+# (keyring required).
+# [ansible]
+# program_dir = "/usr/bin"                       # default: PATH
+# content_cache = "/var/lib/regency/runner/ansible-cache"
+# cache_revisions = 32
+# keyring = "/etc/regency/ansible/pubring.kbx"
+# cancel_grace_sec = 30
+# [[ansible.galaxy_servers]]
+# name = "mirror"
+# url = "https://galaxy.example.internal/api/"
+# token = { SecRef = "/etc/regency/secrets/galaxy.token" }

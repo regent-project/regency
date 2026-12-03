@@ -1,0 +1,21 @@
+---
+- name: Login banner
+  ansible.builtin.lineinfile:
+    path: "/tmp/regency-dev/hosts/{{ host }}/etc/motd"
+    line: "{{ banner }}"
+    create: true
+    mode: "0644"
+
+- name: No root login over SSH
+  ansible.builtin.lineinfile:
+    path: "/tmp/regency-dev/hosts/{{ host }}/etc/ssh/sshd_config"
+    regexp: "^PermitRootLogin"
+    state: absent
+
+- name: Swappiness
+  ansible.builtin.lineinfile:
+    path: "/tmp/regency-dev/hosts/{{ host }}/etc/sysctl.conf"
+    regexp: "^vm.swappiness"
+    line: "vm.swappiness = {{ swappiness }}"
+    create: true
+    mode: "0644"

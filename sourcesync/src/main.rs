@@ -119,7 +119,11 @@ impl Catalog {
             .expect("catalog")
             .iter()
             .filter(|(_, i)| {
-                i.source_id() == source_id && !matches!(i.body, CatalogBody::Source(_))
+                i.source_id() == source_id
+                    && !matches!(
+                        i.body,
+                        CatalogBody::Source(_) | CatalogBody::SourceRevision(_)
+                    )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()

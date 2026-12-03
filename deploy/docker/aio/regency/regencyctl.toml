@@ -1,7 +1,7 @@
 # regencyctl init in the all-in-one image and package (admin credentials from the
 # environment, see aio.toml).
 rabbitmq_management_url = "http://rabbitmq:15672"
-pools = ["default"]
+pools = ["default", "ansible"]  # ansible: D33, hosts bound to the Ansible engine
 
 [security]
 internal = 1

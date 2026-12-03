@@ -19,13 +19,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use regent_sdk::engine::ansible::{AnsibleLayer, AnsibleSource, AnsibleState};
+use regent_sdk::engine::{EngineKind, EngineState};
 use regent_sdk::state::DesiredState;
 use regent_sdk::state::attribute::Attribute;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::hashing::stable_hash;
 use crate::labels::HostLabels;
-use crate::model::{AssignmentDef, CatalogBody, CatalogItem, DesiredStateDef, ambiguity_message};
+use crate::model::{
+    AnsibleDesiredState, AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef,
+    SourceDef, SourceKind, ambiguity_message,
+};
 
 /// One layer of an effective state: a desired state of an assignment's
 /// stack.
@@ -60,7 +65,7 @@ pub struct Warning {
     pub attributes: Vec<usize>,
 }
 
-/// The final state of a stack of desired states.
+/// The final state of a stack of embedded desired states.
 #[derive(Debug, Clone)]
 pub struct Composition {
     pub state: DesiredState,
@@ -69,21 +74,71 @@ pub struct Composition {
     pub warnings: Vec<Warning>,
 }
 
+/// The final state of a stack of Ansible desired states (D33): its roles in
+/// stack order, run once each at their first place, and its vars merged
+/// shallow, last wins (as Ansible does, and as regent-sdk runs it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnsibleComposition {
+    /// The Git source holding the roles.
+    pub content: String,
+    /// The stack as regent-sdk runs it, base first.
+    pub layers: Vec<AnsibleLayer>,
+    /// Each role once, in run order, with the desired state it comes from
+    /// (its first place).
+    pub roles: Vec<(String, Blame)>,
+    pub vars: Map<String, Value>,
+    /// Where each merged var comes from (`overrides`: earlier states
+    /// setting it too).
+    pub var_blame: BTreeMap<String, Blame>,
+    pub warnings: Vec<Warning>,
+}
+
+/// The final state of an assignment's stack, per engine (D33).
+#[derive(Debug, Clone)]
+pub enum FinalState {
+    Embedded(Composition),
+    Ansible(AnsibleComposition),
+}
+
+impl FinalState {
+    pub fn engine(&self) -> EngineKind {
+        match self {
+            FinalState::Embedded(_) => EngineKind::Embedded,
+            FinalState::Ansible(_) => EngineKind::Ansible,
+        }
+    }
+
+    pub fn warnings(&self) -> &[Warning] {
+        match self {
+            FinalState::Embedded(composition) => &composition.warnings,
+            FinalState::Ansible(composition) => &composition.warnings,
+        }
+    }
+}
+
+/// A host's effective state, per engine: the added-up attributes of its
+/// embedded assignments, or one Ansible composition per assignment (each
+/// is its own run, D30).
+#[derive(Debug, Clone)]
+pub enum EffectiveState {
+    Embedded(Composition),
+    Ansible(Vec<(String, AnsibleComposition)>),
+}
+
 /// Effective desired state of one host.
 #[derive(Debug, Clone)]
 pub enum Effective {
-    /// No assignment selects the host: nothing to check (grey, no task).
+    /// No assignment of the host's engine selects it: nothing to check
+    /// (grey, no task).
     Unassigned,
     /// No effective state: conflicting or ambiguous assignments, or a state
     /// of a stack is unknown. No task.
     Invalid { layers: Vec<Layer>, reason: String },
     Ready {
         layers: Vec<Layer>,
-        state: DesiredState,
-        blame: Vec<Blame>,
-        warnings: Vec<Warning>,
+        state: EffectiveState,
         /// Changes whenever an assignment, its stack or one of its states
-        /// changes.
+        /// changes (and, for Ansible, the commit of the roles' source).
         revision: String,
     },
 }
@@ -92,14 +147,27 @@ impl Effective {
     pub fn layers(&self) -> &[Layer] {
         match self {
             Effective::Unassigned => &[],
-            Effective::Invalid { layers, .. } | Effective::Ready { layers, .. } => layers,
+            Effective::Invalid { layers, reason: _ } => layers,
+            Effective::Ready {
+                layers,
+                state: _,
+                revision: _,
+            } => layers,
         }
     }
 
     pub fn revision(&self) -> Option<&str> {
         match self {
-            Effective::Ready { revision, .. } => Some(revision),
-            _ => None,
+            Effective::Ready {
+                layers: _,
+                state: _,
+                revision,
+            } => Some(revision),
+            Effective::Unassigned
+            | Effective::Invalid {
+                layers: _,
+                reason: _,
+            } => None,
         }
     }
 
@@ -115,17 +183,30 @@ impl Effective {
     }
 }
 
+/// What a Git source gives the Ansible states using its roles.
+#[derive(Debug, Clone)]
+struct ContentSource {
+    def: Option<SourceDef>,
+    /// Last synced commit (D33: [`SourceRevision`]).
+    commit: Option<String>,
+}
+
 /// Assignments and desired states of the catalog, with their revisions.
 #[derive(Debug, Clone, Default)]
 pub struct Assignments {
     /// reference → (definition, revision)
     assignments: BTreeMap<String, (AssignmentDef, String)>,
     states: HashMap<String, (DesiredStateDef, String)>,
+    sources: HashMap<String, ContentSource>,
 }
 
 impl Assignments {
     pub fn from_catalog<'a>(items: impl IntoIterator<Item = &'a CatalogItem>) -> Self {
         let mut this = Self::default();
+        let empty = || ContentSource {
+            def: None,
+            commit: None,
+        };
         for item in items {
             match &item.body {
                 CatalogBody::Assignment(def) => {
@@ -138,7 +219,19 @@ impl Assignments {
                         (def.clone(), item.revision.clone()),
                     );
                 }
-                _ => {}
+                CatalogBody::Source(def) => {
+                    this.sources
+                        .entry(def.source_id.clone())
+                        .or_insert_with(empty)
+                        .def = Some(def.clone());
+                }
+                CatalogBody::SourceRevision(def) => {
+                    this.sources
+                        .entry(def.source_id.clone())
+                        .or_insert_with(empty)
+                        .commit = Some(item.revision.clone());
+                }
+                CatalogBody::Hostdef(_) | CatalogBody::Inventory(_) => {}
             }
         }
         this
@@ -152,8 +245,23 @@ impl Assignments {
         self.assignments.values().map(|(def, _)| def)
     }
 
+    /// The engine of a desired state (`{source_id}/{name}`), if known.
+    pub fn state_engine(&self, reference: &str) -> Option<EngineKind> {
+        self.states
+            .get(reference)
+            .map(|(def, _)| def.state.engine())
+    }
+
+    /// D33: an assignment's engine, its states' (`None` while its base
+    /// state is unknown; a stack mixing engines is invalid, see
+    /// [`compose_refs`](Self::compose_refs)).
+    pub fn engine_of(&self, reference: &str) -> Option<EngineKind> {
+        let def = self.get(reference)?;
+        self.state_engine(def.desired_states.first()?)
+    }
+
     /// The assignments selecting a host, in their order (priority, then
-    /// name).
+    /// name), whatever their engine.
     pub fn matching(&self, labels: &HostLabels) -> Vec<&AssignmentDef> {
         let mut selected: Vec<&AssignmentDef> = self
             .iter()
@@ -163,48 +271,182 @@ impl Assignments {
         selected
     }
 
+    /// D33: whether an assignment can check a host bound to `engine` (its
+    /// `engine` label). An assignment of unknown engine counts as
+    /// compatible, so that its problem shows on the host.
+    pub fn compatible(&self, reference: &str, engine: &str) -> bool {
+        self.engine_of(reference)
+            .is_none_or(|kind| kind.as_str() == engine)
+    }
+
+    /// D33: the assignments selecting a host that are bound to another
+    /// engine than the host's: shown greyed, never run.
+    pub fn incompatible(&self, labels: &HostLabels) -> Vec<String> {
+        self.matching(labels)
+            .into_iter()
+            .map(AssignmentDef::reference)
+            .filter(|reference| !self.compatible(reference, labels.engine()))
+            .collect()
+    }
+
     /// Final state of a stack of desired states (`{source_id}/{name}`,
     /// base first), e.g. an assignment being edited.
-    pub fn compose_refs(&self, stack: &[String]) -> Result<Composition, String> {
+    pub fn compose_refs(&self, stack: &[String]) -> Result<FinalState, String> {
         let mut parts = Vec::with_capacity(stack.len());
         for reference in stack {
             let (def, _) = self
                 .states
                 .get(reference)
                 .ok_or_else(|| format!("unknown desired state {reference}"))?;
-            parts.push((reference.as_str(), &def.state));
+            parts.push((reference.as_str(), def));
         }
-        Ok(compose(&parts))
+        let Some((_, base)) = parts.first() else {
+            return Err("an assignment needs at least one desired state".to_string());
+        };
+        let engine = base.state.engine();
+        if let Some((reference, other)) = parts.iter().find(|(_, def)| def.state.engine() != engine)
+        {
+            return Err(format!(
+                "the stack mixes engines: {} is {}, {reference} is {}",
+                stack[0],
+                engine.display_name(),
+                other.state.engine().display_name()
+            ));
+        }
+        match engine {
+            EngineKind::Embedded => {
+                let embedded: Vec<(&str, &DesiredState)> = parts
+                    .iter()
+                    .filter_map(|(reference, def)| Some((*reference, def.state.as_embedded()?)))
+                    .collect();
+                Ok(FinalState::Embedded(compose(&embedded)))
+            }
+            EngineKind::Ansible => {
+                let ansible: Vec<(&str, &str, &AnsibleDesiredState)> = parts
+                    .iter()
+                    .filter_map(|(reference, def)| {
+                        Some((*reference, def.source_id.as_str(), def.state.as_ansible()?))
+                    })
+                    .collect();
+                compose_ansible(&ansible).map(FinalState::Ansible)
+            }
+        }
     }
 
-    /// D30: revision of one assignment, a hash of its own revision and of
-    /// its states' revisions; `None` if it or one of its states is unknown.
+    /// The last synced commit of an Ansible composition's content source.
+    fn content_commit(&self, content: &str) -> Result<&str, String> {
+        self.sources
+            .get(content)
+            .and_then(|source| source.commit.as_deref())
+            .ok_or_else(|| format!("source {content} holding the Ansible roles was never synced"))
+    }
+
+    /// D30: revision of one assignment, a hash of its own revision, of its
+    /// states' revisions and, for Ansible, of its roles' commit (D33);
+    /// `None` if it or one of its states is unknown, or its roles' source was
+    /// never synced.
     pub fn revision_of(&self, reference: &str) -> Option<String> {
-        let (def, revision) = self.assignments.get(reference)?;
+        Some(format!(
+            "{:016x}",
+            stable_hash(&self.fingerprint(reference).ok()?.join("\n"))
+        ))
+    }
+
+    fn fingerprint(&self, reference: &str) -> Result<Vec<String>, String> {
+        let (def, revision) = self
+            .assignments
+            .get(reference)
+            .ok_or_else(|| format!("unknown assignment {reference}"))?;
         let mut fingerprint = vec![format!("{reference}@{revision}")];
+        let mut contents = BTreeSet::new();
         for state in &def.desired_states {
-            let (_, state_revision) = self.states.get(state)?;
+            let (state_def, state_revision) = self.states.get(state).ok_or_else(|| {
+                format!("assignment {reference} refers to unknown desired state {state}")
+            })?;
             fingerprint.push(format!("{state}@{state_revision}"));
+            if let Some(ansible) = state_def.state.as_ansible() {
+                contents.insert(ansible.content_source(&state_def.source_id).to_string());
+            }
         }
-        Some(format!("{:016x}", stable_hash(&fingerprint.join("\n"))))
+        for content in contents {
+            let commit = self.content_commit(&content)?;
+            fingerprint.push(format!("content:{content}@{commit}"));
+        }
+        Ok(fingerprint)
     }
 
     /// D30: what a task of one assignment runs on any host it selects
-    /// (whose effective state is valid): its final state and revision.
-    pub fn final_state(&self, reference: &str) -> Result<(DesiredState, String), String> {
+    /// (whose effective state is valid): its engine state and revision.
+    pub fn final_state(&self, reference: &str) -> Result<(EngineState, String), String> {
         let def = self
             .get(reference)
             .ok_or_else(|| format!("unknown assignment {reference}"))?;
-        let composition = self.compose_refs(&def.desired_states)?;
-        let revision = self
-            .revision_of(reference)
-            .ok_or_else(|| format!("assignment {reference} refers to an unknown desired state"))?;
-        Ok((composition.state, revision))
+        let revision = format!(
+            "{:016x}",
+            stable_hash(&self.fingerprint(reference)?.join("\n"))
+        );
+        let state = match self.compose_refs(&def.desired_states)? {
+            FinalState::Embedded(composition) => EngineState::Embedded(composition.state),
+            FinalState::Ansible(composition) => {
+                EngineState::Ansible(self.ansible_state(&composition)?)
+            }
+        };
+        Ok((state, revision))
     }
 
-    /// Effective state of a host, from its labels (own and built-in).
+    /// The regent-sdk run of an Ansible composition: its roles' Git source
+    /// at its last synced commit.
+    pub fn ansible_state(&self, composition: &AnsibleComposition) -> Result<AnsibleState, String> {
+        let content = &composition.content;
+        let commit = self.content_commit(content)?;
+        let source = self
+            .sources
+            .get(content)
+            .and_then(|source| source.def.as_ref())
+            .ok_or_else(|| format!("unknown source {content} holding the Ansible roles"))?;
+        let repo = source
+            .repo
+            .clone()
+            .filter(|_| source.kind == SourceKind::Git)
+            .ok_or_else(|| {
+                format!("source {content} holding the Ansible roles is not a Git source")
+            })?;
+        Ok(AnsibleState {
+            source: AnsibleSource {
+                repo,
+                revision: commit.to_string(),
+                path: source.path.clone().filter(|path| !path.is_empty()),
+                credentials: source.credentials.clone(),
+            },
+            stack: composition.layers.clone(),
+        })
+    }
+
+    /// D23 + D33: what an ad hoc state runs: embedded as is; an Ansible role
+    /// at its Git source's synced commit (it must name that source).
+    pub fn ad_hoc_state(&self, state: &CatalogState) -> Result<EngineState, String> {
+        match state {
+            CatalogState::Embedded(state) => Ok(EngineState::Embedded(state.clone())),
+            CatalogState::Ansible(ansible) => {
+                let content = ansible
+                    .content
+                    .as_deref()
+                    .ok_or("an ad hoc Ansible role names the Git source holding it (`Content`)")?;
+                let composition = compose_ansible(&[("ad hoc", content, ansible)])?;
+                self.ansible_state(&composition).map(EngineState::Ansible)
+            }
+        }
+    }
+
+    /// Effective state of a host, from its labels (own and built-in): the
+    /// assignments of its engine selecting it (D33), added up.
     pub fn effective(&self, labels: &HostLabels) -> Effective {
-        let selected = self.matching(labels);
+        let engine = labels.engine();
+        let selected: Vec<&AssignmentDef> = self
+            .matching(labels)
+            .into_iter()
+            .filter(|def| self.compatible(&def.reference(), engine))
+            .collect();
         if selected.is_empty() {
             return Effective::Unassigned;
         }
@@ -226,46 +468,47 @@ impl Assignments {
             }
         }
         let mut fingerprint = Vec::new();
-        let mut compositions = Vec::with_capacity(selected.len());
+        let mut finals = Vec::with_capacity(selected.len());
         for def in &selected {
-            let revision = self
-                .assignments
-                .get(&def.reference())
-                .map(|(_, r)| r.as_str())
-                .unwrap_or_default();
-            fingerprint.push(format!("{}@{revision}", def.reference()));
-            for state in &def.desired_states {
-                match self.states.get(state) {
-                    Some((_, state_revision)) => {
-                        fingerprint.push(format!("{state}@{state_revision}"))
-                    }
-                    None => {
-                        return Effective::Invalid {
-                            layers,
-                            reason: format!(
-                                "assignment {} refers to unknown desired state {state}",
-                                def.reference()
-                            ),
-                        };
-                    }
-                }
-            }
-            match self.compose_refs(&def.desired_states) {
-                Ok(composition) => compositions.push((def.reference(), composition)),
+            match self.fingerprint(&def.reference()) {
+                Ok(lines) => fingerprint.extend(lines),
                 Err(reason) => return Effective::Invalid { layers, reason },
             }
+            match self.compose_refs(&def.desired_states) {
+                Ok(composition) => finals.push((def.reference(), composition)),
+                Err(reason) => {
+                    return Effective::Invalid {
+                        layers,
+                        reason: format!("assignment {}: {reason}", def.reference()),
+                    };
+                }
+            }
         }
-        match add_up(compositions) {
-            Ok(Composition {
-                state,
-                blame,
-                warnings,
-            }) => Effective::Ready {
+        let revision = format!("{:016x}", stable_hash(&fingerprint.join("\n")));
+        let added = if engine == EngineKind::Ansible.as_str() {
+            let runs: Vec<(String, AnsibleComposition)> = finals
+                .into_iter()
+                .filter_map(|(reference, composition)| match composition {
+                    FinalState::Ansible(composition) => Some((reference, composition)),
+                    FinalState::Embedded(_) => None,
+                })
+                .collect();
+            add_up_ansible(&runs).map(|()| EffectiveState::Ansible(runs))
+        } else {
+            let compositions: Vec<(String, Composition)> = finals
+                .into_iter()
+                .filter_map(|(reference, composition)| match composition {
+                    FinalState::Embedded(composition) => Some((reference, composition)),
+                    FinalState::Ansible(_) => None,
+                })
+                .collect();
+            add_up(compositions).map(EffectiveState::Embedded)
+        };
+        match added {
+            Ok(state) => Effective::Ready {
                 layers,
                 state,
-                blame,
-                warnings,
-                revision: format!("{:016x}", stable_hash(&fingerprint.join("\n"))),
+                revision,
             },
             Err(conflicts) => Effective::Invalid {
                 layers,
@@ -275,6 +518,109 @@ impl Assignments {
                 ),
             },
         }
+    }
+}
+
+/// Compose a stack of Ansible desired states, base first (D33): each
+/// `(reference, defining source, state)`. Every state must take its roles
+/// from the same Git source.
+pub fn compose_ansible(
+    stack: &[(&str, &str, &AnsibleDesiredState)],
+) -> Result<AnsibleComposition, String> {
+    let Some((first, first_source, base)) = stack.first() else {
+        return Err("an assignment needs at least one desired state".to_string());
+    };
+    let content = base.content_source(first_source).to_string();
+    let mut roles: Vec<(String, Blame)> = Vec::new();
+    let mut vars = Map::new();
+    let mut var_blame: BTreeMap<String, Blame> = BTreeMap::new();
+    let mut warnings = Vec::new();
+    for (reference, source, state) in stack {
+        let own = state.content_source(source);
+        if own != content {
+            return Err(format!(
+                "the stack takes roles from two sources: {first} from {content}, {reference} from {own}"
+            ));
+        }
+        match roles.iter().position(|(role, _)| *role == state.role) {
+            Some(position) => warnings.push(Warning {
+                message: format!(
+                    "role {} is in {} and {reference}: it runs once, at its first place",
+                    state.role, roles[position].1.origin
+                ),
+                attributes: vec![position],
+            }),
+            None => roles.push((
+                state.role.clone(),
+                Blame {
+                    origin: reference.to_string(),
+                    ..Blame::default()
+                },
+            )),
+        }
+        for (key, value) in &state.vars {
+            let overrides = match var_blame.get(key) {
+                Some(earlier) => {
+                    let mut overrides = earlier.overrides.clone();
+                    overrides.push(earlier.origin.clone());
+                    overrides
+                }
+                None => Vec::new(),
+            };
+            vars.insert(key.clone(), value.clone());
+            var_blame.insert(
+                key.clone(),
+                Blame {
+                    origin: reference.to_string(),
+                    overrides,
+                    ..Blame::default()
+                },
+            );
+        }
+    }
+    Ok(AnsibleComposition {
+        content,
+        layers: stack.iter().map(|(_, _, state)| state.layer()).collect(),
+        roles,
+        vars,
+        var_blame,
+        warnings,
+    })
+}
+
+/// D33 + D29: a host's Ansible assignments each run on their own; a role
+/// in two of them must get the same merged vars, or the runs would undo
+/// each other.
+fn add_up_ansible(runs: &[(String, AnsibleComposition)]) -> Result<(), Vec<String>> {
+    let mut conflicts = Vec::new();
+    for (i, (first, a)) in runs.iter().enumerate() {
+        for (second, b) in &runs[i + 1..] {
+            let shared: Vec<&str> = a
+                .roles
+                .iter()
+                .map(|(role, _)| role.as_str())
+                .filter(|role| b.roles.iter().any(|(other, _)| other == role))
+                .collect();
+            if shared.is_empty() || a.vars == b.vars {
+                continue;
+            }
+            let diff = difference(
+                "",
+                &Value::Object(a.vars.clone()),
+                &Value::Object(b.vars.clone()),
+            )
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+            conflicts.push(format!(
+                "role {} runs in {first} and in {second} with other vars{diff}",
+                shared.join(", ")
+            ));
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(conflicts)
     }
 }
 
@@ -733,6 +1079,7 @@ pub fn drift(final_state: &DesiredState, applied: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::CatalogState;
 
     fn state(yaml: &str) -> DesiredState {
         yaml_serde::from_str(yaml).unwrap()
@@ -773,7 +1120,7 @@ mod tests {
                 body: CatalogBody::DesiredState(DesiredStateDef {
                     source_id: "s".into(),
                     name: name.into(),
-                    state: expected,
+                    state: expected.into(),
                 }),
                 revision: "1".into(),
             });
@@ -786,10 +1133,21 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        HostLabels::new("h", ["s"], &labels)
+        HostLabels::new("h", ["s"], "embedded", &labels)
     }
 
     /// The marker word of each attribute, in order.
+    fn embedded(state: &EffectiveState) -> &Composition {
+        match state {
+            EffectiveState::Embedded(composition) => composition,
+            EffectiveState::Ansible(_) => panic!("not embedded"),
+        }
+    }
+
+    fn embedded_state(state: &EngineState) -> &DesiredState {
+        state.as_embedded().expect("embedded")
+    }
+
     fn texts(state: &DesiredState) -> Vec<&'static str> {
         state
             .attributes
@@ -826,15 +1184,18 @@ mod tests {
         let Effective::Ready {
             layers,
             state,
-            blame,
             revision,
-            ..
         } = assignments.effective(&host(&[("role", "web")]))
         else {
             panic!("not ready");
         };
+        let Composition {
+            state,
+            blame,
+            warnings: _,
+        } = embedded(&state);
         assert_eq!(layers.len(), 3);
-        assert_eq!(texts(&state), ["prod", "always", "pool", "extra"]);
+        assert_eq!(texts(state), ["prod", "always", "pool", "extra"]);
         assert_eq!(blame[0].origin, "s/prod");
         assert_eq!(blame[0].overrides, ["s/base", "s/web"]);
         assert_eq!(blame[3].origin, "s/web");
@@ -844,6 +1205,9 @@ mod tests {
         let other = assignments
             .compose_refs(&["s/prod".into(), "s/web".into(), "s/base".into()])
             .unwrap();
+        let FinalState::Embedded(other) = other else {
+            panic!("not embedded");
+        };
         assert_eq!(texts(&other.state)[0], "generic");
         assert!(!revision.is_empty());
         assert!(assignments.compose_refs(&["s/nope".into()]).is_err());
@@ -881,10 +1245,20 @@ mod tests {
         let assignments = Assignments::from_catalog(&items);
         let effective = assignments.effective(&host(&[("role", "web")]));
         assert_eq!(effective.assignments(), ["s/base", "s/web"]);
-        let Effective::Ready { state, blame, .. } = effective else {
+        let Effective::Ready {
+            layers: _,
+            state,
+            revision: _,
+        } = &effective
+        else {
             panic!("not ready: {effective:?}");
         };
-        assert_eq!(texts(&state), ["generic", "?", "web"]);
+        let Composition {
+            state,
+            blame,
+            warnings: _,
+        } = embedded(state);
+        assert_eq!(texts(state), ["generic", "?", "web"]);
         assert_eq!(blame[1].assignment, "s/base");
         assert_eq!(blame[1].also_in, ["s/web"]);
         assert_eq!(blame[2].assignment, "s/web");
@@ -923,9 +1297,9 @@ mod tests {
         );
         let assignments = Assignments::from_catalog(&items);
         let (web_state, web_rev) = assignments.final_state("s/web").unwrap();
-        assert_eq!(texts(&web_state), ["web", "always"]);
+        assert_eq!(texts(embedded_state(&web_state)), ["web", "always"]);
         let (extra_state, extra_rev) = assignments.final_state("s/extra").unwrap();
-        assert_eq!(texts(&extra_state), ["extra"]);
+        assert_eq!(texts(embedded_state(&extra_state)), ["extra"]);
         assert_ne!(web_rev, extra_rev);
         assert!(assignments.final_state("s/nope").is_err());
         // a change to one of its states changes its revision, not the others'
@@ -1100,5 +1474,244 @@ mod tests {
         assert!(drift(&template, &applied("/etc/web-01/motd", "hello web-01 x")).is_some());
         assert!(template_matches("a {{ b", "a {{ b", &mut HashMap::new()));
         assert!(!template_matches("a {{ b", "a c", &mut HashMap::new()));
+    }
+
+    fn ansible(role: &str, vars: &str) -> DesiredStateDef {
+        DesiredStateDef {
+            source_id: "s".into(),
+            name: role.into(),
+            state: yaml_serde::from_str(&format!("!Ansible\nRole: {role}\nVars: {vars}\n"))
+                .unwrap(),
+        }
+    }
+
+    fn ansible_catalog(
+        assignments: Vec<(&str, &str, Vec<&str>)>,
+        states: Vec<DesiredStateDef>,
+        commit: Option<&str>,
+    ) -> Vec<CatalogItem> {
+        let mut items = catalog(assignments, Vec::new());
+        for def in states {
+            items.push(CatalogItem {
+                body: CatalogBody::DesiredState(def),
+                revision: "1".into(),
+            });
+        }
+        items.push(CatalogItem {
+            body: CatalogBody::Source(SourceDef {
+                source_id: "s".into(),
+                kind: SourceKind::Git,
+                repo: Some("https://git.example.com/infra.git".into()),
+                branch: None,
+                path: Some("fleet".into()),
+                poll_interval_sec: 300,
+                credentials: None,
+            }),
+            revision: "1".into(),
+        });
+        if let Some(commit) = commit {
+            items.push(CatalogItem {
+                body: CatalogBody::SourceRevision(crate::model::SourceRevision {
+                    source_id: "s".into(),
+                }),
+                revision: commit.into(),
+            });
+        }
+        items
+    }
+
+    fn ansible_host(labels: &[(&str, &str)]) -> HostLabels {
+        let labels: BTreeMap<String, String> = labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        HostLabels::new("h", ["s"], "ansible", &labels)
+    }
+
+    #[test]
+    fn ansible_stack_merges_vars_last_wins() {
+        let items = ansible_catalog(
+            vec![("web", "{}", vec!["common", "nginx", "tuning"])],
+            vec![
+                ansible("common", "{ntp: a, port: 1}"),
+                ansible("nginx", "{port: 8080}"),
+                DesiredStateDef {
+                    name: "tuning".into(),
+                    ..ansible("nginx", "{workers: 4}")
+                },
+            ],
+            Some("c0ffee"),
+        );
+        let assignments = Assignments::from_catalog(&items);
+        assert_eq!(assignments.engine_of("s/web"), Some(EngineKind::Ansible));
+        let FinalState::Ansible(composition) = assignments
+            .compose_refs(&assignments.get("s/web").unwrap().desired_states)
+            .unwrap()
+        else {
+            panic!("not Ansible");
+        };
+        let roles: Vec<&str> = composition.roles.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(roles, ["common", "nginx"]);
+        assert_eq!(composition.warnings.len(), 1, "nginx twice runs once");
+        assert_eq!(composition.vars["port"], 8080);
+        assert_eq!(composition.var_blame["port"].origin, "s/nginx");
+        assert_eq!(composition.var_blame["port"].overrides, ["s/common"]);
+        let (state, revision) = assignments.final_state("s/web").unwrap();
+        let EngineState::Ansible(run) = state else {
+            panic!("not Ansible");
+        };
+        assert_eq!(run.source.revision, "c0ffee");
+        assert_eq!(run.source.path.as_deref(), Some("fleet"));
+        assert_eq!(run.stack.len(), 3);
+        // a new commit of the roles' source: a new revision (D33)
+        let moved = ansible_catalog(
+            vec![("web", "{}", vec!["common", "nginx", "tuning"])],
+            vec![
+                ansible("common", "{ntp: a, port: 1}"),
+                ansible("nginx", "{port: 8080}"),
+                DesiredStateDef {
+                    name: "tuning".into(),
+                    ..ansible("nginx", "{workers: 4}")
+                },
+            ],
+            Some("beef"),
+        );
+        assert_ne!(
+            Assignments::from_catalog(&moved)
+                .final_state("s/web")
+                .unwrap()
+                .1,
+            revision
+        );
+        // never synced: no task
+        let unsynced = ansible_catalog(
+            vec![("web", "{}", vec!["common"])],
+            vec![ansible("common", "{}")],
+            None,
+        );
+        let unsynced = Assignments::from_catalog(&unsynced);
+        assert!(
+            unsynced
+                .final_state("s/web")
+                .unwrap_err()
+                .contains("never synced")
+        );
+        assert!(matches!(
+            unsynced.effective(&ansible_host(&[])),
+            Effective::Invalid {
+                layers: _,
+                reason: _
+            }
+        ));
+    }
+
+    #[test]
+    fn engines_bind_assignments_and_hosts() {
+        let mut items = ansible_catalog(
+            vec![
+                ("play", "{}", vec!["common"]),
+                ("mixed", r#"{role="mixed"}"#, vec!["common", "plain"]),
+            ],
+            vec![ansible("common", "{}")],
+            Some("c0ffee"),
+        );
+        items.extend(catalog(
+            vec![("attrs", "{}", vec!["plain"])],
+            vec![("plain", state("Attributes: []\n"))],
+        ));
+        let assignments = Assignments::from_catalog(&items);
+        assert_eq!(assignments.engine_of("s/attrs"), Some(EngineKind::Embedded));
+        // an embedded host: the Ansible assignments are incompatible
+        let embedded_host = host(&[]);
+        assert_eq!(assignments.incompatible(&embedded_host), ["s/play"]);
+        assert_eq!(
+            assignments.effective(&embedded_host).assignments(),
+            ["s/attrs"]
+        );
+        // an Ansible host: the embedded one is
+        let ansible_host_labels = ansible_host(&[]);
+        assert_eq!(assignments.incompatible(&ansible_host_labels), ["s/attrs"]);
+        let Effective::Ready {
+            layers: _,
+            state: EffectiveState::Ansible(runs),
+            revision: _,
+        } = assignments.effective(&ansible_host_labels)
+        else {
+            panic!("not an Ansible effective state");
+        };
+        assert_eq!(runs.len(), 1);
+        // a stack mixing engines is invalid
+        let reason = match assignments.effective(&ansible_host(&[("role", "mixed")])) {
+            Effective::Invalid { layers: _, reason } => reason,
+            other => panic!("not invalid: {other:?}"),
+        };
+        assert!(reason.contains("mixes engines"), "{reason}");
+    }
+
+    #[test]
+    fn same_role_in_two_assignments() {
+        let items = ansible_catalog(
+            vec![("a", "{}", vec!["common"]), ("b", "{}", vec!["common_too"])],
+            vec![
+                ansible("common", "{ntp: a}"),
+                DesiredStateDef {
+                    name: "common_too".into(),
+                    ..ansible("common", "{ntp: a}")
+                },
+            ],
+            Some("c0ffee"),
+        );
+        let same = Assignments::from_catalog(&items);
+        assert!(matches!(
+            same.effective(&ansible_host(&[])),
+            Effective::Ready {
+                layers: _,
+                state: _,
+                revision: _
+            }
+        ));
+        let items = ansible_catalog(
+            vec![("a", "{}", vec!["common"]), ("b", "{}", vec!["common_too"])],
+            vec![
+                ansible("common", "{ntp: a}"),
+                DesiredStateDef {
+                    name: "common_too".into(),
+                    ..ansible("common", "{ntp: b}")
+                },
+            ],
+            Some("c0ffee"),
+        );
+        match Assignments::from_catalog(&items).effective(&ansible_host(&[])) {
+            Effective::Invalid { layers: _, reason } => {
+                assert!(
+                    reason.contains("role common runs in s/a and in s/b"),
+                    "{reason}"
+                )
+            }
+            other => panic!("not invalid: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roles_come_from_one_source() {
+        let mut other = ansible("nginx", "{}");
+        if let CatalogState::Ansible(state) = &mut other.state {
+            state.content = Some("elsewhere".into());
+        }
+        let stack = [(
+            "s/common",
+            "s",
+            &AnsibleDesiredState {
+                role: "common".into(),
+                vars: Map::new(),
+                content: None,
+            },
+        )];
+        assert_eq!(compose_ansible(&stack).unwrap().content, "s");
+        let CatalogState::Ansible(nginx) = &other.state else {
+            unreachable!()
+        };
+        let error = compose_ansible(&[stack[0], ("s/nginx", "s", nginx)]).unwrap_err();
+        assert!(error.contains("two sources"), "{error}");
     }
 }

@@ -35,11 +35,18 @@ pub struct EditHost {
     pub own: BTreeMap<String, String>,
     /// The host definition relabelling writes, else why it cannot.
     pub definition: Result<Entry, String>,
+    /// D33: its `engine` label.
+    pub engine: String,
 }
 
 impl EditHost {
     pub fn labels(&self) -> HostLabels {
-        HostLabels::new(&self.id, self.sources.iter().map(String::as_str), &self.own)
+        HostLabels::new(
+            &self.id,
+            self.sources.iter().map(String::as_str),
+            &self.engine,
+            &self.own,
+        )
     }
 
     /// Its labels once `change` is applied.
@@ -53,6 +60,7 @@ impl EditHost {
         HostLabels::new(
             &self.id,
             self.sources.iter().map(String::as_str),
+            &self.engine,
             &self.own_after(change),
         )
     }
@@ -126,6 +134,7 @@ pub fn edit_hosts<'a>(
                 sources,
                 own: host.labels.clone().into_iter().collect(),
                 definition,
+                engine: crate::pages::engine_of(host).to_string(),
             }
         })
         .collect()
@@ -887,6 +896,7 @@ mod tests {
         EditHost {
             id: id.into(),
             sources: vec!["ui".into()],
+            engine: "embedded".into(),
             definition: def
                 .map(|source| Entry {
                     doc_id: format!("hostdef:{source}:{id}"),

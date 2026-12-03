@@ -65,6 +65,21 @@ name = "runner"
 command = "/usr/bin/regency-runner"
 args = ["--config", "/etc/regency/runner.toml"]
 
+# D33: an Ansible runner (pool `ansible`, where Ansible-bound hosts go),
+# only when ansible-core is installed (e.g. an image built FROM this one,
+# or `apt install ansible-core` with the package)
+[[process]]
+name = "runner-ansible"
+command = "/usr/bin/regency-runner"
+args = ["--config", "/etc/regency/runner.toml"]
+when_found = "ansible-playbook"
+[process.env]
+REGENCY_INSTANCE = "aio-runner-ansible"
+REGENCY_RUNNER_POOL = "ansible"
+REGENCY_HEALTH_LISTEN = "127.0.0.1:9097"
+REGENCY_RUNNER_SSH_KEY = "/var/lib/regency/secrets/runner-ansible-ssh-key"
+REGENCY_ANSIBLE_CONTENT_CACHE = "/var/lib/regency/ansible-cache"
+
 [[process]]
 name = "api"
 command = "/usr/bin/regency-api"

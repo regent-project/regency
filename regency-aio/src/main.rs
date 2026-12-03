@@ -98,6 +98,11 @@ struct ProcessConfig {
     /// Run to success (retried), then start the following processes.
     #[serde(default)]
     oneshot: bool,
+    /// Started only when this program is found (a path, or a name looked
+    /// up on `PATH`) when the supervisor starts, e.g. the Ansible runner
+    /// when ansible-core is installed (D33).
+    #[serde(default)]
+    when_found: Option<String>,
     /// Variables of the supervisor's environment not passed to the process:
     /// those `[prepare] from_env` consumes (secrets; and a `REGENCY_*` name
     /// would read as a configuration override, e.g. `REGENCY_ADMIN_PASSWORD`
@@ -108,6 +113,17 @@ struct ProcessConfig {
 
 fn default_grace() -> u64 {
     30
+}
+
+/// Whether `program` (a path, or a name on `PATH`) is an existing file.
+fn found(program: &str) -> bool {
+    let path = std::path::Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.join(program).is_file())
+    })
 }
 
 #[derive(Parser)]
@@ -328,6 +344,12 @@ async fn main() {
         if stop.is_cancelled() {
             break;
         }
+        if let Some(program) = &process.when_found
+            && !found(program)
+        {
+            info!(process = %process.name, program, "not started: program not found");
+            continue;
+        }
         if process.oneshot {
             if !run_ad_hoc(&process, &out, &stop).await {
                 break;
@@ -353,8 +375,16 @@ async fn main() {
 mod tests {
     use super::*;
 
-    /// Variables consumed by `[prepare] from_env` never reach the children.
     #[cfg(unix)]
+    #[test]
+    fn programs_are_found_by_path_or_name() {
+        assert!(found("/bin/sh"));
+        assert!(found("sh"));
+        assert!(!found("/nonexistent/ansible-playbook"));
+        assert!(!found("no-such-program-regency"));
+    }
+
+    /// Variables consumed by `[prepare] from_env` never reach the children.
     #[tokio::test]
     async fn consumed_variables_are_not_inherited() {
         // HOME: inherited from the test environment (no set_var needed); unlike
@@ -368,6 +398,7 @@ mod tests {
             args: vec!["-c".into(), r#"test -z "$HOME""#.into()],
             env: BTreeMap::new(),
             oneshot: true,
+            when_found: None,
             env_remove: vec![],
         };
         let inherited = spawn(&process, &out).unwrap().wait().await.unwrap();

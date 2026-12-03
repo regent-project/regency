@@ -81,11 +81,12 @@ async fn backend_authenticates_authorizes_and_streams() {
             builder: ManagedHostBuilder::new(&host, "10.0.0.1:22", None),
             labels: BTreeMap::from([("env".to_string(), env.clone())]),
             pool: None,
+            engine: regent_sdk::engine::EngineKind::Embedded,
         }),
         CatalogBody::DesiredState(DesiredStateDef {
             source_id: source.clone(),
             name: "base".into(),
-            state: DesiredState::new(),
+            state: DesiredState::new().into(),
         }),
         // D29: an assignment selects by labels, here the built-in host label
         CatalogBody::Assignment(AssignmentDef {
@@ -145,6 +146,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             "Name": "motd", "Become": "None",
             "Detail": {"Debug": {"Msg": "hello"}}
         }]})),
+        engine: regent_sdk::engine::EngineKind::Embedded,
     });
     couch
         .put(DB_STATE, &Stored::new(host_doc_id(&pro), pro_doc))

@@ -1,0 +1,4 @@
+!Ansible
+Role: hardening
+Vars:
+  swappiness: 10

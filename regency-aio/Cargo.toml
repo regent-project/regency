@@ -47,6 +47,8 @@ sourcesync), regencyctl and the web client on one host, supervised by one \
 systemd unit. Not highly available. RabbitMQ and CouchDB are not included: \
 set their addresses and admin credentials in /etc/regency/all-in-one.env."""
 depends = "$auto, systemd, adduser"
+# D33: with ansible-core installed, an Ansible runner (pool ansible) starts too
+recommends = "ansible-core"
 conflicts = "regency-scheduler, regency-runner, regency-recorder, regency-api, regency-agent-gateway, regency-sourcesync, regencyctl, regency-frontend"
 section = "admin"
 priority = "optional"
@@ -105,6 +107,9 @@ post_uninstall_script = "../packaging/rpm/all-in-one/postun"
 
 [package.metadata.generate-rpm.requires]
 systemd = "*"
+
+[package.metadata.generate-rpm.recommends]
+ansible-core = "*"
 
 [package.metadata.generate-rpm.conflicts]
 regency-scheduler = "*"

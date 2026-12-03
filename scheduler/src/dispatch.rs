@@ -12,10 +12,10 @@ use regencylib::amqp::Publisher;
 use regencylib::assignment::{Assignments, Effective};
 use regencylib::hashing::bucket;
 use regencylib::messages::{JobState, LifecycleEvent, TaskEnvelope};
-use regencylib::selector::ResolvedHost;
+use regencylib::selector::{DefaultPools, ResolvedHost};
 use regencylib::topology::{self, EX_LIFECYCLE, EX_TASKS, TopologyConfig};
 use regencylib::validate::reject_inline_secrets;
-use regent_sdk::DesiredState;
+use regent_sdk::engine::EngineState;
 use regent_sdk::task::{Mode, RegentTask};
 use tracing::{debug, warn};
 
@@ -31,14 +31,18 @@ pub enum Body<'a> {
         assignments: &'a Assignments,
         scope: Option<&'a BTreeSet<String>>,
     },
-    /// An ad hoc raw state, the same for every host.
-    AdHoc(&'a DesiredState),
+    /// An ad hoc raw state, the same for every host, whatever its engine
+    /// (D33: allowed, history only).
+    AdHoc(&'a EngineState),
 }
 
 /// One task to publish: a host and what it checks.
 struct Item<'a> {
     target: &'a ResolvedHost,
-    state: DesiredState,
+    /// The host's pool, or the default pool of the state's engine when the
+    /// host names none (an ad hoc state of another engine, D33).
+    pool: String,
+    state: EngineState,
     /// (assignment, revision); `None` for an ad hoc state.
     checked: Option<(String, String)>,
 }
@@ -68,6 +72,8 @@ pub struct Dispatcher {
     pub topology: TopologyConfig,
     declared: Mutex<HashSet<String>>,
     pub published: prometheus::IntCounterVec,
+    /// Pools of hosts naming none, per engine (D33).
+    pub pools: DefaultPools,
 }
 
 impl Dispatcher {
@@ -76,6 +82,7 @@ impl Dispatcher {
         connection: Arc<lapin::Connection>,
         topology: TopologyConfig,
         published: prometheus::IntCounterVec,
+        pools: DefaultPools,
     ) -> Self {
         Self {
             publisher,
@@ -83,6 +90,15 @@ impl Dispatcher {
             topology,
             declared: Mutex::new(HashSet::new()),
             published,
+            pools,
+        }
+    }
+
+    fn pool_for(&self, target: &ResolvedHost, state: &EngineState) -> String {
+        if target.default_pool && state.kind() != target.engine {
+            self.pools.of(state.kind()).to_string()
+        } else {
+            target.pool.clone()
         }
     }
 
@@ -132,6 +148,7 @@ impl Dispatcher {
                     .iter()
                     .map(|target| Item {
                         target,
+                        pool: self.pool_for(target, state),
                         state: (*state).clone(),
                         checked: None,
                     })
@@ -140,17 +157,30 @@ impl Dispatcher {
             Body::Assignments { assignments, scope } => (*assignments, *scope),
         };
         // the same for every host (D30), composed once
-        let mut finals: HashMap<String, Option<(DesiredState, String)>> = HashMap::new();
+        let mut finals: HashMap<String, Option<(EngineState, String)>> = HashMap::new();
         for target in targets {
+            // D33: assignments of another engine are never run on the host
+            for assignment in assignments.incompatible(&target.labels) {
+                if scope.is_none_or(|scope| scope.contains(&assignment)) {
+                    debug!(host_id = %target.host_id, assignment, "skipped: assignment of another engine");
+                    self.published
+                        .with_label_values(&["incompatible_engine"])
+                        .inc();
+                }
+            }
             let effective = assignments.effective(&target.labels);
             match &effective {
-                Effective::Ready { .. } => {}
+                Effective::Ready {
+                    layers: _,
+                    state: _,
+                    revision: _,
+                } => {}
                 Effective::Unassigned => {
                     debug!(host_id = %target.host_id, "host skipped: no assignment");
                     self.published.with_label_values(&["unassigned"]).inc();
                     continue;
                 }
-                Effective::Invalid { reason, .. } => {
+                Effective::Invalid { layers: _, reason } => {
                     warn!(host_id = %target.host_id, reason, "host skipped: invalid assignments (D29)");
                     self.published
                         .with_label_values(&["invalid_assignments"])
@@ -171,6 +201,7 @@ impl Dispatcher {
                 if let Some((state, revision)) = entry {
                     items.push(Item {
                         target,
+                        pool: self.pool_for(target, state),
                         state: state.clone(),
                         checked: Some((assignment, revision.clone())),
                     });
@@ -190,11 +221,11 @@ impl Dispatcher {
         targets: &[ResolvedHost],
         plan: &Plan<'_>,
     ) -> Result<usize, String> {
-        let pools: BTreeSet<&str> = targets.iter().map(|t| t.pool.as_str()).collect();
+        let items = self.items(targets, plan);
+        let pools: BTreeSet<&str> = items.iter().map(|item| item.pool.as_str()).collect();
         for pool in pools {
             self.ensure_pool(pool).await?;
         }
-        let items = self.items(targets, plan);
         let mut results =
             futures::stream::iter(items.into_iter().map(|i| self.dispatch_one(i, plan)))
                 .buffer_unordered(IN_FLIGHT);
@@ -213,6 +244,7 @@ impl Dispatcher {
     async fn dispatch_one(&self, item: Item<'_>, plan: &Plan<'_>) -> Result<bool, String> {
         let Item {
             target,
+            pool,
             state: desired_state,
             checked,
         } = item;
@@ -232,7 +264,7 @@ impl Dispatcher {
         if let Some(ttl) = plan.ttl {
             properties = properties.with_expiration(ttl.as_millis().max(1).to_string().into());
         }
-        let routing_key = self.routing_key(&target.pool, plan.mode, &target.host_id);
+        let routing_key = self.routing_key(&pool, plan.mode, &target.host_id);
         self.publisher
             .publish(EX_TASKS, &routing_key, &payload, properties)
             .await
@@ -246,7 +278,7 @@ impl Dispatcher {
             )
             .await
             .map_err(|e| e.to_string())?;
-        debug!(host_id = %target.host_id, job_id = %key, pool = %target.pool, routing_key, "task published");
+        debug!(host_id = %target.host_id, job_id = %key, pool = %pool, routing_key, "task published");
         self.published.with_label_values(&["published"]).inc();
         Ok(true)
     }

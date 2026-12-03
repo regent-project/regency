@@ -11,6 +11,7 @@
 //!       [--password-file PATH] [--single-pool]
 //!       [--ssh ADDR:PORT --ssh-user USER --ssh-key PATH [--host-key SHA256:…]...]
 //!       [--agents N --agent-gateway URL --ca-file PATH [--server-name NAME]]
+//!       [--ansible-source ID --ansible-repo PATH]
 //!
 //! Every host is this machine with its own directory
 //! `/tmp/regency-dev/hosts/<host>/` (the files its desired states check) and
@@ -40,6 +41,13 @@
 //! (error reports); `edge` hosts belong to the `edge` runner pool.
 //! The catalog is only written when it differs (deterministic command ids);
 //! hosts beyond `--hosts` are removed from the catalog.
+//!
+//! `--ansible-source ID --ansible-repo PATH` adds the Git source ID at PATH
+//! (on regency's side; `dev/ansible-demo/`, whose roles and `!Ansible`
+//! states act on these same files) and `app-*` hosts bound to the Ansible
+//! engine (D33; runner pool `ansible`), their `etc/webapp/app.conf` drifting
+//! on some of them. No assignment selects them for Ansible: the Ansible demo
+//! creates it in the web UI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -50,6 +58,7 @@ use regencylib::labels::LabelSelector;
 use regencylib::model::*;
 use regencylib::proto as api;
 use regent_sdk::DesiredState;
+use regent_sdk::engine::EngineKind;
 use regent_sdk::hosts::lock::HostLockSettings;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::transports::ssh2::{Ssh2Auth, Ssh2HostKey};
@@ -186,15 +195,20 @@ fn roll(host: &str, salt: &str) -> u64 {
 struct Host {
     id: String,
     labels: BTreeMap<String, String>,
+    engine: EngineKind,
     /// Runner pool of its group (`edge`), unless `--single-pool`.
     pool: Option<&'static str>,
     unreachable: bool,
 }
 
-fn hosts(total: u32) -> Vec<Host> {
+/// Share of the `app` hosts (`--ansible-source`), like [`INVENTORIES`].
+const APP_SHARE: u32 = 3;
+
+fn hosts(total: u32, ansible: bool) -> Vec<Host> {
     let shares: u32 = INVENTORIES.iter().map(|i| i.1).sum();
     let mut list = Vec::new();
-    for (inventory, share, pool, role) in INVENTORIES {
+    let app = ansible.then_some(("app", APP_SHARE, None, "frontend"));
+    for (inventory, share, pool, role) in INVENTORIES.iter().chain(app.as_ref()) {
         let count = (total * share).div_ceil(shares).max(1);
         for n in 1..=count {
             let region = REGIONS[(n as usize) % REGIONS.len()];
@@ -224,9 +238,15 @@ fn hosts(total: u32) -> Vec<Host> {
             if *inventory == "db" || (*inventory == "cache" && n % 4 == 0) {
                 labels.insert("storage".into(), "db".into());
             }
+            let engine = if *inventory == "app" {
+                EngineKind::Ansible
+            } else {
+                EngineKind::Embedded
+            };
             list.push(Host {
                 id,
                 labels,
+                engine,
                 pool: *pool,
                 unreachable: *inventory == "legacy",
             });
@@ -334,6 +354,19 @@ fn prepare_files(host: &Host) -> std::io::Result<()> {
     }
     std::fs::write(root.join("etc/postgresql/postgresql.conf"), postgres)?;
     std::fs::write(root.join("etc/firewall.rules"), firewall)?;
+    if host.engine == EngineKind::Ansible {
+        let webapp = root.join("etc/webapp");
+        if drift("webapp-missing", 10) {
+            let _ = std::fs::remove_dir_all(&webapp);
+        } else {
+            std::fs::create_dir_all(&webapp)?;
+            let workers = if drift("webapp", 25) { 2 } else { 4 };
+            std::fs::write(
+                webapp.join("app.conf"),
+                format!("listen = 8080\nworkers = {workers}\n"),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -352,6 +385,7 @@ fn doc_id(body: &CatalogBody) -> String {
         CatalogBody::Hostdef(h) => format!("hostdef:{}:{}", h.source_id, h.host_id),
         CatalogBody::DesiredState(e) => format!("desired_state:{}:{}", e.source_id, e.name),
         CatalogBody::Assignment(a) => format!("assignment:{}:{}", a.source_id, a.name),
+        CatalogBody::SourceRevision(r) => format!("source_revision:{}", r.source_id),
     }
 }
 
@@ -465,6 +499,8 @@ struct Args {
     single_pool: bool,
     ssh: Option<SshTarget>,
     agents: Option<Agents>,
+    /// `--ansible-source ID --ansible-repo PATH`
+    ansible: Option<(String, String)>,
 }
 
 /// Agent-based hosts, one regops agent each (`--agents`).
@@ -484,9 +520,11 @@ fn args() -> anyhow::Result<Args> {
         single_pool: false,
         ssh: None,
         agents: None,
+        ansible: None,
     };
     let (mut ssh, mut ssh_user, mut ssh_key, mut host_keys) = (None, None, None, Vec::new());
     let (mut agents, mut endpoint, mut ca_file, mut server_name) = (None, None, None, None);
+    let (mut ansible_source, mut ansible_repo) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -508,10 +546,13 @@ fn args() -> anyhow::Result<Args> {
             "--agent-gateway" => endpoint = Some(value()?),
             "--ca-file" => ca_file = Some(value()?),
             "--server-name" => server_name = Some(value()?),
+            "--ansible-source" => ansible_source = Some(value()?),
+            "--ansible-repo" => ansible_repo = Some(value()?),
             other => anyhow::bail!(
                 "unknown argument {other} (--hosts N, --url URL, --no-run, --password-file PATH, \
                  --single-pool, --ssh ADDR:PORT, --ssh-user USER, --ssh-key PATH, --host-key FP, \
-                 --agents N, --agent-gateway URL, --ca-file PATH, --server-name NAME)"
+                 --agents N, --agent-gateway URL, --ca-file PATH, --server-name NAME, \
+                 --ansible-source ID, --ansible-repo PATH)"
             ),
         }
     }
@@ -542,6 +583,11 @@ fn args() -> anyhow::Result<Args> {
         }
         _ => anyhow::bail!("--agents needs --agent-gateway and --ca-file"),
     }
+    match (ansible_source, ansible_repo) {
+        (Some(source), Some(repo)) => parsed.ansible = Some((source, repo)),
+        (None, None) => {}
+        _ => anyhow::bail!("--ansible-source and --ansible-repo go together"),
+    }
     Ok(parsed)
 }
 
@@ -556,7 +602,7 @@ async fn main() -> anyhow::Result<()> {
     login.set_password(password.trim());
     let token = client.login(login).await?.into_inner().token().to_string();
 
-    let hosts = hosts(args.hosts);
+    let hosts = hosts(args.hosts, args.ansible.is_some());
     std::fs::create_dir_all(format!("{ROOT}/locks"))?;
     for host in hosts.iter().filter(|h| !h.unreachable) {
         prepare_files(host)?;
@@ -586,7 +632,8 @@ async fn main() -> anyhow::Result<()> {
             source_id: SOURCE.into(),
             name: name.into(),
             state: DesiredState::from_raw_yaml(yaml)
-                .map_err(|e| anyhow::anyhow!("desired state {name}: {e:?}"))?,
+                .map_err(|e| anyhow::anyhow!("desired state {name}: {e:?}"))?
+                .into(),
         }));
     }
     for (name, selector, priority, states) in ASSIGNMENTS {
@@ -605,7 +652,11 @@ async fn main() -> anyhow::Result<()> {
             builder: builder(host, args.ssh.as_ref()),
             labels: host.labels.clone(),
             pool: host.pool.filter(|_| !args.single_pool).map(str::to_string),
+            engine: host.engine,
         }));
+    }
+    if let Some((source, repo)) = &args.ansible {
+        ensure_git_source(&mut client, &token, source, repo).await?;
     }
     sync_catalog(&mut client, &token, items).await?;
     if let Some(agents) = &args.agents {
@@ -645,6 +696,7 @@ async fn prepare_agents(
         let host = Host {
             id: id.clone(),
             labels: BTreeMap::new(),
+            engine: EngineKind::Embedded,
             pool: None,
             unreachable: false,
         };
@@ -853,13 +905,55 @@ async fn sync_catalog(
     }
 }
 
+/// The Git source holding the Ansible roles and states (`--ansible-source`),
+/// written when it differs; sourcesync then syncs its states.
+async fn ensure_git_source(
+    client: &mut RegencyClient<Channel>,
+    token: &str,
+    source: &str,
+    repo: &str,
+) -> anyhow::Result<()> {
+    let id = format!("source:{source}");
+    let item = CatalogItem {
+        body: CatalogBody::Source(SourceDef {
+            source_id: source.into(),
+            kind: SourceKind::Git,
+            repo: Some(repo.into()),
+            branch: Some("main".into()),
+            path: None,
+            poll_interval_sec: 60,
+            credentials: None,
+        }),
+        revision: VERSION.into(),
+    };
+    let json = serde_json::to_value(&item)?;
+    let stored = catalog_of(client, token, source).await?;
+    if stored.get(&id).is_some_and(|s| same_item(&json, s)) {
+        return Ok(());
+    }
+    let mut request = api::UpsertCatalogItemRequest::new();
+    request.set_command_id(format!("dataset:{VERSION}:{id}:{}", fingerprint(&json)).as_str());
+    request.set_item_json(serde_json::to_string(&item)?.as_str());
+    client.upsert_catalog_item(authed(request, token)).await?;
+    println!("Git source {source} ({repo}) written");
+    Ok(())
+}
+
 /// The source's catalog items, by doc id.
 async fn catalog(
     client: &mut RegencyClient<Channel>,
     token: &str,
 ) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
+    catalog_of(client, token, SOURCE).await
+}
+
+async fn catalog_of(
+    client: &mut RegencyClient<Channel>,
+    token: &str,
+    source: &str,
+) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
     let mut request = api::ListCatalogRequest::new();
-    request.set_source_id(SOURCE);
+    request.set_source_id(source);
     Ok(client
         .list_catalog(authed(request, token))
         .await?

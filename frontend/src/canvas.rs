@@ -567,6 +567,31 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
         }
     }
 
+    // D33: links to assignments of another engine (never run on the host):
+    // faint and dashed, only for a hovered or focused end
+    let other_engine: Vec<(&crate::map::Placed, usize)> = hosts
+        .iter()
+        .flat_map(|p| p.incompatible.iter().map(move |&node| (*p, node)))
+        .filter(|(p, node)| f.hovered == Some(p.host_id.as_str()) || f.focus.contains(node))
+        .collect();
+    if !other_engine.is_empty() {
+        ctx.set_stroke_style_str(&palette.muted);
+        ctx.set_global_alpha(0.5);
+        ctx.set_line_width(vp.line(1.0));
+        let _ = ctx.set_line_dash(&dash(&[4.0, 4.0]));
+        ctx.begin_path();
+        for (p, node) in other_engine {
+            if let Some((nx, ny)) = f.layout.center(node) {
+                let (ex, ey) = link_end(p.x, p.y, nx, ny);
+                ctx.move_to(p.x, p.y);
+                ctx.line_to(ex, ey);
+            }
+        }
+        ctx.stroke();
+        let _ = ctx.set_line_dash(&solid);
+        ctx.set_global_alpha(1.0);
+    }
+
     // flags (under the dots)
     if hosts.iter().any(|p| p.flag) {
         ctx.set_stroke_style_str(&palette.warn);
@@ -612,7 +637,7 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
         let mut of_fill = hosts
             .iter()
             .filter(|p| match fill {
-                Some(tone) => p.tone == tone && !busy(p),
+                Some(tone) => p.tone == tone && !busy(p) && !p.partial,
                 None => busy(p),
             })
             .peekable();
@@ -636,6 +661,37 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             ctx.fill();
             ctx.stroke();
         }
+    }
+    // D33: partially assessed: the compliant colour, hatched
+    let partial: Vec<&&crate::map::Placed> =
+        hosts.iter().filter(|p| p.partial && !busy(p)).collect();
+    if !partial.is_empty() {
+        ctx.set_fill_style_str(&palette.ok);
+        ctx.set_global_alpha(0.35);
+        ctx.begin_path();
+        for p in &partial {
+            shape(ctx, p, DOT);
+        }
+        ctx.fill();
+        ctx.set_global_alpha(1.0);
+        ctx.set_stroke_style_str(&palette.ok);
+        ctx.set_line_width(DOT / 3.5);
+        ctx.begin_path();
+        for p in &partial {
+            for step in [-0.5, 0.0, 0.5] {
+                let o = step * DOT * 1.4;
+                ctx.move_to(p.x - DOT * 0.6 + o, p.y + DOT * 0.6 + o);
+                ctx.line_to(p.x + DOT * 0.6 + o, p.y - DOT * 0.6 + o);
+            }
+        }
+        ctx.stroke();
+        ctx.set_stroke_style_str(&palette.ok);
+        ctx.set_line_width(1.0);
+        ctx.begin_path();
+        for p in &partial {
+            shape(ctx, p, DOT);
+        }
+        ctx.stroke();
     }
     if let Some(id) = f.selected {
         // an outer ring, at least a few pixels wide even when zoomed out
@@ -711,6 +767,42 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
         for p in &hosts {
             let _ = ctx.fill_text(&p.host_id, p.x, p.y + DOT + 1.0 + NAME_FONT);
         }
+        // D33: the engine badge at the lower-right corner, from the same zoom
+        for p in &hosts {
+            engine_badge(ctx, p.badge, p.x + DOT * 0.85, p.y + DOT * 0.85, DOT * 0.55);
+        }
+    }
+}
+
+/// D33: an engine's badge, a disc with its first letter in the colours of
+/// its logo: Regent (`R`, copper on dark teal), Ansible (`A`, white on black).
+pub fn engine_badge(ctx: &Ctx, letter: char, x: f64, y: f64, r: f64) {
+    let (disc, ink) = badge_colours(letter);
+    ctx.set_fill_style_str(disc);
+    ctx.begin_path();
+    circle(ctx, x, y, r);
+    ctx.fill();
+    ctx.set_fill_style_str(ink);
+    ctx.set_font(&format!("bold {}px system-ui, sans-serif", r * 1.4));
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("middle");
+    let _ = ctx.fill_text(&letter.to_string(), x, y + r * 0.08);
+    ctx.set_text_baseline("alphabetic");
+}
+
+/// (disc, letter) colours of an engine badge.
+pub fn badge_colours(letter: char) -> (&'static str, &'static str) {
+    match letter {
+        'A' => ("#000000", "#ffffff"),
+        _ => ("#1f4558", "#b76d50"),
+    }
+}
+
+fn shape(ctx: &Ctx, p: &crate::map::Placed, r: f64) {
+    if p.agent_based {
+        diamond(ctx, p.x, p.y, r);
+    } else {
+        circle(ctx, p.x, p.y, r);
     }
 }
 

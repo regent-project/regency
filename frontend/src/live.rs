@@ -117,6 +117,30 @@ fn short_json(text: &str) -> String {
     crate::map::truncate(&compact, 200)
 }
 
+/// What a `step_finished` entry says beyond its status (D33): the Ansible
+/// task's module and message, and the size of its diff.
+fn step_detail(text: &str) -> String {
+    let Ok(details) = serde_json::from_str::<serde_json::Value>(text) else {
+        return String::new();
+    };
+    let task = &details["change"]["Ansible"];
+    let mut parts = Vec::new();
+    if let Some(module) = task["module"].as_str().filter(|m| !m.is_empty()) {
+        parts.push(module.to_string());
+    }
+    if let Some(message) = task["message"].as_str().filter(|m| !m.is_empty()) {
+        parts.push(crate::map::truncate(message, 200));
+    }
+    if let Some(diff) = task["diff"].as_str().filter(|d| !d.is_empty()) {
+        let lines = diff.lines().count();
+        parts.push(format!(
+            "diff of {lines} line{}",
+            if lines == 1 { "" } else { "s" }
+        ));
+    }
+    parts.join(" · ")
+}
+
 /// A `remediation_finished` entry: the remediation was applied
 /// (`{"Success": …}`), not `{"Failure": …}` and not missing (never tried).
 pub fn remediation_succeeded(entry: &api::LiveEntry) -> bool {
@@ -172,6 +196,31 @@ pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
             Some(code) => ("rc bad", format!("  ↳ exit {code}")),
             None => ("rc bad", "  ↳ could not run".to_string()),
         },
+        // D33: engine steps (Ansible tasks)
+        "step_started" => (
+            "step attr",
+            format!("▸ #{} {}", entry.attribute_index + 1, entry.attribute),
+        ),
+        "step_finished" => {
+            let (class, mark, what) = match entry.verdict.as_str() {
+                "ok" => ("step ok", "✓", "ok"),
+                "changed" => ("step remediation", "⚙", "changed"),
+                "would_change" => ("step bad", "✗", "would change"),
+                "failed" => ("step bad", "✗", "failed"),
+                "failed_ignored" => ("step warn", "✗", "failed (ignored)"),
+                "skipped" => ("step", "–", "skipped"),
+                "skipped_in_check" => ("step warn", "?", "not checked (check mode)"),
+                "unreachable" => ("step bad", "✗", "unreachable"),
+                _ => ("step", "?", "unknown status"),
+            };
+            let detail = step_detail(&entry.text);
+            let text = if detail.is_empty() {
+                format!("  {mark} {what}")
+            } else {
+                format!("  {mark} {what}: {detail}")
+            };
+            (class, text)
+        }
         "cancelled" => ("step warn", "■ cancelled".to_string()),
         "dropped" => (
             "step warn",
@@ -386,6 +435,9 @@ pub struct LastRun {
     pub general: Vec<api::LiveEntry>,
     /// Per attribute index of the run: its name there and its lines.
     pub attributes: std::collections::BTreeMap<i64, (String, Vec<api::LiveEntry>)>,
+    /// Engine steps (D33: Ansible tasks), in run order: an Ansible state has
+    /// no attributes to show them next to.
+    pub steps: Vec<api::LiveEntry>,
     pub cancelled: bool,
     /// Every update of the run was kept (nothing cropped or dropped).
     pub complete: bool,
@@ -409,6 +461,7 @@ impl LastRun {
             match entry.kind.as_str() {
                 "cancelled" => run.cancelled = true,
                 "dropped" => run.complete = false,
+                "step_started" | "step_finished" => run.steps.push(entry.clone()),
                 _ => {}
             }
             if entry.attribute_index < 0 {
@@ -558,7 +611,10 @@ pub fn HostLive(#[prop(into)] running: Signal<Vec<api::JobSummary>>) -> impl Int
 pub fn HostTip(host: api::HostSummary, running: Option<api::JobSummary>) -> impl IntoView {
     let state = crate::map::map_state(crate::pages::host_state(&host)).to_string();
     view! {
-        <div class="tip-head"><b>{host.host_id.clone()}</b> " " {crate::pages::badge(state)}</div>
+        <div class="tip-head">
+            {crate::pages::engine_badge(crate::pages::engine_of(&host))} " "
+            <b>{host.host_id.clone()}</b> " " {crate::pages::badge(state)}
+        </div>
         // D30: its state per assignment
         {crate::pages::assignment_states(&host)}
         {match running {
@@ -611,6 +667,53 @@ mod tests {
         assert_eq!(
             describe(&entry("whatever")).1,
             "? (event from a newer regent-sdk)"
+        );
+    }
+
+    #[test]
+    fn steps_read_as_a_log() {
+        let mut started = entry("step_started");
+        started.attribute = "nginx : install".into();
+        assert_eq!(describe(&started).1, "▸ #3 nginx : install");
+        let mut finished = entry("step_finished");
+        finished.verdict = "would_change".into();
+        finished.text = r#"{"change":{"Ansible":{"module":"apt","message":"","diff":"-a\n+b"}},"outcome":null}"#.into();
+        assert_eq!(
+            describe(&finished),
+            (
+                "step bad",
+                "  ✗ would change: apt · diff of 2 lines".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn last_run_keeps_its_steps_in_order() {
+        let log = api::GetRunLogResponse {
+            entries: vec![
+                at("command_started", -1, ""),
+                at("step_started", 0, "hardening : Login banner"),
+                at("step_finished", 0, "hardening : Login banner"),
+                at("step_started", 1, "webapp : Health check"),
+                at("step_finished", 1, "webapp : Health check"),
+            ],
+            ..Default::default()
+        };
+        let run = LastRun::from_log(api::Mode::Assess as i32, 1, &log);
+        assert_eq!(run.general.len(), 1);
+        let steps: Vec<(&str, i64)> = run
+            .steps
+            .iter()
+            .map(|e| (e.kind.as_str(), e.attribute_index))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("step_started", 0),
+                ("step_finished", 0),
+                ("step_started", 1),
+                ("step_finished", 1)
+            ]
         );
     }
 

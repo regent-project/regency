@@ -11,6 +11,7 @@ use regencylib::model::{
     ReportRef, RunLogSummary, Stored, host_doc_id, job_doc_id, jobs_db, month_of, outcomes_db,
     report_doc_id,
 };
+use regent_sdk::engine::EngineKind;
 use regent_sdk::proto::runtime::Parse;
 use tracing::{debug, info, warn};
 
@@ -128,10 +129,14 @@ impl Writer {
         };
         // D28: what an agent-based host's agent says about itself
         if !doc.ad_hoc && !decoded.reporter_bytes.is_empty() {
+            let engine = doc
+                .engine
+                .as_ref()
+                .map_or(EngineKind::Embedded, |info| info.kind);
             match regent_sdk::proto::ReporterInfo::parse(&decoded.reporter_bytes) {
                 Ok(reporter) => {
                     if let Some((report, dropped)) =
-                        AgentReport::from_reporter(&reporter, doc.finished_at)
+                        AgentReport::from_reporter(&reporter, engine, doc.finished_at)
                     {
                         if !dropped.is_empty() {
                             warn!(host_id = %doc.host_id, ?dropped, "agent labels with invalid keys dropped (D26)");

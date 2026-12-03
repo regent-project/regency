@@ -94,6 +94,33 @@ async fn run(
     if let Some(path) = &config.runner.ssh_key {
         advertise_ssh_key(&mut central, path, &config.runner.pool);
     }
+    let level = config.common.security.external;
+    let ansible = ansible_version(&config.ansible).await;
+    if let Some(version) = &ansible {
+        let violations: Vec<String> = config
+            .ansible
+            .checks(level)
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        if !violations.is_empty() {
+            anyhow::bail!(
+                "configuration weaker than the security levels: {}",
+                violations.join("; ")
+            );
+        }
+        info!(version = %version, "Ansible engine available");
+        central
+            .advertised
+            .insert("ansible_version".into(), version.clone());
+    }
+    // D33: the engines this runner runs, shown with its pool in the UI
+    let engines = if ansible.is_some() {
+        "embedded,ansible"
+    } else {
+        "embedded"
+    };
+    central.advertised.insert("engines".into(), engines.into());
     central.spawn(&health);
     health.register("rabbitmq");
     health.register("control");
@@ -208,6 +235,7 @@ async fn run(
             config.common.security.external,
             live.clone(),
             run_log_limit.clone(),
+            config.ansible.engine_settings(level),
         ));
         let session = consuming.child_token();
         let (assess_name, assess_tag) = (assess_queue(&pool), format!("{name}/assess"));
@@ -368,6 +396,39 @@ async fn apply_partitions(
     tokio::select! {
         result = ownership => if let Err(e) = result { warn!(error = %e, "partition ownership lost") },
         _ = manage => {}
+    }
+}
+
+/// D33: the version line of `ansible-playbook` (`ansible-playbook [core
+/// 2.19.2]`), `None` when it cannot be run: the runner runs embedded tasks
+/// only, Ansible ones get regent-sdk's `EngineUnavailable` report.
+async fn ansible_version(section: &regencylib::services::runner::AnsibleSection) -> Option<String> {
+    let program = match &section.program_dir {
+        Some(dir) => std::path::Path::new(dir).join("ansible-playbook"),
+        None => "ansible-playbook".into(),
+    };
+    let output = tokio::process::Command::new(&program)
+        .arg("--version")
+        .env("LC_ALL", "C.UTF-8")
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(30), output).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.lines().next().map(|line| line.trim().to_string())
+        }
+        Ok(Ok(output)) => {
+            warn!(program = %program.display(), status = %output.status, "ansible-playbook fails: Ansible tasks are not run here");
+            None
+        }
+        Ok(Err(e)) => {
+            info!(program = %program.display(), error = %e, "ansible-playbook not found: embedded engine only");
+            None
+        }
+        Err(_) => {
+            warn!(program = %program.display(), "ansible-playbook --version timed out: Ansible tasks are not run here");
+            None
+        }
     }
 }
 

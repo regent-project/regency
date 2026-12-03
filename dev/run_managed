@@ -16,7 +16,10 @@
 #      regency-all-in-one .deb of this checkout;
 #   2. deploy it to inference with reg (install.sh --package, served to
 #      inference by a temporary HTTP server on this machine): the first
-#      time, this also installs RabbitMQ and CouchDB there;
+#      time, this also installs RabbitMQ and CouchDB there; ansible-core and
+#      git are installed first (the all-in-one then runs an Ansible runner,
+#      pool `ansible`), and dev/ansible-demo/ becomes the Git repository
+#      /var/lib/regency/dev-ansible (committed there when it changed);
 #   3. give inference's runner an SSH key (generated there, never leaves it),
 #      fetch inference's built-in CA, and authorize the key on "managed"
 #      (~/.ssh/authorized_keys of the managed user, from inference only);
@@ -26,7 +29,8 @@
 #      under /tmp/regency-dev/ on "managed"; it loads the dataset
 #      (api/examples/dataset.rs) into inference's regency: agentless hosts
 #      at <managed>:22 (host key fingerprints checked by the runner), one
-#      runner pool;
+#      runner pool, plus the Git source `ansible-demo` (that repository) and
+#      `app-*` hosts bound to Ansible (D33);
 #   5. start the regops agents on "managed", detached (logs there, in
 #      /tmp/regency-dev/logs/agents/): they keep running once this script
 #      has exited, without this machine, until `--no-agents` (or the next
@@ -572,6 +576,15 @@ will refuse part of the runner's connections (MaxStartups). Once:
     && sudo sshd -t && (sudo systemctl reload ssh || sudo systemctl reload sshd)'
 (OpenSSH < 9.8: remove its PerSourcePenaltyExemptList line.)
 EOF
+elif ! m_sh 'grep -qsx "PerSourcePenaltyExemptList $1" /etc/ssh/sshd_config.d/*.conf' "$inference"; then
+  # the Ansible engine's ssh-keyscan and bursts of runs would get inference
+  # penalized (OpenSSH 9.8+): every connection of its runners refused
+  cat >&2 <<EOF
+$(printf '\033[33mWARNING:\033[0m') $managed's sshd does not exempt $inference from its per-source penalties
+(installed for another address?): its runners' connections will be dropped. Once:
+  ssh -t $managed_user@$managed 'sudo sed -i "s/^PerSourcePenaltyExemptList .*/PerSourcePenaltyExemptList $inference/" \\
+    /etc/ssh/sshd_config.d/50-regency-dev.conf && sudo sshd -t && (sudo systemctl reload ssh || sudo systemctl reload sshd)'
+EOF
 fi
 if [[ $wipe == 1 ]]; then
   printf '\033[1;31m--wipe\033[0m deletes EVERYTHING regency, RabbitMQ and CouchDB hold on inference (%s):\n' "$inference"
@@ -690,6 +703,7 @@ if [[ $deploy == 1 ]]; then
   [[ -f $package ]] || die "no package at $package: run without --no-build"
   cp "$package" "$work/regency-all-in-one.deb"
   cp install.sh "$work/install.sh"
+  tar -czf "$work/ansible-demo.tgz" -C dev/ansible-demo .
   python3 -I -m http.server --bind "$self" --directory "$work" "$port" > "$logs/inference-http.log" 2>&1 &
   server=$!
   sleep 1
@@ -706,13 +720,30 @@ Attributes:
       Cmd: |
         set -e
         d=\$(mktemp -d); trap 'rm -rf "\$d"' EXIT
+        if ! command -v ansible-playbook >/dev/null || ! command -v git >/dev/null; then
+          echo ">>> Installing ansible-core and git"
+          DEBIAN_FRONTEND=noninteractive apt-get -q -y install ansible-core git >/dev/null
+        fi
         curl -fsS -o "\$d/regency-all-in-one.deb" http://$self:$port/regency-all-in-one.deb
         curl -fsS -o "\$d/install.sh" http://$self:$port/install.sh
+        curl -fsS -o "\$d/ansible-demo.tgz" http://$self:$port/ansible-demo.tgz
         if dpkg-query -W -f='\${Status}' regency-all-in-one 2>/dev/null | grep -q 'ok installed'; then
           echo ">>> Replacing regency-all-in-one with the dev build"
           DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "\$d/regency-all-in-one.deb"
         fi
         sh "\$d/install.sh" --package "\$d/regency-all-in-one.deb"
+        r=/var/lib/regency/dev-ansible
+        install -d -o regency -g regency -m 0750 "\$r"
+        find "\$r" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+        tar -xzf "\$d/ansible-demo.tgz" -C "\$r" --no-same-owner
+        chown -R regency:regency "\$r"
+        g() { runuser -u regency -- git -C "\$r" -c user.name=regency-dev -c user.email=regency-dev@localhost "\$@"; }
+        [ -d "\$r/.git" ] || g init -q -b main
+        g add -A
+        if ! g rev-parse -q --verify HEAD >/dev/null || ! g diff --cached --quiet; then
+          g commit -q -m "dev: Ansible demo roles and states"
+          echo ">>> Ansible demo source committed: \$(g rev-parse --short HEAD)"
+        fi
 EOF
   say "deploying to inference (reg; output in $logs/inference-deploy.log)"
   reg_inference "$work/deploy.yaml" "$logs/inference-deploy.log"
@@ -819,7 +850,7 @@ if [[ $dataset == 1 ]]; then
   say "loading the dataset ($agentless hosts over SSH at $managed:22, $agents regops agents), from $managed"
   dataset_args=(--url "$url" --hosts "$agentless" --password-file /dev/stdin --single-pool
     --ssh "$managed:22" --ssh-user "$managed_user" --ssh-key /var/lib/regency/secrets/dev-hosts-ssh-key
-    --agents "$agents")
+    --agents "$agents" --ansible-source ansible-demo --ansible-repo /var/lib/regency/dev-ansible)
   for fp in "${fingerprints[@]}"; do dataset_args+=(--host-key "$fp"); done
   if (( agents > 0 )); then
     dataset_args+=(--agent-gateway "https://$inference:8443" --ca-file "$remote/agents/ca.pem" --server-name regency)

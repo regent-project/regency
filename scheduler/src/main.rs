@@ -14,6 +14,7 @@ use std::time::Duration;
 use clap::Parser;
 use regencylib::amqp::{Publisher, connect_retrying, consume};
 use regencylib::couch::Couch;
+use regencylib::selector::DefaultPools;
 use regencylib::shard::{self, ShardSpec, Watchdog};
 use regencylib::telemetry::{Health, counter, gauge, shutdown_signal};
 use regencylib::topology::{self, Q_COMMANDS_SCHEDULER};
@@ -146,6 +147,10 @@ async fn run(
             connection.clone(),
             config.topology.clone(),
             published.clone(),
+            DefaultPools {
+                ansible: config.scheduler.ansible_pool.clone(),
+                ..DefaultPools::default()
+            },
         ));
         let session = cancel.child_token();
         let watchdog = Watchdog::new();

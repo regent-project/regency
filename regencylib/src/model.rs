@@ -8,6 +8,8 @@ use crate::labels::LabelSelector;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Months, Utc};
+use regent_sdk::engine::ansible::AnsibleLayer;
+use regent_sdk::engine::{EngineInfo, EngineKind};
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::secrets::SecretReference;
 use regent_sdk::state::DesiredState;
@@ -335,12 +337,13 @@ impl RunLogSummary {
 /// Compliance summary of a report, shared by job, host and report docs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostState {
-    /// `compliant`, `non_compliant`, `remediated`, `failed`,
-    /// `cancelled`, `error` (the task failed), or `unknown` (no data within
-    /// retention, D8).
+    /// `compliant`, `non_compliant`, `partially_assessed` (D33: nothing to
+    /// change found, but some steps could not be checked), `remediated`,
+    /// `failed`, `cancelled`, `error` (the task failed), or `unknown` (no
+    /// data within retention, D8).
     pub compliance: String,
     /// Remediations still needed (Assess) or actions taken (Apply), as their
-    /// SDK JSON form.
+    /// SDK JSON form; for `partially_assessed`, the unchecked steps' names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +369,8 @@ impl HostState {
             Ok(status) => {
                 let compliance = if status.is_cancelled() {
                     "cancelled"
+                } else if status.is_partially_assessed() {
+                    "partially_assessed"
                 } else if status.is_compliant() {
                     "compliant"
                 } else if status.is_non_compliant() {
@@ -377,7 +382,13 @@ impl HostState {
                 } else {
                     "unknown"
                 };
-                let items = if status.is_non_compliant() {
+                let items = if status.is_partially_assessed() {
+                    status
+                        .unchecked()
+                        .iter()
+                        .map(|step| serde_json::Value::from(step.as_str()))
+                        .collect()
+                } else if status.is_non_compliant() {
                     status
                         .all_remediations()
                         .iter()
@@ -434,6 +445,10 @@ pub struct ReportDoc {
     /// The run's log (D24), if kept (attachment `run_log.pb`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_log: Option<RunLogSummary>,
+    /// D33: the engine that ran (`None` in reports of SDKs before 0.28:
+    /// embedded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineInfo>,
 }
 
 impl ReportDoc {
@@ -459,6 +474,7 @@ impl ReportDoc {
             assignment: None,
             result: serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
             run_log: None,
+            engine: result.engine().cloned(),
         }
     }
 }
@@ -595,6 +611,10 @@ pub struct AgentReport {
     /// The applied `DesiredState` (serde JSON), if sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_state: Option<serde_json::Value>,
+    /// D33: the agent's engine (its pass's report), the host's `engine`
+    /// label unless a definition sets it.
+    #[serde(default = "embedded", skip_serializing_if = "is_embedded")]
+    pub engine: EngineKind,
 }
 
 impl AgentReport {
@@ -602,6 +622,7 @@ impl AgentReport {
     /// name. Invalid label keys are dropped and returned.
     pub fn from_reporter(
         reporter: &regent_sdk::proto::ReporterInfo,
+        engine: EngineKind,
         at: DateTime<Utc>,
     ) -> Option<(Self, Vec<String>)> {
         let agent = reporter.agent().to_string();
@@ -632,6 +653,7 @@ impl AgentReport {
                 path: reporter.source_path().to_string(),
                 revision: reporter.source_revision().to_string(),
                 desired_state,
+                engine,
             },
             dropped,
         ))
@@ -1155,13 +1177,168 @@ pub struct HostDef {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// D33: the engine checking this host, exposed as the built-in label
+    /// `engine`.
+    #[serde(default = "embedded", skip_serializing_if = "is_embedded")]
+    pub engine: EngineKind,
+}
+
+pub fn embedded() -> EngineKind {
+    EngineKind::Embedded
+}
+
+pub fn is_embedded(engine: &EngineKind) -> bool {
+    *engine == EngineKind::Embedded
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesiredStateDef {
     pub source_id: String,
     pub name: String,
-    pub state: DesiredState,
+    pub state: CatalogState,
+}
+
+/// A desired state of the catalog, for one engine (D33). Same forms as
+/// regent-sdk's `EngineState`: a plain `DesiredState` is embedded (and is
+/// written untagged, as before D33); Ansible is `{"Ansible": {..}}`
+/// (YAML `!Ansible`).
+#[derive(Debug, Clone)]
+pub enum CatalogState {
+    Embedded(DesiredState),
+    Ansible(AnsibleDesiredState),
+}
+
+/// One layer of an Ansible stack: a role and its vars, whose files come
+/// from a Git source of the catalog (D33: the source itself).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct AnsibleDesiredState {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub vars: serde_json::Map<String, serde_json::Value>,
+    /// Git source holding the role (`roles/`, `requirements.yml`). Required
+    /// for API/frontend states; a Git source's own states use that source
+    /// and may not name another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+impl AnsibleDesiredState {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.role.trim().is_empty() {
+            return Err("an Ansible desired state needs a role".to_string());
+        }
+        if let Some(content) = &self.content
+            && (content.is_empty() || content.contains(['/', ':']))
+        {
+            return Err("Content must be a source id".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn layer(&self) -> AnsibleLayer {
+        AnsibleLayer {
+            role: self.role.clone(),
+            vars: self.vars.clone(),
+        }
+    }
+
+    /// The Git source holding its role, for a state defined by `source_id`.
+    pub fn content_source<'a>(&'a self, source_id: &'a str) -> &'a str {
+        self.content.as_deref().unwrap_or(source_id)
+    }
+}
+
+impl CatalogState {
+    pub fn engine(&self) -> EngineKind {
+        match self {
+            CatalogState::Embedded(_) => EngineKind::Embedded,
+            CatalogState::Ansible(_) => EngineKind::Ansible,
+        }
+    }
+
+    pub fn as_embedded(&self) -> Option<&DesiredState> {
+        match self {
+            CatalogState::Embedded(state) => Some(state),
+            CatalogState::Ansible(_) => None,
+        }
+    }
+
+    pub fn as_ansible(&self) -> Option<&AnsibleDesiredState> {
+        match self {
+            CatalogState::Ansible(state) => Some(state),
+            CatalogState::Embedded(_) => None,
+        }
+    }
+}
+
+impl From<DesiredState> for CatalogState {
+    fn from(state: DesiredState) -> Self {
+        CatalogState::Embedded(state)
+    }
+}
+
+impl Serialize for CatalogState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CatalogState::Embedded(state) => state.serialize(serializer),
+            CatalogState::Ansible(state) => {
+                serializer.serialize_newtype_variant("CatalogState", 1, "Ansible", state)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CatalogState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, EnumAccess, MapAccess, VariantAccess};
+
+        const VARIANTS: &[&str] = &["Embedded", "Ansible"];
+
+        #[derive(Deserialize)]
+        enum Tag {
+            Embedded,
+            Ansible,
+        }
+
+        struct StateVisitor;
+
+        impl<'de> de::Visitor<'de> for StateVisitor {
+            type Value = CatalogState;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a desired state, or `Ansible: {Role, Vars, Content}`")
+            }
+
+            fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<CatalogState, A::Error> {
+                let (tag, variant) = data.variant::<Tag>()?;
+                Ok(match tag {
+                    Tag::Embedded => CatalogState::Embedded(variant.newtype_variant()?),
+                    Tag::Ansible => CatalogState::Ansible(variant.newtype_variant()?),
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<CatalogState, A::Error> {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Ok(CatalogState::Embedded(DesiredState::new()));
+                };
+                let state = match key.as_str() {
+                    "Embedded" => CatalogState::Embedded(map.next_value()?),
+                    "Ansible" => CatalogState::Ansible(map.next_value()?),
+                    "Attributes" => CatalogState::Embedded(DesiredState {
+                        attributes: map.next_value()?,
+                    }),
+                    other => return Err(de::Error::unknown_variant(other, VARIANTS)),
+                };
+                if let Some(extra) = map.next_key::<String>()? {
+                    return Err(de::Error::unknown_field(&extra, &[]));
+                }
+                Ok(state)
+            }
+        }
+
+        deserializer.deserialize_any(StateVisitor)
+    }
 }
 
 /// An assignment (D23, D27, D29): the hosts whose labels match `selector`
@@ -1290,6 +1467,20 @@ pub enum CatalogBody {
     Hostdef(HostDef),
     DesiredState(DesiredStateDef),
     Assignment(AssignmentDef),
+    SourceRevision(SourceRevision),
+}
+
+/// D33: the commit a Git source was last synced at (the item's `revision`),
+/// the content revision of the Ansible states using its roles. Kept in the
+/// catalog, which scheduler and api follow; written by recorder on
+/// `catalog.source_synced` when the commit changes, never by a client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceRevision {
+    pub source_id: String,
+}
+
+pub fn source_revision_doc_id(source_id: &str) -> String {
+    format!("source_revision:{source_id}")
 }
 
 /// A catalog item with its source revision (commit sha, content hash).
@@ -1317,8 +1508,15 @@ impl CatalogItem {
                 "inventories are gone (D29): an assignment selects its hosts with a label selector"
                     .to_string(),
             ),
-            CatalogBody::DesiredState(d) => name_ok("desired state name", &d.name),
+            CatalogBody::DesiredState(d) => {
+                name_ok("desired state name", &d.name)?;
+                match &d.state {
+                    CatalogState::Embedded(_) => Ok(()),
+                    CatalogState::Ansible(state) => state.validate(),
+                }
+            }
             CatalogBody::Assignment(d) => d.validate(),
+            CatalogBody::SourceRevision(d) => name_ok("source id", &d.source_id),
             CatalogBody::Hostdef(d) => {
                 name_ok("host id", &d.host_id)?;
                 if d.builder.id != d.host_id {
@@ -1336,6 +1534,7 @@ impl CatalogItem {
             CatalogBody::Hostdef(d) => &d.source_id,
             CatalogBody::DesiredState(d) => &d.source_id,
             CatalogBody::Assignment(d) => &d.source_id,
+            CatalogBody::SourceRevision(d) => &d.source_id,
         }
     }
 
@@ -1346,6 +1545,7 @@ impl CatalogItem {
             CatalogBody::Hostdef(d) => format!("hostdef:{}:{}", d.source_id, d.host_id),
             CatalogBody::DesiredState(d) => format!("desired_state:{}:{}", d.source_id, d.name),
             CatalogBody::Assignment(d) => format!("assignment:{}:{}", d.source_id, d.name),
+            CatalogBody::SourceRevision(d) => source_revision_doc_id(&d.source_id),
         }
     }
 }
@@ -1513,7 +1713,7 @@ mod tests {
             body: CatalogBody::DesiredState(DesiredStateDef {
                 source_id: "git1".into(),
                 name: "web".into(),
-                state: DesiredState::new(),
+                state: DesiredState::new().into(),
             }),
             revision: "abc".into(),
         };
@@ -1731,5 +1931,61 @@ mod d30_tests {
         let merged = merged.merge(&newer);
         assert_eq!(merged.assignments[WHOLE_STATE].report.id, "report::30");
         assert_eq!(merged.assignments["s/web"].state.compliance, "compliant");
+    }
+
+    #[test]
+    fn catalog_states_per_engine() {
+        let embedded: CatalogState = serde_json::from_str(r#"{"Attributes": []}"#).unwrap();
+        assert_eq!(embedded.engine(), EngineKind::Embedded);
+        assert_eq!(
+            serde_json::to_value(&embedded).unwrap(),
+            serde_json::json!({"Attributes": []})
+        );
+        let yaml = "!Ansible\nRole: nginx\nVars: { port: 8080 }\n";
+        let ansible: CatalogState = yaml_serde::from_str(yaml).unwrap();
+        let CatalogState::Ansible(state) = &ansible else {
+            panic!("not Ansible");
+        };
+        assert_eq!(state.role, "nginx");
+        assert_eq!(state.vars["port"], 8080);
+        let json = serde_json::to_value(&ansible).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"Ansible": {"Role": "nginx", "Vars": {"port": 8080}}})
+        );
+        let back: CatalogState = serde_json::from_value(json).unwrap();
+        assert_eq!(back.as_ansible(), Some(state));
+        // a whole run is not a catalog state
+        assert!(
+            serde_json::from_str::<CatalogState>(
+                r#"{"Ansible": {"Source": {"Repo": "r", "Revision": "x"}, "Stack": []}}"#
+            )
+            .is_err()
+        );
+        let item = CatalogItem {
+            body: CatalogBody::DesiredState(DesiredStateDef {
+                source_id: "s".into(),
+                name: "web".into(),
+                state: yaml_serde::from_str("!Ansible\nRole: ''\n").unwrap(),
+            }),
+            revision: "1".into(),
+        };
+        assert!(item.validate().is_err(), "a role is required");
+    }
+
+    #[test]
+    fn host_definitions_default_to_embedded() {
+        let def: HostDef = serde_json::from_value(serde_json::json!({
+            "source_id": "s", "host_id": "h",
+            "builder": serde_json::to_value(ManagedHostBuilder::new("h", "h:22", None)).unwrap(),
+        }))
+        .unwrap();
+        assert_eq!(def.engine, EngineKind::Embedded);
+        assert!(serde_json::to_value(&def).unwrap().get("engine").is_none());
+        let def = HostDef {
+            engine: EngineKind::Ansible,
+            ..def
+        };
+        assert_eq!(serde_json::to_value(&def).unwrap()["engine"], "Ansible");
     }
 }

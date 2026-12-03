@@ -32,6 +32,8 @@ struct HostForm {
     labels: String,
     pool: String,
     vars: String,
+    /// D33: `Embedded` or `Ansible` (regent-sdk's `EngineKind`).
+    engine: String,
 }
 
 impl HostForm {
@@ -52,6 +54,7 @@ impl HostForm {
             labels: pairs_text(&item["labels"]),
             pool: str_of(item, "pool"),
             vars: pairs_text(&builder["HostVars"]),
+            engine: item["engine"].as_str().unwrap_or("Embedded").to_string(),
         }
     }
 
@@ -86,6 +89,9 @@ impl HostForm {
         });
         if !self.pool.trim().is_empty() {
             item["pool"] = json!(self.pool.trim());
+        }
+        if self.engine == "Ansible" {
+            item["engine"] = json!("Ansible");
         }
         Ok(item)
     }
@@ -163,7 +169,13 @@ pub fn never_run_hosts(
                     }
                 }
             }
-            let host = HostLabels::new(&host_id, sources.iter().map(String::as_str), &labels);
+            let engine = crate::catalog::engine_label(&defs[0].item);
+            let host = HostLabels::new(
+                &host_id,
+                sources.iter().map(String::as_str),
+                engine,
+                &labels,
+            );
             let first = content(&defs[0].item);
             api::HostSummary {
                 compliance: "never_run".into(),
@@ -348,7 +360,13 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                                 {(!editable).then(|| view! { " " <span class="muted">"read-only: edit it in Git"</span> })}</dd>
                             <dt>"Address"</dt><dd>{str_of(builder, "Endpoint")}</dd>
                             <dt>"Labels"</dt><dd>{pairs_text(&item["labels"])}</dd>
-                            <dt>"Runner pool"</dt><dd>{if pool.is_empty() { "default".to_string() } else { pool }}</dd>
+                            <dt>"Engine"</dt><dd>{
+                                let engine = crate::catalog::engine_label(&item);
+                                view! { {crate::pages::engine_badge(engine)} " " {if engine == "ansible" { "Ansible" } else { "Regent" }} }
+                            }</dd>
+                            <dt>"Runner pool"</dt><dd>{if pool.is_empty() {
+                                if crate::catalog::engine_label(&item) == "ansible" { "ansible (default for Ansible hosts)".to_string() } else { "default".to_string() }
+                            } else { pool }}</dd>
                             <dt>"Host vars"</dt><dd>{pairs_text(&builder["HostVars"])}</dd>
                             <dt>"Connection"</dt><dd><pre>{connection}</pre></dd>
                         </dl>
@@ -408,6 +426,15 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 }
                 {field("Address", |f| f.endpoint.clone(), |f, v| f.endpoint = v, "10.0.0.5:22 or localhost")}
                 {field("Labels (they decide the host's assignments)", |f| f.labels.clone(), |f, v| f.labels = v, "env=prod, role=web")}
+                <label title="The automation engine checking this host (built-in label engine)">"Engine"
+                    <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.engine = v }); }>
+                        <option value="Embedded" selected=move || form.with(|f| f.as_ref().is_none_or(|f| f.engine != "Ansible"))>"Regent"</option>
+                        <option value="Ansible" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.engine == "Ansible"))>"Ansible"</option>
+                    </select>
+                </label>
+                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| f.engine == "Ansible"))>
+                    <p class="muted small">"Ansible hosts are run by runners with ansible-core (the Ansible runner image), pool “ansible” unless set below."</p>
+                </Show>
                 {field("Runner pool", |f| f.pool.clone(), |f, v| f.pool = v, "default")}
                 {field("Host vars", |f| f.vars.clone(), |f, v| f.vars = v, "key=value, ...")}
                 <label>"connection (regent-sdk JSON; secrets as references only)"

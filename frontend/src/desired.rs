@@ -361,10 +361,14 @@ pub fn HostStateExplorer(
                 </div>
                 {run.warnings.iter().map(|w| view! { <p class="warn">{w.clone()}</p> }).collect::<Vec<_>>()}
                 {(!run.general.is_empty()).then(|| static_lines(&run.general))}
+                {(!run.steps.is_empty()).then(|| static_lines(&run.steps))}
             }.into_any(),
         })
     };
-    let runnable = move || state.with(Option::is_some);
+    // D33: an Ansible host: one run per assignment
+    let ansible =
+        move || effective.with(|e| e.as_ref().map(|e| e.ansible.clone()).unwrap_or_default());
+    let runnable = move || state.with(Option::is_some) || !ansible().is_empty();
     let message = RwSignal::new(None::<String>);
     Effect::new(move |_| {
         key.track();
@@ -439,9 +443,79 @@ pub fn HostStateExplorer(
         <ol class="layers" title="Assignments selecting the host, in the order they are applied (priority, then name), each with its desired states (base first, the last wins)">{layers}</ol>
         {move || error().map(|e| view! { <p class="error">{e}</p> })}
         {last_head}
-        <Show when=runnable>
+        <Show when=move || state.with(Option::is_some)>
             <DesiredStateView state=state last_run=run_ok />
         </Show>
+        {move || ansible().into_iter().map(|composition| view! { <AnsibleView composition /> }).collect::<Vec<_>>()}
+    }
+}
+
+/// D33: the final state of an Ansible stack: its roles in run order and its
+/// merged vars, each with the desired state it comes from.
+#[component]
+pub fn AnsibleView(composition: api::AnsibleComposition) -> impl IntoView {
+    let vars: serde_json::Map<String, Value> =
+        serde_json::from_str(&composition.vars_json).unwrap_or_default();
+    let blame_text = |blame: Option<&api::AttributeBlame>| {
+        blame
+            .map(|b| {
+                if b.overrides.is_empty() {
+                    format!("from {}", b.origin)
+                } else {
+                    format!("from {}, overriding {}", b.origin, b.overrides.join(", "))
+                }
+            })
+            .unwrap_or_default()
+    };
+    let roles = composition
+        .roles
+        .iter()
+        .map(|role| {
+            let from = blame_text(role.blame.as_ref());
+            view! { <li><code>{role.role.clone()}</code> " " <span class="muted small">{from}</span></li> }
+        })
+        .collect::<Vec<_>>();
+    let rows = vars
+        .iter()
+        .map(|(key, value)| {
+            let from = blame_text(composition.var_blame.get(key));
+            let shown = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            view! {
+                <tr><td><code>{key.clone()}</code></td><td><code>{crate::map::truncate(&shown, 200)}</code></td>
+                    <td class="muted small">{from}</td></tr>
+            }
+        })
+        .collect::<Vec<_>>();
+    let warnings = composition
+        .warnings
+        .iter()
+        .map(|w| view! { <p class="warn">{w.message.clone()}</p> })
+        .collect::<Vec<_>>();
+    let title = if composition.assignment.is_empty() {
+        "Ansible".to_string()
+    } else {
+        format!("Ansible run of {}", composition.assignment)
+    };
+    let no_vars = rows.is_empty();
+    view! {
+        <div class="ansible-state">
+            <h4>{crate::pages::engine_badge("ansible")} " " {title}
+                <span class="muted small">{format!(" · roles from {}", composition.content)}</span></h4>
+            {warnings}
+            <p class="muted small">"Roles, in run order:"</p>
+            <ol class="roles">{roles}</ol>
+            {if no_vars {
+                view! { <p class="muted small">"No vars."</p> }.into_any()
+            } else {
+                view! {
+                    <table class="vars"><thead><tr><th>"Var"</th><th>"Value"</th><th>"Set by"</th></tr></thead>
+                        <tbody>{rows}</tbody></table>
+                }.into_any()
+            }}
+        </div>
     }
 }
 

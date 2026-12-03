@@ -353,8 +353,10 @@ pub fn SelectorBuilder(
 pub struct MatchReport {
     /// Hosts of the catalog.
     pub total: usize,
-    /// Hosts the selector selects.
+    /// Hosts the selector selects (of the assignment's engine, D33).
     pub matching: usize,
+    /// D33: hosts it selects that are bound to another engine.
+    pub other_engine: usize,
     /// Hosts to list.
     pub rows: Vec<HostRow>,
     /// Rows left out beyond the limit.
@@ -371,6 +373,8 @@ pub struct HostRow {
     /// For a host that does not match (listed only when searched): the
     /// filter excluding it.
     pub excluded: Option<String>,
+    /// D33: selected but bound to this other engine: never run.
+    pub other_engine: Option<String>,
 }
 
 fn host_row(
@@ -378,7 +382,11 @@ fn host_row(
     labels: &HostLabels,
     selector: &LabelSelector,
     excluded: Option<String>,
+    engine: Option<&str>,
 ) -> HostRow {
+    let other_engine = engine
+        .filter(|engine| labels.engine() != *engine)
+        .map(|_| labels.engine().to_string());
     let used = |key: &str| selector.matchers.iter().any(|m| m.key == key);
     let labels = labels
         .iter()
@@ -393,6 +401,7 @@ fn host_row(
         id: id.to_string(),
         labels,
         excluded,
+        other_engine,
     }
 }
 
@@ -414,30 +423,37 @@ fn excluded_by(matcher: &crate::labels::Matcher, labels: &HostLabels) -> String 
 
 /// The matching hosts whose id contains `search` (case-insensitive), then,
 /// when searching, the non-matching ones with the filter excluding them; at
-/// most `limit` rows.
+/// most `limit` rows. `engine`: the assignment's engine (D33), whose
+/// selected hosts of another engine are counted apart.
 pub fn match_report(
     selector: &LabelSelector,
     hosts: &[(String, HostLabels)],
     search: &str,
     limit: usize,
+    engine: Option<&str>,
 ) -> MatchReport {
     let needle = search.trim().to_lowercase();
     let found = |id: &str| needle.is_empty() || id.to_lowercase().contains(&needle);
     let mut matching_rows = Vec::new();
     let mut excluded_rows = Vec::new();
     let mut matching = 0;
+    let mut other_engine = 0;
     for (id, labels) in hosts {
         let failed = selector.matchers.iter().find(|m| !m.matches(labels));
         match failed {
             None => {
-                matching += 1;
+                if engine.is_some_and(|engine| labels.engine() != engine) {
+                    other_engine += 1;
+                } else {
+                    matching += 1;
+                }
                 if found(id) {
-                    matching_rows.push(host_row(id, labels, selector, None));
+                    matching_rows.push(host_row(id, labels, selector, None, engine));
                 }
             }
             Some(matcher) if !needle.is_empty() && found(id) => {
                 let reason = excluded_by(matcher, labels);
-                excluded_rows.push(host_row(id, labels, selector, Some(reason)));
+                excluded_rows.push(host_row(id, labels, selector, Some(reason), engine));
             }
             Some(_) => {}
         }
@@ -449,6 +465,7 @@ pub fn match_report(
     MatchReport {
         total: hosts.len(),
         matching,
+        other_engine,
         rows,
         more,
     }
@@ -465,11 +482,17 @@ const LISTED: usize = 300;
 pub fn MatchingHosts(
     #[prop(into)] selector: Signal<String>,
     #[prop(into)] hosts: Signal<Vec<(String, HostLabels)>>,
+    /// D33: the assignment's engine label value; hosts of another engine
+    /// are listed greyed.
+    #[prop(optional, into)]
+    engine: MaybeProp<String>,
 ) -> impl IntoView {
     let search = RwSignal::new(String::new());
     let report = Memo::new(move |_| {
-        LabelSelector::parse(&selector.get())
-            .map(|parsed| hosts.with(|h| match_report(&parsed, h, &search.get(), LISTED)))
+        let engine = engine.get();
+        LabelSelector::parse(&selector.get()).map(|parsed| {
+            hosts.with(|h| match_report(&parsed, h, &search.get(), LISTED, engine.as_deref()))
+        })
     });
     view! {
         <aside class="matching-hosts">
@@ -478,7 +501,11 @@ pub fn MatchingHosts(
                 Err(e) => view! { <p class="error small">{format!("Not a valid selector: {e}")}</p> }.into_any(),
                 Ok(r) => view! {
                     <p class="matching-count"><strong>{r.matching}</strong>
-                        <span class="muted">{format!(" of {} host(s)", r.total)}</span></p>
+                        <span class="muted">{format!(" of {} host(s)", r.total)}</span>
+                        {(r.other_engine > 0).then(|| view! {
+                            <span class="muted" title="selected, but bound to another engine: never run (D33)">
+                                {format!(", {} of another engine", r.other_engine)}</span>
+                        })}</p>
                 }.into_any(),
             }}
             <input type="search" placeholder="Search a host…" spellcheck="false"
@@ -490,14 +517,19 @@ pub fn MatchingHosts(
                     <ul class="matching-list">
                         {r.rows.into_iter().map(|row| {
                             let matches = row.excluded.is_none();
+                            let other = row.other_engine.clone();
                             let labels = row.labels.into_iter().map(|(key, value, used)| view! {
                                 <span class="label-chip" class:used=used
                                     title=if used { "filtered on by the selector" } else { "" }>
                                     <span class="k">{key}</span>"="<span class="v">{value}</span></span>
                             }).collect_view();
                             view! {
-                                <li class:match=matches class:no-match=!matches
-                                    title=if matches { "matches the selector" } else { "does not match the selector" }>
+                                <li class:match=matches class:no-match=!matches class:other-engine=other.is_some()
+                                    title=match (&other, matches) {
+                                        (Some(engine), true) => format!("bound to {engine}: never run by this assignment"),
+                                        (_, true) => "matches the selector".to_string(),
+                                        (_, false) => "does not match the selector".to_string(),
+                                    }>
                                     <span class="mark" aria-label=if matches { "matches" } else { "does not match" }>
                                         {if matches { "✓" } else { "✗" }}</span>
                                     <a class="host" href=format!("/hosts/{}", row.id) target="_blank">{row.id.clone()}</a>
@@ -525,7 +557,10 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        (id.to_string(), HostLabels::new(id, ["ui"], &labels))
+        (
+            id.to_string(),
+            HostLabels::new(id, ["ui"], "embedded", &labels),
+        )
     }
 
     #[test]
@@ -558,7 +593,11 @@ mod tests {
             host("web-01", &[("env", "prod"), ("role", "web")]),
             host("db-01", &[("env", "staging")]),
         ];
-        assert_eq!(known_keys(&hosts), ["env", "host", "role", "source"]);
+        assert_eq!(
+            known_keys(&hosts),
+            ["engine", "env", "host", "role", "source"]
+        );
+        assert_eq!(known_values(&hosts, "engine"), ["embedded"]);
         assert_eq!(known_values(&hosts, "env"), ["prod", "staging"]);
         assert_eq!(known_values(&hosts, "host"), ["db-01", "web-01"]);
         assert!(known_values(&hosts, "nope").is_empty());
@@ -573,7 +612,7 @@ mod tests {
             host("lab", &[]),
         ];
         let selector = LabelSelector::parse(r#"{env="prod", role=~"web|db"}"#).unwrap();
-        let all = match_report(&selector, &hosts, "", 10);
+        let all = match_report(&selector, &hosts, "", 10, None);
         assert_eq!((all.total, all.matching), (4, 2));
         let ids: Vec<&str> = all.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["web-01", "db-01"]);
@@ -582,13 +621,14 @@ mod tests {
         assert_eq!(
             all.rows[0].labels,
             [
+                ("engine".to_string(), "embedded".to_string(), false),
                 ("env".to_string(), "prod".to_string(), true),
                 ("role".to_string(), "web".to_string(), true),
                 ("source".to_string(), "ui".to_string(), false),
             ]
         );
         // searching shows the non-matching ones too, with the reason
-        let web = match_report(&selector, &hosts, "WEB", 10);
+        let web = match_report(&selector, &hosts, "WEB", 10, None);
         assert_eq!(web.matching, 2, "the count ignores the search");
         assert_eq!(
             (web.rows[0].id.as_str(), web.rows[0].excluded.as_deref()),
@@ -599,12 +639,12 @@ mod tests {
             web.rows[1].excluded.as_deref(),
             Some(r#"env="prod" (has env="staging")"#)
         );
-        let lab = match_report(&selector, &hosts, "lab", 10);
+        let lab = match_report(&selector, &hosts, "lab", 10, None);
         assert_eq!(
             lab.rows[0].excluded.as_deref(),
             Some(r#"env="prod" (no env label)"#)
         );
-        let limited = match_report(&LabelSelector::all(), &hosts, "", 3);
+        let limited = match_report(&LabelSelector::all(), &hosts, "", 3, None);
         assert_eq!((limited.rows.len(), limited.more), (3, 1));
     }
 

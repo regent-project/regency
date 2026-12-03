@@ -30,6 +30,17 @@ services:
     # secret holding the credentials of managed hosts (SSH keys...), mounted
     # in /etc/regency/host-secrets (D9: tasks carry references only)
     hostSecrets: ""
+  # D33: runners of the Ansible image (ansible-core + ansible.posix,
+  # community.general), pool `ansible`, where hosts bound to the Ansible
+  # engine go unless their definition names a pool. Extend the image (FROM
+  # regency-runner-ansible) for more collections' Python dependencies.
+  runnerAnsible:
+    enabled: false
+    replicas: 2
+    tag: "0.3.1"
+    resources: {}
+    env: {}
+    hostSecrets: ""
   recorder:
     replicas: 2
     tag: "0.3.1"

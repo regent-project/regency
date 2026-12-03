@@ -1,7 +1,7 @@
 //! Model ↔ API messages.
 
 use regencylib::assignment::Effective;
-use regencylib::model::{HostDoc, JobDoc, ReportDoc, Schedule};
+use regencylib::model::{CatalogState, HostDoc, JobDoc, ReportDoc, Schedule};
 use regencylib::proto as api;
 use regencylib::recurrence::Recurrence;
 use regencylib::selector::HostSelector;
@@ -68,6 +68,10 @@ pub struct HostMeta {
     pub revisions: Vec<(String, Option<String>)>,
     /// D28: an agent-based host's repository freshness and drift.
     pub agent: Option<AgentMeta>,
+    /// D33: the host's engine (`engine` label) and the assignments of
+    /// another engine selecting it.
+    pub engine: String,
+    pub incompatible: Vec<String>,
 }
 
 /// D28: how an agent-based host's state source compares with regency's.
@@ -86,6 +90,8 @@ pub fn host_summary(doc: &HostDoc, meta: &HostMeta) -> api::HostSummary {
         effective,
         revisions,
         agent,
+        engine,
+        incompatible,
     } = meta;
     let mut summary = api::HostSummary::new();
     summary.set_host_id(doc.host_id.as_str());
@@ -123,13 +129,19 @@ pub fn host_summary(doc: &HostDoc, meta: &HostMeta) -> api::HostSummary {
         summary.labels_mut().insert(k.as_str(), v.as_str());
     }
     summary.set_conflicting(*conflicting);
+    summary.set_engine(engine.as_str());
+    for assignment in incompatible {
+        summary
+            .incompatible_assignments_mut()
+            .push(assignment.as_str());
+    }
     // D29: every assignment selecting the host, in schedule
     for assignment in effective.assignments() {
         summary.assignments_mut().push(assignment.as_str());
     }
     summary.set_effective_revision(effective.revision().unwrap_or_default());
     summary.set_state_revision(doc.state_revision.as_deref().unwrap_or_default());
-    if let Effective::Invalid { reason, .. } = effective {
+    if let Effective::Invalid { layers: _, reason } = effective {
         summary.set_assignment_error(reason.as_str());
     }
     for (assignment, revision) in revisions {
@@ -229,6 +241,24 @@ pub fn assignment_status(
 
 /// An ad hoc state from YAML (D23): one attribute, a list of attributes,
 /// or a whole desired state.
+/// D23 + D33: an ad hoc state as written by hand: an Ansible role
+/// (`!Ansible {Role, Vars, Content}`) or attributes ([`ad_hoc_from_yaml`]).
+pub fn ad_hoc_state_from_yaml(yaml: &str) -> Result<CatalogState, String> {
+    let shape: yaml_serde::Value = yaml_serde::from_str(yaml).map_err(|e| e.to_string())?;
+    let ansible = match &shape {
+        yaml_serde::Value::Tagged(tagged) => tagged.tag == "Ansible",
+        other => other.get("Ansible").is_some(),
+    };
+    if ansible {
+        let state: CatalogState = yaml_serde::from_str(yaml).map_err(|e| e.to_string())?;
+        if let CatalogState::Ansible(role) = &state {
+            role.validate()?;
+        }
+        return Ok(state);
+    }
+    ad_hoc_from_yaml(yaml).map(CatalogState::Embedded)
+}
+
 pub fn ad_hoc_from_yaml(yaml: &str) -> Result<DesiredState, String> {
     // the error reported is the one of the form the YAML looks like
     let shape: yaml_serde::Value = yaml_serde::from_str(yaml).map_err(|e| e.to_string())?;
@@ -429,9 +459,13 @@ mod tests {
             .insert("s/web".into(), state("compliant", 20, "web-1", "web"));
         let ready = |revision: &str| Effective::Ready {
             layers: Vec::new(),
-            state: DesiredState::new(),
-            blame: Vec::new(),
-            warnings: Vec::new(),
+            state: regencylib::assignment::EffectiveState::Embedded(
+                regencylib::assignment::Composition {
+                    state: DesiredState::new(),
+                    blame: Vec::new(),
+                    warnings: Vec::new(),
+                },
+            ),
             revision: revision.into(),
         };
         // never checked alone: the whole-state check
@@ -445,5 +479,23 @@ mod tests {
         // the effective state changed since: not checked
         let edge = assignment_status(&doc, "s/edge", Some("edge-2"), &ready("eff-2"));
         assert_eq!(edge.compliance(), "unknown");
+    }
+
+    #[test]
+    fn ad_hoc_ansible_or_attributes() {
+        let state = ad_hoc_state_from_yaml("!Ansible\nRole: nginx\nContent: git1\n").unwrap();
+        let role = state.as_ansible().expect("Ansible");
+        assert_eq!(
+            (role.role.as_str(), role.content.as_deref()),
+            ("nginx", Some("git1"))
+        );
+        assert!(ad_hoc_state_from_yaml("Ansible:\n  Role: ''\n").is_err());
+        let attributes =
+            ad_hoc_state_from_yaml("Name: motd\nBecome: !None\nDetail: !Debug\n  Msg: hi\n")
+                .unwrap();
+        assert_eq!(
+            attributes.as_embedded().map(|s| s.attributes.len()),
+            Some(1)
+        );
     }
 }

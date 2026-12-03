@@ -7,7 +7,7 @@
   [![CI](https://github.com/regent-project/regency/actions/workflows/ci.yml/badge.svg)](https://github.com/regent-project/regency/actions/workflows/ci.yml)
   [![Discord](https://img.shields.io/badge/Discord-Join%20our%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/2gxAW7uzsx)
 
-  <img src="book/src/images/demo.gif" alt="regency, dark theme, graph display: 982 hosts on a test bench (one machine running regency, another the managed hosts), each assignment a card linked to the groups of hosts it selects; hovering a host shows its state per assignment, zooming in on it opens its last known state, each attribute coloured with its report in the last job; then an Apply of the ssh-managed assignment, started from its card: its links to the hosts turn blue while their jobs run, the hosts turn green, and the run panel follows it live until all 982 jobs are done (sped up); the 30 failed jobs are legacy hosts, unreachable on purpose" width="900" />
+  <img src="book/src/images/demo.gif" alt="regency, dark theme, graph display: 3,211 hosts on a test bench (one machine running regency, another the managed hosts), each assignment a card linked to the groups of hosts it selects; hovering the ssh-managed card shows how many of its hosts are in each state, then an Apply of that assignment, started from its card: its links to the hosts turn blue while their jobs run and the hosts turn green, the run panel following it live until all 2,309 jobs are done (sped up; the 70 failed jobs are legacy hosts, unreachable on purpose); then one fixed host: its assignments, engine and last known state, an attribute unfolded" width="900" />
 </div>
 
 regency is the fleet-scale control plane of
@@ -42,6 +42,42 @@ The same in the web UI: label filters picked from the labels in use narrow
 the matching hosts as you type, and the stack of desired states shows its
 final state, each attribute with the state it comes from and the ones it
 overrides.
+
+Hosts can also be checked by **Ansible**: desired states are roles from a
+Git source, and assignments, runs, live views and reports work the same
+way ([Automation engines](book/src/operations/automation-engines.md)).
+
+<p align="center"><img src="book/src/images/demo-ansible.gif" alt="regency with the Ansible engine: the Git source's desired states are two Ansible roles (hardening, webapp) with their vars; a new assignment selects role="frontend": 70 matching hosts bound to Ansible, 512 of another engine greyed out; its stack runs hardening then webapp, with the merged vars and where each comes from. On the map its hosts, marked A, are never checked; an Assess runs ansible-playbook in check mode, one host's tasks streaming live, and ends with compliant, not compliant and partially assessed hosts; an Apply makes them all green (both sped up); the fixed host's panel lists each Ansible task of its run" width="900" /></p>
+
+### Why prefer the embedded engine at scale
+
+Ansible is the way in for existing roles. For a large fleet, the embedded
+engine (regent-sdk's own attributes, shown as **Regent**) fits a
+distributed control plane better:
+
+- **Self-contained tasks.** A Regent task carries its whole desired state in
+  the message. An Ansible run first needs its roles: each runner clones the
+  Git source at the synced commit and installs its `requirements.yml` once per
+  commit, so every runner needs Git (and maybe Galaxy) access, and the first
+  run of each commit waits for it.
+- **Cheaper runs.** A Regent run is a few async tasks inside the runner
+  process. An Ansible run starts an `ansible-playbook` process (Python,
+  facts gathered every time) and opens its own SSH sessions. On our test
+  bench, with the same 16 runs at a time, an Ansible host took about 12 s
+  and a Regent host about 0.5 s.
+- **Any runner, any pool.** Every runner can run Regent tasks: a single
+  binary, no interpreter. Ansible tasks need runners with ansible-core,
+  in a pool of their own.
+- **Stronger fencing.** A Regent run does all its work on the SSH
+  connection that holds the host's lock: if the runner dies or loses the
+  broker, the lock goes and nothing keeps acting on the host. Ansible's
+  SSH sessions are separate, so they may outlive a crashed runner briefly.
+- **Complete assessments.** Every Regent attribute knows how to check itself
+  without changing anything. Ansible's check mode skips `command` and
+  `shell` tasks, so an Assess can only be *partially assessed*.
+- **One versioned contract.** Tasks, reports and live events are regent-sdk
+  types at one pinned version, mirrored in protobuf. With Ansible, results
+  also depend on the ansible-core version and collections each runner has.
 
 ## Quick start
 

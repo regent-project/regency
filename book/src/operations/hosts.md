@@ -57,9 +57,12 @@ access policies select hosts the same way.
 ```
 
 A host without the label reads as `""` (so `{env!="prod"}` includes hosts
-without `env`). Every host also has two **built-in labels**: `host` (its
-id) and `source` (the sources defining it; `=` holds if one of them
-matches, `!=` if none does). Hosts cannot set these two themselves.
+without `env`). Every host also has three **built-in labels**: `host` (its
+id), `source` (the sources defining it; `=` holds if one of them
+matches, `!=` if none does) and `engine` (the automation engine checking
+it: `embedded` for Regent, `ansible`; see
+[Automation engines](automation-engines.md)). Hosts cannot set these
+themselves.
 
 Nothing is stored about which assignments a host gets: change a host's
 labels, or an assignment's selector, and the hosts follow at once

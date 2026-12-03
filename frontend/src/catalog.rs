@@ -207,25 +207,63 @@ fn revision_cell(item: &Value) -> impl IntoView + use<> {
     view! { <td class="muted"><code>{revision}</code></td> }
 }
 
+/// D33: the engine label value of a desired state document (catalog JSON:
+/// `"state": {"Ansible": {..}}`, else embedded).
+pub(crate) fn state_engine(item: &Value) -> &'static str {
+    if item["state"].get("Ansible").is_some() {
+        "ansible"
+    } else {
+        "embedded"
+    }
+}
+
+/// D33: the `engine` label value of a host definition (catalog JSON:
+/// `"engine": "Ansible"`, absent = embedded).
+pub(crate) fn engine_label(hostdef: &Value) -> &'static str {
+    match hostdef["engine"].as_str() {
+        Some("Ansible") => "ansible",
+        _ => "embedded",
+    }
+}
+
+/// One host of the catalog, its definitions merged.
+struct MergedHost {
+    sources: BTreeSet<String>,
+    labels: BTreeMap<String, String>,
+    /// The first definition's (definitions disagreeing are conflicting).
+    engine: &'static str,
+}
+
 /// Every host of the catalog with its labels, own and built-in (D26):
 /// definitions of one host from several sources are merged.
 pub(crate) fn catalog_hosts(hostdefs: &[Entry]) -> Vec<(String, HostLabels)> {
-    let mut by_host: BTreeMap<String, (BTreeSet<String>, BTreeMap<String, String>)> =
-        BTreeMap::new();
+    let mut by_host: BTreeMap<String, MergedHost> = BTreeMap::new();
     for entry in hostdefs {
-        let (sources, labels) = by_host.entry(str_of(&entry.item, "host_id")).or_default();
-        sources.insert(str_of(&entry.item, "source_id"));
+        let host = by_host
+            .entry(str_of(&entry.item, "host_id"))
+            .or_insert_with(|| MergedHost {
+                sources: BTreeSet::new(),
+                labels: BTreeMap::new(),
+                engine: engine_label(&entry.item),
+            });
+        host.sources.insert(str_of(&entry.item, "source_id"));
         if let Some(own) = entry.item["labels"].as_object() {
             for (k, v) in own {
-                labels.insert(k.clone(), v.as_str().unwrap_or_default().to_string());
+                host.labels
+                    .insert(k.clone(), v.as_str().unwrap_or_default().to_string());
             }
         }
     }
     by_host
         .into_iter()
-        .map(|(id, (sources, labels))| {
-            let host = HostLabels::new(&id, sources.iter().map(String::as_str), &labels);
-            (id, host)
+        .map(|(id, host)| {
+            let MergedHost {
+                sources,
+                labels,
+                engine,
+            } = host;
+            let labels = HostLabels::new(&id, sources.iter().map(String::as_str), engine, &labels);
+            (id, labels)
         })
         .collect()
 }
@@ -261,6 +299,48 @@ struct StateForm {
     yaml: String,
     existing: bool,
     read_only: bool,
+    /// D33: an Ansible role and its vars instead of attributes.
+    ansible: bool,
+    role: String,
+    /// Vars as YAML (a mapping).
+    vars: String,
+    /// Git source holding the role (API/frontend states).
+    content: String,
+}
+
+/// D33: the `Ansible` part of a desired state from the form, or why it is
+/// not valid.
+fn ansible_state(form: &StateForm) -> Result<Value, String> {
+    let role = form.role.trim();
+    if role.is_empty() {
+        return Err("a role is required".into());
+    }
+    if form.content.is_empty() {
+        return Err("pick the Git source holding the role".into());
+    }
+    let vars: Value = if form.vars.trim().is_empty() {
+        json!({})
+    } else {
+        yaml_serde::from_str(&form.vars).map_err(|e| format!("vars: {e}"))?
+    };
+    if !vars.is_object() {
+        return Err("vars must be a mapping (key: value)".into());
+    }
+    Ok(json!({ "Ansible": { "Role": role, "Vars": vars, "Content": form.content } }))
+}
+
+/// What a desired state holds, for the table (D33: an Ansible role).
+fn state_summary(item: &Value) -> String {
+    match item["state"].get("Ansible") {
+        Some(ansible) => format!("Ansible role {}", ansible["Role"].as_str().unwrap_or("?")),
+        None => format!(
+            "{} attribute(s)",
+            item["state"]["Attributes"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0)
+        ),
+    }
 }
 
 #[component]
@@ -306,7 +386,8 @@ pub fn DesiredStatesConfig() -> impl IntoView {
     // check the YAML as it changes (debounced)
     let generation = RwSignal::new(0u64);
     Effect::new(move |_| {
-        let Some(yaml) = form.with(|f| f.as_ref().map(|f| f.yaml.clone())) else {
+        let Some(yaml) = form.with(|f| f.as_ref().filter(|f| !f.ansible).map(|f| f.yaml.clone()))
+        else {
             return;
         };
         let this = generation.get_untracked() + 1;
@@ -348,7 +429,31 @@ pub fn DesiredStatesConfig() -> impl IntoView {
             yaml: String::new(),
             existing: true,
             read_only,
+            ansible: false,
+            role: String::new(),
+            vars: String::new(),
+            content: String::new(),
         };
+        // D33: an Ansible role
+        if let Some(ansible) = item["state"].get("Ansible") {
+            let vars = ansible
+                .get("Vars")
+                .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                .and_then(|v| yaml_serde::to_string(v).ok())
+                .unwrap_or_default();
+            form.set(Some(StateForm {
+                ansible: true,
+                role: str_of(ansible, "Role"),
+                vars,
+                // a Git source's states use its own roles
+                content: ansible["Content"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| base.source_id.clone()),
+                ..base
+            }));
+            return;
+        }
         if attributes.as_array().is_none_or(Vec::is_empty) {
             form.set(Some(base));
             return;
@@ -373,6 +478,29 @@ pub fn DesiredStatesConfig() -> impl IntoView {
         let name = current.name.trim().to_string();
         if let Err(e) = check_name("desired state name", &name) {
             message.set(Some((false, e)));
+            return;
+        }
+        if current.ansible {
+            match ansible_state(&current) {
+                Ok(state) => {
+                    let item = json!({
+                        "type": "desired_state",
+                        "source_id": current.source_id,
+                        "name": name,
+                        "state": state,
+                    });
+                    save_item(
+                        session,
+                        message,
+                        item,
+                        move || {
+                            let _ = form.try_set(None);
+                        },
+                        reload,
+                    );
+                }
+                Err(problem) => message.set(Some((false, problem))),
+            }
             return;
         }
         busy.set(true);
@@ -423,6 +551,20 @@ pub fn DesiredStatesConfig() -> impl IntoView {
             .collect::<Vec<_>>()
     };
     let read_only = move || form.get().is_some_and(|f| f.read_only);
+    let is_ansible = move || form.get().is_some_and(|f| f.ansible);
+    let is_git_state = move || {
+        form.get()
+            .is_some_and(|f| sources.kind_of(&f.source_id) == "git")
+    };
+    let git_sources = move || {
+        sources
+            .0
+            .get()
+            .iter()
+            .filter(|s| str_of(&s.item, "kind") == "git")
+            .map(|s| str_of(&s.item, "source_id"))
+            .collect::<Vec<_>>()
+    };
 
     view! {
         <h1>"Desired states"</h1>
@@ -448,13 +590,70 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name = v }); } />
                     </label>
                 </Show>
-                <label>"Attributes (regent-sdk YAML: a list of attributes, or a whole desired state)"
-                    <textarea class="yaml" rows="18" spellcheck="false" placeholder=STATE_PLACEHOLDER
-                        prop:readonly=read_only
-                        prop:value=move || form.get().map(|f| f.yaml).unwrap_or_default()
-                        on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.yaml = v }); }></textarea>
-                </label>
-                <Show when=move || !read_only()>
+                // D33: the engine of the state
+                <div class="engine-switch" role="radiogroup" aria-label="Engine">
+                    <label title="regent-sdk attributes">
+                        <input type="radio" name="state-engine" prop:checked=move || !is_ansible() prop:disabled=read_only
+                            on:change=move |_| form.update(|f| if let Some(f) = f { f.ansible = false }) />
+                        {crate::pages::engine_badge("embedded")} " Regent"
+                    </label>
+                    <label title="An Ansible role of a Git source, and its vars">
+                        <input type="radio" name="state-engine" prop:checked=is_ansible prop:disabled=read_only
+                            on:change=move |_| form.update(|f| if let Some(f) = f {
+                                f.ansible = true;
+                                if f.content.is_empty() {
+                                    f.content = git_sources().into_iter().next().unwrap_or_default();
+                                }
+                            }) />
+                        {crate::pages::engine_badge("ansible")} " Ansible"
+                    </label>
+                </div>
+                <Show when=is_ansible fallback=move || view! {
+                    <label>"Attributes (regent-sdk YAML: a list of attributes, or a whole desired state)"
+                        <textarea class="yaml" rows="18" spellcheck="false" placeholder=STATE_PLACEHOLDER
+                            prop:readonly=read_only
+                            prop:value=move || form.get().map(|f| f.yaml).unwrap_or_default()
+                            on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.yaml = v }); }></textarea>
+                    </label>
+                }>
+                    <div class="form-row">
+                        <label>"Role"
+                            <input placeholder="nginx" prop:readonly=read_only
+                                prop:value=move || form.get().map(|f| f.role).unwrap_or_default()
+                                on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.role = v }); } />
+                        </label>
+                        <label title="The Git source whose roles/ (and requirements.yml) hold the role; runs use its last synced commit">"Roles from"
+                            <select prop:disabled=move || read_only() || is_git_state()
+                                on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.content = v }); }>
+                                {move || {
+                                    let current = form.get().map(|f| f.content).unwrap_or_default();
+                                    let mut options = git_sources();
+                                    if !current.is_empty() && !options.contains(&current) {
+                                        options.insert(0, current.clone());
+                                    }
+                                    options.into_iter().map(|id| {
+                                        let selected = id == current;
+                                        view! { <option value=id.clone() selected=selected>{id.clone()}</option> }
+                                    }).collect_view()
+                                }}
+                            </select>
+                        </label>
+                    </div>
+                    <label>"Vars (YAML mapping; merged shallow, last state of a stack wins, as Ansible does)"
+                        <textarea class="yaml" rows="12" spellcheck="false" placeholder="nginx_port: 8080"
+                            prop:readonly=read_only
+                            prop:value=move || form.get().map(|f| f.vars).unwrap_or_default()
+                            on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.vars = v }); }></textarea>
+                    </label>
+                </Show>
+                <Show when=move || !read_only() && is_ansible()>
+                    <p class="b-check">{move || match form.get().map(|f| ansible_state(&f)) {
+                        Some(Ok(_)) => view! { <span class="notice">"✓ valid Ansible role"</span> }.into_any(),
+                        Some(Err(problem)) => view! { <span class="error">{problem}</span> }.into_any(),
+                        None => ().into_any(),
+                    }}</p>
+                </Show>
+                <Show when=move || !read_only() && !is_ansible()>
                     <p class="b-check">{move || match check.get() {
                         None => view! { <span class="muted">"checking…"</span> }.into_any(),
                         Some(Ok(0)) => view! { <span class="muted">"No attribute: an empty desired state."</span> }.into_any(),
@@ -464,7 +663,12 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                 </Show>
                 <div class="toolbar">
                     <Show when=move || !read_only()>
-                        <button class="primary" disabled=move || busy.get() || matches!(check.get(), Some(Err(_)))
+                        <button class="primary"
+                            disabled=move || busy.get() || if is_ansible() {
+                                form.get().is_some_and(|f| ansible_state(&f).is_err())
+                            } else {
+                                matches!(check.get(), Some(Err(_)))
+                            }
                             on:click=move |_| save()>"Save"</button>
                     </Show>
                     <button on:click=move |_| form.set(None)>{move || if read_only() { "Close" } else { "Cancel" }}</button>
@@ -472,7 +676,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
             </div>
         </Show>
         <table>
-            <thead><tr><th>"Desired state"</th><th>"Source"</th><th>"Attributes"</th><th>"Used by"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Desired state"</th><th>"Source"</th><th>"Content"</th><th>"Used by"</th><th>"Revision"</th><th></th></tr></thead>
             <tbody>
                 <For each=visible key=|(e, kind)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone()) let:row>
                     {
@@ -482,7 +686,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                         let name = str_of(&item, "name");
                         let reference = format!("{source_id}/{name}");
                         let editable = kind != "git";
-                        let count = item["state"]["Attributes"].as_array().map(Vec::len).unwrap_or(0);
+                        let count = state_summary(&item);
                         let usage_ref = reference.clone();
                         let delete_ref = reference.clone();
                         let (open_item, doc_id) = (item.clone(), entry.doc_id.clone());
@@ -673,6 +877,8 @@ fn FinalState(
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let composed = RwSignal::new(None::<Result<crate::desired::StateEntry, String>>);
+    // D33: an Ansible stack's final state
+    let ansible = RwSignal::new(None::<api::AnsibleComposition>);
     let generation = StoredValue::new(0u64);
     Effect::new(move |_| {
         version.track();
@@ -693,7 +899,12 @@ fn FinalState(
             {
                 Ok(response) => {
                     let r = response.into_inner();
-                    if r.error.is_empty() {
+                    if generation.try_get_value() == Some(current) {
+                        let _ = ansible.try_set(r.ansible.clone());
+                    }
+                    if r.error.is_empty() && r.ansible.is_some() {
+                        Ok(crate::desired::StateEntry::default())
+                    } else if r.error.is_empty() {
                         crate::desired::StateEntry::composed(
                             &r.state_json,
                             "",
@@ -736,7 +947,10 @@ fn FinalState(
             {move || match composed.get() {
                 None => view! { <p class="muted">"No desired state yet."</p> }.into_any(),
                 Some(Err(e)) => view! { <p class="error">{e}</p> }.into_any(),
-                Some(Ok(_)) => view! { <crate::desired::DesiredStateView state=state /> }.into_any(),
+                Some(Ok(_)) => match ansible.get() {
+                    Some(composition) => view! { <crate::desired::AnsibleView composition /> }.into_any(),
+                    None => view! { <crate::desired::DesiredStateView state=state /> }.into_any(),
+                },
             }}
         </div>
     }
@@ -984,11 +1198,27 @@ pub(crate) fn AssignmentEditor(
             </div>
         }
     };
+    // D33: the engine of its stack's base state
+    let engine_of = move || {
+        let base = stack_of().into_iter().next()?;
+        states.with(|list| {
+            list.iter()
+                .find(|e| {
+                    format!(
+                        "{}/{}",
+                        str_of(&e.item, "source_id"),
+                        str_of(&e.item, "name")
+                    ) == base
+                })
+                .map(|e| state_engine(&e.item).to_string())
+        })
+    };
     let matching = move || {
         view! {
             <crate::labelpicker::MatchingHosts
                 selector=Signal::derive(selector_of)
-                hosts=Signal::derive(move || hosts.get()) />
+                hosts=Signal::derive(move || hosts.get())
+                engine=Signal::derive(engine_of) />
         }
     };
     let final_state = move || {

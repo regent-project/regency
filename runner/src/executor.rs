@@ -16,6 +16,7 @@ use regencylib::messages::{
 use regencylib::topology::{EX_LIFECYCLE, EX_OUTCOMES};
 use regencylib::validate::reject_inline_secrets;
 use regent_sdk::RegentError;
+use regent_sdk::engine::EngineSettings;
 use regent_sdk::hosts::live::RunLog;
 use regent_sdk::secrets::SecretProvidersPool;
 use regent_sdk::task::{Mode, RegentTaskReport};
@@ -45,6 +46,8 @@ pub struct Executor {
     pub run_log_limit: RunLogLimit,
     /// D4: one Apply at a time per host within this runner.
     host_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// D33: regent-sdk's engine settings, given to every task.
+    pub engine_settings: EngineSettings,
 }
 
 impl Executor {
@@ -60,6 +63,7 @@ impl Executor {
         host_level: regencylib::security::Level,
         live: Option<LiveLink>,
         run_log_limit: RunLogLimit,
+        engine_settings: EngineSettings,
     ) -> Self {
         Self {
             publisher,
@@ -73,6 +77,7 @@ impl Executor {
             live,
             run_log_limit,
             host_locks: Mutex::new(HashMap::new()),
+            engine_settings,
         }
     }
 
@@ -217,6 +222,7 @@ impl Executor {
         let started = Instant::now();
         self.metrics.running.inc();
         let mut task = envelope.task.clone();
+        task.set_engine_settings(self.engine_settings.clone());
         // D24: live view (stream) and log (with the report)
         let log_limit = self.run_log_limit.get();
         let collector = if self.live.is_some() || log_limit > 0 {

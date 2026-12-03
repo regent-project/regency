@@ -355,7 +355,7 @@ first_cleanup_delay_sec = 0
                 body: CatalogBody::DesiredState(DesiredStateDef {
                     source_id: refused_source.clone(),
                     name: "x".into(),
-                    state: DesiredState::new(),
+                    state: DesiredState::new().into(),
                 }),
                 revision: "1".into(),
             }),
