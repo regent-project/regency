@@ -482,11 +482,8 @@ pub fn Hosts() -> impl IntoView {
     let navigate = leptos_router::hooks::use_navigate();
     // - assignment (`(unassigned)` for hosts without one);
     let assignment = RwSignal::new(String::new());
-    // - labels: a Loki-style selector (D26), built or written
+    // - labels: a Loki-style selector (D26), as chips
     let selector_text = RwSignal::new(String::new());
-    let selector_code = RwSignal::new(false);
-    // bumped to rebuild the builder from the text (mode switch, clear)
-    let builder_epoch = RwSignal::new(0u32);
     let selector = Memo::new(move |_| {
         selector_text.with(|text| {
             let text = text.trim();
@@ -555,7 +552,6 @@ pub fn Hosts() -> impl IntoView {
             search.set(String::new());
             assignment.set(String::new());
             selector_text.set(String::new());
-            builder_epoch.update(|e| *e += 1);
             navigate("/hosts", Default::default());
         }
     };
@@ -587,22 +583,11 @@ pub fn Hosts() -> impl IntoView {
         })
     };
     let label_body = move || {
-        builder_epoch.track();
-        if selector_code.get() {
-            view! {
-                <input class="mono selector-code" spellcheck="false" placeholder=r#"{env="prod", role=~"web|api"}"#
-                    prop:value=move || selector_text.get()
-                    on:input=move |ev| selector_text.set(event_target_value(&ev)) />
-            }
-            .into_any()
-        } else {
-            view! {
-                <crate::labelpicker::SelectorBuilder
-                    selector=Signal::derive(move || selector_text.get())
-                    set_selector=Callback::new(move |text: String| selector_text.set(text))
-                    hosts=Signal::derive(move || labelled.get()) />
-            }
-            .into_any()
+        view! {
+            <crate::selectorinput::SelectorInput
+                selector=Signal::derive(move || selector_text.get())
+                set_selector=Callback::new(move |text: String| selector_text.set(text))
+                hosts=Signal::derive(move || labelled.get()) />
         }
     };
     view! {
@@ -651,18 +636,7 @@ pub fn Hosts() -> impl IntoView {
             </div>
             <div class="filter-labels">
                 <div class="field-head">
-                    <span class="field-label">"Labels (Loki-style selector, all filters must hold)"</span>
-                    <div class="modes" role="tablist">
-                        <button type="button" role="tab" class:active=move || !selector_code.get()
-                            title="Build the selector from the hosts' labels"
-                            on:click=move |_| if selector_code.get_untracked() {
-                                selector_code.set(false);
-                                builder_epoch.update(|e| *e += 1);
-                            }>"Builder"</button>
-                        <button type="button" role="tab" class:active=move || selector_code.get()
-                            title="Write the selector as text"
-                            on:click=move |_| selector_code.set(true)>"Code"</button>
-                    </div>
+                    <span class="field-label">"Labels (all filters must hold)"</span>
                 </div>
                 {label_body}
                 {move || selector.get().err().map(|e| view! { <p class="error">{format!("Label selector: {e}")}</p> })}
@@ -733,7 +707,7 @@ const UNASSIGNED: &str = "(unassigned)";
 /// A host's labels for label selectors (D26): its own (agent labels
 /// included, D28), built-in `host` and `source` (its definitions' sources,
 /// plus `regops` for a reporting agent).
-fn labels_of(host: &api::HostSummary, sources: Option<&Vec<String>>) -> HostLabels {
+pub(crate) fn labels_of(host: &api::HostSummary, sources: Option<&Vec<String>>) -> HostLabels {
     let labels: BTreeMap<String, String> = host
         .labels
         .iter()
@@ -792,6 +766,7 @@ pub fn HostPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let params = use_params_map();
     let host_id = params.read_untracked().get("id").unwrap_or_default();
+    let repl_host = host_id.clone();
     let hosts = RwSignal::new(BTreeMap::<String, api::HostSummary>::new());
     let ready = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -1086,6 +1061,9 @@ pub fn HostPage() -> impl IntoView {
                 </For>
             </tbody>
         </table>
+        // D34: commands typed in REPL mode, apart from the jobs above
+        <h2>"REPL history"</h2>
+        <crate::repl::ReplHistory host_id=repl_host.clone() />
     }
 }
 

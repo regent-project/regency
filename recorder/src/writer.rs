@@ -5,11 +5,11 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use regencylib::couch::{Couch, CouchError};
-use regencylib::messages::{DecodedReport, JobState, LifecycleEvent, TaskHeader};
+use regencylib::messages::{DecodedRaw, DecodedReport, JobState, LifecycleEvent, TaskHeader};
 use regencylib::model::{
-    AgentReport, DB_STATE, HostDoc, JobDoc, OUTCOME_ATTACHMENT, RUN_LOG_ATTACHMENT, ReportDoc,
-    ReportRef, RunLogSummary, Stored, host_doc_id, job_doc_id, jobs_db, month_of, outcomes_db,
-    report_doc_id,
+    AgentReport, DB_STATE, HostDoc, JobDoc, OUTCOME_ATTACHMENT, OUTPUT_ATTACHMENT,
+    RAW_RESULT_ATTACHMENT, RUN_LOG_ATTACHMENT, ReportDoc, ReportRef, RunLogSummary, Stored,
+    host_doc_id, job_doc_id, jobs_db, month_of, outcomes_db, report_doc_id,
 };
 use regent_sdk::engine::EngineKind;
 use regent_sdk::proto::runtime::Parse;
@@ -75,6 +75,7 @@ impl Writer {
         fresh.state_revision = decoded.state_revision.clone();
         fresh.ad_hoc = decoded.ad_hoc;
         fresh.assignment = decoded.assignment.clone();
+        fresh.repl = decoded.repl.clone();
         let mut attachments: Vec<(&str, &str, &[u8])> = vec![(
             OUTCOME_ATTACHMENT,
             "application/x-protobuf",
@@ -120,6 +121,10 @@ impl Writer {
         self.couch
             .merge_upsert(&jobs_db(&month), &job_doc_id(key), &job, JobDoc::merge)
             .await?;
+        // D34: a REPL command never touches the host's document
+        if doc.repl.is_some() {
+            return Ok(());
+        }
         // an ad hoc attribute is history only (D23): it proves the host
         // exists, never sets its state
         let mut host = if doc.ad_hoc {
@@ -149,6 +154,59 @@ impl Writer {
         }
         self.couch
             .merge_upsert(DB_STATE, &host_doc_id(&doc.host_id), &host, HostDoc::merge)
+            .await?;
+        Ok(())
+    }
+
+    /// D34: a raw REPL command → `report:` (output bytes as attachment
+    /// `output.bin`, created once) and `job:`; never the host's document.
+    pub async fn raw_report(&self, raw: &DecodedRaw) -> Result<(), CouchError> {
+        let month = month_of(raw.created_at);
+        self.ensure_month(&month).await?;
+        let id = report_doc_id(&raw.job_id);
+        let db = outcomes_db(&month);
+        let fresh = ReportDoc::from_raw(raw);
+        let mut attachments: Vec<(&str, &str, &[u8])> = vec![(
+            RAW_RESULT_ATTACHMENT,
+            "application/x-protobuf",
+            &raw.result_bytes,
+        )];
+        if !raw.output.is_empty() {
+            attachments.push((OUTPUT_ATTACHMENT, "application/octet-stream", &raw.output));
+        }
+        let doc = match self
+            .couch
+            .create_with_attachments(&db, &Stored::new(&id, fresh.clone()), &attachments)
+            .await
+        {
+            Ok(_) => {
+                self.written.with_label_values(&["report"]).inc();
+                fresh
+            }
+            Err(CouchError::Conflict(_)) => {
+                self.written.with_label_values(&["report_duplicate"]).inc();
+                debug!("duplicate report, keeping the first one");
+                match self.couch.get::<ReportDoc>(&db, &id).await? {
+                    Some(stored) => stored.doc,
+                    None => return Err(CouchError::Conflict(id)),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let reference = ReportRef {
+            id,
+            month: month.clone(),
+            finished_at: doc.finished_at,
+            cleared: false,
+        };
+        let job = JobDoc::from_report_doc(&doc, reference);
+        self.couch
+            .merge_upsert(
+                &jobs_db(&month),
+                &job_doc_id(&raw.job_id),
+                &job,
+                JobDoc::merge,
+            )
             .await?;
         Ok(())
     }

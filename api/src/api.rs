@@ -360,10 +360,13 @@ enum JobFilter {
 }
 
 impl JobFilter {
+    /// D34: REPL jobs only match a filter naming them (their job id, or their
+    /// session as origin): never the map, the Jobs page or a host's jobs.
     fn matches(&self, job: &JobDoc) -> bool {
         match self {
             JobFilter::Job(id) => job.job_id == *id,
             JobFilter::Origin(origin) => job.origin == *origin,
+            JobFilter::Hosts(_) if job.repl.is_some() => false,
             JobFilter::Hosts(None) => true,
             JobFilter::Hosts(Some(ids)) => ids.contains(&job.host_id),
         }
@@ -756,9 +759,16 @@ impl Regency for Api {
         let target = match request.get_ref().target() {
             TargetOneof::JobId(id) if !id.is_empty() => Target::Job(id.to_string()),
             TargetOneof::HostId(id) if !id.is_empty() => Target::Host(id.to_string()),
-            _ => return Err(Status::invalid_argument("job_id or host_id is required")),
+            TargetOneof::SessionId(id) if !id.is_empty() => Target::Session(id.to_string()),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "job_id, host_id or session_id is required",
+                ));
+            }
         };
         let host_id = match &target {
+            // D34: a session spans hosts: each entry is checked below
+            Target::Session(_) => String::new(),
             Target::Host(id) => id.clone(),
             Target::Job(id) => match self.live.host_of(id) {
                 Some(host) => host,
@@ -771,7 +781,13 @@ impl Regency for Api {
             },
         };
         // D24: whoever may read a host may follow its jobs
-        span.in_scope(|| self.allow(&caller, "read", &self.host_resource(&host_id)))?;
+        if !host_id.is_empty() {
+            span.in_scope(|| self.allow(&caller, "read", &self.host_resource(&host_id)))?;
+        }
+        let per_entry = matches!(target, Target::Session(_));
+        let api_ref = ApiRef {
+            view: self.view.clone(),
+        };
         let (tx, rx) = mpsc::channel::<Result<api::LiveEvent, Status>>(1024);
         let hub = self.live.clone();
         tokio::spawn(until_shutdown(
@@ -786,11 +802,25 @@ impl Regency for Api {
                 // is in both, and skipped below
                 let mut updates = hub.updates.subscribe();
                 let (snapshot, trimmed) = hub.snapshot(&target);
+                let authorizer = api_ref.view.authorizer();
+                let mut cache = DecisionCache::default();
+                let mut readable = |entry: &api::LiveEntry| {
+                    !per_entry
+                        || api_ref.readable(
+                            &caller,
+                            &mut cache,
+                            &authorizer,
+                            &entry.host_id().to_string(),
+                        )
+                };
                 let mut last: HashMap<String, (u64, i64)> = HashMap::new();
                 if trimmed > 0 && tx.send(Ok(event(&|e| e.set_lost(trimmed)))).await.is_err() {
                     return;
                 }
                 for entry in snapshot {
+                    if !readable(&entry) {
+                        continue;
+                    }
                     last.insert(entry.job_id().to_string(), (entry.seq(), entry.at()));
                     let entry = (*entry).clone();
                     let mut message = api::LiveEvent::new();
@@ -821,7 +851,7 @@ impl Regency for Api {
                         }
                         Err(broadcast::error::RecvError::Closed) => return,
                     };
-                    if !target.matches(&entry) {
+                    if !target.matches(&entry) || !readable(&entry) {
                         continue;
                     }
                     if entry.kind() != "dropped" {
@@ -965,6 +995,10 @@ impl Regency for Api {
                         else {
                             continue;
                         };
+                        // D34: REPL reports have their own history
+                        if doc.repl.is_some() {
+                            continue;
+                        }
                         if !caller.bootstrap
                             && !cache.allowed(
                                 &authorizer,
@@ -1494,6 +1528,7 @@ impl Regency for Api {
                 ad_hoc,
                 mode: job,
                 pool: (!pool.is_empty()).then_some(pool),
+                repl: None,
             });
             self.publish_command(&caller, &message.command_id().to_string(), body)
                 .await
@@ -1660,6 +1695,13 @@ impl Regency for Api {
                 return Err(Status::invalid_argument(
                     "run_log_max_bytes must be an integer >= 0 (0 = no log kept)",
                 ));
+            }
+            // D34
+            if key == regencylib::repl::SETTING_OUTPUT_MAX_BYTES && value.as_u64().is_none()
+            {
+                return Err(Status::invalid_argument(format!(
+                    "{key} must be an integer >= 0"
+                )));
             }
             if key == regencylib::model::AGENT_GATEWAY_URL_KEY
                 && !value.as_str().is_some_and(|url| {
@@ -2174,6 +2216,286 @@ impl Regency for Api {
         .instrument(rpc_span("DeletePolicy"))
         .await
         .pipe(|r| self.done("DeletePolicy", started, r))
+    }
+
+    async fn repl_run(
+        &self,
+        request: Request<api::ReplRunRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let selector: HostSelector = selector_checked(message.selector())?;
+            if selector.is_empty() {
+                return Err(Status::invalid_argument("the host selector is empty"));
+            }
+            let (repl_request, mode) = crate::repl::request(message, &caller.principal.display())?;
+            // D9: only references to secrets, never their values
+            if let regencylib::repl::ReplAction::Regent(state) = &repl_request.action {
+                reject_inline_secrets(state).map_err(Status::invalid_argument)?;
+            }
+            let (hostdefs, assignment_defs) = self.view.hostdefs();
+            let resolution = resolve(
+                &selector,
+                &hostdefs,
+                &assignment_defs,
+                &DefaultPools::default(),
+                None,
+            );
+            if resolution.targets.is_empty() {
+                return Err(Status::failed_precondition(
+                    "the selector matches no host a runner can reach",
+                ));
+            }
+            // D34: raw = `repl.raw`; Regent / Ansible = `repl.run` + the mode's
+            // own action
+            let actions: &[&str] = match repl_request.info.kind {
+                regencylib::repl::ReplKind::Raw => &["repl.raw"],
+                _ => &["repl.run", job_action(mode)],
+            };
+            let authorizer = self.view.authorizer();
+            let resources = if caller.bootstrap {
+                Default::default()
+            } else {
+                Resource::hosts(&hostdefs, &assignment_defs)
+            };
+            let denied: Vec<&str> = resolution
+                .targets
+                .iter()
+                .filter(|t| {
+                    !caller.bootstrap
+                        && actions.iter().any(|action| {
+                            !authorizer.is_authorized(
+                                &caller.principal,
+                                action,
+                                &resources
+                                    .get(&t.host_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[])),
+                            )
+                        })
+                })
+                .map(|t| t.host_id.as_str())
+                .collect();
+            if !denied.is_empty() {
+                return Err(Status::permission_denied(format!(
+                    "not allowed to {} {denied:?}",
+                    actions.join(" + ")
+                )));
+            }
+            info!(
+                session_id = %repl_request.info.session_id,
+                kind = repl_request.info.kind.as_str(),
+                hosts = resolution.targets.len(),
+                input = %repl_request.info.input,
+                "REPL command"
+            );
+            let pool = message.pool().to_string();
+            let body = CommandBody::Run(RunCommand {
+                selector,
+                ad_hoc: None,
+                mode,
+                pool: (!pool.is_empty()).then_some(pool),
+                repl: Some(repl_request),
+            });
+            self.publish_command(&caller, &message.command_id().to_string(), body)
+                .await
+        }
+        .instrument(rpc_span("ReplRun"))
+        .await
+        .pipe(|r| self.done("ReplRun", started, r))
+    }
+
+    async fn list_repl_sessions(
+        &self,
+        request: Request<api::ListReplSessionsRequest>,
+    ) -> Result<Response<api::ListReplSessionsResponse>, Status> {
+        let started = Instant::now();
+        async {
+            self.caller(&request).await?;
+            let limit = match request.get_ref().limit() {
+                0 => 100,
+                n => n.min(1000) as usize,
+            };
+            // (session, principal) → (first, last, jobs), across retained months
+            let mut sessions: HashMap<(String, String), (f64, f64, u64)> = HashMap::new();
+            for month in self.retained_months(JOBS_PREFIX).await? {
+                let rows = self
+                    .view
+                    .couch
+                    .view::<(String, String), Value>(
+                        &jobs_db(&month),
+                        "regency",
+                        "repl_sessions",
+                        &[("group", json!(true))],
+                    )
+                    .await
+                    .map_err(internal)?;
+                for row in rows {
+                    let stat =
+                        |name: &str| row.value.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+                    let entry = sessions.entry(row.key).or_insert((f64::MAX, 0.0, 0));
+                    entry.0 = entry.0.min(stat("min"));
+                    entry.1 = entry.1.max(stat("max"));
+                    entry.2 += stat("count") as u64;
+                }
+            }
+            let mut sessions: Vec<_> = sessions.into_iter().collect();
+            sessions.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            let mut response = api::ListReplSessionsResponse::new();
+            for ((session_id, principal), (first, last, jobs)) in sessions.into_iter().take(limit) {
+                let mut session = api::ReplSession::new();
+                session.set_session_id(session_id);
+                session.set_principal(principal);
+                session.set_started_at(first as i64);
+                session.set_last_at(last as i64);
+                session.set_jobs(jobs);
+                response.sessions_mut().push(session);
+            }
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("ListReplSessions"))
+        .await
+        .pipe(|r| self.done("ListReplSessions", started, r))
+    }
+
+    async fn list_repl_history(
+        &self,
+        request: Request<api::ListReplHistoryRequest>,
+    ) -> Result<Response<api::ListReplHistoryResponse>, Status> {
+        use api::list_repl_history_request::TargetOneof;
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let (view_name, key) = match message.target() {
+                TargetOneof::HostId(host) => {
+                    self.allow(&caller, "read", &self.host_resource(&host.to_string()))?;
+                    ("repl_by_host", host.to_string())
+                }
+                TargetOneof::SessionId(session) => ("repl_by_session", session.to_string()),
+                _ => {
+                    return Err(Status::invalid_argument(
+                        "host_id or session_id is required",
+                    ));
+                }
+            };
+            let limit = match message.limit() {
+                0 => 200,
+                n => n.min(2000) as usize,
+            };
+            let range = [
+                ("startkey", json!([key, {}])),
+                ("endkey", json!([key])),
+                ("descending", json!(true)),
+                ("include_docs", json!(true)),
+                ("limit", json!(limit)),
+            ];
+            let authorizer = self.view.authorizer();
+            let mut cache = DecisionCache::default();
+            let mut response = api::ListReplHistoryResponse::new();
+            'months: for month in self.retained_months(JOBS_PREFIX).await? {
+                let jobs = self
+                    .view
+                    .couch
+                    .view::<Value, Value>(&jobs_db(&month), "regency", view_name, &range)
+                    .await
+                    .map_err(internal)?;
+                if jobs.is_empty() {
+                    continue;
+                }
+                let reports: HashMap<String, ReportDoc> = self
+                    .view
+                    .couch
+                    .view::<Value, Value>(&outcomes_db(&month), "regency", view_name, &range)
+                    .await
+                    .map_err(internal)?
+                    .into_iter()
+                    .filter_map(|row| {
+                        row.doc
+                            .and_then(|d| serde_json::from_value::<ReportDoc>(d).ok())
+                    })
+                    .map(|doc| (doc.job_id.clone(), doc))
+                    .collect();
+                for row in jobs {
+                    let Some(job) = row
+                        .doc
+                        .and_then(|d| serde_json::from_value::<JobDoc>(d).ok())
+                    else {
+                        continue;
+                    };
+                    if !caller.bootstrap
+                        && !cache.allowed(
+                            &authorizer,
+                            &caller.principal,
+                            &self.host_resource(&job.host_id),
+                        )
+                    {
+                        continue;
+                    }
+                    response
+                        .entries_mut()
+                        .push(crate::repl::entry(&job, reports.get(&job.job_id)));
+                    if response.entries().len() >= limit {
+                        break 'months;
+                    }
+                }
+            }
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("ListReplHistory"))
+        .await
+        .pipe(|r| self.done("ListReplHistory", started, r))
+    }
+
+    async fn get_repl_output(
+        &self,
+        request: Request<api::GetReplOutputRequest>,
+    ) -> Result<Response<api::GetReplOutputResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let job_id = request.get_ref().job_id().to_string();
+            require(&job_id, "job_id")?;
+            if !regencylib::repl::is_repl_job(&job_id) {
+                return Err(Status::invalid_argument("not a REPL job"));
+            }
+            for month in self.report_months().await? {
+                let db = outcomes_db(&month);
+                let id = report_doc_id(&job_id);
+                let Some(stored) = self
+                    .view
+                    .couch
+                    .get::<ReportDoc>(&db, &id)
+                    .await
+                    .map_err(internal)?
+                else {
+                    continue;
+                };
+                self.allow(&caller, "read", &self.host_resource(&stored.doc.host_id))?;
+                let mut response = api::GetReplOutputResponse::new();
+                if let Some(raw) = &stored.doc.raw {
+                    response.set_truncated(raw.truncated);
+                    response.set_output_bytes(raw.output_bytes);
+                    if raw.kept_bytes > 0
+                        && let Some(bytes) = self
+                            .view
+                            .couch
+                            .get_attachment(&db, &id, regencylib::model::OUTPUT_ATTACHMENT)
+                            .await
+                            .map_err(internal)?
+                    {
+                        response.set_output(bytes);
+                    }
+                }
+                return Ok(Response::new(response));
+            }
+            Err(Status::not_found("no such report within retention"))
+        }
+        .instrument(rpc_span("GetReplOutput"))
+        .await
+        .pipe(|r| self.done("GetReplOutput", started, r))
     }
 
     async fn issue_enrollment_token(

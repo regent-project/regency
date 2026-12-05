@@ -83,6 +83,24 @@ pub fn design(db: &str) -> Value {
             "by_state".into(),
             json!({ "map": "function (doc) { if (doc.type === 'job') emit([doc.state, doc.created_at], null); }" }),
         );
+        // D34: REPL commands, apart from regular jobs
+        views.insert(
+            "repl_by_host".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'job' && doc.repl) emit([doc.host_id, doc.created_at], null); }" }),
+        );
+        views.insert(
+            "repl_by_session".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'job' && doc.repl) emit([doc.repl.session_id, doc.created_at], null); }" }),
+        );
+        // one row per (session, principal) with group=true: count, first and
+        // last command (Unix ms)
+        views.insert(
+            "repl_sessions".into(),
+            json!({
+                "map": "function (doc) { if (doc.type === 'job' && doc.repl) emit([doc.repl.session_id, doc.repl.principal], Date.parse(doc.created_at)); }",
+                "reduce": "_stats",
+            }),
+        );
     } else if db.starts_with(OUTCOMES_PREFIX) {
         views.insert(
             "by_host".into(),
@@ -91,6 +109,15 @@ pub fn design(db: &str) -> Value {
         views.insert(
             "by_origin".into(),
             json!({ "map": "function (doc) { if (doc.type === 'report') emit([doc.origin, doc.finished_at], null); }" }),
+        );
+        // D34
+        views.insert(
+            "repl_by_host".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'report' && doc.repl) emit([doc.host_id, doc.finished_at], null); }" }),
+        );
+        views.insert(
+            "repl_by_session".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'report' && doc.repl) emit([doc.repl.session_id, doc.finished_at], null); }" }),
         );
     } else if db == DB_STATE {
         views.insert(

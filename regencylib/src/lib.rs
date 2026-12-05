@@ -27,6 +27,7 @@ pub mod passwords;
 pub mod policy;
 pub mod process;
 pub mod recurrence;
+pub mod repl;
 pub mod security;
 pub mod selector;
 pub mod services;

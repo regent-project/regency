@@ -8,7 +8,9 @@
 //! - Actions: `read`, and one per command (D10/D17): `assess` / `apply` (run
 //!   and schedules, per resolved host, D16), `cancel`, `schedule.upsert`, …
 //! - Shipped role templates (always loaded): groups `viewers`, `operators`
-//!   (Assess, cancel), `enforcers` (+ Apply), `admins` (everything).
+//!   (Assess, cancel), `enforcers` (+ Apply), `admins` (everything). D34:
+//!   operators and enforcers get `repl.run` (REPL Regent / Ansible, with
+//!   their own `assess` / `apply`); only admins get `repl.raw` (raw shell).
 //! - The bootstrap admin is always permitted (lockout guard).
 //!
 //! Live-view filtering evaluates each host once per subscription and caches
@@ -35,11 +37,11 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ),
     (
         "builtin-operator",
-        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"assess", Action::"cancel"], resource);"#,
+        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"assess", Action::"cancel", Action::"repl.run"], resource);"#,
     ),
     (
         "builtin-enforcer",
-        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"assess", Action::"apply", Action::"cancel"], resource);"#,
+        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"assess", Action::"apply", Action::"cancel", Action::"repl.run"], resource);"#,
     ),
     (
         "builtin-admin",
@@ -411,6 +413,13 @@ mod tests {
         assert!(authz.is_authorized(&operator, "assess", &h));
         assert!(!authz.is_authorized(&operator, "apply", &h));
         assert!(authz.is_authorized(&enforcer, "apply", &h));
+        // D34: the REPL's engine modes follow assess / apply; raw is admin only
+        assert!(!authz.is_authorized(&viewer, "repl.run", &h));
+        assert!(authz.is_authorized(&operator, "repl.run", &h));
+        assert!(authz.is_authorized(&enforcer, "repl.run", &h));
+        assert!(!authz.is_authorized(&enforcer, "repl.raw", &h));
+        let admin = Principal::user("a", &["admins"]);
+        assert!(authz.is_authorized(&admin, "repl.raw", &h));
         assert!(!authz.is_authorized(&nobody, "read", &h));
         assert!(authz.is_authorized(
             &Principal::user("admin", &[]),

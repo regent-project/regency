@@ -45,6 +45,8 @@ pool = "default"
 # Apply runs run at once, every partition together (one connection to its host
 # each; the others wait, still pending)
 # apply_concurrency = 16
+# REPL commands run at once (REPL mode, apart from regular tasks)
+# repl_concurrency = 16
 # SSH identity of this runner, generated at first start (ed25519) when
 # missing; its public key is shown in the web UI (Add hosts) to authorize it
 # on hosts (D25)

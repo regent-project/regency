@@ -171,6 +171,11 @@ pub struct RunnerSection {
     /// overwhelm SSH servers, bastions or the runner itself. 0 reads as 1.
     #[serde(default = "default_concurrency")]
     pub apply_concurrency: u16,
+    /// D34: REPL commands run at once by this runner (prefetch of the pool's
+    /// REPL queue), apart from regular tasks: a REPL session never takes
+    /// their slots. 0 reads as 1.
+    #[serde(default = "default_concurrency")]
+    pub repl_concurrency: u16,
     /// D7 look-back on `regency.control`: longest task TTL + consumer_timeout.
     #[serde(default = "default_lookback")]
     pub control_lookback_sec: u64,
@@ -223,6 +228,7 @@ impl Default for RunnerSection {
             assess_concurrency: default_concurrency(),
             apply_prefetch: default_apply_prefetch(),
             apply_concurrency: default_concurrency(),
+            repl_concurrency: default_concurrency(),
             control_lookback_sec: default_lookback(),
             shutdown_grace_sec: default_grace(),
             lock_retry_sec: default_lock_retry(),

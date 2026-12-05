@@ -159,6 +159,7 @@ mod tests {
         );
         let runner = for_service("runner").unwrap();
         assert!(allows(&runner.read, "regency.tasks.default.assess"));
+        assert!(allows(&runner.read, "regency.tasks.default.repl"));
         assert!(allows(&runner.read, "regency.control"));
         assert!(allows(&runner.configure, "runner.lock.default.256.part-3"));
         assert!(!allows(&runner.write, "regency.tasks"));

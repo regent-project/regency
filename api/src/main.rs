@@ -8,6 +8,7 @@ mod auth;
 mod config;
 mod convert;
 mod live;
+mod repl;
 mod view;
 
 use std::sync::Arc;

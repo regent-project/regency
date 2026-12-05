@@ -47,6 +47,7 @@ Templates with every key: `packaging/config/<service>.toml` in the repository.
 | `[runner] assess_concurrency` | 16 | parallel assessments |
 | `[runner] apply_prefetch` | 4 | Apply tasks taken ahead, per owned partition |
 | `[runner] apply_concurrency` | 16 | Apply runs run at once by the runner, all partitions together (one connection to its host each); the others wait, still pending |
+| `[runner] repl_concurrency` | 16 | REPL commands run at once by the runner, apart from regular tasks (they never take their slots) |
 | `[runner] control_lookback_sec` | 86400 | how far back cancels are read at start |
 | `[runner] shutdown_grace_sec` | 60 | time left to running tasks on stop |
 | `[runner] ssh_key` | unset | the runner's SSH key file (OpenSSH, public key in `<file>.pub`), generated (ed25519) when missing; its public key is shown by **Hosts → Add host** |

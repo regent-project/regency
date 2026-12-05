@@ -319,6 +319,10 @@ pub fn job_summary(doc: &JobDoc) -> api::JobSummary {
         summary.set_report_month(report.month.as_str());
     }
     summary.set_states_json(serde_json::to_string(&doc.states).unwrap_or_default());
+    if let Some(repl) = &doc.repl {
+        summary.set_repl(crate::repl::info_to(repl));
+    }
+    summary.set_terminal_refused(doc.terminal_refused);
     summary
 }
 

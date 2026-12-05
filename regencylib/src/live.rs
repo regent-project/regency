@@ -216,6 +216,107 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReportLiveRequest, String> {
     ReportLiveRequest::parse(bytes).map_err(|e| format!("{e:?}"))
 }
 
+/// First byte of an encoded [`crate::proto::ReplOutputBatch`] (field 15,
+/// length-delimited).
+const REPL_OUTPUT_TAG: u8 = 0x7A;
+
+/// What a `regency.live` message holds.
+pub enum LiveBatch {
+    Sdk(ReportLiveRequest),
+    /// D34: raw REPL output.
+    ReplOutput(crate::proto::ReplOutputBatch),
+}
+
+/// Decode any `regency.live` message.
+pub fn decode_live(bytes: &[u8]) -> Result<LiveBatch, String> {
+    if bytes.first() == Some(&REPL_OUTPUT_TAG) {
+        crate::proto::ReplOutputBatch::parse(bytes)
+            .map(LiveBatch::ReplOutput)
+            .map_err(|e| format!("{e:?}"))
+    } else {
+        decode_batch(bytes).map(LiveBatch::Sdk)
+    }
+}
+
+/// D34: chunks of raw output waiting for the forwarder (beyond: dropped from
+/// the live view; the report keeps the output anyway).
+const RAW_QUEUE: usize = 1024;
+/// A raw output batch leaves at this size…
+const RAW_BATCH_BYTES: usize = 32 * 1024;
+
+/// D34: forwards a raw REPL command's output to `regency.live` in batches
+/// (≤ 32 KiB or 200 ms). [`RawForwarder::push`] never waits.
+pub struct RawForwarder {
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl RawForwarder {
+    /// Ends when the forwarder is dropped (after sending what is left).
+    pub fn spawn(
+        link: LiveLink,
+        job_id: String,
+        host_id: String,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel(RAW_QUEUE);
+        let task = tokio::spawn(forward_raw(rx, link, job_id, host_id));
+        (Self { tx }, task)
+    }
+
+    pub fn push(&self, chunk: &[u8]) {
+        let _ = self.tx.try_send(chunk.to_vec());
+    }
+}
+
+async fn forward_raw(
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    link: LiveLink,
+    job_id: String,
+    host_id: String,
+) {
+    let mut seq = 0u64;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    let send = |seq: &mut u64, data: &mut Vec<u8>| {
+        if data.is_empty() {
+            return;
+        }
+        *seq += 1;
+        let mut chunk = crate::proto::ReplOutputChunk::new();
+        chunk.set_job_id(job_id.as_str());
+        chunk.set_host_id(host_id.as_str());
+        chunk.set_seq(*seq);
+        chunk.set_at_ms(chrono::Utc::now().timestamp_millis());
+        chunk.set_data(std::mem::take(data));
+        let mut batch = crate::proto::ReplOutputBatch::new();
+        batch.chunks_mut().push(chunk);
+        if let Ok(bytes) = batch.serialize() {
+            link.send(bytes);
+        }
+    };
+    loop {
+        let next = match deadline {
+            Some(at) => tokio::select! {
+                next = rx.recv() => next,
+                _ = tokio::time::sleep_until(at) => {
+                    send(&mut seq, &mut pending);
+                    deadline = None;
+                    continue;
+                }
+            },
+            None => rx.recv().await,
+        };
+        let Some(bytes) = next else { break };
+        pending.extend_from_slice(&bytes);
+        if pending.len() >= RAW_BATCH_BYTES {
+            send(&mut seq, &mut pending);
+            deadline = None;
+        } else if deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + BATCH_DELAY);
+        }
+    }
+    send(&mut seq, &mut pending);
+}
+
 /// Follow `regency.live` from `now - lookback` until `cancel`, calling
 /// `on_batch` with each batch's bytes; resubscribes on errors.
 /// `on_ready(true)` once subscribed.
@@ -278,14 +379,17 @@ pub async fn follow(
     }
 }
 
-/// The `run_log_max_bytes` setting (D24), kept current from
-/// `regency_settings`.
+/// The `run_log_max_bytes` setting (D24) and, D34, `repl_output_max_bytes`,
+/// kept current from `regency_settings`.
 #[derive(Clone)]
-pub struct RunLogLimit(Arc<AtomicU64>);
+pub struct RunLogLimit(Arc<AtomicU64>, Arc<AtomicU64>);
 
 impl Default for RunLogLimit {
     fn default() -> Self {
-        Self(Arc::new(AtomicU64::new(DEFAULT_RUN_LOG_MAX_BYTES)))
+        Self(
+            Arc::new(AtomicU64::new(DEFAULT_RUN_LOG_MAX_BYTES)),
+            Arc::new(AtomicU64::new(crate::repl::DEFAULT_OUTPUT_MAX_BYTES)),
+        )
     }
 }
 
@@ -296,6 +400,11 @@ impl RunLogLimit {
 
     pub fn set(&self, limit: u64) {
         self.0.store(limit, Ordering::Relaxed);
+    }
+
+    /// D34: output kept per host of a raw REPL command.
+    pub fn repl_output(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
     }
 
     /// Follow the settings document until `cancel` (the default applies until
@@ -328,6 +437,11 @@ impl RunLogLimit {
                         info!(run_log_max_bytes = value, "run log limit");
                     }
                     limit.set(value);
+                    let repl = settings.repl_output_max_bytes();
+                    if repl != limit.repl_output() {
+                        info!(repl_output_max_bytes = repl, "REPL output limit");
+                    }
+                    limit.1.store(repl, Ordering::Relaxed);
                 },
                 || {},
             )
@@ -391,5 +505,24 @@ mod tests {
             small.to_proto_bytes().unwrap(),
             "within the limit: unchanged"
         );
+    }
+
+    #[test]
+    fn raw_output_batches_are_told_apart_from_sdk_ones() {
+        let mut chunk = crate::proto::ReplOutputChunk::new();
+        chunk.set_job_id("repl:s:c:h");
+        chunk.set_data(b"\x1b[31mred\xff".to_vec());
+        let mut batch = crate::proto::ReplOutputBatch::new();
+        batch.chunks_mut().push(chunk);
+        let bytes = batch.serialize().unwrap();
+        assert_eq!(bytes[0], REPL_OUTPUT_TAG);
+        // a reader that only knows SDK batches sees no update in it
+        assert_eq!(decode_batch(&bytes).unwrap().updates().len(), 0);
+        let LiveBatch::ReplOutput(back) = decode_live(&bytes).unwrap() else {
+            panic!("read as an SDK batch");
+        };
+        assert_eq!(back.chunks().get(0).unwrap().data(), b"\x1b[31mred\xff");
+        let sdk = ReportLiveRequest::new().serialize().unwrap();
+        assert!(matches!(decode_live(&sdk).unwrap(), LiveBatch::Sdk(_)));
     }
 }

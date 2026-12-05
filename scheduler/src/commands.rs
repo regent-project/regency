@@ -5,8 +5,10 @@ use std::collections::BTreeSet;
 
 use lapin::message::Delivery;
 use regencylib::amqp::Handled;
-use regencylib::messages::{Command, CommandBody, run_key};
+use regencylib::messages::{Command, CommandBody, RunCommand, run_key};
+use regencylib::repl::{ReplAction, ReplRequest};
 use regencylib::selector::resolve;
+use regent_sdk::task::Mode;
 use tracing::{Instrument, error, info, info_span, warn};
 
 use crate::dispatch::{Body, Dispatcher, Plan};
@@ -25,6 +27,9 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
     };
     let span = info_span!("run", command_id = %command.command_id, principal = %command.issued_by);
     async {
+        if let Some(request) = &run.repl {
+            return repl(state, dispatcher, &command, run, request).await;
+        }
         let assignments = state.assignments();
         // D30: a run selecting assignments runs those only; otherwise every
         // assignment of each host
@@ -86,4 +91,54 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
     }
     .instrument(span)
     .await
+}
+
+/// D34: a REPL command, one task per selected host (no assignment, no
+/// effective state: the command itself).
+async fn repl(
+    state: &State,
+    dispatcher: &Dispatcher,
+    command: &Command,
+    run: &RunCommand,
+    request: &ReplRequest,
+) -> Handled {
+    let (hostdefs, assignments) = state.hosts();
+    let resolution = resolve(
+        &run.selector,
+        &hostdefs,
+        &assignments,
+        &dispatcher.pools,
+        run.pool.as_deref(),
+    );
+    for host_id in resolution.conflicting.iter().chain(&resolution.unknown) {
+        warn!(host_id = %host_id, "host skipped (conflicting definitions or unknown)");
+    }
+    let mode = match request.action {
+        ReplAction::Raw { line: _, pty: _ } => Mode::Apply,
+        ReplAction::Regent(_) | ReplAction::Ansible(_) => run.mode,
+    };
+    match dispatcher
+        .dispatch_repl(
+            &resolution.targets,
+            request,
+            mode,
+            &command.command_id,
+            command.issued_at,
+        )
+        .await
+    {
+        Ok(published) => {
+            info!(
+                published,
+                session_id = %request.info.session_id,
+                kind = request.info.kind.as_str(),
+                "REPL command expanded"
+            );
+            Handled::Ack
+        }
+        Err(e) => {
+            warn!(error = %e, "REPL command expansion failed, retried");
+            Handled::Requeue
+        }
+    }
 }

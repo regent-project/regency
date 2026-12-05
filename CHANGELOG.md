@@ -8,84 +8,74 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.10.0
+# Release v0.11.0
 
-**Automation engines: Ansible next to Regent.** A host is now checked by
-one automation engine: **Regent** (regent-sdk's attributes, as before) or
-**Ansible**. An Ansible desired state is a role and its vars; an
-assignment stacks them like any desired state (roles run in stack order,
-vars merged shallow, last wins, as Ansible does), and runners run
-`ansible-playbook` against the host: check mode for Assess, a normal run
-for Apply. Roles come from the Git source itself (`roles/`,
-`requirements.yml`, `collections/` next to regency's folders, at the
-source's last synced commit), so an existing Ansible repository only needs
-regency's folders added. Built on regent-sdk 0.28.2 (0.28.0 could not
-prepare a second commit of a source for Ansible; 0.28.1 got the runner's
-address penalized by the hosts' sshd, OpenSSH 9.8+, when it checked their
-host keys).
+**REPL mode.** A *REPL mode* button on the live view freezes the map
+(every host in one grey, nothing moves) and opens a console in the right
+panel, like ansible-console: pick hosts with a label selector or by
+clicking them on the map, then run, on every selected host independently,
+one **Regent** attribute (Builder or YAML, Assess / Apply), one **Ansible**
+module call (`apt name=htop state=present`, Check / Run), or **raw** shell
+commands typed in a terminal. A raw command runs as typed in an SSH
+session: in a pseudo-terminal, with no automation engine and no host lock;
+its output is kept as received (colours included) and shown as a terminal
+would (when a host refuses the terminal, e.g. an SSH key with `no-pty`,
+the command still runs without one, as `ssh -t` does, and the result says
+*no terminal*). Results appear in a panel over the bottom of the map: on
+the left the live progress bar, label filters, label statistics per
+outcome and the matching hosts, grouped by identical answers (like
+`clush -b`); on the right the output of the group or host looked at. Each
+host is marked on the map. REPL commands run in the background of regular
+jobs (their own queue and runner slots; a command not picked up within 60 s
+expires) and are kept apart: never on the Jobs page, never a host's colour,
+with their own history per host and an *Activity → REPL sessions* page.
+The live view gains a second display, **By labels**: hosts in nested boxes
+by the values of the label keys you choose.
 
-**Upgrading:** additive, no migration. Hosts default to the Regent engine.
-To run Ansible, deploy runners with ansible-core (the `runner-ansible`
-image, or `ansible-core` installed next to the runner package): hosts bound
-to Ansible go to the pool `ansible` unless their definition names one.
-Upgrade every service together (tasks and catalog items carry regent-sdk
-0.28's serde layout).
+Built on regent-sdk 0.30.0.
+
+**Upgrading:** additive, no migration. Raw commands need the new Cedar
+action `repl.raw` (admins only in the shipped roles); Regent / Ansible
+commands need `repl.run` (operators and enforcers, with their own Assess /
+Apply rights). Restart the recorder once so the new CouchDB views exist.
 
 ## scheduler
 
-- Builds the task of each (host, assignment) for the assignment's engine:
-  an Ansible task runs the stack's roles at the content source's last
-  synced commit (skipped while that source was never synced).
-- Assignments of another engine than a host's are never run on it
-  (metric label `incompatible_engine`).
-- `[scheduler] ansible_pool` (default `ansible`): pool of Ansible-bound
-  hosts whose definition names none. An ad hoc run of the other engine
-  goes to that engine's default pool.
-- The task header carries the task's engine.
+- Expands REPL commands into one task per selected host on the pool's new
+  REPL queue (`regency.tasks.<pool>.repl`, 60 s TTL): raw commands as raw
+  tasks, Regent / Ansible ones as ad hoc tasks whose host lock waits at most
+  10 s (they report the host busy instead of waiting for a regular job).
 
 ## runner
 
-- Runs Ansible tasks when `ansible-playbook` is found (`ansible-playbook
-  --version` at startup); advertises its engines and Ansible version in its
-  instance status. Without it, Ansible tasks get regent-sdk's
-  `EngineUnavailable` report.
-- New `[ansible]` section: `program_dir`, `content_cache` (default
-  `/var/lib/regency/runner/ansible-cache`), `cache_revisions`,
-  `galaxy_servers` (tokens as secret references), `keyring`,
-  `cancel_grace_sec`, `diff_max_bytes`.
-- Galaxy rules from the external security level: `https` servers and
-  pinned `requirements.yml` versions from level 2, collection signatures at
-  level 3 (an Ansible runner refuses to start at level 3 without
-  `[ansible] keyring`).
-- Packages recommend `ansible-core`; the systemd unit sets `HOME` to the
-  runner's state directory (Ansible writes `~/.ansible`).
+- Consumes its pool's REPL queue apart from regular tasks, with its own
+  slots: `[runner] repl_concurrency` (default 16).
+- Runs raw commands through regent-sdk's `run_raw` (pseudo-terminal, no
+  engine, no host lock); their output goes to the live view as it comes and
+  with the report, cut at the `repl_output_max_bytes` setting. A host
+  refusing the pseudo-terminal still runs the command, without one; the
+  report says so. A raw command
+  handed back by a runner is never run again (it may have run already).
+- Regent / Ansible REPL commands stop at their time limit (`timeout`
+  built-in, default 60 s).
 
 ## recorder
 
-- New compliance `partially_assessed`: an Ansible assessment found nothing
-  to change but could not check every task (check mode skips `command` /
-  `shell`); its items are the unchecked tasks.
-- Report documents keep the engine that ran (`engine`: kind and version);
-  agent-based hosts' agent records keep their engine.
-- On each sync of a Git source, writes the catalog item
-  `source_revision:<source>` when the commit changes (scheduler and api
-  read the roles' commit from the catalog).
+- Records REPL commands (job and report documents with their REPL block;
+  raw output as the report's `output.bin` attachment) without touching the
+  host's document; new views `repl_by_host`, `repl_by_session`,
+  `repl_sessions`.
 
 ## api
 
-- `HostSummary`: `engine`, `incompatible_assignments` (assignments
-  selecting the host but bound to another engine).
-- `GetEffectiveState` / `ComposeStates`: Ansible compositions (roles in run
-  order, merged vars, what each comes from, warnings).
-- `RunNow` ad hoc: an Ansible role (`!Ansible {Role, Vars, Content}`) as
-  well as attributes.
-- Catalog checks: an Ansible desired state names the Git source holding
-  its role; a stack never mixes engines.
-- Live view: Ansible tasks as `step_started` / `step_finished` entries.
-- Fixed: on a busy fleet, live views of hosts (`WatchHosts`: the map, the
-  Hosts page) kept hosts' former assignments and labels after a catalog
-  change (a new assignment, a relabelled host) until the page was
-  reloaded: a host change arriving first hid the catalog change.
+- New RPCs `ReplRun`, `ListReplSessions`, `ListReplHistory`,
+  `GetReplOutput`; `WatchLive` follows a REPL session (`session_id`) and
+  carries raw output (`raw_output` entries).
+- REPL jobs only appear in streams that name them (their job or session):
+  not on the map, the Jobs page, host histories or host live views.
+- Cedar actions `repl.run` and `repl.raw`; setting `repl_output_max_bytes`.
+- `JobSummary.terminal_refused` and `ReplEntry.terminal_refused`: a raw
+  command that ran without a terminal.
 
 ## agent-gateway
 
@@ -93,37 +83,32 @@ No change.
 
 ## sourcesync
 
-- `hosts/*.yaml`: `Engine: Ansible` (file level or per host; default
-  `Embedded`, shown as Regent).
-- `desired_states/*.yaml`: an Ansible role and its vars (`!Ansible` with
-  `Role`, `Vars`), taken from the source's own `roles/`.
+No change.
 
 ## regencyctl
 
-- Fixed: `init` refused the shipped configurations ("unknown service account
-  [accounts.agent_gateway]") since 0.9.0, so a new all-in-one never became
-  ready. `[accounts.agent_gateway]` and `[accounts.agent-gateway]` now name
-  the same account, and its CouchDB user is created again.
+No change (the runner's existing queue rights cover the REPL queue).
 
 ## frontend
 
-- Engine badge on every host (map, hover tip, host panel): **R** for
-  Regent, **A** for Ansible.
-- `partially_assessed`: the compliant colour, hatched.
-- Hosts selected by an assignment of another engine: greyed in the
-  matching-hosts lists, faint dashed links on the map.
-- Desired states: Regent attributes or an Ansible role (role, Git source,
-  vars as YAML). Assignments and host panels show Ansible stacks (roles,
-  merged vars, where each comes from).
-- Host definitions and the Add host dialog (SSH): engine selector.
-- Ad hoc dialog: an *Ansible* tab, and a warning when the run's engine
-  differs from some hosts'.
-- Live view and run logs show Ansible tasks with their status.
+- *REPL mode* on the live view: frozen map, targets by selector or click,
+  Regent / Ansible / Raw details, a terminal (history, `cd`, `timeout`,
+  `clear`, `hosts`, `history`, `help`, Ctrl+C, Ctrl+L) and a result dot per
+  host; results in a panel over the bottom of the map, in two columns:
+  live outcome bar (a click on a part filters on it), label filters
+  (suggesting only the session's hosts), label statistics per outcome
+  (click a label to filter on it) and matching hosts grouped by identical
+  answers on the left, the output of the group or host looked at on the
+  right; explanations as tooltips.
+- Live view *By labels*: hosts in nested boxes by the values of chosen
+  label keys (drag to reorder), assignments' cards on request, their links
+  drawn for the cards clicked.
+- Label filters (REPL, assignments, Hosts page): key-value pairs as chips,
+  with autocompletion of keys, operators and values (no braces, no
+  Builder / Code switch).
+- Host page: *REPL history*. *Activity → REPL sessions*.
+- Settings: REPL output kept per host.
 
 ## all-in-one
 
-- Starts an Ansible runner (pool `ansible`) when `ansible-playbook` is
-  installed; `regencyctl init` declares the pool `ansible`.
-- New image target `runner-ansible` (ansible-core, `ansible.posix`,
-  `community.general`); the Helm chart can deploy those runners
-  (`services.runnerAnsible.enabled`).
+- Every change above.

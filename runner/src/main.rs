@@ -20,7 +20,7 @@ use regencylib::amqp::{Handled, Publisher, closed, connect_retrying, consume, co
 use regencylib::control::{self, Cancels};
 use regencylib::shard::{self, ShardSpec, Watchdog};
 use regencylib::telemetry::{Health, counter, gauge, shutdown_signal};
-use regencylib::topology::{self, apply_queue, assess_queue};
+use regencylib::topology::{self, apply_queue, assess_queue, repl_queue};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -253,6 +253,22 @@ async fn run(
                 },
             )
         };
+        // D34: REPL commands, on their own queue and slots
+        let (repl_name, repl_tag) = (repl_queue(&pool), format!("{name}/repl"));
+        let repl = {
+            let executor = executor.clone();
+            consume(
+                &connection,
+                &repl_name,
+                &repl_tag,
+                config.runner.repl_concurrency.max(1),
+                &session,
+                move |delivery| {
+                    let executor = executor.clone();
+                    async move { executor.handle_repl(delivery).await }
+                },
+            )
+        };
         let reach = apply_partitions(
             &config,
             &pool,
@@ -264,6 +280,7 @@ async fn run(
         );
         tokio::select! {
             result = assess => if let Err(e) = result { warn!(error = %e, "assess consumer stopped") },
+            result = repl => if let Err(e) = result { warn!(error = %e, "REPL consumer stopped") },
             _ = reach => {}
             _ = stop_tasks.cancelled() => {}
         }

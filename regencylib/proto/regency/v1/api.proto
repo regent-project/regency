@@ -73,6 +73,15 @@ service Regency {
 
   // --- built-in CA (D13): not a command, api signs the token itself
   rpc IssueEnrollmentToken(IssueEnrollmentTokenRequest) returns (IssueEnrollmentTokenResponse);
+
+  // --- D34 REPL mode: commands typed on a host selection, run in the
+  // background of regular jobs and kept apart from them. Their jobs are
+  // followed with WatchJobs (origin = session id) and WatchLive (raw output:
+  // `raw_output` entries).
+  rpc ReplRun(ReplRunRequest) returns (Accepted);
+  rpc ListReplSessions(ListReplSessionsRequest) returns (ListReplSessionsResponse);
+  rpc ListReplHistory(ListReplHistoryRequest) returns (ListReplHistoryResponse);
+  rpc GetReplOutput(GetReplOutputRequest) returns (GetReplOutputResponse);
 }
 
 // ------------------------------------------------------------ common
@@ -218,6 +227,11 @@ message JobSummary {
   string error = 9;
   string report_month = 10;
   string states_json = 11;  // {"RUNNING": "2026-…", …}
+  // D34: a REPL command (only in streams following its job or its session)
+  ReplCommandInfo repl = 12;
+  // D34: a raw command's host refused the pseudo-terminal: it ran without
+  // one (as `ssh -t` does); only known over SSH
+  bool terminal_refused = 13;
 }
 
 message WatchJobsRequest {
@@ -274,8 +288,8 @@ message LiveEntry {
   int64 at = 5;                // Unix ms
   // attribute_started, attribute_assessed, remediation_started,
   // remediation_finished, command_started, output, command_finished,
-  // step_started, step_finished (D33), cancelled, dropped, unknown (from a
-  // newer regent-sdk)
+  // step_started, step_finished (D33), cancelled, dropped, raw_output (D34),
+  // unknown (from a newer regent-sdk)
   string kind = 6;
   int64 attribute_index = 7;   // attribute (or step, D33) being handled; -1 if none
   string attribute = 8;        // its name (a step's: `role : task`)
@@ -291,12 +305,16 @@ message LiveEntry {
   string verdict = 12;
   uint64 count = 13;           // non_compliant: remediations; dropped: updates lost
   optional int64 return_code = 14;  // command_finished; absent if it could not run
+  // D34, kind `raw_output`: a raw REPL command's terminal bytes, as received
+  // (`seq` numbers these chunks per job).
+  bytes data = 15;
 }
 
 message WatchLiveRequest {
   oneof target {
     string job_id = 1;
-    string host_id = 2;  // every job of the host
+    string host_id = 2;  // every job of the host (REPL commands left out, D34)
+    string session_id = 3;  // D34: every command of a REPL session
   }
 }
 
@@ -671,4 +689,102 @@ message SetServiceConfigRequest {
   string service = 2;
   string pool = 3;
   string settings_json = 4;  // replaces the document; {} removes it
+}
+
+// ------------------------------------------------------------ REPL (D34)
+
+enum ReplKind {
+  REPL_KIND_UNSPECIFIED = 0;
+  REPL_KIND_RAW = 1;       // a shell command line, as typed (no engine)
+  REPL_KIND_REGENT = 2;    // attributes (YAML)
+  REPL_KIND_ANSIBLE = 3;   // one Ansible module call
+}
+
+message ReplCommandInfo {
+  string session_id = 1;
+  ReplKind kind = 2;
+  string input = 3;        // as typed
+  string cwd = 4;          // raw: working directory ("" = login directory)
+  string principal = 5;
+  uint32 timeout_sec = 6;  // 0 = default (60 s)
+}
+
+message ReplRunRequest {
+  string command_id = 1;
+  string session_id = 2;
+  HostSelector selector = 3;
+  ReplKind kind = 4;
+  Mode mode = 5;            // REGENT / ANSIBLE (Assess = Ansible's check mode); RAW: ignored
+  // RAW: the command line. REGENT: one attribute, a list, or a desired state
+  // (YAML). ANSIBLE: `module args` (ansible-console syntax) or YAML
+  // `{Module, Args}`.
+  string input = 6;
+  string cwd = 7;           // RAW
+  uint32 cols = 8;          // RAW: terminal size (default 80 × 24)
+  uint32 rows = 9;
+  bool become = 10;         // ANSIBLE (one-line form)
+  uint32 timeout_sec = 11;  // 0 = default (60 s)
+  string pool = 12;         // optional runner pool override
+}
+
+message ListReplSessionsRequest {
+  uint32 limit = 1;         // default 100
+}
+
+message ReplSession {
+  string session_id = 1;
+  string principal = 2;
+  int64 started_at = 3;     // Unix ms, first command
+  int64 last_at = 4;        // Unix ms, last command
+  uint64 jobs = 5;          // commands × hosts
+}
+
+message ListReplSessionsResponse {
+  repeated ReplSession sessions = 1;  // most recent first
+}
+
+message ListReplHistoryRequest {
+  oneof target {
+    string host_id = 1;
+    string session_id = 2;
+  }
+  uint32 limit = 3;         // default 200
+}
+
+// One command on one host.
+message ReplEntry {
+  string job_id = 1;
+  string host_id = 2;
+  string state = 3;         // job state (D7)
+  int64 created_at = 4;     // Unix ms
+  int64 finished_at = 5;    // Unix ms, 0 while not finished
+  ReplCommandInfo repl = 6;
+  Mode mode = 7;
+  // raw: succeeded, failed, cancelled, error; REGENT / ANSIBLE: the report's
+  // compliance (compliant, remediated, …)
+  string result = 8;
+  string error = 9;
+  optional uint32 exit_status = 10;   // raw
+  string signal = 11;                 // raw
+  string stopped = 12;                // raw: cancelled / timed_out
+  uint64 output_bytes = 13;           // raw: printed (kept or not)
+  bool truncated = 14;                // raw: output cut at repl_output_max_bytes
+  bytes preview = 15;                 // raw: beginning of the output
+  string report_month = 16;
+  string items_json = 17;             // REGENT / ANSIBLE: changes or remediations (SDK JSON array)
+  bool terminal_refused = 18;         // raw: ran without a terminal (the host refused one)
+}
+
+message ListReplHistoryResponse {
+  repeated ReplEntry entries = 1;  // most recent first
+}
+
+message GetReplOutputRequest {
+  string job_id = 1;
+}
+
+message GetReplOutputResponse {
+  bytes output = 1;          // terminal bytes, as received
+  bool truncated = 2;
+  uint64 output_bytes = 3;   // printed in all
 }

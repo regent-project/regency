@@ -1,0 +1,157 @@
+# REPL mode
+
+REPL mode is regency's console, like `ansible-console`: you pick hosts, then
+type commands that run on every one of them independently. It is meant for
+investigating and one-off fixes, not for managing hosts: desired states,
+assignments and schedules stay the way to do that.
+
+## Entering and leaving
+
+On the live view, **REPL mode** (toolbar) freezes the map: every host is
+drawn in one grey whatever its state, and nothing moves or appears until you
+leave. The right panel becomes the console. **Exit REPL** (or the toolbar
+button again) brings the map back to life. Commands still running go on and
+stay in the history. The address keeps `?repl=1`, so a reload stays in REPL
+mode.
+
+## 1. Targets
+
+- **Label filters**: label filters, as in Grafana's Loki stream selector: key-value pairs
+  (`env = "prod"`), each shown as a chip once set, no braces. Type a pair, or
+  let the suggestions guide you: label keys, then operators, then the key's
+  known values, each with how many hosts have it (↑ / ↓, Enter or Tab to
+  accept, Ctrl+Space to show them again). A pair becomes a chip when a value
+  is picked or when you press Enter (`env=prod` works too); click a chip to
+  edit it, × to remove it, Backspace in the empty field to take the last one
+  back.
+- **Clicks on the map**: a click adds or removes a host. Clicked hosts are
+  listed as chips and added to what the selector matches.
+
+Selected hosts are ringed on the map. Hosts that match but no runner can
+reach are crossed out (⊘), with the reason on hover. These are agent-based
+hosts without a host definition, and hosts defined differently by two
+sources. The count shown is a preview; the api resolves the selection again
+when you send.
+
+A command goes to every selected host at once, however many there are.
+
+## 2. Mode
+
+| Mode | Runs | Buttons |
+|---|---|---|
+| **Regent** | one attribute (or a few), with the Builder or as YAML | Assess, Apply |
+| **Ansible** | one module call: `apt name=htop state=present` (a name without a dot gets `ansible.builtin.`), or YAML `Module:` / `Args:` / `Become:` | Check (check mode), Run |
+| **Raw** | shell commands typed in a terminal | Enter |
+
+Regent and Ansible commands run on any host, whatever its engine binding.
+Ansible ones go to the Ansible runner pool and can use the modules of the
+runner's collections (no repository). They are ad hoc: their results never
+change a host's colour.
+
+## Raw commands
+
+A raw command runs **as typed**, as in `ssh -t host '<command>'`: through the
+login user's shell, in a pseudo-terminal, with no automation engine. Type
+`sudo` yourself when you need it; it must not ask for a password. The output
+is kept as received, colours included, and shown as a terminal would.
+
+- **No host lock**: like a person logged in on the host, a raw command may
+  run during a regular job.
+- **Independent lines**: each line is its own session. Only the directory
+  carries over (`cd`), not variables, aliases or background jobs.
+- **No input**: keystrokes do not reach a running command. A program waiting
+  for input runs until its time limit or Ctrl+C.
+- **Never twice**: a command handed back by a runner (runner stopped, broker
+  link lost) is not run again, since it may have run already. It is reported
+  as not run.
+
+The right panel holds the **targets**, the **mode** and the **action** (for
+raw commands, the terminal's prompt). Built-in answers appear under the
+prompt.
+
+Built-ins, handled by the console itself:
+
+| Built-in | Does |
+|---|---|
+| `cd <dir>` | runs `cd <dir> && pwd` on the hosts; the prompt moves when they all agree |
+| `timeout <30s\|10m\|1h>` | time limit of the next commands (default 60 s, at most 24 h) |
+| `clear` (Ctrl+L) | clears the terminal (not the history) |
+| `hosts` | lists the selected hosts |
+| `history` | lists the lines typed in this browser (↑ / ↓ browse them) |
+| `help` | this summary |
+
+Ctrl+C interrupts the running command: Ctrl+C is written to its terminal,
+and the session is closed 5 s later if the command is still running.
+
+## Results
+
+Results appear in a panel over the bottom of the map (drag its top edge
+to resize it; the map keeps its size and zoom), in two columns. The left
+one holds the live bar, the label filters, the label statistics and the
+**matching hosts**, grouped by identical outcomes to every command of the
+session, like `clush -b`: 500 hosts printing the same thing form one group,
+and a host whose answer differs gets its own. The right column shows the
+output of the group (or host) you look at.
+
+In the left column:
+
+- **label filters** (the same field as the targets) keep only some hosts;
+- a **live bar**, like a run's progress bar, counts the hosts those filters
+  keep by their latest outcome (succeeded, changed, failed, running,
+  pending; "X of Y done"). Click a part to keep only those hosts, click it
+  again to show all: for the failures in one region, filter on
+  `region = "ap-southeast-1"` and click the red part.
+
+Below, **label statistics** show, for each outcome (or only the
+part of the bar clicked), which labels its hosts have: one row per label
+pair with a bar and a count (`region=eu-west-1 ▇▇▇▇▇ 17/17`), most frequent
+first. `host` is left out, and so are pairs every host of the action has
+(they tell nothing apart). When a whole region is cut off, the failed hosts'
+top row is that region. Click a row to filter on it.
+
+Click a group to show its commands' outcomes on the right, newest first, as
+a terminal shows them; its hosts are lit on the map and listed under it.
+Click a host's name to look at it: it is ringed on the map and summed up in
+one line above the output: engine, state, agent, assignments, labels, last
+report.
+
+Hovering a host on the map shows its own outcomes in this session.
+
+Each host of the latest command also gets a small dot on the map:
+
+| Dot | Means |
+|---|---|
+| hollow | pending |
+| job colour | running |
+| green | exit 0 / compliant |
+| blue | changed / remediated |
+| red | failed (non-zero exit, error, time limit) |
+
+## Background work
+
+REPL commands never get in the way of regular jobs:
+
+- Each runner pool has its own **REPL queue**. A command not picked up
+  within 60 s expires and never runs late.
+- Runners give REPL commands their own slots: `[runner] repl_concurrency`,
+  default 16.
+- A Regent or Ansible REPL command still takes the host lock, which keeps an
+  Assess or a second Apply from running during an Apply. It waits for the
+  lock at most 10 s, then reports *host busy*. A regular job arriving while
+  a REPL Apply holds the lock waits for it.
+
+## History and permissions
+
+Every command is kept with the jobs, in the same monthly databases and with
+the same retention, but apart from them. It never appears on the Jobs page
+or in a host's job history. The **host page** has a *REPL history* section,
+and **Activity → REPL sessions** lists every session with its commands. Raw
+output is kept up to `repl_output_max_bytes` per host and command
+(Settings, default 1 MiB, the beginning kept).
+
+| Cedar action | Allows | Shipped roles |
+|---|---|---|
+| `repl.run` | Regent and Ansible commands (with `assess` / `apply` for the mode) | operators, enforcers, admins |
+| `repl.raw` | raw commands (a shell on every selected host) | admins |
+
+Anyone who may read a host may read its REPL history.

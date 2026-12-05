@@ -15,6 +15,8 @@ mod icons;
 mod jobchart;
 mod labelpicker;
 mod schedules;
+mod selectorinput;
+mod term;
 // D26: the same label selectors as the services (regencylib), for previews
 mod adhoc;
 #[path = "../../regencylib/src/labels.rs"]
@@ -24,6 +26,7 @@ mod live;
 mod map;
 mod onboarding;
 mod pages;
+mod repl;
 mod runs;
 
 use leptos::prelude::*;
@@ -224,6 +227,7 @@ fn App() -> impl IntoView {
                         <div class="nav-section">"Activity"</div>
                         <NavItem href="/jobs" icon="clock" label="Jobs" />
                         <NavItem href="/schedules" icon="calendar" label="Schedules" />
+                        <NavItem href="/repl" icon="terminal" label="REPL sessions" />
                         <div class="nav-section">"Administration"</div>
                         <NavItem href="/config/sources" icon="branch" label="Sources" />
                         <NavItem href="/config/services" icon="box" label="Services" />
@@ -266,6 +270,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/assignments") view=catalog::AssignmentsConfig />
                         <Route path=path!("/jobs") view=pages::Jobs />
                         <Route path=path!("/schedules") view=schedules::Schedules />
+                        <Route path=path!("/repl") view=repl::ReplSessions />
                         // host definitions are on the Hosts pages now
                         <Route path=path!("/config") view=|| view! { <Redirect path="/hosts" /> } />
                         <Route path=path!("/config/hosts") view=|| view! { <Redirect path="/hosts" /> } />

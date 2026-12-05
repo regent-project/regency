@@ -130,6 +130,8 @@ pub struct Frame<'a> {
     /// D31: the assignment nodes hovered or selected (indices in the
     /// layout's groups): their ribbons stand out, with their statistics.
     pub focus: &'a [usize],
+    /// Assignment nodes clicked (labels display: only their links drawn).
+    pub clicked: &'a [usize],
     /// D31: how links are drawn.
     pub links: Links,
     /// D31: the ribbon under the pointer (index in the layout's bundles):
@@ -152,6 +154,9 @@ pub struct Frame<'a> {
     pub busy_links: &'a std::collections::HashSet<(usize, usize)>,
     /// Draw host names (zoomed in).
     pub names: bool,
+    /// D34: REPL mode: the map is frozen (one grey), with the targets and
+    /// the latest command's results.
+    pub repl: Option<&'a crate::repl::ReplFrame>,
 }
 
 fn dash(pattern: &[f64]) -> JsValue {
@@ -210,7 +215,8 @@ pub fn draw_flow(
 ) {
     let vp = Viewport::setup(ctx, width, height, dpr, f.view);
     let tiny = DOT * vp.k < 3.0;
-    if !f.layout.links || tiny {
+    // D34: nothing flows while the map is frozen
+    if !f.layout.links || tiny || f.repl.is_some() {
         return;
     }
     let fanned = fanned(f);
@@ -376,6 +382,9 @@ impl Viewport {
 /// plain squares.
 pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palette, f: &Frame) {
     let vp = Viewport::setup(ctx, width, height, dpr, f.view);
+    if let Some(repl) = f.repl {
+        return draw_frozen(ctx, &vp, palette, f, repl);
+    }
     let hosts: Vec<_> = f
         .layout
         .hosts
@@ -393,9 +402,13 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     // only when zoomed far out, or for folded clusters).
     let tiny = DOT * vp.k < 3.0;
     if f.layout.links {
-        let per_host = f.links == Links::PerHost;
+        let on_demand = f.layout.on_demand;
+        let per_host = f.links == Links::PerHost && !on_demand;
         let fanned = fanned(f);
         let highlighted = |p: &crate::map::Placed, node: usize| {
+            if on_demand {
+                return f.clicked.contains(&node);
+            }
             f.hovered == Some(p.host_id.as_str())
                 || f.selected == Some(p.host_id.as_str())
                 || fanned.contains(&(p.group, node))
@@ -572,7 +585,13 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     let other_engine: Vec<(&crate::map::Placed, usize)> = hosts
         .iter()
         .flat_map(|p| p.incompatible.iter().map(move |&node| (*p, node)))
-        .filter(|(p, node)| f.hovered == Some(p.host_id.as_str()) || f.focus.contains(node))
+        .filter(|(p, node)| {
+            if f.layout.on_demand {
+                f.clicked.contains(node)
+            } else {
+                f.hovered == Some(p.host_id.as_str()) || f.focus.contains(node)
+            }
+        })
         .collect();
     if !other_engine.is_empty() {
         ctx.set_stroke_style_str(&palette.muted);
@@ -768,6 +787,170 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             let _ = ctx.fill_text(&p.host_id, p.x, p.y + DOT + 1.0 + NAME_FONT);
         }
         // D33: the engine badge at the lower-right corner, from the same zoom
+        for p in &hosts {
+            engine_badge(ctx, p.badge, p.x + DOT * 0.85, p.y + DOT * 0.85, DOT * 0.55);
+        }
+    }
+}
+
+/// D34: the frozen map of REPL mode. Every host in one grey whatever its
+/// state; the targets lit and ringed, the excluded ones crossed; the latest
+/// command's result as a small dot at each host's upper-right corner; grey
+/// links, no job colour.
+fn draw_frozen(
+    ctx: &Ctx,
+    vp: &Viewport,
+    palette: &Palette,
+    f: &Frame,
+    repl: &crate::repl::ReplFrame,
+) {
+    use crate::repl::Dot;
+    let tiny = DOT * vp.k < 3.0;
+    let hosts: Vec<_> = f
+        .layout
+        .hosts
+        .iter()
+        .filter(|p| vp.seen(p.x, p.y))
+        .collect();
+    // links: one faint grey
+    if f.layout.links {
+        ctx.set_global_alpha(0.25);
+        ctx.set_stroke_style_str(&palette.muted);
+        ctx.set_line_cap("butt");
+        for bundle in &f.layout.bundles {
+            let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
+                continue;
+            };
+            if !vp.segment_seen(cx, cy, ex, ey) {
+                continue;
+            }
+            let total: usize = bundle.tones.iter().sum();
+            ctx.set_line_width(crate::map::ribbon_pixels(total) / vp.k);
+            ctx.begin_path();
+            ctx.move_to(ex, ey);
+            ctx.line_to(cx, cy);
+            ctx.stroke();
+        }
+        ctx.set_global_alpha(1.0);
+    }
+    // hosts: selected light grey, the others dim, the excluded crossed
+    let paint =
+        |hosts: &mut dyn Iterator<Item = &&crate::map::Placed>, colour: &str, alpha: f64| {
+            ctx.set_global_alpha(alpha);
+            ctx.set_fill_style_str(colour);
+            if tiny {
+                for p in hosts {
+                    ctx.fill_rect(p.x - DOT, p.y - DOT, 2.0 * DOT, 2.0 * DOT);
+                }
+            } else {
+                ctx.begin_path();
+                for p in hosts {
+                    shape(ctx, p, DOT);
+                }
+                ctx.fill();
+            }
+            ctx.set_global_alpha(1.0);
+        };
+    let selected = |p: &crate::map::Placed| repl.selected.contains(&p.host_id);
+    let excluded = |p: &crate::map::Placed| repl.excluded.contains(&p.host_id);
+    paint(
+        &mut hosts.iter().filter(|p| !selected(p) && !excluded(p)),
+        &palette.unknown,
+        0.35,
+    );
+    paint(
+        &mut hosts.iter().filter(|p| excluded(p)),
+        &palette.unknown,
+        0.5,
+    );
+    paint(&mut hosts.iter().filter(|p| selected(p)), &palette.fg, 0.9);
+    if !tiny {
+        // excluded: ⊘
+        ctx.set_stroke_style_str(&palette.muted);
+        ctx.set_line_width(vp.line(1.5));
+        ctx.begin_path();
+        for p in hosts.iter().filter(|p| excluded(p)) {
+            circle(ctx, p.x, p.y, DOT + 1.0);
+            ctx.move_to(p.x - DOT * 0.7, p.y + DOT * 0.7);
+            ctx.line_to(p.x + DOT * 0.7, p.y - DOT * 0.7);
+        }
+        ctx.stroke();
+    }
+    // the results tab shown: its hosts lit; the host looked at, marked
+    if !repl.shown.is_empty() {
+        ctx.set_fill_style_str(&palette.accent);
+        ctx.set_global_alpha(0.35);
+        ctx.begin_path();
+        for p in hosts.iter().filter(|p| repl.shown.contains(&p.host_id)) {
+            circle(ctx, p.x, p.y, (DOT + 7.0).max(9.0 / vp.k));
+        }
+        ctx.fill();
+        ctx.set_global_alpha(1.0);
+    }
+    if let Some(focus) = &repl.focus {
+        ctx.set_stroke_style_str(&palette.warn);
+        ctx.set_line_width(vp.line(3.0 / vp.k).max(2.5));
+        ctx.begin_path();
+        for p in f.layout.placements(focus) {
+            circle(ctx, p.x, p.y, (DOT + 9.0).max(12.0 / vp.k));
+        }
+        ctx.stroke();
+    }
+    // targets: the accent ring
+    ctx.set_stroke_style_str(&palette.accent);
+    ctx.set_line_width(vp.line(2.0 / vp.k).max(1.5));
+    ctx.begin_path();
+    for p in hosts.iter().filter(|p| selected(p)) {
+        circle(ctx, p.x, p.y, (DOT + 3.5).max(6.0 / vp.k));
+    }
+    ctx.stroke();
+    // the latest command's results
+    if !repl.dots.is_empty() {
+        let r = (DOT * 0.45).max(2.5 / vp.k);
+        for p in &hosts {
+            let Some(dot) = repl.dots.get(&p.host_id) else {
+                continue;
+            };
+            let (x, y) = (p.x + DOT * 0.85, p.y - DOT * 0.85);
+            ctx.begin_path();
+            circle(ctx, x, y, r);
+            match dot {
+                Dot::Pending => {
+                    ctx.set_stroke_style_str(&palette.fg);
+                    ctx.set_line_width(r / 2.5);
+                    ctx.stroke();
+                }
+                _ => {
+                    ctx.set_fill_style_str(match dot {
+                        Dot::Running => &palette.job,
+                        Dot::Ok => &palette.ok,
+                        Dot::Changed => &palette.accent,
+                        _ => &palette.bad,
+                    });
+                    ctx.fill();
+                    ctx.set_stroke_style_str(&palette.canvas);
+                    ctx.set_line_width(r / 3.0);
+                    ctx.stroke();
+                }
+            }
+        }
+    }
+    if let Some(id) = f.hovered {
+        ctx.set_stroke_style_str(&palette.fg);
+        ctx.set_line_width(vp.line(2.5));
+        ctx.begin_path();
+        for p in f.layout.placements(id) {
+            circle(ctx, p.x, p.y, DOT);
+        }
+        ctx.stroke();
+    }
+    if f.names && NAME_FONT * vp.k >= 7.0 {
+        ctx.set_fill_style_str(&palette.muted);
+        ctx.set_font(&format!("{NAME_FONT}px system-ui, sans-serif"));
+        ctx.set_text_align("center");
+        for p in &hosts {
+            let _ = ctx.fill_text(&p.host_id, p.x, p.y + DOT + 1.0 + NAME_FONT);
+        }
         for p in &hosts {
             engine_badge(ctx, p.badge, p.x + DOT * 0.85, p.y + DOT * 0.85, DOT * 0.55);
         }

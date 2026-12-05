@@ -736,14 +736,6 @@ pub(crate) struct AssignmentForm {
     /// Base first, last wins (D27).
     desired_states: Vec<String>,
     existing: bool,
-    /// Set when the form opens (each opening differs).
-    stamp: u64,
-}
-
-fn next_stamp() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// `<source>/<name>`, both parts non-empty.
@@ -786,7 +778,6 @@ impl AssignmentForm {
             source_id,
             selector,
             priority: "0".into(),
-            stamp: next_stamp(),
             ..Default::default()
         }
     }
@@ -799,7 +790,6 @@ impl AssignmentForm {
             priority: priority_of(item).to_string(),
             desired_states: crate::desired::stack_of(item),
             existing: true,
-            stamp: next_stamp(),
         }
     }
 
@@ -935,7 +925,8 @@ fn FinalState(
             <p><code>{selector.get()}</code> " · " {describe_hosts(&list)}</p>
         }
         .into_any(),
-        Err(e) => view! { <p class="error">{format!("hosts: {e}")}</p> }.into_any(),
+        // the selector field says what is wrong (once applied)
+        Err(_) => ().into_any(),
     };
     let state = Signal::derive(move || {
         composed.with(|c| c.as_ref().and_then(|r| r.as_ref().ok()).cloned())
@@ -1033,66 +1024,28 @@ fn stack_editor(
     }
 }
 
-/// The head of the hosts field: its title and the Builder / Code switch.
-fn selector_head(
-    form: RwSignal<Option<AssignmentForm>>,
-    code: RwSignal<bool>,
-    opened: RwSignal<u32>,
-    message: Message,
-) -> impl IntoView {
-    let to_builder = move || {
-        let text =
-            form.with_untracked(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default());
-        match LabelSelector::parse(&text) {
-            Ok(_) => {
-                opened.update(|n| *n += 1);
-                code.set(false);
-            }
-            Err(e) => message.set(Some((
-                false,
-                format!("the selector cannot be shown in the builder: {e}"),
-            ))),
-        }
-    };
+/// The head of the hosts field: its title.
+fn selector_head() -> impl IntoView {
     view! {
         <div class="field-head">
             <span class="field-label">"Label filters (all must hold)"</span>
-            <div class="modes" role="tablist">
-                <button type="button" role="tab" class:active=move || !code.get()
-                    title="Build the selector from the labels of the hosts"
-                    on:click=move |_| if code.get_untracked() { to_builder() }>"Builder"</button>
-                <button type="button" role="tab" class:active=move || code.get()
-                    title="Write the selector as text"
-                    on:click=move |_| code.set(true)>"Code"</button>
-            </div>
+            <span class="muted small">" · no filter: every host"</span>
         </div>
     }
 }
 
-/// The hosts field itself: label filters (Grafana-like builder) or the
-/// selector as text (Code).
+/// The hosts field itself: the selector as text with autocompletion, like
+/// Grafana's Loki label filter.
 fn selector_body(
     form: RwSignal<Option<AssignmentForm>>,
     hosts: Memo<Vec<(String, HostLabels)>>,
-    code: RwSignal<bool>,
-    opened: RwSignal<u32>,
 ) -> impl IntoView {
-    move || {
-        opened.track();
-        if code.get() {
-            view! {
-                <input class="mono selector-code" spellcheck="false" placeholder=r#"{env="prod", role=~"web|api"}"#
-                    prop:value=move || form.get().map(|f| f.selector).unwrap_or_default()
-                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.selector = v }); } />
-            }.into_any()
-        } else {
-            view! {
-                <crate::labelpicker::SelectorBuilder
-                    selector=Signal::derive(move || form.with(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default()))
-                    set_selector=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.selector = text }))
-                    hosts=Signal::derive(move || hosts.get()) />
-            }.into_any()
-        }
+    view! {
+        <crate::selectorinput::SelectorInput
+            selector=Signal::derive(move || form.with(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default()))
+            set_selector=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.selector = text }))
+            hosts=Signal::derive(move || hosts.get())
+            empty="{}" />
     }
 }
 
@@ -1116,19 +1069,6 @@ pub(crate) fn AssignmentEditor(
         sources,
         ..
     } = catalog;
-    // selector editing: Grafana-like builder or the raw text (Code)
-    let code = RwSignal::new(false);
-    // bumped when another assignment opens: the builder starts again from its selector
-    let opened = RwSignal::new(0u32);
-    // a form opened (another one, or the same again): the builder starts
-    // again from its selector
-    Effect::new(move |previous: Option<Option<u64>>| {
-        let stamp = form.with(|f| f.as_ref().map(|f| f.stamp));
-        if stamp.is_some() && previous.is_some_and(|p| p != stamp) {
-            opened.update(|n| *n += 1);
-        }
-        stamp
-    });
     let state_refs =
         Memo::new(move |_| states.with(|s| s.iter().map(reference_of).collect::<Vec<_>>()));
     let state_version = Memo::new(move |_| {
@@ -1251,8 +1191,8 @@ pub(crate) fn AssignmentEditor(
                     view! {
                         <div class="assignment-stacked">
                             <h3>"Hosts"</h3>
-                            {selector_head(form, code, opened, message)}
-                            {selector_body(form, hosts, code, opened)}
+                            {selector_head()}
+                            {selector_body(form, hosts)}
                             {matching}
                             <h3>"Desired states"</h3>
                             {stack_head}
@@ -1266,9 +1206,9 @@ pub(crate) fn AssignmentEditor(
                         <div class="assignment-grid">
                             <h3 class="cell">"Hosts"</h3>
                             <h3 class="cell right">"Desired states"</h3>
-                            <div class="cell">{selector_head(form, code, opened, message)}</div>
+                            <div class="cell">{selector_head()}</div>
                             <div class="cell right">{stack_head}</div>
-                            <div class="cell">{selector_body(form, hosts, code, opened)}</div>
+                            <div class="cell">{selector_body(form, hosts)}</div>
                             <div class="cell right">{stack_editor(form, state_refs)}</div>
                             <div class="cell">{matching}</div>
                             <div class="cell right">{final_state}</div>
@@ -1516,7 +1456,6 @@ mod tests {
             priority: "10".into(),
             desired_states: vec!["infra/base".into(), "infra/nginx".into()],
             existing: false,
-            stamp: 0,
         };
         let item = form.to_item().unwrap();
         assert_eq!(item["type"], "assignment");

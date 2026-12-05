@@ -149,6 +149,19 @@ picked up by the next firing.
   its page. The right panel floats over the map; drag its left edge to
   resize it. Agent-based hosts
   are diamonds ([Agent-based hosts](agent-based-hosts.md)).
+- **Map by labels**: the toolbar's first choice switches the map from
+  *By assignment* (the graph above) to *By labels*. Pick label keys with
+  **+ label**: hosts are drawn in boxes, one per value of the first key
+  (`env=prod`, `env=dev`, …, then *env not set*), each split into boxes
+  by the next key, and so on; hosts sit in the innermost boxes. A box's
+  title bar gives its host count and how many are not compliant. Drag a
+  key's chip to change the nesting order, × removes it. Tick
+  **Assignments** to show the assignments' cards above the boxes; their
+  links are drawn only for the cards you click: a click shows a card's
+  links, another click on the same card hides them, so several cards'
+  links can be shown at once (Escape hides them all); each link is in
+  the host's state for that assignment. The browser
+  remembers the display.
 - **Hosts**: a live table with filters, all applied together: a plain
   search (words found anywhere in the host's id, state, labels,
   assignments or error; no syntax), a state, an assignment (or

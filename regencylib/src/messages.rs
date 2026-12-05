@@ -81,6 +81,9 @@ pub struct TaskHeader {
     /// versions), readable by a runner without decoding the task.
     #[serde(default = "crate::model::embedded")]
     pub engine: EngineKind,
+    /// D34: a REPL command (raw ones are [`crate::repl::RawTaskEnvelope`]s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repl: Option<crate::repl::ReplInfo>,
 }
 
 impl TaskHeader {
@@ -120,9 +123,19 @@ impl TaskEnvelope {
                 ad_hoc: false,
                 assignment: None,
                 engine: task.engine(),
+                repl: None,
             },
             task,
         }
+    }
+
+    /// D34: a REPL command (ad hoc: never a host's state).
+    pub fn repl(mut self, info: crate::repl::ReplInfo) -> Self {
+        self.header.ad_hoc = true;
+        self.header.assignment = None;
+        self.header.state_revision = None;
+        self.header.repl = Some(info);
+        self
     }
 
     /// What the task checks (D23, D30): an assignment's final state at its
@@ -193,6 +206,111 @@ pub fn set_checked(envelope: &mut crate::proto::ReportEnvelope, header: &TaskHea
         envelope.set_assignment(assignment.as_str());
     }
     envelope.set_ad_hoc(header.ad_hoc);
+    if let Some(repl) = &header.repl {
+        envelope.set_repl(repl_to_proto(repl));
+    }
+}
+
+fn repl_to_proto(info: &crate::repl::ReplInfo) -> crate::proto::ReplInfo {
+    let mut proto = crate::proto::ReplInfo::new();
+    proto.set_session_id(info.session_id.as_str());
+    proto.set_kind(info.kind.as_str());
+    proto.set_input(info.input.as_str());
+    if let Some(cwd) = &info.cwd {
+        proto.set_cwd(cwd.as_str());
+    }
+    proto.set_principal(info.principal.as_str());
+    proto.set_timeout_sec(info.timeout_sec);
+    proto
+}
+
+fn repl_from_proto(envelope: &crate::proto::ReportEnvelope) -> Option<crate::repl::ReplInfo> {
+    if !envelope.has_repl() {
+        return None;
+    }
+    let repl = envelope.repl();
+    Some(crate::repl::ReplInfo {
+        session_id: repl.session_id().to_string(),
+        // a kind unknown to this reader (newer sender) reads as raw
+        kind: crate::repl::ReplKind::parse(&repl.kind().to_string())
+            .unwrap_or(crate::repl::ReplKind::Raw),
+        input: repl.input().to_string(),
+        cwd: Some(repl.cwd().to_string()).filter(|cwd| !cwd.is_empty()),
+        principal: repl.principal().to_string(),
+        timeout_sec: repl.timeout_sec(),
+    })
+}
+
+/// D34: the report envelope of a raw REPL command (no `RegentTaskReport`:
+/// `raw_result` and the output instead).
+pub fn raw_report_envelope(
+    header: &TaskHeader,
+    result: &regent_sdk::RawResult,
+    output: &crate::repl::Output,
+    publisher: &str,
+) -> Result<crate::proto::ReportEnvelope, MessageError> {
+    let mut envelope = report_envelope(
+        Vec::new(),
+        Vec::new(),
+        header.created_at,
+        &header.origin,
+        publisher,
+    );
+    set_checked(&mut envelope, header);
+    envelope.set_job_id(header.job_id.as_str());
+    envelope.set_raw_result(
+        result
+            .to_proto_bytes()
+            .map_err(|e| MessageError::Proto(e.to_string()))?,
+    );
+    envelope.set_output(output.bytes.clone());
+    envelope.set_output_truncated(output.truncated);
+    Ok(envelope)
+}
+
+/// A decoded raw REPL report (D34).
+pub struct DecodedRaw {
+    pub job_id: String,
+    pub created_at: DateTime<Utc>,
+    pub origin: String,
+    pub publisher: String,
+    pub result: regent_sdk::RawResult,
+    pub result_bytes: Vec<u8>,
+    pub output: Vec<u8>,
+    pub output_truncated: bool,
+    pub repl: crate::repl::ReplInfo,
+}
+
+/// Any report on `regency.reports`.
+pub enum Decoded {
+    Task(DecodedReport),
+    Raw(DecodedRaw),
+}
+
+/// Decode a report envelope, task or raw (D34).
+pub fn decode_any(bytes: &[u8]) -> Result<Decoded, MessageError> {
+    let envelope = crate::proto::ReportEnvelope::parse(bytes)
+        .map_err(|e| MessageError::Proto(format!("{e:?}")))?;
+    if envelope.raw_result().is_empty() {
+        return decode_report(bytes).map(Decoded::Task);
+    }
+    check_version(envelope.schema_version())?;
+    let result_bytes = envelope.raw_result().to_vec();
+    let result = regent_sdk::RawResult::from_proto_bytes(&result_bytes)
+        .map_err(|e| MessageError::Proto(e.to_string()))?;
+    let repl = repl_from_proto(&envelope)
+        .ok_or_else(|| MessageError::Proto("raw report without its REPL block".to_string()))?;
+    Ok(Decoded::Raw(DecodedRaw {
+        job_id: envelope.job_id().to_string(),
+        created_at: millis_to_datetime(envelope.created_at_ms()),
+        origin: envelope.origin().to_string(),
+        publisher: envelope.publisher().to_string(),
+        result,
+        result_bytes,
+        output: envelope.output().to_vec(),
+        output_truncated: envelope.output_truncated(),
+        repl,
+    }))
 }
 
 pub fn encode_report(envelope: &crate::proto::ReportEnvelope) -> Result<Vec<u8>, MessageError> {
@@ -217,6 +335,8 @@ pub struct DecodedReport {
     pub assignment: Option<String>,
     /// regent-sdk `RunLog` bytes (D24), if the producer kept the run's log.
     pub run_log_bytes: Option<Vec<u8>>,
+    /// D34: a REPL command's report.
+    pub repl: Option<crate::repl::ReplInfo>,
 }
 
 /// Attach a run's log (regent-sdk `RunLog`, D24) to its report envelope.
@@ -252,6 +372,7 @@ pub fn decode_report(bytes: &[u8]) -> Result<DecodedReport, MessageError> {
         ad_hoc: envelope.ad_hoc(),
         assignment: Some(envelope.assignment().to_string()).filter(|a| !a.is_empty()),
         run_log_bytes: Some(envelope.run_log().to_vec()).filter(|b| !b.is_empty()),
+        repl: repl_from_proto(&envelope),
     })
 }
 
@@ -319,6 +440,9 @@ pub struct LifecycleEvent {
     /// Free text: who cancelled, dead-letter reason, runner instance…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+    /// D34: copied from a REPL job's task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repl: Option<crate::repl::ReplInfo>,
 }
 
 impl LifecycleEvent {
@@ -340,19 +464,22 @@ impl LifecycleEvent {
             host_id: host_id.to_string(),
             mode: job,
             details: None,
+            repl: None,
         }
     }
 
     /// The event for a queued task.
     pub fn for_task(header: &TaskHeader, state: JobState) -> Self {
-        Self::new(
+        let mut event = Self::new(
             &header.job_id,
             state,
             header.created_at,
             &header.origin,
             &header.host_id,
             header.mode,
-        )
+        );
+        event.repl = header.repl.clone();
+        event
     }
 
     pub fn with_details(mut self, details: impl Into<String>) -> Self {
@@ -419,6 +546,9 @@ pub struct RunCommand {
     /// Runner pool override (D16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// D34: a REPL command (then `ad_hoc` is unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repl: Option<crate::repl::ReplRequest>,
 }
 
 /// Command bodies; the serde tag is the routing key on `regency.commands`.

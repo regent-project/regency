@@ -224,6 +224,7 @@ apply_partitions = 2
             ad_hoc: None,
             mode: Mode::Apply,
             pool: None,
+            repl: None,
         }),
     );
     publisher

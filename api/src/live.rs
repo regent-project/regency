@@ -164,13 +164,23 @@ struct JobBuffer {
 pub enum Target {
     Job(String),
     Host(String),
+    /// D34: the jobs of a REPL session (`repl:{session}:` keys).
+    Session(String),
 }
 
 impl Target {
     pub fn matches(&self, entry: &api::LiveEntry) -> bool {
         match self {
             Target::Job(id) => entry.job_id() == id.as_str(),
-            Target::Host(id) => entry.host_id() == id.as_str(),
+            // D34: a host's live view leaves REPL commands out
+            Target::Host(id) => {
+                entry.host_id() == id.as_str()
+                    && !regencylib::repl::is_repl_job(&entry.job_id().to_string())
+            }
+            Target::Session(id) => entry
+                .job_id()
+                .to_string()
+                .starts_with(&format!("repl:{id}:")),
         }
     }
 }
@@ -192,10 +202,14 @@ impl LiveHub {
         })
     }
 
-    /// One batch of `regency.live` (regent-sdk `ReportLiveRequest`).
+    /// One message of `regency.live`: a regent-sdk `ReportLiveRequest`, or
+    /// D34 raw REPL output.
     pub fn ingest(&self, bytes: &[u8]) {
-        let batch = match regencylib::live::decode_batch(bytes) {
-            Ok(batch) => batch,
+        let batch = match regencylib::live::decode_live(bytes) {
+            Ok(regencylib::live::LiveBatch::Sdk(batch)) => batch,
+            Ok(regencylib::live::LiveBatch::ReplOutput(batch)) => {
+                return self.ingest_raw(&batch);
+            }
             Err(e) => {
                 debug!(error = %e, "unreadable live batch skipped");
                 return;
@@ -263,6 +277,46 @@ impl LiveHub {
         }
     }
 
+    /// D34: raw output chunks, as `raw_output` entries (bytes untouched).
+    fn ingest_raw(&self, batch: &regencylib::proto::ReplOutputBatch) {
+        let mut jobs = self.jobs.lock().expect("live jobs");
+        let now = Instant::now();
+        for chunk in batch.chunks() {
+            let job_id = chunk.job_id().to_string();
+            let job = jobs.entry(job_id.clone()).or_insert_with(|| JobBuffer {
+                host_id: chunk.host_id().to_string(),
+                entries: VecDeque::new(),
+                trimmed: 0,
+                last_seq: 0,
+                run_started_ms: i64::MIN,
+                seen: now,
+                converter: Converter::default(),
+            });
+            // read again after a resubscription: keep each chunk once
+            if chunk.seq() <= job.last_seq {
+                continue;
+            }
+            job.last_seq = chunk.seq();
+            job.seen = now;
+            let mut entry = api::LiveEntry::new();
+            entry.set_job_id(job_id.as_str());
+            entry.set_host_id(chunk.host_id());
+            entry.set_mode(api::Mode::Apply);
+            entry.set_seq(chunk.seq());
+            entry.set_at(chunk.at_ms());
+            entry.set_kind("raw_output");
+            entry.set_attribute_index(-1);
+            entry.set_data(chunk.data().to_vec());
+            let entry = Arc::new(entry);
+            job.entries.push_back(entry.clone());
+            if job.entries.len() > self.per_job {
+                job.entries.pop_front();
+                job.trimmed += 1;
+            }
+            let _ = self.updates.send(entry);
+        }
+    }
+
     /// Forget jobs unseen for a while (called periodically).
     pub fn evict_idle(&self) {
         let now = Instant::now();
@@ -278,7 +332,20 @@ impl LiveHub {
         let jobs = self.jobs.lock().expect("live jobs");
         let mut selected: Vec<&JobBuffer> = match target {
             Target::Job(id) => jobs.get(id).into_iter().collect(),
-            Target::Host(id) => jobs.values().filter(|job| &job.host_id == id).collect(),
+            Target::Host(id) => jobs
+                .iter()
+                .filter(|(job_id, job)| {
+                    &job.host_id == id && !regencylib::repl::is_repl_job(job_id)
+                })
+                .map(|(_, job)| job)
+                .collect(),
+            Target::Session(id) => {
+                let prefix = format!("repl:{id}:");
+                jobs.iter()
+                    .filter(|(job_id, _)| job_id.starts_with(&prefix))
+                    .map(|(_, job)| job)
+                    .collect()
+            }
         };
         selected.sort_by_key(|job| job.entries.front().map(|e| e.at()).unwrap_or_default());
         let trimmed = selected.iter().map(|job| job.trimmed).sum();
@@ -488,5 +555,39 @@ mod tests {
         hub.ingest(&batch(&[again]));
         let (entries, _) = hub.snapshot(&Target::Job("j1".into()));
         assert_eq!(entries.iter().map(|e| e.seq()).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn raw_output_is_kept_as_bytes_and_off_host_views() {
+        use protobuf::Serialize as _;
+        let hub = LiveHub::new(100);
+        let job = "repl:s1:c1:web-01";
+        let raw = |seq: u64, data: &[u8]| {
+            let mut chunk = api::ReplOutputChunk::new();
+            chunk.set_job_id(job);
+            chunk.set_host_id("web-01");
+            chunk.set_seq(seq);
+            chunk.set_data(data.to_vec());
+            let mut batch = api::ReplOutputBatch::new();
+            batch.chunks_mut().push(chunk);
+            batch.serialize().unwrap()
+        };
+        hub.ingest(&raw(1, b"\x1b[1mbold\xff"));
+        hub.ingest(&raw(1, b"\x1b[1mbold\xff")); // replayed after a resubscription
+        hub.ingest(&raw(2, b"\r\n"));
+        let (entries, _) = hub.snapshot(&Target::Job(job.to_string()));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind(), "raw_output");
+        assert_eq!(entries[0].data(), b"\x1b[1mbold\xff");
+        // the session's view has them; another session's has not
+        assert_eq!(hub.snapshot(&Target::Session("s1".to_string())).0.len(), 2);
+        assert!(hub.snapshot(&Target::Session("s".to_string())).0.is_empty());
+        // a host's live view leaves REPL commands out
+        let (entries, _) = hub.snapshot(&Target::Host("web-01".to_string()));
+        assert!(entries.is_empty());
+        assert!(
+            !Target::Host("web-01".to_string())
+                .matches(&hub.snapshot(&Target::Job(job.to_string())).0[0])
+        );
     }
 }

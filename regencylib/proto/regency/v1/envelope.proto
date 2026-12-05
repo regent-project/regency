@@ -40,4 +40,47 @@ message ReportEnvelope {
   // attributes, regops passes and jobs from before D30 (the whole effective
   // state).
   string assignment = 10;
+  // D34: a REPL command's report (never the host's state).
+  ReplInfo repl = 11;
+  // D34, raw REPL commands only (then `report` is empty): regent-sdk's
+  // `regent.v1.RawResult`, the job id (a raw result has no idempotency key),
+  // and the terminal's output bytes as received, cropped to the
+  // `repl_output_max_bytes` setting (`output_truncated`).
+  bytes raw_result = 12;
+  string job_id = 13;
+  bytes output = 14;
+  bool output_truncated = 15;
+}
+
+// D34: who ran what, in which REPL session.
+message ReplInfo {
+  string session_id = 1;
+  // "raw", "regent" or "ansible".
+  string kind = 2;
+  // What the user typed.
+  string input = 3;
+  // Raw: the working directory (empty: the login directory).
+  string cwd = 4;
+  string principal = 5;
+  // The command's time limit, seconds (0: the default, 60 s).
+  uint64 timeout_sec = 6;
+}
+
+// D34: output of raw REPL commands on the stream `regency.live`, next to
+// regent-sdk's `ReportLiveRequest` batches. Its only field is number 15, so
+// an encoded batch starts with byte 0x7A and never with a
+// `ReportLiveRequest`'s 0x0A: readers tell them apart by the first byte, and
+// a reader that only knows `ReportLiveRequest` decodes it as an empty batch.
+message ReplOutputBatch {
+  repeated ReplOutputChunk chunks = 15;
+}
+
+message ReplOutputChunk {
+  string job_id = 1;
+  string host_id = 2;
+  // From 1, per job (a redelivered command starts again at 1).
+  uint64 seq = 3;
+  int64 at_ms = 4;
+  // Terminal bytes, as received.
+  bytes data = 5;
 }

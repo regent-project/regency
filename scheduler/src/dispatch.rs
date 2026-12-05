@@ -11,11 +11,13 @@ use lapin::BasicProperties;
 use regencylib::amqp::Publisher;
 use regencylib::assignment::{Assignments, Effective};
 use regencylib::hashing::bucket;
-use regencylib::messages::{JobState, LifecycleEvent, TaskEnvelope};
+use regencylib::messages::{JobState, LifecycleEvent, SCHEMA_VERSION, TaskEnvelope, TaskHeader};
+use regencylib::repl::{self, RawTaskEnvelope, ReplAction, ReplRequest};
 use regencylib::selector::{DefaultPools, ResolvedHost};
 use regencylib::topology::{self, EX_LIFECYCLE, EX_TASKS, TopologyConfig};
 use regencylib::validate::reject_inline_secrets;
-use regent_sdk::engine::EngineState;
+use regent_sdk::RawOptions;
+use regent_sdk::engine::{EngineKind, EngineState};
 use regent_sdk::task::{Mode, RegentTask};
 use tracing::{debug, warn};
 
@@ -237,6 +239,137 @@ impl Dispatcher {
             }
         }
         Ok(count)
+    }
+
+    /// D34: a REPL command, one task per host on its pool's REPL queue,
+    /// with a short TTL (an unclaimed command expires, never runs late).
+    /// Raw commands become [`RawTaskEnvelope`]s; Regent / Ansible ones ad hoc
+    /// `RegentTask`s whose host lock waits are capped ([`repl::LOCK_WAIT`]).
+    pub async fn dispatch_repl(
+        &self,
+        targets: &[ResolvedHost],
+        request: &ReplRequest,
+        mode: Mode,
+        command_id: &str,
+        created_at: DateTime<Utc>,
+    ) -> Result<usize, String> {
+        let state = request.engine_state();
+        let pools: Vec<String> = targets
+            .iter()
+            .map(|target| match &state {
+                Some(state) => self.pool_for(target, state),
+                // raw: no engine, any runner of the host's pool
+                None => target.pool.clone(),
+            })
+            .collect();
+        for pool in pools.iter().collect::<BTreeSet<_>>() {
+            self.ensure_pool(pool).await?;
+        }
+        let mut results = futures::stream::iter(targets.iter().zip(pools).map(|(target, pool)| {
+            self.dispatch_repl_one(
+                target,
+                pool,
+                request,
+                state.as_ref(),
+                mode,
+                command_id,
+                created_at,
+            )
+        }))
+        .buffer_unordered(IN_FLIGHT);
+        let mut count = 0;
+        while let Some(result) = results.next().await {
+            if result? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    #[allow(clippy::too_many_arguments)] // one task's wiring
+    async fn dispatch_repl_one(
+        &self,
+        target: &ResolvedHost,
+        pool: String,
+        request: &ReplRequest,
+        state: Option<&EngineState>,
+        mode: Mode,
+        command_id: &str,
+        created_at: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let info = &request.info;
+        let key = repl::key(&info.session_id, command_id, &target.host_id);
+        let (header, payload) = match (&request.action, state) {
+            (ReplAction::Raw { line, pty }, _) => {
+                // D9, again at the scheduler
+                if let Err(reason) = reject_inline_secrets(&target.builder) {
+                    warn!(host_id = %target.host_id, job_id = %key, reason, "REPL command not built");
+                    self.published.with_label_values(&["refused"]).inc();
+                    return Ok(false);
+                }
+                let envelope = RawTaskEnvelope {
+                    header: TaskHeader {
+                        schema_version: SCHEMA_VERSION,
+                        sdk_version: regent_sdk::VERSION.to_string(),
+                        job_id: key.clone(),
+                        host_id: target.host_id.clone(),
+                        mode: Mode::Apply,
+                        created_at,
+                        origin: info.session_id.clone(),
+                        state_revision: None,
+                        ad_hoc: true,
+                        assignment: None,
+                        engine: EngineKind::Embedded,
+                        repl: Some(info.clone()),
+                    },
+                    host: target.builder.clone(),
+                    line: repl::line_in(line, info.cwd.as_deref()),
+                    options: RawOptions {
+                        pty: *pty,
+                        timeout: info.timeout(),
+                        interrupt_grace: repl::INTERRUPT_GRACE,
+                    },
+                };
+                let payload = envelope.to_bytes().map_err(|e| e.to_string())?;
+                (envelope.header, payload)
+            }
+            (_, Some(state)) => {
+                let mut builder = target.builder.clone();
+                builder.set_host_lock(repl::yielding_lock(builder.host_lock()));
+                let task = RegentTask::from(builder, state.clone(), mode)
+                    .with_idempotency_key(key.clone());
+                if let Err(reason) = reject_inline_secrets(&task) {
+                    warn!(host_id = %target.host_id, job_id = %key, reason, "REPL command not built");
+                    self.published.with_label_values(&["refused"]).inc();
+                    return Ok(false);
+                }
+                let envelope =
+                    TaskEnvelope::new(task, created_at, info.session_id.clone()).repl(info.clone());
+                let payload = envelope.to_bytes().map_err(|e| e.to_string())?;
+                (envelope.header, payload)
+            }
+            (_, None) => return Err("REPL command without a state".to_string()),
+        };
+        let properties = BasicProperties::default()
+            .with_content_type("application/json".into())
+            .with_expiration(repl::TTL.as_millis().to_string().into());
+        let routing_key = topology::repl_key(&pool);
+        self.publisher
+            .publish(EX_TASKS, &routing_key, &payload, properties)
+            .await
+            .map_err(|e| e.to_string())?;
+        let event = LifecycleEvent::for_task(&header, JobState::Pending);
+        self.publisher
+            .publish_json(
+                EX_LIFECYCLE,
+                &event.routing_key(),
+                &event.to_bytes().map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        debug!(host_id = %target.host_id, job_id = %key, pool = %pool, "REPL command published");
+        self.published.with_label_values(&["repl"]).inc();
+        Ok(true)
     }
 
     /// One task, then its `PENDING` once the task's publish is confirmed.

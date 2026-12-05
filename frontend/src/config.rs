@@ -796,6 +796,9 @@ pub fn SecurityConfig() -> impl IntoView {
 /// D24 setting (same key and default as `regencylib::model`).
 const RUN_LOG_MAX_BYTES: &str = "run_log_max_bytes";
 const DEFAULT_RUN_LOG_MAX_BYTES: u64 = 1024 * 1024;
+/// D34 setting (same key and default as `regencylib::repl`).
+const REPL_OUTPUT_MAX_BYTES: &str = "repl_output_max_bytes";
+const DEFAULT_REPL_OUTPUT_MAX_BYTES: u64 = 1024 * 1024;
 
 #[component]
 pub fn SettingsConfig() -> impl IntoView {
@@ -805,6 +808,8 @@ pub fn SettingsConfig() -> impl IntoView {
     let run_log_kib = RwSignal::new(String::new());
     // D25: agent gateway URL shown to regops agents (empty = derived)
     let agent_gateway_url = RwSignal::new(String::new());
+    // D34: REPL output kept per host (KiB)
+    let repl_output_kib = RwSignal::new(String::new());
     let message = RwSignal::new(None::<(bool, String)>);
     spawn_scoped(async move {
         if let Ok(response) = client()
@@ -824,13 +829,25 @@ pub fn SettingsConfig() -> impl IntoView {
                 .unwrap_or(DEFAULT_RUN_LOG_MAX_BYTES);
             let _ = run_log_kib.try_set((bytes / 1024).to_string());
             let _ = agent_gateway_url.try_set(str_of(&values, "agent_gateway_url"));
+            let bytes = values[REPL_OUTPUT_MAX_BYTES]
+                .as_u64()
+                .unwrap_or(DEFAULT_REPL_OUTPUT_MAX_BYTES);
+            let _ = repl_output_kib.try_set((bytes / 1024).to_string());
         }
     });
     let save = move || {
         let months = retention.get_untracked().trim().to_string();
         let kib = run_log_kib.get_untracked().trim().to_string();
         let url = agent_gateway_url.get_untracked().trim().to_string();
+        let repl_kib = repl_output_kib.get_untracked().trim().to_string();
         spawn_local(async move {
+            let Ok(repl_kib) = repl_kib.parse::<u64>() else {
+                let _ = message.try_set(Some((
+                    false,
+                    "the REPL output limit must be a whole number of KiB".into(),
+                )));
+                return;
+            };
             let bytes = match kib.parse::<u64>() {
                 Ok(kib) => kib.saturating_mul(1024),
                 Err(_) => {
@@ -847,6 +864,11 @@ pub fn SettingsConfig() -> impl IntoView {
                 (
                     "agent_gateway_url",
                     Value::String(url.clone()).to_string(),
+                    "settings accepted",
+                ),
+                (
+                    REPL_OUTPUT_MAX_BYTES,
+                    repl_kib.saturating_mul(1024).to_string(),
                     "settings accepted",
                 ),
             ] {
@@ -879,6 +901,9 @@ pub fn SettingsConfig() -> impl IntoView {
             </label>
             <label>"Agent gateway URL for regops agents (https://…; empty = the web client's host with the agent gateway's port; shown by Hosts → Add host)"
                 <input placeholder="https://regency.example.com:8443" prop:value=move || agent_gateway_url.get() on:input=move |ev| agent_gateway_url.set(event_target_value(&ev)) />
+            </label>
+            <label>"REPL mode: raw output kept per host and command, KiB (the beginning is kept, the rest marked as cut)"
+                <input type="number" min="0" prop:value=move || repl_output_kib.get() on:input=move |ev| repl_output_kib.set(event_target_value(&ev)) />
             </label>
             <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
         </div>

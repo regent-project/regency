@@ -13,7 +13,7 @@ action "read" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host, Source, Assignment, DesiredState, Schedule, Settings, Policy],
 };
-action "assess", "apply", "cancel", "host.delete", "host.approve_cert", "host.enroll" appliesTo {
+action "assess", "apply", "cancel", "host.delete", "host.approve_cert", "host.enroll", "repl.run", "repl.raw" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host],
 };

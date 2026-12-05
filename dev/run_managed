@@ -806,8 +806,9 @@ sed -n 's/^\[[^]]*\] *| //p' "$work/access.log" \
   | sed -n '/^CA-BEGIN$/,/^CA-END$/p' | sed '1d;$d' > "$work/ca.pem"
 grep -q "BEGIN CERTIFICATE" "$work/ca.pem" || die "the agent gateway's CA was not found in $logs/inference-access.log"
 
-# the runner's key on "managed": from inference only, commands only
-line="from=\"$inference\",no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-pty $pubkey"
+# the runner's key on "managed": from inference only, no forwarding; terminals
+# allowed (D34: raw REPL commands run in a pseudo-terminal)
+line="from=\"$inference\",no-agent-forwarding,no-port-forwarding,no-X11-forwarding $pubkey"
 added=$(m_sh '
   set -e
   mkdir -p ~/.ssh && chmod 0700 ~/.ssh

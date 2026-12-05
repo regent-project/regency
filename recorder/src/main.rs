@@ -21,7 +21,7 @@ use clap::Parser;
 use lapin::message::Delivery;
 use regencylib::amqp::{Handled, consume, first_death, retry_transient};
 use regencylib::couch::Couch;
-use regencylib::messages::{Command, LifecycleEvent, TaskHeader, decode_report};
+use regencylib::messages::{Command, Decoded, LifecycleEvent, TaskHeader, decode_any};
 use regencylib::telemetry::{Health, counter, shutdown_signal};
 use regencylib::topology::{
     self, Q_COMMANDS_RECORDER, Q_DEAD, Q_LIFECYCLE_RECORDER, Q_OUTCOMES_RECORDER, Q_STATUS_RECORDER,
@@ -252,8 +252,21 @@ fn poison(context: &Context, queue: &str, error: impl std::fmt::Display) -> Hand
 }
 
 async fn on_report(context: &Context, delivery: Delivery) -> Handled {
-    let decoded = match decode_report(&delivery.data) {
-        Ok(decoded) => decoded,
+    let decoded = match decode_any(&delivery.data) {
+        Ok(Decoded::Task(decoded)) => decoded,
+        // D34: a raw REPL command
+        Ok(Decoded::Raw(raw)) => {
+            let span = info_span!(
+                "report",
+                job_id = %raw.job_id,
+                host_id = %raw.result.host_id,
+                origin = %raw.origin,
+                kind = "repl",
+            );
+            return write(context, "report", || context.writer.raw_report(&raw))
+                .instrument(span)
+                .await;
+        }
         Err(e) => return poison(context, Q_OUTCOMES_RECORDER, e),
     };
     let span = info_span!(

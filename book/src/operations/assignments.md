@@ -28,10 +28,14 @@ the API, or the web UI: **Assignments** creates, edits and deletes them.
 The desired states are picked from the catalog, so they are created first
 (**States**). The form reads like a sheet: source, name and priority on
 top, then two columns, **Hosts** and **Desired states**, whose rows line
-up. The hosts are chosen like Grafana's label filters on Loki
-(**Builder**: each filter is a chip, `env="prod"`, on one line; **+ Label
-filter** or a click on a chip edits one with a label, an operator and a
-value picked from the labels in use), or written as text (**Code**). The
+up. The hosts are chosen with label filters, as in Grafana's Loki stream selector: key-value pairs
+(`env = "prod"`), each shown as a chip once set, no braces. Type a pair, or
+let the suggestions guide you: label keys, then operators, then the key's
+known values, each with how many hosts have it (↑ / ↓, Enter or Tab to
+accept, Ctrl+Space to show them again). A pair becomes a chip when a value
+is picked or when you press Enter (`env=prod` works too); click a chip to
+edit it, × to remove it, Backspace in the empty field to take the last one
+back. No filter selects every host. The
 stack is a line of chips too, base first, each moved with ◀ ▶ or removed
 with ×. Below them, **Matching hosts** lists the hosts the selector
 selects, and **Final desired state** shows the result as you edit: the

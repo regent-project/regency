@@ -111,6 +111,15 @@ pub fn assess_key(pool: &str) -> String {
     format!("{pool}.assess")
 }
 
+/// D34: a pool's REPL queue (competing runners, own slots).
+pub fn repl_queue(pool: &str) -> String {
+    format!("{EX_TASKS}.{pool}.repl")
+}
+
+pub fn repl_key(pool: &str) -> String {
+    format!("{pool}.repl")
+}
+
 /// Apply partition queue `regency.tasks.<pool>.<P>.<N>`.
 pub fn apply_queue(pool: &str, partitions: u32, partition: u32) -> String {
     format!("{EX_TASKS}.{pool}.{partitions}.{partition}")
@@ -224,8 +233,8 @@ fn task_arguments(config: &TopologyConfig) -> FieldTable {
     ])
 }
 
-/// Task queues of a pool: shared assess queue + every Apply partition
-/// (single-active-consumer).
+/// Task queues of a pool: shared assess queue, REPL queue (D34) + every Apply
+/// partition (single-active-consumer).
 pub async fn declare_pool(
     channel: &Channel,
     config: &TopologyConfig,
@@ -234,6 +243,9 @@ pub async fn declare_pool(
     declare_dead(channel).await?;
     quorum(channel, &assess_queue(pool), task_arguments(config)).await?;
     bind(channel, &assess_queue(pool), EX_TASKS, &assess_key(pool)).await?;
+    // D34: REPL commands never queue behind (or in front of) regular tasks
+    quorum(channel, &repl_queue(pool), task_arguments(config)).await?;
+    bind(channel, &repl_queue(pool), EX_TASKS, &repl_key(pool)).await?;
     for partition in 0..config.apply_partitions {
         let mut arguments = task_arguments(config);
         arguments.insert(

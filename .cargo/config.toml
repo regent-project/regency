@@ -1,0 +1,5 @@
+# TEMPORARY (D34 session, user's agreement 2026-12-05): build against the
+# local, unpublished regent-sdk checkout. Never commit; delete once the
+# user has published regent-sdk and the workspace pin names that release.
+[patch.crates-io]
+regent-sdk = { path = "../regent-sdk" }

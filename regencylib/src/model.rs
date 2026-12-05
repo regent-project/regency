@@ -149,6 +149,12 @@ pub struct JobDoc {
     /// Details per state (who cancelled, dead-letter reason…).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<JobState, String>,
+    /// D34: a REPL command (kept apart from regular jobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repl: Option<crate::repl::ReplInfo>,
+    /// D34: a raw command's host refused the pseudo-terminal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_refused: bool,
 }
 
 impl JobDoc {
@@ -165,6 +171,8 @@ impl JobDoc {
             report: None,
             result: None,
             details: BTreeMap::new(),
+            repl: event.repl.clone(),
+            terminal_refused: false,
         };
         if let Some(details) = &event.details {
             doc.details.insert(event.state, details.clone());
@@ -202,6 +210,8 @@ impl JobDoc {
             report: Some(report),
             result: Some(HostState::of_result(result)),
             details: BTreeMap::new(),
+            repl: None,
+            terminal_refused: false,
         }
     }
 
@@ -227,6 +237,8 @@ impl JobDoc {
             report: Some(report),
             result: Some(doc.state.clone()),
             details: BTreeMap::new(),
+            repl: doc.repl.clone(),
+            terminal_refused: doc.raw.as_ref().is_some_and(|raw| raw.terminal_refused),
         }
     }
 
@@ -287,6 +299,8 @@ impl JobDoc {
             report,
             result,
             details,
+            repl: self.repl.clone().or_else(|| other.repl.clone()),
+            terminal_refused: self.terminal_refused || other.terminal_refused,
         }
     }
 }
@@ -449,9 +463,127 @@ pub struct ReportDoc {
     /// embedded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<EngineInfo>,
+    /// D34: a REPL command's report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repl: Option<crate::repl::ReplInfo>,
+    /// D34: a raw REPL command's end (its output: attachment `output.bin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<RawSummary>,
+}
+
+/// Attachment holding a raw REPL command's output bytes, as received (D34).
+pub const OUTPUT_ATTACHMENT: &str = "output.bin";
+/// Attachment holding a raw REPL command's `RawResult` protobuf bytes (D34).
+pub const RAW_RESULT_ATTACHMENT: &str = "raw_result.pb";
+
+/// How a raw REPL command ended (D34), on its report doc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawSummary {
+    /// Exit status (`None`: killed by a signal, or no status).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<u32>,
+    /// Signal name without `SIG`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// `cancelled` or `timed_out` when interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    /// Bytes the command printed (all of them, kept or not).
+    pub output_bytes: u64,
+    /// The host refused the pseudo-terminal: the command ran without one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_refused: bool,
+    /// Bytes kept (attachment), and whether some were cut.
+    pub kept_bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// The beginning of the output (base64), for lists.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview: String,
+}
+
+impl HostState {
+    /// Summary of a raw REPL command (D34): `succeeded` (exit 0), `failed`
+    /// (other status or a signal), `cancelled`, or `error` (not run).
+    pub fn of_raw(result: &regent_sdk::RawResult) -> Self {
+        use regent_sdk::{RawExit, RawStop};
+        let (compliance, error) = match (&result.outcome, result.stopped) {
+            (Err(error), _) => ("error", Some(error.to_string())),
+            (Ok(_), Some(RawStop::Cancelled)) => ("cancelled", None),
+            (Ok(RawExit::Status(0)), None) => ("succeeded", None),
+            (Ok(RawExit::Status(status)), stopped) => (
+                "failed",
+                Some(match stopped {
+                    Some(RawStop::TimedOut) => format!("timed out (exit status {status})"),
+                    _ => format!("exit status {status}"),
+                }),
+            ),
+            (Ok(RawExit::Signal(signal)), stopped) => (
+                "failed",
+                Some(match stopped {
+                    Some(RawStop::TimedOut) => format!("timed out (SIG{signal})"),
+                    _ => format!("killed by SIG{signal}"),
+                }),
+            ),
+            (Ok(RawExit::Closed), _) => (
+                "failed",
+                Some("session closed without exit status".to_string()),
+            ),
+        };
+        Self {
+            compliance: compliance.to_string(),
+            items: Vec::new(),
+            error,
+        }
+    }
 }
 
 impl ReportDoc {
+    /// A raw REPL command's report (D34).
+    pub fn from_raw(raw: &crate::messages::DecodedRaw) -> Self {
+        use base64::Engine as _;
+        let result = &raw.result;
+        let preview = &raw.output[..raw.output.len().min(crate::repl::PREVIEW_BYTES)];
+        Self {
+            kind: "report".to_string(),
+            job_id: raw.job_id.clone(),
+            host_id: result.host_id.clone(),
+            mode: Mode::Apply,
+            origin: raw.origin.clone(),
+            publisher: raw.publisher.clone(),
+            created_at: raw.created_at,
+            started_at: result.started_at,
+            finished_at: result.finished_at,
+            state: HostState::of_raw(result),
+            state_revision: None,
+            ad_hoc: true,
+            assignment: None,
+            result: serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+            run_log: None,
+            engine: None,
+            repl: Some(raw.repl.clone()),
+            raw: Some(RawSummary {
+                exit_status: match &result.outcome {
+                    Ok(regent_sdk::RawExit::Status(status)) => Some(*status),
+                    _ => None,
+                },
+                signal: match &result.outcome {
+                    Ok(regent_sdk::RawExit::Signal(signal)) => Some(signal.clone()),
+                    _ => None,
+                },
+                stopped: result.stopped.map(|stop| match stop {
+                    regent_sdk::RawStop::Cancelled => "cancelled".to_string(),
+                    regent_sdk::RawStop::TimedOut => "timed_out".to_string(),
+                }),
+                output_bytes: result.output_bytes,
+                terminal_refused: result.terminal_refused,
+                kept_bytes: raw.output.len() as u64,
+                truncated: raw.output_truncated,
+                preview: base64::engine::general_purpose::STANDARD.encode(preview),
+            }),
+        }
+    }
+
     pub fn from_result(
         result: &RegentTaskReport,
         created_at: DateTime<Utc>,
@@ -475,6 +607,8 @@ impl ReportDoc {
             result: serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
             run_log: None,
             engine: result.engine().cloned(),
+            repl: None,
+            raw: None,
         }
     }
 }
@@ -904,6 +1038,10 @@ impl SettingsDoc {
                     RUN_LOG_MAX_BYTES_KEY.to_string(),
                     serde_json::Value::from(DEFAULT_RUN_LOG_MAX_BYTES),
                 ),
+                (
+                    crate::repl::SETTING_OUTPUT_MAX_BYTES.to_string(),
+                    serde_json::Value::from(crate::repl::DEFAULT_OUTPUT_MAX_BYTES),
+                ),
             ]),
         }
     }
@@ -915,6 +1053,14 @@ impl SettingsDoc {
             .get(RUN_LOG_MAX_BYTES_KEY)
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(DEFAULT_RUN_LOG_MAX_BYTES)
+    }
+
+    /// D34: output kept per host of a raw REPL command (beginning kept).
+    pub fn repl_output_max_bytes(&self) -> u64 {
+        self.values
+            .get(crate::repl::SETTING_OUTPUT_MAX_BYTES)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(crate::repl::DEFAULT_OUTPUT_MAX_BYTES)
     }
 
     /// `None` if absent or not an integer (D8 guard: no drop then).

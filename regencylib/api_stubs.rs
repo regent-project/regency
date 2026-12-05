@@ -52,6 +52,11 @@ pub fn stubs() {
         .method(method("list_instances", "ListInstances", "ListInstancesRequest", "ListInstancesResponse", false))
         .method(method("get_service_config", "GetServiceConfig", "GetServiceConfigRequest", "GetServiceConfigResponse", false))
         .method(method("set_service_config", "SetServiceConfig", "SetServiceConfigRequest", "Accepted", false))
+        // D34
+        .method(method("repl_run", "ReplRun", "ReplRunRequest", "Accepted", false))
+        .method(method("list_repl_sessions", "ListReplSessions", "ListReplSessionsRequest", "ListReplSessionsResponse", false))
+        .method(method("list_repl_history", "ListReplHistory", "ListReplHistoryRequest", "ListReplHistoryResponse", false))
+        .method(method("get_repl_output", "GetReplOutput", "GetReplOutputRequest", "GetReplOutputResponse", false))
         .build();
     Builder::new().compile(&[service]);
 }
