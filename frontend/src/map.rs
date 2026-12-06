@@ -1791,7 +1791,7 @@ pub fn Map() -> impl IntoView {
     let session = expect_context::<Session>();
     // every host and the last hour's jobs: the app-wide feeds (crate::feeds)
     let Feeds {
-        hosts,
+        hosts: live_hosts,
         ready,
         jobs,
         flashes,
@@ -1800,6 +1800,28 @@ pub fn Map() -> impl IntoView {
     // D32: the catalog, to edit assignments and hosts' labels on the graph
     let catalog = CatalogData::new();
     catalog.load(session);
+    // the catalog has no live feed: refreshed while the map is open (new
+    // host definitions show up as never run)
+    let refresh = set_interval_with_handle(
+        move || catalog.load(session),
+        std::time::Duration::from_secs(30),
+    )
+    .ok();
+    on_cleanup(move || {
+        if let Some(handle) = refresh {
+            handle.clear();
+        }
+    });
+    // defined hosts that never ran (no host doc yet) are drawn too, grey
+    let hosts = Memo::new(move |_| {
+        live_hosts.with(|live| {
+            catalog.hostdefs.with(|defs| {
+                catalog
+                    .assignments
+                    .with(|a| crate::hostdefs::with_never_run(live, defs, a))
+            })
+        })
+    });
     let error = catalog.error;
     // D34: REPL mode (the map frozen, the REPL in the right panel)
     let repl = crate::repl::Repl::new();

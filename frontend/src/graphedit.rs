@@ -393,7 +393,7 @@ async fn write_selector(session: Session, entry: Entry, selector: String) -> Res
 #[derive(Clone, Copy)]
 pub struct GraphEdit {
     pub catalog: CatalogData,
-    pub hosts: RwSignal<BTreeMap<String, api::HostSummary>>,
+    pub hosts: Memo<BTreeMap<String, api::HostSummary>>,
     pub message: RwSignal<Option<String>>,
 }
 

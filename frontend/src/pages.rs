@@ -457,14 +457,9 @@ pub fn Hosts() -> impl IntoView {
     });
     let hosts = Memo::new(move |_| {
         live_hosts.with(|live| {
-            let mut all = live.clone();
-            let extra = hostdefs.with(|defs| {
-                assignment_docs.with(|a| crate::hostdefs::never_run_hosts(defs, a, live))
-            });
-            for host in extra {
-                all.insert(host.host_id.clone(), host);
-            }
-            all
+            hostdefs.with(|defs| {
+                assignment_docs.with(|a| crate::hostdefs::with_never_run(live, defs, a))
+            })
         })
     });
     let definitions =

@@ -193,6 +193,20 @@ pub fn never_run_hosts(
         .collect()
 }
 
+/// The hosts of the live feed plus the defined ones that never ran: what the
+/// Hosts page lists and the map draws.
+pub fn with_never_run(
+    live: &BTreeMap<String, api::HostSummary>,
+    hostdefs: &[Entry],
+    assignments: &[Entry],
+) -> BTreeMap<String, api::HostSummary> {
+    let mut all = live.clone();
+    for host in never_run_hosts(hostdefs, assignments, live) {
+        all.insert(host.host_id.clone(), host);
+    }
+    all
+}
+
 /// Per host: its definitions' sources and addresses (`Endpoint`).
 pub fn definitions_by_host(hostdefs: &[Entry]) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
     let mut map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
@@ -513,5 +527,23 @@ mod tests {
                 vec!["10.0.0.1:22".to_string(), "10.0.0.9:22".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn the_map_and_hosts_page_get_live_hosts_and_never_run_ones() {
+        let defs = [
+            def("ui", "seen", json!({}), "10.0.0.1:22"),
+            def("ui", "new", json!({}), "10.0.0.2:22"),
+        ];
+        let seen = api::HostSummary {
+            host_id: "seen".into(),
+            compliance: "compliant".into(),
+            ..Default::default()
+        };
+        let live = BTreeMap::from([("seen".to_string(), seen)]);
+        let all = with_never_run(&live, &defs, &[]);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["new", "seen"]);
+        assert_eq!(all["seen"].compliance, "compliant", "the live feed wins");
+        assert_eq!(all["new"].compliance, "never_run");
     }
 }
