@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "agent-gateway"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -230,7 +230,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -6352,7 +6352,7 @@ dependencies = [
 
 [[package]]
 name = "recorder"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6400,7 +6400,7 @@ dependencies = [
 
 [[package]]
 name = "regency-aio"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6420,7 +6420,7 @@ dependencies = [
 
 [[package]]
 name = "regencyctl"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6439,7 +6439,7 @@ dependencies = [
 
 [[package]]
 name = "regencylib"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -6482,6 +6482,8 @@ dependencies = [
 [[package]]
 name = "regent-sdk"
 version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0872e020161d0353a016357aa7db8e6a154984319ee04d976f82e390fae5637e"
 dependencies = [
  "bytes",
  "chrono",
@@ -6676,7 +6678,7 @@ dependencies = [
 
 [[package]]
 name = "runner"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6983,7 +6985,7 @@ dependencies = [
 
 [[package]]
 name = "scheduler"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7565,7 +7567,7 @@ dependencies = [
 
 [[package]]
 name = "sourcesync"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",

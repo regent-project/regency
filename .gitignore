@@ -3,3 +3,5 @@
 /book/book/
 /dev/logs/
 /dev/secrets
+# Local `[patch]` against an unpublished regent-sdk: never committed
+.cargo/config.toml

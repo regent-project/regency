@@ -8,7 +8,11 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.11.0
+# Release v0.11.1
+
+v0.11.0 was tagged but never released: its build pointed at an unpublished
+regent-sdk and failed. v0.11.1 is the same release, built on the published
+regent-sdk 0.30.0; the notes below are v0.11.0's.
 
 **REPL mode.** A *REPL mode* button on the live view freezes the map
 (every host in one grey, nothing moves) and opens a console in the right
