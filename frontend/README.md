@@ -17,8 +17,10 @@ PATH=~/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH trunk serve 
   routes such as `/hosts/<id>`).
 - Not a default workspace member: `cargo build` at the workspace root skips it.
 
-Look: a console like OpenShift / TailAdmin (masthead, left sidebar, page
-title band, white cards). Two themes, light and dark, as CSS variables at the
+Look: a classic enterprise admin console (masthead, left sidebar, page
+title band, white cards with thin borders, one muted navy accent, rectangular
+badges — no gradients, glass effects or animations). Two themes, light and
+dark, as CSS variables at the
 top of `style.css` (`[data-theme]` on `<html>`: set before the first paint by
 `index.html` from the saved choice or the system's, switched by the masthead
 button, `main.rs::Theme`). The map canvas reads its colours from the same
