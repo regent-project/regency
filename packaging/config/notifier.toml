@@ -40,7 +40,7 @@ format = "json"
 [notifier]
 # Public URL of the web client, for links in messages (empty = no links).
 link = ""
-# Events of a subscription are grouped over this window.
+# Events of a notification rule are grouped over this window.
 batch_sec = 30
 # An agent-based host silent for this long is reported offline.
 offline_after_sec = 3600
@@ -54,7 +54,7 @@ offline_after_sec = 3600
 #password = { SecRef = "/etc/regency/secrets/notifier.smtp" }
 #from = "regency <regency@example.com>"
 
-# Channels users subscribe to (optional): kind = slack | pagerduty | webhook.
+# Channels the notification rules can send to (optional): kind = slack | pagerduty | webhook.
 # `url` is the webhook URL (https:// from level 2) or PagerDuty's routing key.
 #[[notifier.channels]]
 #name = "ops-slack"

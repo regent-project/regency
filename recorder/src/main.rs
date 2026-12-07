@@ -112,6 +112,8 @@ async fn run(
         |_| true,
         || async {
             couch.ping().await?;
+            // D38: created here too, so an upgrade needs no new init
+            regencylib::databases::ensure(&couch, regencylib::model::DB_COLLAB).await?;
             retention::ensure_settings(&couch).await
         },
     )

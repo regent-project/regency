@@ -48,14 +48,15 @@ url = { SecRef = "/etc/regency/secrets/ops-slack.url" }
 ```
 
 Channel URLs (and PagerDuty routing keys) are secret references; from
-security level 2 they must be `https://`. Users then subscribe from their
-*Profile → Notifications*: events (job failed, host non-compliant, host
-failed, agent not reporting, certificate pending, Apply started, Apply
-awaiting approval), hosts (label selector, assignments), e-mail addresses
-and channels. Admins (`notification.manage`) create team subscriptions for
-a group. A subscription is only told about hosts its owner, or its team,
-may read. Events of a subscription are grouped over `batch_sec` (30 s): a
-failed Apply on 500 hosts is one message.
+security level 2 they must be `https://`. Admins (`notification.manage`)
+then write the fleet's notification rules in *Administration →
+Notifications*: events (job failed, host non-compliant, host failed, agent
+not reporting, certificate pending, Apply started, Apply awaiting
+approval), hosts (label selector, assignments; empty = every host), e-mail
+addresses and channels. Rules belong to the fleet, not to anyone's
+account: they keep working whoever wrote them. Events of a rule are
+grouped over `batch_sec` (30 s): a failed Apply on 500 hosts is one
+message.
 
 Several notifier replicas send each event once (shard locks on RabbitMQ);
 delivery is best effort (three tries, then logged and counted in

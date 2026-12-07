@@ -22,7 +22,7 @@ pub struct NotifierSection {
     pub shards: u32,
     #[serde(default = "default_lock_retry")]
     pub lock_retry_sec: u64,
-    /// Events of one subscription are grouped over this window into one
+    /// Events of one notification rule are grouped over this window into one
     /// message (a failed Apply on 500 hosts is one notification).
     #[serde(default = "default_batch")]
     pub batch_sec: u64,
@@ -36,7 +36,7 @@ pub struct NotifierSection {
     /// E-mail delivery; absent = no e-mail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smtp: Option<SmtpConfig>,
-    /// Named channels users subscribe to.
+    /// Named channels the notification rules can send to.
     #[serde(default)]
     pub channels: Vec<ChannelConfig>,
 }

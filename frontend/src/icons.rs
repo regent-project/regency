@@ -79,6 +79,9 @@ fn paths(name: &str) -> &'static str {
         "audit" => {
             r#"<path d="M14 20.5H6.5a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2V10"/><path d="M8 8h6M8 11.5h4M8 15h2.5"/><circle cx="16.5" cy="16" r="3"/><path d="m18.7 18.2 2 2"/>"#
         }
+        "bell" => {
+            r#"<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>"#
+        }
         "info" => r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>"#,
         "keyboard" => {
             r#"<rect x="2.5" y="6" width="19" height="12" rx="1.5"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01M7.5 14.5h9"/>"#

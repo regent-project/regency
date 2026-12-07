@@ -1,5 +1,5 @@
 //! What the notifier follows (`_changes` of `regency_state`, the catalog,
-//! the policies, `regency_collab` and the jobs databases) and the events it
+//! `regency_collab` and the jobs databases) and the events it
 //! detects in it (D38). Pure logic: no I/O.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -8,10 +8,7 @@ use chrono::{DateTime, Utc};
 use regencylib::collab::{ApprovalDoc, ApprovalStatus, EventKind, SubscriptionDoc};
 use regencylib::labels::{HostLabels, LabelSelector};
 use regencylib::messages::JobState;
-use regencylib::model::{
-    AssignmentDef, CatalogBody, CatalogItem, HostDef, HostDoc, JobDoc, PolicyDoc,
-};
-use regencylib::policy::{Authorizer, Resource};
+use regencylib::model::{AssignmentDef, CatalogBody, CatalogItem, HostDef, HostDoc, JobDoc};
 use regencylib::selector::assignments_of;
 use regent_sdk::task::Mode;
 
@@ -67,8 +64,6 @@ pub struct Fleet {
     hostdefs: Vec<HostDef>,
     assignment_defs: Vec<AssignmentDef>,
     catalog_dirty: bool,
-    policies: HashMap<String, PolicyDoc>,
-    authorizer: Option<Authorizer>,
     pub subscriptions: HashMap<String, SubscriptionDoc>,
     approvals: HashMap<String, ApprovalStatus>,
     sent_jobs: Remembered,
@@ -118,15 +113,6 @@ impl Fleet {
                 _ => None,
             })
             .collect();
-    }
-
-    pub fn set_policy(&mut self, id: &str, policy: Option<PolicyDoc>) {
-        self.policies.remove(id);
-        if let Some(policy) = policy {
-            self.policies.insert(id.to_string(), policy);
-        }
-        let docs: Vec<PolicyDoc> = self.policies.values().cloned().collect();
-        self.authorizer = Some(Authorizer::new(&docs, None));
     }
 
     pub fn set_subscription(&mut self, id: &str, doc: Option<SubscriptionDoc>) {
@@ -362,16 +348,7 @@ impl Fleet {
         {
             return false;
         }
-        let Some(authorizer) = &self.authorizer else {
-            return false;
-        };
-        let defs: Vec<&HostDef> = self
-            .hostdefs
-            .iter()
-            .filter(|d| d.host_id == host_id)
-            .collect();
-        let resource = Resource::host_of(host_id, defs, &self.assignment_defs);
-        authorizer.is_authorized(&subscription.reader(), "read", &resource)
+        true
     }
 
     /// The subscriptions told of `event` (Apply started: once per origin
@@ -422,14 +399,12 @@ mod tests {
         doc
     }
 
-    fn subscription(events: &[EventKind], team: Option<&str>) -> SubscriptionDoc {
+    fn subscription(events: &[EventKind]) -> SubscriptionDoc {
         SubscriptionDoc {
             kind: "subscription".into(),
             subscription_id: "s1".into(),
-            name: "mine".into(),
-            owner: "User::\"alice\"".into(),
-            owner_groups: vec!["viewers".into()],
-            team: team.map(String::from),
+            name: "ops".into(),
+            updated_by: "User::\"alice\"".into(),
             events: events.iter().copied().collect(),
             selector: None,
             assignments: Vec::new(),
@@ -472,29 +447,19 @@ mod tests {
     }
 
     #[test]
-    fn subscriptions_follow_read_rights_and_dedupe_applies() {
+    fn subscriptions_follow_their_selector_and_dedupe_applies() {
         let mut fleet = Fleet::default();
-        fleet.set_policy("none", None);
         fleet.host_changed("a", Some(host("a", "compliant")), false);
         let event = fleet
             .host_changed("a", Some(host("a", "non_compliant")), true)
             .remove(0);
-        fleet.set_subscription(
-            "s1",
-            Some(subscription(&[EventKind::HostNonCompliant], None)),
-        );
-        assert_eq!(fleet.recipients(&event).len(), 1, "viewers read every host");
-        let mut outsider = subscription(&[EventKind::HostNonCompliant], None);
-        outsider.owner_groups.clear();
-        fleet.set_subscription("s1", Some(outsider));
-        assert!(
-            fleet.recipients(&event).is_empty(),
-            "no read right, no event"
-        );
-        fleet.set_subscription(
-            "s1",
-            Some(subscription(&[EventKind::ApplyStarted], Some("viewers"))),
-        );
+        fleet.set_subscription("s1", Some(subscription(&[EventKind::HostNonCompliant])));
+        assert_eq!(fleet.recipients(&event).len(), 1, "every host by default");
+        let mut elsewhere = subscription(&[EventKind::HostNonCompliant]);
+        elsewhere.selector = Some(r#"{host="b"}"#.into());
+        fleet.set_subscription("s1", Some(elsewhere));
+        assert!(fleet.recipients(&event).is_empty(), "host not selected");
+        fleet.set_subscription("s1", Some(subscription(&[EventKind::ApplyStarted])));
         let mut job: JobDoc = serde_json::from_value(serde_json::json!({
             "type": "job", "job_id": "run:c:a", "host_id": "a", "mode": "Apply",
             "origin": "c", "created_at": "2026-12-07T00:00:00Z",

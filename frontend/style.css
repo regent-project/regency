@@ -1033,3 +1033,16 @@ button.link:hover { text-decoration: underline; }
 .host-comments { margin-bottom: 1rem; }
 .panel-comments { margin: .4rem 0 .8rem; }
 .panel-comments summary { cursor: pointer; font-size: 13px; color: var(--accent); }
+
+.dialog.form.subscription { max-width: none; width: min(880px, 94vw); max-height: 92vh; overflow: auto; }
+.dialog.subscription .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem 1.2rem; align-items: start; }
+.dialog.subscription .grid .span { grid-column: 1 / -1; }
+.dialog.subscription .grid label.enabled { align-self: end; padding-bottom: .5rem; }
+.dialog.subscription fieldset.events { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: .4rem 1rem; }
+.dialog.subscription fieldset.events legend { grid-column: 1 / -1; }
+.dialog.subscription fieldset.channels { flex-direction: row; flex-wrap: wrap; gap: .4rem 1rem; }
+@media (max-width: 640px) { .dialog.subscription .grid { grid-template-columns: 1fr; } }
+.card .card-head { display: flex; align-items: center; gap: 1rem; margin-bottom: .8rem; }
+.card .card-head h2 { margin: 0; }
+.card .card-head button { margin-left: auto; }
+td.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }

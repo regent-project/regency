@@ -403,8 +403,6 @@ pub fn ProfilePage() -> impl IntoView {
                         <p class="muted">"Password login is disabled for this account at this security level (D19 level 3): use OIDC or an API token."</p>
                     </section>
                 })}
-                // D38
-                <crate::team::NotificationsCard />
                 {sessions.then(|| view! {
                     <section class="card">
                         <h2>"Sessions"</h2>

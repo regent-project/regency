@@ -1,7 +1,7 @@
-//! regency notifier (D38): tells users and teams about job failures, hosts
-//! turning non-compliant, failed or silent, pending certificates, Applies
-//! starting and Applies awaiting approval, by e-mail, Slack, PagerDuty or
-//! webhook, as their subscriptions (`regency_collab`) say.
+//! regency notifier (D38): sends job failures, hosts turning non-compliant,
+//! failed or silent, pending certificates, Applies starting and Applies
+//! awaiting approval by e-mail, Slack, PagerDuty or webhook, as the
+//! fleet-wide notification rules (`regency_collab`) say.
 //!
 //! Every replica follows the same CouchDB feeds (like api, D1) and detects
 //! the same events; an event is sent by the owner of its shard only
@@ -22,9 +22,7 @@ use clap::Parser;
 use regencylib::amqp::connect_retrying;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::hashing::bucket;
-use regencylib::model::{
-    DB_CATALOG, DB_COLLAB, DB_POLICIES, DB_STATE, JobDoc, jobs_db, month_offset,
-};
+use regencylib::model::{DB_CATALOG, DB_COLLAB, DB_STATE, JobDoc, jobs_db, month_offset};
 use regencylib::services::notifier::Config;
 use regencylib::shard::{self, ShardSpec, Watchdog};
 use regencylib::telemetry::{Health, counter, shutdown_signal};
@@ -190,22 +188,6 @@ async fn run(mut central: regencylib::central::Resolved<Config>) -> anyhow::Resu
                     .set_catalog_item(&change.id, parse(&change))
             },
             move || batch.lock().expect("fleet").catalog_applied(),
-        );
-    }
-    {
-        let fleet = fleet.clone();
-        spawn_follow(
-            &couch,
-            DB_POLICIES,
-            &cancel,
-            &health,
-            move |change, _| {
-                fleet
-                    .lock()
-                    .expect("fleet")
-                    .set_policy(&change.id, parse(&change))
-            },
-            || {},
         );
     }
     {

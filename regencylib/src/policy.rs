@@ -15,7 +15,7 @@
 //!   D38: everyone reads the activity stream (`activity.read`); operators
 //!   and enforcers comment (`comment.write`) and share saved views
 //!   (`view.share`); admins only moderate comments, approve Applies during
-//!   a change freeze (`apply.approve`) and manage team notifications
+//!   a change freeze (`apply.approve`) and manage the notification rules
 //!   (`notification.manage`).
 //! - The bootstrap admin is always permitted (lockout guard).
 //!

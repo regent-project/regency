@@ -288,6 +288,7 @@ fn App() -> impl IntoView {
                         <NavItem href="/config/services" icon="box" label="Services" />
                         <NavItem href="/config/users" icon="users" label="Users" />
                         <NavItem href="/config/policies" icon="key" label="Policies" />
+                        <NavItem href="/config/notifications" icon="bell" label="Notifications" />
                         <NavItem href="/config/audit" icon="audit" label="Audit log" />
                         <NavItem href="/config/security" icon="shield" label="Security" />
                         <NavItem href="/config/settings" icon="sliders" label="Settings" />
@@ -352,6 +353,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/config/services") view=config::ServicesConfig />
                         <Route path=path!("/config/users") view=admin::UsersConfig />
                         <Route path=path!("/config/policies") view=admin::PoliciesConfig />
+                        <Route path=path!("/config/notifications") view=team::Notifications />
                         <Route path=path!("/config/audit") view=audit::AuditLog />
                         <Route path=path!("/config/security") view=config::SecurityConfig />
                         <Route path=path!("/config/settings") view=config::SettingsConfig />

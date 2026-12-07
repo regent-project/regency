@@ -112,6 +112,13 @@ pub fn for_service(service: &str) -> Option<Permissions> {
             ],
             &[r"regency\.commands", r"amq\.gen-.+", r"sourcesync\..+"],
         ),
+        // D38: shard locks and members queue only; it publishes nothing
+        // but its status
+        "notifier" => p(
+            &[EXCHANGES, r"amq\.gen-.+", r"notifier\..+"],
+            &[STATUS, r"amq\.gen-.+", r"notifier\..+"],
+            &[r"amq\.gen-.+", r"notifier\..+"],
+        ),
         _ => return None,
     })
 }
@@ -125,6 +132,7 @@ pub fn couch_role(service: &str) -> Option<&'static str> {
         "scheduler" => ROLE_SCHEDULER,
         "agent-gateway" => ROLE_AGENT_GATEWAY,
         "sourcesync" => ROLE_SOURCESYNC,
+        "notifier" => ROLE_NOTIFIER,
         "runner" => ROLE_RUNNER,
         _ => return None,
     })
@@ -147,6 +155,7 @@ mod tests {
             "recorder",
             "api",
             "sourcesync",
+            "notifier",
         ] {
             assert!(for_service(service).is_some(), "{service}");
         }
@@ -182,6 +191,7 @@ mod tests {
             "recorder",
             "api",
             "sourcesync",
+            "notifier",
         ] {
             let permissions = for_service(service).unwrap();
             assert!(allows(&permissions.write, "regency.status"), "{service}");
@@ -190,6 +200,10 @@ mod tests {
                 "{service}"
             );
         }
+        let notifier = for_service("notifier").unwrap();
+        assert!(allows(&notifier.configure, "notifier.lock.64.shard-3"));
+        assert!(!allows(&notifier.write, "regency.commands"));
+        assert!(!allows(&notifier.write, "regency.tasks"));
         let recorder = for_service("recorder").unwrap();
         assert!(allows(&recorder.read, "regency.status.recorder"));
         assert!(!allows(&api.write, "regency.tasks"));

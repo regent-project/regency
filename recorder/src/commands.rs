@@ -4,11 +4,14 @@
 //! (the bootstrap admin cannot be deleted), schema validity.
 
 use chrono::Utc;
+use regencylib::collab::{
+    ApprovalDoc, CommentDoc, approval_doc_id, comment_doc_id, subscription_doc_id, view_doc_id,
+};
 use regencylib::couch::{Couch, CouchError};
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
-    AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES,
-    DB_SETTINGS, DB_STATE, DB_USERS, HostDoc, JOBS_PREFIX, MfaChange, OUTCOMES_PREFIX,
+    AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_CONFIG, DB_ORDERS,
+    DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS, HostDoc, JOBS_PREFIX, MfaChange, OUTCOMES_PREFIX,
     SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc, SourceKind, SourceRevision, Stored, UserDoc,
     host_doc_id, policy_doc_id, profile_doc_id, schedule_doc_id, source_head_doc_id, user_doc_id,
 };
@@ -399,6 +402,102 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             if put_if_changed(couch, DB_USERS, &id, profile).await? {
                 info!(principal = %profile.principal, "profile written");
             }
+        }
+        CommandBody::CommentUpsert(comment) => {
+            comment.validate().or_else(refuse)?;
+            if comment.author != issuer {
+                return refuse("a comment is written by its author");
+            }
+            let id = comment_doc_id(&comment.comment_id);
+            let mut comment = comment.clone();
+            if let Some(stored) = couch.get::<CommentDoc>(DB_COLLAB, &id).await? {
+                // D38: edits by the author only, on the same target
+                if stored.doc.author != issuer || stored.doc.target != comment.target {
+                    return refuse("only its author edits a comment");
+                }
+                comment.at = stored.doc.at;
+                comment.edited_at = comment.edited_at.or(Some(command.issued_at));
+            }
+            if put_if_changed(couch, DB_COLLAB, &id, &comment).await? {
+                info!(comment_id = %comment.comment_id, target = %comment.target, "comment written");
+            }
+        }
+        CommandBody::CommentDelete { comment_id } => {
+            // author or moderator: authorized by api
+            if delete_doc(couch, DB_COLLAB, &comment_doc_id(comment_id)).await? {
+                info!(comment_id = %comment_id, "comment deleted");
+            }
+        }
+        CommandBody::ViewUpsert(view) => {
+            view.validate().or_else(refuse)?;
+            let id = view_doc_id(&view.view_id);
+            if let Some(stored) = couch
+                .get::<regencylib::collab::SavedView>(DB_COLLAB, &id)
+                .await?
+                && stored.doc.owner != view.owner
+            {
+                // a shared view edited by another sharer keeps its owner
+                let mut view = view.clone();
+                view.owner = stored.doc.owner;
+                put_if_changed(couch, DB_COLLAB, &id, &view).await?;
+                info!(view_id = %view.view_id, "view written");
+                return Ok(());
+            }
+            if put_if_changed(couch, DB_COLLAB, &id, view).await? {
+                info!(view_id = %view.view_id, "view written");
+            }
+        }
+        CommandBody::ViewDelete { view_id } => {
+            if delete_doc(couch, DB_COLLAB, &view_doc_id(view_id)).await? {
+                info!(view_id = %view_id, "view deleted");
+            }
+        }
+        CommandBody::SubscriptionUpsert(subscription) => {
+            subscription.validate().or_else(refuse)?;
+            let id = subscription_doc_id(&subscription.subscription_id);
+            if put_if_changed(couch, DB_COLLAB, &id, subscription).await? {
+                info!(subscription_id = %subscription.subscription_id, "subscription written");
+            }
+        }
+        CommandBody::SubscriptionDelete { subscription_id } => {
+            if delete_doc(couch, DB_COLLAB, &subscription_doc_id(subscription_id)).await? {
+                info!(subscription_id = %subscription_id, "subscription deleted");
+            }
+        }
+        CommandBody::ApprovalRequest(approval) => {
+            if approval.requested_by != issuer {
+                return refuse("an approval is requested by its requester");
+            }
+            let id = approval_doc_id(&approval.approval_id);
+            // created once: a redelivery finds it there (possibly decided)
+            if couch.get::<Value>(DB_COLLAB, &id).await?.is_none() {
+                couch
+                    .put(DB_COLLAB, &Stored::new(id.clone(), approval.as_ref()))
+                    .await?;
+                info!(approval_id = %approval.approval_id, "approval requested");
+            }
+        }
+        CommandBody::ApprovalDecide {
+            approval_id,
+            decision,
+        } => {
+            if decision.by != issuer {
+                return refuse("a decision is made by its issuer");
+            }
+            let id = approval_doc_id(approval_id);
+            let Some(stored) = couch.get::<ApprovalDoc>(DB_COLLAB, &id).await? else {
+                return refuse("no such approval request");
+            };
+            let (rev, mut doc) = (stored.rev, stored.doc);
+            if doc.decision.as_ref() == Some(decision) {
+                return Ok(());
+            }
+            doc.decide(decision.clone())
+                .map_err(CommandError::Refused)?;
+            let mut stored = Stored::new(id, doc);
+            stored.rev = rev;
+            couch.put(DB_COLLAB, &stored).await?;
+            info!(approval_id = %approval_id, status = decision.status.as_str(), "approval decided");
         }
         CommandBody::PolicyUpsert(policy) => {
             Authorizer::validate_policy(&policy.policy_id, &policy.text)

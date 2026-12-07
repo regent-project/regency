@@ -305,24 +305,16 @@ pub struct Delivery {
     pub channels: Vec<String>,
 }
 
-/// `subscription:{id}`: a user's (or a team's) notification rule.
+/// `subscription:{id}`: a fleet-wide notification rule, managed by holders
+/// of `notification.manage` (not tied to anyone's account or rights).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionDoc {
     #[serde(rename = "type", default = "subscription_kind")]
     pub kind: String,
     pub subscription_id: String,
     pub name: String,
-    /// `User::"alice"`: who created it (and, for a personal one, whose read
-    /// rights filter the events).
-    pub owner: String,
-    /// The owner's groups when saved (like schedules' `author_groups`: the
-    /// notifier does not read accounts).
-    #[serde(default)]
-    pub owner_groups: Vec<String>,
-    /// A team subscription: the group whose read rights filter the events
-    /// (managed by holders of `notification.manage`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team: Option<String>,
+    /// `User::"alice"`: who saved it last.
+    pub updated_by: String,
     pub events: BTreeSet<EventKind>,
     /// Hosts whose labels match (D26 text form); `None` = every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,26 +364,7 @@ impl SubscriptionDoc {
         if let Some(selector) = &self.selector {
             crate::labels::LabelSelector::parse(selector)?;
         }
-        if let Some(team) = &self.team
-            && team.trim().is_empty()
-        {
-            return Err("a team subscription names its group".to_string());
-        }
         Ok(())
-    }
-
-    /// The principal whose read rights filter the events: the owner, or a
-    /// member of the team only.
-    pub fn reader(&self) -> crate::policy::Principal {
-        match &self.team {
-            Some(team) => crate::policy::Principal::user(&format!("team:{team}"), &[team]),
-            None => {
-                let mut principal = crate::policy::Principal::parse(&self.owner)
-                    .unwrap_or_else(|| crate::policy::Principal::user(&self.owner, &[]));
-                principal.groups = self.owner_groups.clone();
-                principal
-            }
-        }
     }
 }
 

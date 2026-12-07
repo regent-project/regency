@@ -191,13 +191,8 @@ impl Sender {
         let subject = subject(events);
         let lines = self.lines(events);
         let footer = format!(
-            "Subscription \"{}\"{} — change it in regency (Profile → Notifications).",
-            subscription.name,
-            subscription
-                .team
-                .as_ref()
-                .map(|t| format!(" of team {t}"))
-                .unwrap_or_default()
+            "Notification rule \"{}\" — change it in regency (Administration → Notifications).",
+            subscription.name
         );
         let mut errors = Vec::new();
         for address in &subscription.delivery.email {
@@ -223,7 +218,6 @@ impl Sender {
                         "subscription": {
                             "id": subscription.subscription_id,
                             "name": subscription.name,
-                            "team": subscription.team,
                         },
                         "summary": subject,
                         "events": events.iter().map(|e| json!({
@@ -343,7 +337,7 @@ mod tests {
     #[test]
     fn batches_group_and_dedupe() {
         let subscription: SubscriptionDoc = serde_json::from_value(json!({
-            "subscription_id": "s", "name": "n", "owner": "User::\"a\"",
+            "subscription_id": "s", "name": "n", "updated_by": "User::\"a\"",
             "events": ["job_failed"], "delivery": {"email": ["a@example.com"]},
             "updated_at": "2026-12-07T00:00:00Z"
         }))

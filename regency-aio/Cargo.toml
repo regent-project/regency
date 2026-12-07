@@ -43,13 +43,13 @@ copyright = "2026, Romain SUZANNE"
 license-file = ["../LICENSE", "0"]
 extended-description = """\
 Every regency service (scheduler, runner, recorder, api, agent-gateway, \
-sourcesync), regencyctl and the web client on one host, supervised by one \
+sourcesync, notifier), regencyctl and the web client on one host, supervised by one \
 systemd unit. Not highly available. RabbitMQ and CouchDB are not included: \
 set their addresses and admin credentials in /etc/regency/all-in-one.env."""
 depends = "$auto, systemd, adduser"
 # D33: with ansible-core installed, an Ansible runner (pool ansible) starts too
 recommends = "ansible-core"
-conflicts = "regency-scheduler, regency-runner, regency-recorder, regency-api, regency-agent-gateway, regency-sourcesync, regencyctl, regency-frontend"
+conflicts = "regency-scheduler, regency-runner, regency-recorder, regency-api, regency-agent-gateway, regency-sourcesync, regency-notifier, regencyctl, regency-frontend"
 section = "admin"
 priority = "optional"
 maintainer-scripts = "../packaging/debian/"
@@ -62,6 +62,7 @@ conf-files = [
     "/etc/regency/api.toml",
     "/etc/regency/agent-gateway.toml",
     "/etc/regency/sourcesync.toml",
+    "/etc/regency/notifier.toml",
     "/etc/regency/regencyctl.toml",
 ]
 assets = [
@@ -72,6 +73,7 @@ assets = [
     ["target/release/regency-api", "usr/bin/", "755"],
     ["target/release/regency-agent-gateway", "usr/bin/", "755"],
     ["target/release/regency-sourcesync", "usr/bin/", "755"],
+    ["target/release/regency-notifier", "usr/bin/", "755"],
     ["target/release/regencyctl", "usr/bin/", "755"],
     ["../frontend/dist/*", "usr/share/regency/web/", "644"],
     ["../packaging/systemd/regency-all-in-one.service", "lib/systemd/system/", "644"],
@@ -93,6 +95,7 @@ assets = [
     { source = "target/release/regency-api", dest = "/usr/bin/regency-api", mode = "755" },
     { source = "target/release/regency-agent-gateway", dest = "/usr/bin/regency-agent-gateway", mode = "755" },
     { source = "target/release/regency-sourcesync", dest = "/usr/bin/regency-sourcesync", mode = "755" },
+    { source = "target/release/regency-notifier", dest = "/usr/bin/regency-notifier", mode = "755" },
     { source = "target/release/regencyctl", dest = "/usr/bin/regencyctl", mode = "755" },
     { source = "../frontend/dist/*", dest = "/usr/share/regency/web/", mode = "644" },
     { source = "../packaging/systemd/regency-all-in-one.service", dest = "/usr/lib/systemd/system/regency-all-in-one.service", mode = "644" },
@@ -118,5 +121,6 @@ regency-recorder = "*"
 regency-api = "*"
 regency-agent-gateway = "*"
 regency-sourcesync = "*"
+regency-notifier = "*"
 regencyctl = "*"
 regency-frontend = "*"

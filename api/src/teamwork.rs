@@ -70,12 +70,11 @@ fn view_message(view: &SavedView, principal: &str) -> api::SavedView {
     message
 }
 
-fn subscription_message(doc: &SubscriptionDoc, can_edit: bool) -> api::Subscription {
+fn subscription_message(doc: &SubscriptionDoc) -> api::Subscription {
     let mut message = api::Subscription::new();
     message.set_subscription_id(doc.subscription_id.as_str());
     message.set_name(doc.name.as_str());
-    message.set_owner(doc.owner.as_str());
-    message.set_team(doc.team.clone().unwrap_or_default());
+    message.set_updated_by(doc.updated_by.as_str());
     for event in &doc.events {
         message.events_mut().push(event.as_str());
     }
@@ -91,7 +90,6 @@ fn subscription_message(doc: &SubscriptionDoc, can_edit: bool) -> api::Subscript
     }
     message.set_enabled(doc.enabled);
     message.set_updated_at(ms(doc.updated_at));
-    message.set_can_edit(can_edit);
     message
 }
 
@@ -587,13 +585,6 @@ impl Api {
         .pipe(|r| self.done("DeleteView", started, r))
     }
 
-    fn may_edit_subscription(&self, caller: &Caller, doc: &SubscriptionDoc) -> bool {
-        match &doc.team {
-            Some(_) => self.may(caller, "notification.manage", &Resource::Settings),
-            None => doc.owner == caller.principal.display() || caller.bootstrap,
-        }
-    }
-
     pub(crate) async fn tw_list_subscriptions(
         &self,
         request: Request<api::ListSubscriptionsRequest>,
@@ -601,26 +592,12 @@ impl Api {
         let started = Instant::now();
         async {
             let caller = self.caller(&request).await?;
-            let principal = caller.principal.display();
-            let manager = self.may(&caller, "notification.manage", &Resource::Settings);
-            let mut docs: Vec<SubscriptionDoc> = self
-                .view
-                .collab
-                .subscriptions()
-                .into_iter()
-                .filter(|d| match &d.team {
-                    // team subscriptions: their members and managers
-                    Some(team) => manager || caller.principal.groups.contains(team),
-                    None => d.owner == principal,
-                })
-                .collect();
-            docs.sort_by(|a, b| (a.team.is_some(), &a.name).cmp(&(b.team.is_some(), &b.name)));
+            self.allow(&caller, "notification.manage", &Resource::Settings)?;
+            let mut docs = self.view.collab.subscriptions();
+            docs.sort_by(|a, b| a.name.cmp(&b.name));
             let mut response = api::ListSubscriptionsResponse::new();
             for doc in &docs {
-                response.subscriptions_mut().push(subscription_message(
-                    doc,
-                    self.may_edit_subscription(&caller, doc),
-                ));
+                response.subscriptions_mut().push(subscription_message(doc));
             }
             // what the notifiers advertise (D25's instance status)
             let mut channels = BTreeSet::new();
@@ -646,7 +623,6 @@ impl Api {
             }
             response.set_email_available(email);
             response.set_notifier_running(running);
-            response.set_can_manage_teams(manager);
             Ok(Response::new(response))
         }
         .instrument(rpc_span("ListSubscriptions"))
@@ -661,6 +637,7 @@ impl Api {
         let started = Instant::now();
         async {
             let caller = self.caller(&request).await?;
+            self.allow(&caller, "notification.manage", &Resource::Settings)?;
             let message = request.get_ref();
             let wanted = message.subscription();
             let mut events = BTreeSet::new();
@@ -671,16 +648,13 @@ impl Api {
                         Status::invalid_argument(format!("unknown event {name}"))
                     })?);
             }
-            let team = Some(wanted.team().to_string().trim().to_string()).filter(|t| !t.is_empty());
             let selector =
                 Some(wanted.selector().to_string().trim().to_string()).filter(|s| !s.is_empty());
             let doc = SubscriptionDoc {
                 kind: "subscription".to_string(),
                 subscription_id: wanted.subscription_id().to_string(),
                 name: wanted.name().to_string().trim().to_string(),
-                owner: caller.principal.display(),
-                owner_groups: caller.principal.groups.clone(),
-                team,
+                updated_by: caller.principal.display(),
                 events,
                 selector,
                 assignments: wanted.assignments().iter().map(|a| a.to_string()).collect(),
@@ -697,14 +671,6 @@ impl Api {
                 updated_at: Utc::now(),
             };
             doc.validate().map_err(Status::invalid_argument)?;
-            if let Some(existing) = self.view.collab.subscription(&doc.subscription_id)
-                && !self.may_edit_subscription(&caller, &existing)
-            {
-                return Err(self.refused(&caller, "notification.manage", existing.name));
-            }
-            if doc.team.is_some() {
-                self.allow(&caller, "notification.manage", &Resource::Settings)?;
-            }
             self.publish_command(
                 &caller,
                 &message.command_id().to_string(),
@@ -724,13 +690,11 @@ impl Api {
         let started = Instant::now();
         async {
             let caller = self.caller(&request).await?;
+            self.allow(&caller, "notification.manage", &Resource::Settings)?;
             let message = request.get_ref();
             let subscription_id = message.subscription_id().to_string();
-            let Some(existing) = self.view.collab.subscription(&subscription_id) else {
-                return Err(Status::not_found("no such subscription"));
-            };
-            if !self.may_edit_subscription(&caller, &existing) {
-                return Err(self.refused(&caller, "notification.manage", existing.name));
+            if self.view.collab.subscription(&subscription_id).is_none() {
+                return Err(Status::not_found("no such notification rule"));
             }
             self.publish_command(
                 &caller,

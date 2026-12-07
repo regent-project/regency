@@ -998,9 +998,10 @@ fn split_list(text: &str) -> Vec<String> {
 
 /// Profile card: the user's (and their teams') notification subscriptions.
 #[component]
-pub fn NotificationsCard() -> impl IntoView {
+pub fn Notifications() -> impl IntoView {
     let session = expect_context::<Session>();
     let data = RwSignal::new(None::<api::ListSubscriptionsResponse>);
+    let error = RwSignal::new(None::<String>);
     let editing = RwSignal::new(None::<api::Subscription>);
     let load = move || {
         spawn_local(async move {
@@ -1009,19 +1010,22 @@ pub fn NotificationsCard() -> impl IntoView {
                 .await
             {
                 Ok(response) => {
+                    let _ = error.try_set(None);
                     let _ = data.try_set(Some(response.into_inner()));
                 }
-                Err(status) => session.check(&status),
+                Err(status) => {
+                    session.check(&status);
+                    let _ = error.try_set(Some(status.message().to_string()));
+                }
             }
         });
     };
     load();
-    let new_subscription = move |_| {
+    let new_rule = move |_| {
         editing.set(Some(api::Subscription {
             subscription_id: command_id("s").trim_start_matches("ui-").to_string(),
             events: vec!["job_failed".to_string(), "host_failed".to_string()],
             enabled: true,
-            can_edit: true,
             ..Default::default()
         }))
     };
@@ -1029,7 +1033,7 @@ pub fn NotificationsCard() -> impl IntoView {
         ux::confirm_then(
             ux::Ask::danger(
                 format!("Delete \"{}\"?", s.name),
-                "No more notifications from it.",
+                "Nobody will be notified by this rule any more.",
                 "Delete",
             ),
             move || {
@@ -1052,53 +1056,80 @@ pub fn NotificationsCard() -> impl IntoView {
         );
     };
     view! {
-        <section class="card">
-            <h2>"Notifications"</h2>
-            {move || data.get().map(|d| {
-                let warning = if !d.notifier_running {
-                    Some("No notifier is running: subscriptions are kept, nothing is sent until one runs.")
-                } else if d.channels.is_empty() && !d.email_available {
-                    Some("The notifier has neither e-mail nor channels configured yet (ask an administrator).")
-                } else {
-                    None
-                };
-                view! {
-                    {warning.map(|w| view! { <p class="muted small">{w}</p> })}
-                    <table class="table">
-                        <thead><tr><th>"Name"</th><th>"Events"</th><th>"To"</th><th></th></tr></thead>
-                        <tbody>
-                            {d.subscriptions.clone().into_iter().map(|s| {
-                                let (edit, remove) = (s.clone(), s.clone());
-                                let to: Vec<String> = s.email.iter().chain(s.channels.iter()).cloned().collect();
-                                view! {
-                                    <tr class:muted=!s.enabled>
-                                        <td><b>{s.name.clone()}</b>
-                                            {(!s.team.is_empty()).then(|| view! { " "<span class="badge unknown">{format!("team {}", s.team)}</span> })}
-                                            {(!s.enabled).then_some(" (paused)")}
-                                        </td>
-                                        <td class="small">{s.events.join(", ").replace('_', " ")}</td>
-                                        <td class="small">{to.join(", ")}</td>
-                                        <td class="actions">{s.can_edit.then(|| view! {
-                                            <button class="small" on:click=move |_| editing.set(Some(edit.clone()))>"Edit"</button>
-                                            <button class="small" on:click=move |_| delete(remove.clone())>"Delete"</button>
-                                        })}</td>
-                                    </tr>
-                                }
-                            }).collect_view()}
-                        </tbody>
-                    </table>
-                    <div class="toolbar"><button class="primary" on:click=new_subscription>"New subscription"</button></div>
+        <h1>"Notifications"</h1>
+        <p class="muted">"Fleet-wide rules: which events are sent to which e-mail addresses and channels. E-mail and channels are set up in the notifier's configuration ("<a href="/config/services">"Services"</a>")."</p>
+        {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+        {move || data.get().map(|d| {
+            let warning = if !d.notifier_running {
+                Some("No notifier is running: rules are kept, nothing is sent until one runs.")
+            } else if d.channels.is_empty() && !d.email_available {
+                Some("The notifier has neither e-mail nor channels configured yet.")
+            } else {
+                None
+            };
+            let delivers = {
+                let mut parts: Vec<String> = Vec::new();
+                if d.email_available {
+                    parts.push("e-mail".to_string());
                 }
-            })}
-            {move || editing.get().map(|s| {
-                let options = data.get_untracked().unwrap_or_default();
-                view! { <SubscriptionForm subscription=s options=options
-                    on_done=Callback::new(move |saved: bool| {
-                        editing.set(None);
-                        if saved { set_timeout(load, Duration::from_millis(1000)); }
-                    }) /> }
-            })}
-        </section>
+                parts.extend(d.channels.iter().cloned());
+                parts.join(", ")
+            };
+            view! {
+                {warning.map(|w| view! { <p class="warn">{w}</p> })}
+                <section class="card">
+                    <div class="card-head">
+                        <h2>"Rules"</h2>
+                        {(!delivers.is_empty()).then(|| view! { <span class="muted small">"Delivers to: "{delivers.clone()}</span> })}
+                        <button class="primary" on:click=new_rule>"New rule"</button>
+                    </div>
+                    {if d.subscriptions.is_empty() {
+                        view! { <p class="muted">"No rule yet: nobody is notified."</p> }.into_any()
+                    } else {
+                        view! {
+                            <table class="table">
+                                <thead><tr><th>"Name"</th><th>"Events"</th><th>"Hosts"</th><th>"To"</th><th>"Changed"</th><th></th></tr></thead>
+                                <tbody>
+                                    {d.subscriptions.clone().into_iter().map(|s| {
+                                        let (edit, remove) = (s.clone(), s.clone());
+                                        let to: Vec<String> = s.email.iter().chain(s.channels.iter()).cloned().collect();
+                                        let mut hosts: Vec<String> = Vec::new();
+                                        if !s.selector.is_empty() {
+                                            hosts.push(s.selector.clone());
+                                        }
+                                        if !s.assignments.is_empty() {
+                                            hosts.push(format!("assignments {}", s.assignments.join(", ")));
+                                        }
+                                        let hosts = if hosts.is_empty() { "every host".to_string() } else { hosts.join(" · ") };
+                                        view! {
+                                            <tr class:muted=!s.enabled>
+                                                <td><b>{s.name.clone()}</b>{(!s.enabled).then_some(" (paused)")}</td>
+                                                <td class="small">{s.events.join(", ").replace('_', " ")}</td>
+                                                <td class="small code">{hosts}</td>
+                                                <td class="small">{to.join(", ")}</td>
+                                                <td class="small muted">{ux::when(s.updated_at)}" · "{who(&s.updated_by)}</td>
+                                                <td class="actions">
+                                                    <button class="small" on:click=move |_| editing.set(Some(edit.clone()))>"Edit"</button>
+                                                    <button class="small" on:click=move |_| delete(remove.clone())>"Delete"</button>
+                                                </td>
+                                            </tr>
+                                        }
+                                    }).collect_view()}
+                                </tbody>
+                            </table>
+                        }.into_any()
+                    }}
+                </section>
+            }
+        })}
+        {move || editing.get().map(|s| {
+            let options = data.get_untracked().unwrap_or_default();
+            view! { <SubscriptionForm subscription=s options=options
+                on_done=Callback::new(move |saved: bool| {
+                    editing.set(None);
+                    if saved { set_timeout(load, Duration::from_millis(1000)); }
+                }) /> }
+        })}
     }
 }
 
@@ -1111,7 +1142,6 @@ fn SubscriptionForm(
     let session = expect_context::<Session>();
     let name = RwSignal::new(subscription.name.clone());
     let events = RwSignal::new(subscription.events.clone());
-    let team = RwSignal::new(subscription.team.clone());
     let selector = RwSignal::new(subscription.selector.clone());
     let assignments = RwSignal::new(subscription.assignments.join(", "));
     let email = RwSignal::new(subscription.email.join(", "));
@@ -1124,7 +1154,6 @@ fn SubscriptionForm(
             subscription: Some(api::Subscription {
                 subscription_id: id.clone(),
                 name: name.get_untracked(),
-                team: team.get_untracked(),
                 events: events.get_untracked(),
                 selector: selector.get_untracked(),
                 assignments: split_list(&assignments.get_untracked()),
@@ -1140,7 +1169,7 @@ fn SubscriptionForm(
                 .await
             {
                 Ok(_) => {
-                    ux::toast("Subscription saved");
+                    ux::toast("Rule saved");
                     on_done.run(true);
                 }
                 Err(status) => {
@@ -1160,10 +1189,13 @@ fn SubscriptionForm(
     };
     view! {
         <div class="overlay" on:click=move |_| on_done.run(false)>
-            <form class="dialog form" on:click=|ev| { ev.stop_propagation(); } on:submit=|ev| ev.prevent_default()>
-                <div class="dialog-head"><h2>"Subscription"</h2></div>
+            <form class="dialog form subscription" on:click=|ev| { ev.stop_propagation(); } on:submit=|ev| ev.prevent_default()>
+                <div class="dialog-head"><h2>"Notification rule"</h2></div>
+                <div class="grid">
                 <label>"Name"<input type="text" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></label>
-                <fieldset><legend>"Tell me when"</legend>
+                <label class="check enabled"><input type="checkbox" prop:checked=move || enabled.get()
+                    on:change=move |ev| enabled.set(event_target_checked(&ev)) />"Enabled"</label>
+                <fieldset class="span events"><legend>"Tell me when"</legend>
                     {EVENTS.iter().map(|(key, label)| {
                         let key = key.to_string();
                         let checked = key.clone();
@@ -1172,7 +1204,7 @@ fn SubscriptionForm(
                             on:change=move |ev| toggle(events, key.clone(), event_target_checked(&ev)) />{*label}</label> }
                     }).collect_view()}
                 </fieldset>
-                <label>"Only hosts matching (label selector, empty = every host you may read)"
+                <label>"Only hosts matching (label selector, empty = every host)"
                     <input type="text" placeholder="{env=\"prod\"}" prop:value=move || selector.get()
                         on:input=move |ev| selector.set(event_target_value(&ev)) /></label>
                 <label>"Only hosts of these assignments (source/name, comma separated)"
@@ -1182,7 +1214,7 @@ fn SubscriptionForm(
                     <input type="text" placeholder="me@example.com" disabled=!options.email_available
                         title=if options.email_available { "" } else { "E-mail is not configured on the notifier" }
                         prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
-                <fieldset><legend>"Channels"</legend>
+                <fieldset class="channels"><legend>"Channels"</legend>
                     {if options.channels.is_empty() {
                         view! { <p class="muted small">"No channel configured on the notifier."</p> }.into_any()
                     } else {
@@ -1194,13 +1226,7 @@ fn SubscriptionForm(
                         }).collect_view().into_any()
                     }}
                 </fieldset>
-                {options.can_manage_teams.then(|| view! {
-                    <label>"Team (a group: its members' read rights filter the events; empty = just me)"
-                        <input type="text" placeholder="ops" prop:value=move || team.get()
-                            on:input=move |ev| team.set(event_target_value(&ev)) /></label>
-                })}
-                <label class="check"><input type="checkbox" prop:checked=move || enabled.get()
-                    on:change=move |ev| enabled.set(event_target_checked(&ev)) />"Enabled"</label>
+                </div>
                 <div class="toolbar">
                     <button type="button" class="primary" on:click=save>"Save"</button>
                     <button type="button" on:click=move |_| on_done.run(false)>"Cancel"</button>

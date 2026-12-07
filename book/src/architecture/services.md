@@ -51,11 +51,11 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
 
 ## notifier
 
-- Follows the same CouchDB feeds as api and notices what subscriptions ask
-  for: jobs failing, hosts turning non-compliant, failed or silent,
+- Follows the same CouchDB feeds as api and notices what the notification rules
+  ask for: jobs failing, hosts turning non-compliant, failed or silent,
   certificates waiting, Applies starting or waiting for approval.
 - Sends each event once, whatever the number of replicas (events are
-  sharded like the scheduler's schedules), grouped per subscription, by
+  sharded like the scheduler's schedules), grouped per rule, by
   e-mail, Slack, PagerDuty or webhook.
 
 ## recorder

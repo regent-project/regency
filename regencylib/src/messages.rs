@@ -676,7 +676,7 @@ pub enum CommandBody {
     ViewUpsert(crate::collab::SavedView),
     #[serde(rename = "view.delete")]
     ViewDelete { view_id: String },
-    /// D38: a notification subscription (personal or a team's).
+    /// D38: a fleet-wide notification rule.
     #[serde(rename = "subscription.upsert")]
     SubscriptionUpsert(crate::collab::SubscriptionDoc),
     #[serde(rename = "subscription.delete")]

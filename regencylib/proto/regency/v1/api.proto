@@ -113,8 +113,7 @@ service Regency {
   rpc ListViews(ListViewsRequest) returns (ListViewsResponse);
   rpc UpsertView(UpsertViewRequest) returns (Accepted);
   rpc DeleteView(DeleteViewRequest) returns (Accepted);
-  // notification subscriptions (personal: anyone for itself; team:
-  // notification.manage)
+  // fleet-wide notification rules (notification.manage)
   rpc ListSubscriptions(ListSubscriptionsRequest) returns (ListSubscriptionsResponse);
   rpc UpsertSubscription(UpsertSubscriptionRequest) returns (Accepted);
   rpc DeleteSubscription(DeleteSubscriptionRequest) returns (Accepted);
@@ -1051,8 +1050,8 @@ message DeleteViewRequest {
 message Subscription {
   string subscription_id = 1;
   string name = 2;
-  string owner = 3;
-  string team = 4;  // a group: a team subscription; empty = personal
+  string updated_by = 3;
+  reserved 4;
   repeated string events = 5;  // job_failed, host_non_compliant, host_failed, host_offline, cert_pending, apply_started, approval_requested
   string selector = 6;         // label selector, empty = every host
   repeated string assignments = 7;
@@ -1060,7 +1059,7 @@ message Subscription {
   repeated string channels = 9;
   bool enabled = 10;
   int64 updated_at = 11;
-  bool can_edit = 12;
+  reserved 12;
 }
 
 message ListSubscriptionsRequest {}
@@ -1071,7 +1070,7 @@ message ListSubscriptionsResponse {
   repeated string channels = 2;
   bool email_available = 3;
   bool notifier_running = 4;
-  bool can_manage_teams = 5;
+  reserved 5;
 }
 
 message UpsertSubscriptionRequest {
