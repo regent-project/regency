@@ -3,14 +3,17 @@
 //! by Cedar), serves history, and turns authorized calls into commands on
 //! `regency.commands`.
 
+mod activity;
 mod api;
 mod audit;
 mod auth;
+mod collab;
 mod config;
 mod convert;
 mod live;
 mod mfa;
 mod repl;
+mod teamwork;
 mod view;
 
 use std::sync::Arc;
@@ -221,8 +224,12 @@ async fn run(
             }
         });
     }
+    // D38
+    let activity = activity::ActivityHub::new();
+    activity.spawn(&view, &cancel);
     let service = api::Api {
         view,
+        activity,
         live,
         auth: authenticator,
         audit: audit::Auditor {

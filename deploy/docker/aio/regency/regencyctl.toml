@@ -38,3 +38,6 @@ couchdb_password = { SecRef = "/var/lib/regency/secrets/agent-gateway.couchdb" }
 [accounts.sourcesync]
 rabbitmq_password = { SecRef = "/var/lib/regency/secrets/sourcesync.rabbitmq" }
 couchdb_password = { SecRef = "/var/lib/regency/secrets/sourcesync.couchdb" }
+[accounts.notifier]
+rabbitmq_password = { SecRef = "/var/lib/regency/secrets/notifier.rabbitmq" }
+couchdb_password = { SecRef = "/var/lib/regency/secrets/notifier.couchdb" }

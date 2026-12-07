@@ -28,13 +28,16 @@ pub const DB_CATALOG: &str = "regency_catalog";
 pub const DB_STATE: &str = "regency_state";
 /// Central service configuration (D21).
 pub const DB_CONFIG: &str = "regency_config";
+/// Comments, saved views, notification subscriptions, approvals (D38).
+pub const DB_COLLAB: &str = "regency_collab";
 pub const JOBS_PREFIX: &str = "regency_jobs_";
 pub const OUTCOMES_PREFIX: &str = "regency_reports_";
 /// Audit log (D37), monthly like jobs and reports.
 pub const AUDIT_PREFIX: &str = "regency_audit_";
 
 /// Databases that are never rotated.
-pub const STATIC_DATABASES: [&str; 6] = [
+pub const STATIC_DATABASES: [&str; 7] = [
+    DB_COLLAB,
     DB_SETTINGS,
     DB_ORDERS,
     DB_USERS,

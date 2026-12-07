@@ -665,6 +665,31 @@ pub enum CommandBody {
     /// D37: one entry of the audit log (written by recorder).
     #[serde(rename = "audit.record")]
     AuditRecord(crate::model::AuditEvent),
+    /// D38: a comment, created or edited by its author.
+    #[serde(rename = "comment.upsert")]
+    CommentUpsert(crate::collab::CommentDoc),
+    /// D38: by its author, or by a moderator (authorized by api).
+    #[serde(rename = "comment.delete")]
+    CommentDelete { comment_id: String },
+    /// D38: a saved view of the web client.
+    #[serde(rename = "view.upsert")]
+    ViewUpsert(crate::collab::SavedView),
+    #[serde(rename = "view.delete")]
+    ViewDelete { view_id: String },
+    /// D38: a notification subscription (personal or a team's).
+    #[serde(rename = "subscription.upsert")]
+    SubscriptionUpsert(crate::collab::SubscriptionDoc),
+    #[serde(rename = "subscription.delete")]
+    SubscriptionDelete { subscription_id: String },
+    /// D38: an Apply asked during a change freeze, awaiting approval.
+    #[serde(rename = "approval.request")]
+    ApprovalRequest(Box<crate::collab::ApprovalDoc>),
+    /// D38: approved, rejected or withdrawn (the first decision wins).
+    #[serde(rename = "approval.decide")]
+    ApprovalDecide {
+        approval_id: String,
+        decision: crate::collab::ApprovalDecision,
+    },
     #[serde(rename = "policy.upsert")]
     PolicyUpsert(PolicyDoc),
     #[serde(rename = "policy.delete")]
@@ -705,6 +730,17 @@ impl CommandBody {
             CommandBody::UserProfile(_) => "user.profile",
             CommandBody::UserMfa { name: _, change: _ } => "user.mfa",
             CommandBody::AuditRecord(_) => "audit.record",
+            CommandBody::CommentUpsert(_) => "comment.upsert",
+            CommandBody::CommentDelete { comment_id: _ } => "comment.delete",
+            CommandBody::ViewUpsert(_) => "view.upsert",
+            CommandBody::ViewDelete { view_id: _ } => "view.delete",
+            CommandBody::SubscriptionUpsert(_) => "subscription.upsert",
+            CommandBody::SubscriptionDelete { subscription_id: _ } => "subscription.delete",
+            CommandBody::ApprovalRequest(_) => "approval.request",
+            CommandBody::ApprovalDecide {
+                approval_id: _,
+                decision: _,
+            } => "approval.decide",
             CommandBody::PolicyUpsert(_) => "policy.upsert",
             CommandBody::PolicyDelete { .. } => "policy.delete",
             CommandBody::ConfigSet { .. } => "config.set",
@@ -747,6 +783,17 @@ impl CommandBody {
             CommandBody::UserProfile(profile) => profile.principal.clone(),
             CommandBody::UserMfa { name, change: _ } => name.clone(),
             CommandBody::AuditRecord(event) => event.target.clone(),
+            CommandBody::CommentUpsert(comment) => comment.target.clone(),
+            CommandBody::CommentDelete { comment_id } => comment_id.clone(),
+            CommandBody::ViewUpsert(view) => view.name.clone(),
+            CommandBody::ViewDelete { view_id } => view_id.clone(),
+            CommandBody::SubscriptionUpsert(subscription) => subscription.name.clone(),
+            CommandBody::SubscriptionDelete { subscription_id } => subscription_id.clone(),
+            CommandBody::ApprovalRequest(approval) => approval.summary.clone(),
+            CommandBody::ApprovalDecide {
+                approval_id,
+                decision: _,
+            } => approval_id.clone(),
             CommandBody::PolicyUpsert(policy) => policy.policy_id.clone(),
             CommandBody::PolicyDelete { policy_id } => policy_id.clone(),
             CommandBody::ConfigSet {

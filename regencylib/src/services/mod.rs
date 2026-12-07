@@ -4,6 +4,7 @@
 
 pub mod agent_gateway;
 pub mod api;
+pub mod notifier;
 pub mod recorder;
 pub mod runner;
 pub mod scheduler;

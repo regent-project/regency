@@ -31,6 +31,15 @@ fn paths(name: &str) -> &'static str {
         "key" => {
             r#"<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.8-8.8M16.5 6.5l2.5 2.5M14 9l2 2"/>"#
         }
+        // D38: a padlock (change freeze), a bookmark (saved views), a cross,
+        // a pulse line (activity), a stamp (approvals)
+        "lock" => {
+            r#"<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>"#
+        }
+        "bookmark" => r#"<path d="M6.5 3.5h11v17L12 16l-5.5 4.5z"/>"#,
+        "close" => r#"<path d="M6 6l12 12M18 6 6 18"/>"#,
+        "activity" => r#"<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>"#,
+        "stamp" => r#"<path d="M9 3.5h6l-1 7h-4z"/><path d="M4.5 14.5h15v3h-15zM6 20.5h12"/>"#,
         "clock" => r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#,
         "edit" => {
             r#"<path d="M4 20h4L18.5 9.5a2.12 2.12 0 0 0-3-3L5 17z"/><path d="m13.5 8.5 3 3"/>"#

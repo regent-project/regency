@@ -41,10 +41,12 @@ use crate::auth::{Authenticator, Caller, LoginOutcome, Via, hash_secret};
 use crate::convert::*;
 use crate::view::{HostChange, View};
 
-type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+pub(crate) type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 pub struct Api {
     pub view: Arc<View>,
+    /// D38: what people do to the fleet.
+    pub activity: Arc<crate::activity::ActivityHub>,
     /// D24: recent live updates of running jobs.
     pub live: Arc<crate::live::LiveHub>,
     pub auth: Arc<Authenticator>,
@@ -63,7 +65,7 @@ pub struct Api {
 
 /// Run a live view's feeding task until it ends or api stops; ending it
 /// drops the sender, which ends the client's stream.
-async fn until_shutdown(
+pub(crate) async fn until_shutdown(
     shutdown: tokio_util::sync::CancellationToken,
     task: impl std::future::Future<Output = ()>,
 ) {
@@ -73,11 +75,11 @@ async fn until_shutdown(
     }
 }
 
-fn rpc_span(rpc: &'static str) -> Span {
+pub(crate) fn rpc_span(rpc: &'static str) -> Span {
     info_span!("rpc", rpc, principal = tracing::field::Empty)
 }
 
-fn require(value: &str, field: &str) -> Result<(), Status> {
+pub(crate) fn require(value: &str, field: &str) -> Result<(), Status> {
     if value.trim().is_empty() {
         Err(Status::invalid_argument(format!("{field} is required")))
     } else {
@@ -85,20 +87,25 @@ fn require(value: &str, field: &str) -> Result<(), Status> {
     }
 }
 
-fn internal(e: impl std::fmt::Display) -> Status {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
     warn!(error = %e, "internal error");
     Status::internal(e.to_string())
 }
 
 impl Api {
-    async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
+    pub(crate) async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
         let mut caller = self.auth.authenticate(request.metadata()).await?;
         caller.address = crate::audit::address(request);
         Span::current().record("principal", caller.principal.display().as_str());
         Ok(caller)
     }
 
-    fn allow(&self, caller: &Caller, action: &str, resource: &Resource) -> Result<(), Status> {
+    pub(crate) fn allow(
+        &self,
+        caller: &Caller,
+        action: &str,
+        resource: &Resource,
+    ) -> Result<(), Status> {
         if caller.bootstrap
             || self
                 .view
@@ -113,7 +120,7 @@ impl Api {
     }
 
     /// D37: a Cedar refusal, audited.
-    fn refused(&self, caller: &Caller, action: &str, target: String) -> Status {
+    pub(crate) fn refused(&self, caller: &Caller, action: &str, target: String) -> Status {
         let status = Status::permission_denied(format!("not allowed to {action} {target}"));
         self.audit.record(Entry {
             principal: caller.principal.display(),
@@ -128,11 +135,11 @@ impl Api {
         status
     }
 
-    fn host_resource(&self, host_id: &str) -> Resource {
+    pub(crate) fn host_resource(&self, host_id: &str) -> Resource {
         self.view.host_resource(host_id)
     }
 
-    async fn publish_command(
+    pub(crate) async fn publish_command(
         &self,
         caller: &Caller,
         command_id: &str,
@@ -171,7 +178,12 @@ impl Api {
         Ok(Response::new(accepted))
     }
 
-    fn done<T>(&self, rpc: &str, started: Instant, result: Result<T, Status>) -> Result<T, Status> {
+    pub(crate) fn done<T>(
+        &self,
+        rpc: &str,
+        started: Instant,
+        result: Result<T, Status>,
+    ) -> Result<T, Status> {
         let duration_ms = started.elapsed().as_millis() as u64;
         match &result {
             Ok(_) => {
@@ -223,7 +235,7 @@ impl Api {
         self.retained_months(OUTCOMES_PREFIX).await
     }
 
-    async fn find_job(&self, job_id: &str) -> Result<Option<JobDoc>, Status> {
+    pub(crate) async fn find_job(&self, job_id: &str) -> Result<Option<JobDoc>, Status> {
         for month in self.retained_months(JOBS_PREFIX).await? {
             if let Some(stored) = self
                 .view
@@ -781,6 +793,81 @@ impl Regency for Api {
     type WatchHostsStream = EventStream<api::HostEvent>;
     type WatchJobsStream = EventStream<api::JobEvent>;
     type WatchLiveStream = EventStream<api::LiveEvent>;
+    type WatchActivityStream = EventStream<api::ActivityEvent>;
+
+    // D38 (teamwork.rs)
+    async fn watch_activity(
+        &self,
+        request: Request<api::WatchActivityRequest>,
+    ) -> Result<Response<Self::WatchActivityStream>, Status> {
+        self.tw_watch_activity(request).await
+    }
+    async fn list_comments(
+        &self,
+        request: Request<api::ListCommentsRequest>,
+    ) -> Result<Response<api::ListCommentsResponse>, Status> {
+        self.tw_list_comments(request).await
+    }
+    async fn upsert_comment(
+        &self,
+        request: Request<api::UpsertCommentRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_upsert_comment(request).await
+    }
+    async fn delete_comment(
+        &self,
+        request: Request<api::DeleteCommentRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_delete_comment(request).await
+    }
+    async fn list_views(
+        &self,
+        request: Request<api::ListViewsRequest>,
+    ) -> Result<Response<api::ListViewsResponse>, Status> {
+        self.tw_list_views(request).await
+    }
+    async fn upsert_view(
+        &self,
+        request: Request<api::UpsertViewRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_upsert_view(request).await
+    }
+    async fn delete_view(
+        &self,
+        request: Request<api::DeleteViewRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_delete_view(request).await
+    }
+    async fn list_subscriptions(
+        &self,
+        request: Request<api::ListSubscriptionsRequest>,
+    ) -> Result<Response<api::ListSubscriptionsResponse>, Status> {
+        self.tw_list_subscriptions(request).await
+    }
+    async fn upsert_subscription(
+        &self,
+        request: Request<api::UpsertSubscriptionRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_upsert_subscription(request).await
+    }
+    async fn delete_subscription(
+        &self,
+        request: Request<api::DeleteSubscriptionRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_delete_subscription(request).await
+    }
+    async fn list_approvals(
+        &self,
+        request: Request<api::ListApprovalsRequest>,
+    ) -> Result<Response<api::ListApprovalsResponse>, Status> {
+        self.tw_list_approvals(request).await
+    }
+    async fn decide_approval(
+        &self,
+        request: Request<api::DecideApprovalRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_decide_approval(request).await
+    }
 
     async fn login(
         &self,
@@ -2234,14 +2321,34 @@ impl Regency for Api {
             if !denied.is_empty() {
                 return Err(self.refused(&caller, action, format!("{denied:?}")));
             }
-            let body = CommandBody::Run(RunCommand {
+            let run = RunCommand {
                 selector,
                 ad_hoc,
                 mode: job,
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: None,
-            });
-            self.publish_command(&caller, &message.command_id().to_string(), body)
+            };
+            // D38: concurrent Applies, change freeze
+            let hosts: Vec<String> = resolution
+                .targets
+                .iter()
+                .map(|t| t.host_id.clone())
+                .collect();
+            let command_id = message.command_id().to_string();
+            if let Some(answer) = self
+                .gate_apply(
+                    &caller,
+                    &command_id,
+                    &run,
+                    &hosts,
+                    message.confirm_concurrent(),
+                    &message.reason().to_string(),
+                )
+                .await?
+            {
+                return Ok(answer);
+            }
+            self.publish_command(&caller, &command_id, CommandBody::Run(run))
                 .await
         }
         .instrument(rpc_span("RunNow"))
@@ -2425,6 +2532,19 @@ impl Regency for Api {
                 return Err(Status::invalid_argument(
                     "agent_gateway_url must be an https:// URL, or empty (derived from the web client's address)",
                 ));
+            }
+            // D38: the change freeze, stamped with who and when
+            if key == regencylib::collab::CHANGE_FREEZE_KEY && !value.is_null() {
+                let mut freeze: regencylib::collab::ChangeFreeze =
+                    serde_json::from_value(value.clone()).map_err(|e| {
+                        Status::invalid_argument(format!(
+                            "change_freeze is null or {{\"reason\": …, \"until\": <Unix s>}}: {e}"
+                        ))
+                    })?;
+                freeze.validate().map_err(Status::invalid_argument)?;
+                freeze.by = caller.principal.display();
+                freeze.since = chrono::Utc::now().timestamp();
+                value = serde_json::to_value(&freeze).map_err(internal)?;
             }
             self.allow(&caller, "settings.set", &Resource::Settings)?;
             self.publish_command(
@@ -2967,6 +3087,18 @@ impl Regency for Api {
                     "the selector matches no host a runner can reach",
                 ));
             }
+            // D38: no REPL Apply during a change freeze (interactive: refused
+            // with the reason rather than queued for approval)
+            if mode == regent_sdk::task::Mode::Apply
+                && repl_request.info.kind != regencylib::repl::ReplKind::Raw
+                && let Some(freeze) = self.change_freeze().await?
+                && freeze.active_at(chrono::Utc::now())
+            {
+                return Err(Status::failed_precondition(format!(
+                    "change freeze: {} (Applies need an approval: use Apply from the map or the hosts)",
+                    freeze.reason
+                )));
+            }
             // D34: raw = `repl.raw`; Regent / Ansible = `repl.run` + the mode's
             // own action
             let actions: &[&str] = match repl_request.info.kind {
@@ -3246,12 +3378,12 @@ impl Regency for Api {
 }
 
 /// What streaming tasks need of the API (owned, `'static`).
-struct ApiRef {
-    view: Arc<View>,
+pub(crate) struct ApiRef {
+    pub(crate) view: Arc<View>,
 }
 
 impl ApiRef {
-    fn readable(
+    pub(crate) fn readable(
         &self,
         caller: &Caller,
         cache: &mut DecisionCache,
@@ -3267,7 +3399,7 @@ impl ApiRef {
     }
 }
 
-trait Pipe: Sized {
+pub(crate) trait Pipe: Sized {
     fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
         f(self)
     }

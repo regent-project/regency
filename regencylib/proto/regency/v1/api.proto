@@ -101,12 +101,35 @@ service Regency {
   rpc ListReplSessions(ListReplSessionsRequest) returns (ListReplSessionsResponse);
   rpc ListReplHistory(ListReplHistoryRequest) returns (ListReplHistoryResponse);
   rpc GetReplOutput(GetReplOutputRequest) returns (GetReplOutputResponse);
+
+  // D38: collaborative teamwork. Activity stream (action activity.read).
+  rpc WatchActivity(WatchActivityRequest) returns (stream ActivityEvent);
+  // comments on hosts, jobs and assignments (read / comment.write /
+  // comment.moderate on the target)
+  rpc ListComments(ListCommentsRequest) returns (ListCommentsResponse);
+  rpc UpsertComment(UpsertCommentRequest) returns (Accepted);
+  rpc DeleteComment(DeleteCommentRequest) returns (Accepted);
+  // saved views (private: anyone for itself; shared: view.share)
+  rpc ListViews(ListViewsRequest) returns (ListViewsResponse);
+  rpc UpsertView(UpsertViewRequest) returns (Accepted);
+  rpc DeleteView(DeleteViewRequest) returns (Accepted);
+  // notification subscriptions (personal: anyone for itself; team:
+  // notification.manage)
+  rpc ListSubscriptions(ListSubscriptionsRequest) returns (ListSubscriptionsResponse);
+  rpc UpsertSubscription(UpsertSubscriptionRequest) returns (Accepted);
+  rpc DeleteSubscription(DeleteSubscriptionRequest) returns (Accepted);
+  // Applies asked during a change freeze (apply.approve on every host)
+  rpc ListApprovals(ListApprovalsRequest) returns (ListApprovalsResponse);
+  rpc DecideApproval(DecideApprovalRequest) returns (Accepted);
 }
 
 // ------------------------------------------------------------ common
 
 message Accepted {
   string command_id = 1;
+  // D38: an Apply during a change freeze waits for someone's approval
+  // (ListApprovals) instead of running
+  bool pending_approval = 2;
 }
 
 // D16 host selector: union of ids, the hosts of assignments (`source/name`,
@@ -682,6 +705,12 @@ message RunNowRequest {
   // D33: or an Ansible role naming its Git source
   // (`!Ansible {Role, Vars, Content}`), whatever the hosts' engine.
   string ad_hoc_yaml = 6;
+  // D38: an Apply on hosts where another principal's Apply is in progress
+  // is refused (FAILED_PRECONDITION, "concurrent apply: …") unless the
+  // caller confirms it
+  bool confirm_concurrent = 7;
+  // D38: why, shown to approvers during a change freeze
+  string reason = 8;
 }
 
 message CancelJobRequest {
@@ -927,4 +956,172 @@ message GetReplOutputResponse {
   bytes output = 1;          // terminal bytes, as received
   bool truncated = 2;
   uint64 output_bytes = 3;   // printed in all
+}
+
+// ------------------------------------------------------------ D38 teamwork
+
+message WatchActivityRequest {
+  uint32 since_hours = 1;  // default 24, at most 24
+}
+
+message ActivityEntry {
+  string id = 1;          // the audit entry's id
+  int64 at = 2;           // Unix ms
+  string principal = 3;
+  string action = 4;      // run, cancel, schedule.upsert, comment.upsert, approval.request…
+  string target = 5;
+  string detail = 6;
+  string command_id = 7;
+  Mode mode = 8;          // runs and approval requests
+  // runs: jobs by state (PENDING, RUNNING, COMPLETED…), as far as api saw them
+  map<string, uint32> jobs = 9;
+  bool in_progress = 10;  // a run with jobs not finished yet
+}
+
+message ActivityEvent {
+  oneof event {
+    ActivityEntry upsert = 1;
+    bool snapshot_done = 2;
+  }
+}
+
+message Comment {
+  string comment_id = 1;
+  string target = 2;      // host:<id>, job:<id>, assignment:<source>/<name>
+  string host_id = 3;     // a job's host
+  string author = 4;
+  int64 at = 5;           // Unix ms
+  int64 edited_at = 6;    // Unix ms, 0 = never
+  string text = 7;
+  bool mine = 8;
+  bool can_delete = 9;
+}
+
+message ListCommentsRequest {
+  repeated string targets = 1;
+  string target_prefix = 2;  // e.g. "job:" (every readable job comment)
+}
+
+message ListCommentsResponse {
+  repeated Comment comments = 1;  // oldest first
+}
+
+message UpsertCommentRequest {
+  string command_id = 1;
+  string comment_id = 2;  // new id = new comment; an existing one = edit (author only)
+  string target = 3;
+  string text = 4;
+  string host_id = 5;     // a job comment's host
+}
+
+message DeleteCommentRequest {
+  string command_id = 1;
+  string comment_id = 2;
+}
+
+message SavedView {
+  string view_id = 1;
+  string name = 2;
+  string page = 3;   // hosts, jobs, map
+  string query = 4;  // URL query string, without '?'
+  string scope = 5;  // private, group:<name>, everyone
+  string owner = 6;
+  int64 updated_at = 7;
+  bool mine = 8;
+}
+
+message ListViewsRequest {
+  string page = 1;  // empty = every page
+}
+
+message ListViewsResponse {
+  repeated SavedView views = 1;
+}
+
+message UpsertViewRequest {
+  string command_id = 1;
+  SavedView view = 2;
+}
+
+message DeleteViewRequest {
+  string command_id = 1;
+  string view_id = 2;
+}
+
+message Subscription {
+  string subscription_id = 1;
+  string name = 2;
+  string owner = 3;
+  string team = 4;  // a group: a team subscription; empty = personal
+  repeated string events = 5;  // job_failed, host_non_compliant, host_failed, host_offline, cert_pending, apply_started, approval_requested
+  string selector = 6;         // label selector, empty = every host
+  repeated string assignments = 7;
+  repeated string email = 8;
+  repeated string channels = 9;
+  bool enabled = 10;
+  int64 updated_at = 11;
+  bool can_edit = 12;
+}
+
+message ListSubscriptionsRequest {}
+
+message ListSubscriptionsResponse {
+  repeated Subscription subscriptions = 1;
+  // what the running notifiers can deliver to
+  repeated string channels = 2;
+  bool email_available = 3;
+  bool notifier_running = 4;
+  bool can_manage_teams = 5;
+}
+
+message UpsertSubscriptionRequest {
+  string command_id = 1;
+  Subscription subscription = 2;
+}
+
+message DeleteSubscriptionRequest {
+  string command_id = 1;
+  string subscription_id = 2;
+}
+
+message ChangeFreeze {
+  bool active = 1;
+  string reason = 2;
+  int64 until = 3;  // Unix s, 0 = until lifted
+  string by = 4;
+  int64 since = 5;
+}
+
+message Approval {
+  string approval_id = 1;
+  string requested_by = 2;
+  int64 requested_at = 3;  // Unix ms
+  int64 expires_at = 4;
+  string summary = 5;
+  repeated string hosts = 6;
+  string reason = 7;
+  string freeze_reason = 8;
+  string status = 9;       // pending, approved, rejected, withdrawn, expired
+  string decided_by = 10;
+  int64 decided_at = 11;
+  string note = 12;
+  Mode mode = 13;
+  bool can_decide = 14;    // someone else's, pending, and allowed
+  bool mine = 15;
+}
+
+message ListApprovalsRequest {
+  bool include_closed = 1;  // decided and expired ones of the last 7 days too
+}
+
+message ListApprovalsResponse {
+  repeated Approval approvals = 1;
+  ChangeFreeze freeze = 2;
+}
+
+message DecideApprovalRequest {
+  string command_id = 1;
+  string approval_id = 2;
+  string decision = 3;  // approve, reject, withdraw
+  string note = 4;
 }

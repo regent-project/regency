@@ -55,7 +55,7 @@ pub fn mode_to(job: Mode) -> api::Mode {
     }
 }
 
-fn ms(at: chrono::DateTime<chrono::Utc>) -> i64 {
+pub fn ms(at: chrono::DateTime<chrono::Utc>) -> i64 {
     at.timestamp_millis()
 }
 

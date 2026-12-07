@@ -4,7 +4,7 @@
 #   docker build -f deploy/docker/Dockerfile --target <image> -t regency-<image> .
 #
 # targets: scheduler runner runner-ansible recorder api agent-gateway
-#          sourcesync regencyctl frontend aio
+#          sourcesync notifier regencyctl frontend aio
 #
 # Every image runs as the unprivileged user `regency` (uid 10001), reads
 # /etc/regency/<service>.toml when present, and takes every key from
@@ -41,6 +41,7 @@ RUN cargo build --release --locked --workspace --exclude frontend \
  && cp target/release/regency-scheduler target/release/regency-runner \
        target/release/regency-recorder target/release/regency-api \
        target/release/regency-agent-gateway target/release/regency-sourcesync \
+       target/release/regency-notifier \
        target/release/regencyctl target/release/regency-aio /out/
 
 # ---------------------------------------------------------------- web client
@@ -126,6 +127,11 @@ FROM runtime AS sourcesync
 COPY --from=build /out/regency-sourcesync /usr/bin/
 EXPOSE 9090
 ENTRYPOINT ["/usr/bin/regency-sourcesync", "--config", "/etc/regency/sourcesync.toml"]
+
+FROM runtime AS notifier
+COPY --from=build /out/regency-notifier /usr/bin/
+EXPOSE 9090
+ENTRYPOINT ["/usr/bin/regency-notifier", "--config", "/etc/regency/notifier.toml"]
 
 FROM runtime AS regencyctl
 COPY --from=build /out/regencyctl /usr/bin/

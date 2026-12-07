@@ -1,0 +1,62 @@
+# /etc/regency/notifier.toml — every key can also be set by an environment
+# variable REGENCY_<SECTION>_<KEY> (D15) or, except local-only keys, by the
+# central configuration edited in the web UI (D21). Secrets are always secret
+# references: { SecRef = "/path/to/file" } (files) or
+# { SecRef = "VAR", Provider = "env" }.
+#
+# Security levels (D19, both default to 3 = hardened): the service refuses to
+# start, listing what is missing, when this file is weaker than its levels.
+# See https://github.com/regent-project/regency (book: Security levels).
+
+[security]
+internal = 3
+external = 3
+
+[rabbitmq]
+url = "amqps://rabbitmq.example.internal:5671"
+stream_host = "rabbitmq.example.internal"
+stream_port = 5551
+username = "regency-notifier"
+password = { SecRef = "/etc/regency/secrets/notifier.rabbitmq" }
+ca_file = "/etc/regency/tls/ca.pem"
+cert_file = "/etc/regency/tls/notifier.pem"
+key = { SecRef = "/etc/regency/tls/notifier.key" }
+
+[couchdb]
+url = "https://couchdb.example.internal:6984"
+username = "regency-notifier"
+password = { SecRef = "/etc/regency/secrets/notifier.couchdb" }
+ca_file = "/etc/regency/tls/ca.pem"
+cert_file = "/etc/regency/tls/notifier.pem"
+key = { SecRef = "/etc/regency/tls/notifier.key" }
+
+[health]
+# /healthz, /readyz, /metrics: never authenticated, keep it private
+listen = "127.0.0.1:9097"
+
+[log]
+format = "json"
+
+[notifier]
+# Public URL of the web client, for links in messages (empty = no links).
+link = ""
+# Events of a subscription are grouped over this window.
+batch_sec = 30
+# An agent-based host silent for this long is reported offline.
+offline_after_sec = 3600
+
+# E-mail (optional). Level 1+: credentials; level 2+: tls or starttls.
+#[notifier.smtp]
+#server = "smtp.example.com"
+#port = 587
+#security = "starttls"
+#username = "regency"
+#password = { SecRef = "/etc/regency/secrets/notifier.smtp" }
+#from = "regency <regency@example.com>"
+
+# Channels users subscribe to (optional): kind = slack | pagerduty | webhook.
+# `url` is the webhook URL (https:// from level 2) or PagerDuty's routing key.
+#[[notifier.channels]]
+#name = "ops-slack"
+#kind = "slack"
+#url = { SecRef = "/etc/regency/secrets/ops-slack.url" }

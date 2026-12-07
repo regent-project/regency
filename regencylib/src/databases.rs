@@ -11,6 +11,7 @@
 //! | `regency_agent_gateway` | reads settings (deny list), state (pins) |
 //! | `regency_sourcesync` | reads catalog |
 //! | `regency_runner` | reads config, settings (run log limit, D24) |
+//! | `regency_notifier` | reads collab (subscriptions), state, catalog, policies, settings, jobs (D38) |
 //!
 //! Every service role also reads `regency_config` (D21).
 
@@ -18,8 +19,8 @@ use serde_json::{Value, json};
 
 use crate::couch::{Couch, CouchError};
 use crate::model::{
-    AUDIT_PREFIX, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS,
-    JOBS_PREFIX, OUTCOMES_PREFIX,
+    AUDIT_PREFIX, DB_CATALOG, DB_COLLAB, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE,
+    DB_USERS, JOBS_PREFIX, OUTCOMES_PREFIX,
 };
 
 pub const ROLE_RECORDER: &str = "regency_recorder";
@@ -28,27 +29,28 @@ pub const ROLE_SCHEDULER: &str = "regency_scheduler";
 pub const ROLE_AGENT_GATEWAY: &str = "regency_agent_gateway";
 pub const ROLE_SOURCESYNC: &str = "regency_sourcesync";
 pub const ROLE_RUNNER: &str = "regency_runner";
+pub const ROLE_NOTIFIER: &str = "regency_notifier";
 
 /// Reader roles of a database (D8 table).
 pub fn reader_roles(db: &str) -> Vec<&'static str> {
     match db {
-        DB_SETTINGS => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_RUNNER],
+        DB_SETTINGS => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_RUNNER, ROLE_NOTIFIER],
         DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API],
         DB_USERS => vec![ROLE_API],
-        DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER],
-        DB_CATALOG => vec![ROLE_SCHEDULER, ROLE_API, ROLE_SOURCESYNC],
-        DB_STATE => vec![ROLE_API, ROLE_AGENT_GATEWAY],
+        DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER, ROLE_NOTIFIER],
+        DB_CATALOG => vec![ROLE_SCHEDULER, ROLE_API, ROLE_SOURCESYNC, ROLE_NOTIFIER],
+        DB_STATE => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_NOTIFIER],
+        DB_COLLAB => vec![ROLE_API, ROLE_NOTIFIER],
         DB_CONFIG => vec![
             ROLE_API,
             ROLE_SCHEDULER,
             ROLE_AGENT_GATEWAY,
             ROLE_SOURCESYNC,
             ROLE_RUNNER,
+            ROLE_NOTIFIER,
         ],
-        db if db.starts_with(JOBS_PREFIX)
-            || db.starts_with(OUTCOMES_PREFIX)
-            || db.starts_with(AUDIT_PREFIX) =>
-        {
+        db if db.starts_with(JOBS_PREFIX) => vec![ROLE_API, ROLE_NOTIFIER],
+        db if db.starts_with(OUTCOMES_PREFIX) || db.starts_with(AUDIT_PREFIX) => {
             vec![ROLE_API]
         }
         _ => vec![],
@@ -158,7 +160,8 @@ pub async fn ensure(couch: &Couch, db: &str) -> Result<bool, CouchError> {
 }
 
 /// The databases that are never rotated.
-pub const STATIC: [&str; 7] = [
+pub const STATIC: [&str; 8] = [
+    DB_COLLAB,
     DB_CONFIG,
     DB_SETTINGS,
     DB_ORDERS,

@@ -27,6 +27,7 @@ fn packaged_configurations_parse() {
     deserialize::<api::Config>(&table("api")).unwrap();
     deserialize::<agent_gateway::Config>(&table("agent-gateway")).unwrap();
     deserialize::<sourcesync::Config>(&table("sourcesync")).unwrap();
+    deserialize::<notifier::Config>(&table("notifier")).unwrap();
 }
 
 #[test]
@@ -39,6 +40,7 @@ fn packaged_configurations_are_hardened() {
         "api",
         "agent-gateway",
         "sourcesync",
+        "notifier",
     ] {
         let common: regencylib::config::CommonConfig = deserialize(&table(service)).unwrap();
         assert_eq!(common.security.internal, Level::Hardened, "{service}");
@@ -64,6 +66,7 @@ fn windows_configurations_parse_and_differ_only_by_paths() {
     deserialize::<api::Config>(&windows("api")).unwrap();
     deserialize::<agent_gateway::Config>(&windows("agent-gateway")).unwrap();
     deserialize::<sourcesync::Config>(&windows("sourcesync")).unwrap();
+    deserialize::<notifier::Config>(&windows("notifier")).unwrap();
     let runner: runner::Config = deserialize(&windows("runner")).unwrap();
     assert!(
         runner
@@ -85,6 +88,7 @@ fn health_ports_differ_between_services() {
         "api",
         "agent-gateway",
         "sourcesync",
+        "notifier",
     ] {
         let common: regencylib::config::CommonConfig = deserialize(&table(service)).unwrap();
         assert!(seen.insert(common.health.listen.clone()), "{service}");

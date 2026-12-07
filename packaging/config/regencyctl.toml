@@ -45,3 +45,6 @@ couchdb_password = { SecRef = "/etc/regency/secrets/agent-gateway.couchdb" }
 [accounts.sourcesync]
 rabbitmq_password = { SecRef = "/etc/regency/secrets/sourcesync.rabbitmq" }
 couchdb_password = { SecRef = "/etc/regency/secrets/sourcesync.couchdb" }
+[accounts.notifier]
+rabbitmq_password = { SecRef = "/etc/regency/secrets/notifier.rabbitmq" }
+couchdb_password = { SecRef = "/etc/regency/secrets/notifier.couchdb" }

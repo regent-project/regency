@@ -72,6 +72,15 @@ services:
     tag: "0.3.1"
     resources: {}
     env: {}
+  # D38: e-mail and channels through env (REGENCY_NOTIFIER_*) or a
+  # central configuration (Services page)
+  notifier:
+    replicas: 2
+    tag: "0.3.1"
+    resources: {}
+    env: {}
+    # public URL of the web client, for links in notifications
+    link: ""
 
 regencyctl:
   tag: "0.3.1"

@@ -12,6 +12,11 @@
 //!   operators and enforcers get `repl.run` (REPL Regent / Ansible, with
 //!   their own `assess` / `apply`); only admins get `repl.raw` (raw shell).
 //!   D37: `audit.read` (the audit log) is for admins only.
+//!   D38: everyone reads the activity stream (`activity.read`); operators
+//!   and enforcers comment (`comment.write`) and share saved views
+//!   (`view.share`); admins only moderate comments, approve Applies during
+//!   a change freeze (`apply.approve`) and manage team notifications
+//!   (`notification.manage`).
 //! - The bootstrap admin is always permitted (lockout guard).
 //!
 //! Live-view filtering evaluates each host once per subscription and caches
@@ -34,15 +39,15 @@ pub const SCHEMA: &str = include_str!("policy.cedarschema");
 pub const TEMPLATES: &[(&str, &str)] = &[
     (
         "builtin-viewer",
-        r#"permit(principal in Group::"viewers", action == Action::"read", resource);"#,
+        r#"permit(principal in Group::"viewers", action in [Action::"read", Action::"activity.read"], resource);"#,
     ),
     (
         "builtin-operator",
-        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"assess", Action::"cancel", Action::"repl.run"], resource);"#,
+        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"activity.read", Action::"assess", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
     ),
     (
         "builtin-enforcer",
-        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"assess", Action::"apply", Action::"cancel", Action::"repl.run"], resource);"#,
+        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"activity.read", Action::"assess", Action::"apply", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
     ),
     (
         "builtin-admin",

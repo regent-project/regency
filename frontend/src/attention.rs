@@ -301,6 +301,8 @@ pub fn Attention() -> impl IntoView {
                             view! {
                                 <tr>
                                     <td><a href=href>{host.host_id.clone()}</a>
+                                        // D38: the team's latest note, before the reasons
+                                        <crate::team::NoteMark host_id=host.host_id.clone() />
                                         " " <a class="muted small" href=map title="Show it on the Live view">"map"</a></td>
                                     <td class="reasons">
                                         {reasons.iter().map(|r| view! {

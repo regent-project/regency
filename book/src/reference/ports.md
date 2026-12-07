@@ -14,4 +14,4 @@
 
 Packaged configurations use distinct health ports per service so several
 services can share a machine: recorder 9091, scheduler 9092, runner 9093,
-api 9094, agent gateway 9095, sourcesync 9096.
+api 9094, agent gateway 9095, sourcesync 9096, notifier 9097.

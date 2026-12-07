@@ -1227,6 +1227,18 @@ pub(crate) fn AssignmentEditor(
                         </div>
                     }.into_any()
                 }}
+                // D38: the team's notes on this assignment
+                {move || {
+                    let target = form.with(|f| {
+                        f.as_ref()
+                            .filter(|f| f.existing)
+                            .map(|f| format!("assignment:{}/{}", f.source_id, f.name))
+                    });
+                    target.map(|target| view! {
+                        <h3>"Comments"</h3>
+                        <crate::team::Comments target=target />
+                    })
+                }}
             </div>
         </Show>
     }
@@ -1417,9 +1429,10 @@ fn run_now(session: Session, message: Message, selector: api::HostSelector, job:
             mode: job as i32,
             pool: String::new(),
             ad_hoc_yaml: String::new(),
+            confirm_concurrent: false,
+            reason: String::new(),
         };
-        let result = client()
-            .run_now(authed(request, &session.token()))
+        let result = crate::team::run_now(session, request)
             .await
             .map(|_| format!("{} accepted: follow it in Jobs", job_label(job as i32)));
         report(message, session, result);

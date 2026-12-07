@@ -1,0 +1,31 @@
+# notifier in the all-in-one image and package. Levels: raise them with
+# REGENCY_SECURITY_INTERNAL / REGENCY_SECURITY_EXTERNAL (D19).
+instance = "aio-notifier"
+
+[security]
+internal = 1
+external = 1
+
+[rabbitmq]
+url = "amqp://rabbitmq:5672"
+stream_host = "rabbitmq"
+username = "regency-notifier"
+password = { SecRef = "/var/lib/regency/secrets/notifier.rabbitmq" }
+
+[couchdb]
+url = "http://couchdb:5984"
+username = "regency-notifier"
+password = { SecRef = "/var/lib/regency/secrets/notifier.couchdb" }
+
+[health]
+listen = "127.0.0.1:9097"
+
+[log]
+format = "json"
+
+[central]
+restart_jitter_sec = 0
+
+[notifier]
+# Set link, [notifier.smtp] and [[notifier.channels]] to send notifications
+# (see /etc/regency/notifier.toml in the per-component package).

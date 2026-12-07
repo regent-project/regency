@@ -1,0 +1,74 @@
+# Teamwork: activity, comments, notifications, approvals
+
+regency is shared by a team: everyone sees the same live map. On top of it:
+
+## Activity
+
+*Activity → Activity* lists what people did to the fleet in the last 24
+hours: runs (Assess, Apply, ad hoc, REPL), cancellations, schedule and
+catalog changes, comments, approvals and the change freeze, with each run's
+progress. The masthead shows the runs in progress and who started them.
+Sign-ins and administration (accounts, policies, configuration) are in the
+audit log only. Reading the activity needs the Cedar action
+`activity.read` (every shipped role).
+
+## Comments
+
+Hosts (host page), jobs (*Jobs* page, *Comment*) and assignments (the
+assignment editor) take comments: "draining until Friday — alice". Whoever
+may read the host or assignment reads its comments; writing needs
+`comment.write` (operators, enforcers); authors edit and delete their own,
+`comment.moderate` (admins) deletes anyone's.
+
+## Saved views
+
+The Hosts page's *Views* saves the current filters under a name, for you,
+for a group (a team) or for everyone; sharing needs `view.share`.
+
+## Notifications
+
+The **notifier** service sends notifications. Configure it in
+`/etc/regency/notifier.toml`:
+
+```toml
+[notifier]
+link = "https://regency.example.com"   # links in messages
+
+[notifier.smtp]
+server = "smtp.example.com"
+security = "starttls"                  # or "tls"; "none" only at levels 0-1
+username = "regency"
+password = { SecRef = "/etc/regency/secrets/notifier.smtp" }
+from = "regency <regency@example.com>"
+
+[[notifier.channels]]
+name = "ops-slack"
+kind = "slack"                         # slack | pagerduty | webhook
+url = { SecRef = "/etc/regency/secrets/ops-slack.url" }
+```
+
+Channel URLs (and PagerDuty routing keys) are secret references; from
+security level 2 they must be `https://`. Users then subscribe from their
+*Profile → Notifications*: events (job failed, host non-compliant, host
+failed, agent not reporting, certificate pending, Apply started, Apply
+awaiting approval), hosts (label selector, assignments), e-mail addresses
+and channels. Admins (`notification.manage`) create team subscriptions for
+a group. A subscription is only told about hosts its owner, or its team,
+may read. Events of a subscription are grouped over `batch_sec` (30 s): a
+failed Apply on 500 hosts is one message.
+
+Several notifier replicas send each event once (shard locks on RabbitMQ);
+delivery is best effort (three tries, then logged and counted in
+`regency_notifier_batches_total`).
+
+## Concurrent Applies and change freezes
+
+An Apply on hosts where someone else's Apply (or a schedule's) is running
+asks for confirmation first.
+
+*Activity → Approvals* starts a **change freeze** (a reason, an optional
+end). During it, every Apply asked from regency waits for someone else's
+approval: a person with `apply.approve` on every host it selects (admins in
+the shipped roles); never its requester. Approving runs it at once;
+requests expire after 24 hours. REPL Applies are refused during a freeze;
+schedules keep running (pause them if the freeze must stop them too).

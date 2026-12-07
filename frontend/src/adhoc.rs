@@ -325,8 +325,10 @@ pub fn AdHocDialog(
                     mode: job.get_untracked() as i32,
                     pool: String::new(),
                     ad_hoc_yaml: text.clone(),
+                    confirm_concurrent: false,
+                    reason: String::new(),
                 };
-                match client().run_now(authed(request, &session.token())).await {
+                match crate::team::run_now(session, request).await {
                     Ok(_) => {
                         let past = PastRun {
                             command_id: command,

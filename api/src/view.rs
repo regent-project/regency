@@ -1,5 +1,6 @@
 //! What api follows (D1): `_changes` of `regency_state`, the current and
-//! previous month's jobs databases, the catalog, accounts and policies. Kept
+//! previous month's jobs databases, the catalog, accounts, policies and
+//! `regency_collab` (D38). Kept
 //! in memory (hosts, catalog, accounts, policies) or streamed (jobs), and fanned
 //! out to subscriptions through broadcast channels.
 
@@ -12,9 +13,9 @@ use chrono::Utc;
 use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
-    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_POLICIES, DB_STATE, DB_USERS, HostDef,
-    HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc, SourceHeadDoc, UserDoc, jobs_db,
-    month_offset,
+    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_POLICIES, DB_STATE,
+    DB_USERS, HostDef, HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc, SourceHeadDoc, UserDoc,
+    jobs_db, month_offset,
 };
 use regencylib::policy::Authorizer;
 use regencylib::selector::{DefaultPools, HostSelector, conflicting_hosts, resolve};
@@ -66,6 +67,8 @@ pub struct View {
     bootstrap_admin: String,
     pub host_changes: broadcast::Sender<HostChange>,
     pub job_changes: broadcast::Sender<JobDoc>,
+    /// D38: comments, saved views, subscriptions, approvals.
+    pub collab: crate::collab::CollabStore,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(change: &Change) -> Option<T> {
@@ -101,6 +104,7 @@ impl View {
             bootstrap_admin,
             host_changes: broadcast::channel(4096).0,
             job_changes: broadcast::channel(16384).0,
+            collab: Default::default(),
         })
     }
 
@@ -110,6 +114,7 @@ impl View {
             (DB_CATALOG, "catalog"),
             (DB_USERS, "users"),
             (DB_POLICIES, "policies"),
+            (DB_COLLAB, "collab"),
         ] {
             health.register(check);
             let (view, health, cancel) = (self.clone(), health.clone(), cancel.clone());
@@ -254,6 +259,7 @@ impl View {
                     users.insert(name.to_string(), user);
                 }
             }
+            DB_COLLAB => self.collab.apply(&change),
             DB_POLICIES => {
                 let mut policies = self.policies.write().expect("policies");
                 policies.remove(&change.id);

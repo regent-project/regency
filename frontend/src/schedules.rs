@@ -68,9 +68,11 @@ fn run_now(session: Session, schedule: api::Schedule) {
             mode: schedule.mode,
             pool: schedule.pool.clone(),
             ad_hoc_yaml: String::new(),
+            confirm_concurrent: false,
+            reason: String::new(),
         };
         spawn_local(async move {
-            match client().run_now(authed(request, &session.token())).await {
+            match crate::team::run_now(session, request).await {
                 Ok(_) => crate::ux::toast(format!("{label} of {id} accepted: see the Jobs page")),
                 Err(status) => {
                     session.check(&status);

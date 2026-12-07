@@ -26,6 +26,7 @@ secrets = [
   "api.rabbitmq", "api.couchdb",
   "agent-gateway.rabbitmq", "agent-gateway.couchdb",
   "sourcesync.rabbitmq", "sourcesync.couchdb",
+  "notifier.rabbitmq", "notifier.couchdb",
   "session-key", "enrollment-key",
 ]
 # The runner generates its own SSH key (runner.toml, [runner] ssh_key) in
@@ -94,3 +95,8 @@ args = ["--config", "/etc/regency/agent-gateway.toml"]
 name = "sourcesync"
 command = "/usr/bin/regency-sourcesync"
 args = ["--config", "/etc/regency/sourcesync.toml"]
+
+[[process]]
+name = "notifier"
+command = "/usr/bin/regency-notifier"
+args = ["--config", "/etc/regency/notifier.toml"]

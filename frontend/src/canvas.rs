@@ -157,6 +157,8 @@ pub struct Frame<'a> {
     /// D34: REPL mode: the map is frozen (one grey), with the targets and
     /// the latest command's results.
     pub repl: Option<&'a crate::repl::ReplFrame>,
+    /// D38: hosts with comments: an "i" badge at their upper-right corner.
+    pub noted: &'a std::collections::HashSet<String>,
 }
 
 fn dash(pattern: &[f64]) -> JsValue {
@@ -791,6 +793,31 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             engine_badge(ctx, p.badge, p.x + DOT * 0.85, p.y + DOT * 0.85, DOT * 0.55);
         }
     }
+    // D38: commented hosts, at every zoom (a note is for whoever looks)
+    if !f.noted.is_empty() {
+        for p in hosts.iter().filter(|p| f.noted.contains(&p.host_id)) {
+            note_badge(ctx, palette, p.x + DOT * 0.85, p.y - DOT * 0.85, DOT * 0.6);
+        }
+    }
+}
+
+/// D38: the badge of a host with comments: a disc in the link colour with
+/// an "i", ringed in the canvas colour to stand out of the host.
+fn note_badge(ctx: &Ctx, palette: &Palette, x: f64, y: f64, r: f64) {
+    ctx.set_fill_style_str(&palette.canvas);
+    ctx.begin_path();
+    circle(ctx, x, y, r * 1.25);
+    ctx.fill();
+    ctx.set_fill_style_str(&palette.accent);
+    ctx.begin_path();
+    circle(ctx, x, y, r);
+    ctx.fill();
+    ctx.set_fill_style_str("#ffffff");
+    ctx.set_font(&format!("bold {}px Georgia, serif", r * 1.5));
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("middle");
+    let _ = ctx.fill_text("i", x, y + r * 0.08);
+    ctx.set_text_baseline("alphabetic");
 }
 
 /// D34: the frozen map of REPL mode. Every host in one grey whatever its
@@ -958,7 +985,7 @@ fn draw_frozen(
 }
 
 /// D33: an engine's badge, a disc with its first letter in the colours of
-/// its logo: Regent (`R`, copper on dark teal), Ansible (`A`, white on black).
+/// its logo: Regent (`R`, black on light grey), Ansible (`A`, white on black).
 pub fn engine_badge(ctx: &Ctx, letter: char, x: f64, y: f64, r: f64) {
     let (disc, ink) = badge_colours(letter);
     ctx.set_fill_style_str(disc);
@@ -977,7 +1004,7 @@ pub fn engine_badge(ctx: &Ctx, letter: char, x: f64, y: f64, r: f64) {
 pub fn badge_colours(letter: char) -> (&'static str, &'static str) {
     match letter {
         'A' => ("#000000", "#ffffff"),
-        _ => ("#1f4558", "#b76d50"),
+        _ => ("#d9d9d9", "#000000"),
     }
 }
 

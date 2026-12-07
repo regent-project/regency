@@ -1,6 +1,6 @@
 {{- $root := . }}
 {{- $full := include "regency.fullname" . }}
-{{- $names := list "scheduler" "runner" "recorder" "api" "agent-gateway" "sourcesync" }}
+{{- $names := list "scheduler" "runner" "recorder" "api" "agent-gateway" "sourcesync" "notifier" }}
 {{- /* D33: runners of the Ansible image (pool ansible), when enabled */}}
 {{- if $root.Values.services.runnerAnsible.enabled }}
 {{- $names = append $names "runner-ansible" }}

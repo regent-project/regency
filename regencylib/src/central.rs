@@ -26,13 +26,14 @@ use crate::telemetry::Health;
 use crate::topology::EX_STATUS;
 
 /// Services that read a central configuration.
-pub const SERVICES: [&str; 6] = [
+pub const SERVICES: [&str; 7] = [
     "scheduler",
     "runner",
     "recorder",
     "api",
     "agent-gateway",
     "sourcesync",
+    "notifier",
 ];
 
 /// Exit status asking the deployment to restart the service with its new
@@ -813,6 +814,10 @@ pub fn validate(
             "sourcesync" => checks_of::<crate::services::sourcesync::Config>(
                 table,
                 crate::services::sourcesync::external_checks,
+            ),
+            "notifier" => checks_of::<crate::services::notifier::Config>(
+                table,
+                crate::services::notifier::external_checks,
             ),
             other => Err(format!("unknown service {other}")),
         }

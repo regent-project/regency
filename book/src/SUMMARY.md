@@ -39,6 +39,7 @@
 - [Automation engines (Ansible)](operations/automation-engines.md)
 - [Running jobs and schedules](operations/jobs-schedules.md)
 - [REPL mode](operations/repl.md)
+- [Teamwork: activity, comments, notifications, approvals](operations/teamwork.md)
 - [Agent-based hosts (regops)](operations/agent-based-hosts.md)
 - [Users, API tokens and policies](operations/access.md)
 - [Security levels](operations/security.md)

@@ -707,8 +707,10 @@ pub fn Hosts() -> impl IntoView {
                     mode: mode as i32,
                     pool: String::new(),
                     ad_hoc_yaml: String::new(),
+                    confirm_concurrent: false,
+                    reason: String::new(),
                 };
-                match client().run_now(authed(request, &session.token())).await {
+                match crate::team::run_now(session, request).await {
                     Ok(_) => {
                         crate::ux::toast(format!(
                             "{label} of {n} host(s) accepted: follow it on the Jobs page"
@@ -867,6 +869,8 @@ pub fn Hosts() -> impl IntoView {
                         crate::ux::copy_text(&href);
                     }>"Copy link"</button>
             </Show>
+            // D38: named filters, the user's or the team's
+            <crate::team::SavedViews page="hosts" path="/hosts" />
             <span class="spacer"></span>
             <button class="small" title="The hosts shown (filters applied, every page), as CSV" on:click=move |_| export(false)>
                 <crate::icons::Icon name="download" />" CSV"</button>
@@ -932,6 +936,8 @@ pub fn Hosts() -> impl IntoView {
                         <td><a href=format!("/hosts/{}", host.host_id)>{host.host_id.clone()}</a>
                             {host.conflicting.then(|| view! { " " <span class="badge error">"conflicting definitions"</span> })}
                             {(!host.pending_fingerprints.is_empty()).then(|| view! { " " <span class="badge invalid">"certificate pending"</span> })}
+                            // D38: commented by the team (the latest note on hover)
+                            <crate::team::NoteMark host_id=host.host_id.clone() />
                         </td>
                         <td>{badge(host_state(&host).to_string())}
                             {(!host.error.is_empty()).then(|| view! { <div class="muted">{host.error.clone()}</div> })}</td>
@@ -1056,6 +1062,7 @@ pub fn HostPage() -> impl IntoView {
     let params = use_params_map();
     let host_id = params.read_untracked().get("id").unwrap_or_default();
     let repl_host = host_id.clone();
+    let comment_host = host_id.clone();
     let hosts = RwSignal::new(BTreeMap::<String, api::HostSummary>::new());
     let ready = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -1253,6 +1260,11 @@ pub fn HostPage() -> impl IntoView {
 
     view! {
         <h1>{host_id.clone()}</h1>
+        // D38: the team's notes first, before the host's state (handover)
+        <section class="host-comments">
+            <h2>"Comments"</h2>
+            <crate::team::Comments target=format!("host:{comment_host}") />
+        </section>
         <Show when=move || ready.get() && summary.with(Option::is_none)>
             <p class="muted">"No report yet for this host: it appears on the map after its first job."</p>
         </Show>
@@ -1623,7 +1635,17 @@ pub fn Jobs() -> impl IntoView {
     };
     // D24: rows whose live view / log is open
     let open = RwSignal::new(std::collections::BTreeSet::<String>::new());
+    // D38: comments on jobs
+    let comment_counts = RwSignal::new(BTreeMap::<String, usize>::new());
+    let commenting = RwSignal::new(None::<(String, String)>);
+    crate::team::load_job_comment_counts(session, comment_counts);
     view! {
+        {move || commenting.get().map(|(job_id, host_id)| view! {
+            <crate::team::JobCommentsDialog job_id host_id on_close=Callback::new(move |()| {
+                commenting.set(None);
+                crate::team::load_job_comment_counts(session, comment_counts);
+            }) />
+        })}
         <h1>"Jobs " <span class="muted">"(last 24 h, live)"</span></h1>
         <Show when=move || error.get().is_some()>
             <p class="error">{move || error.get()}</p>
@@ -1697,6 +1719,20 @@ pub fn Jobs() -> impl IntoView {
                                             }}</button> " "
                                     })}
                                     {running.then(|| view! { <button on:click=move |_| cancel(job_id.clone())>"Cancel"</button> })}
+                                    {
+                                        // D38: the team's notes on this job
+                                        let (comment_job, comment_host) = (job.job_id.clone(), job.host_id.clone());
+                                        let count_job = job.job_id.clone();
+                                        view! {
+                                            <button class="small" title="Comments on this job"
+                                                on:click=move |_| commenting.set(Some((comment_job.clone(), comment_host.clone())))>
+                                                {move || match comment_counts.with(|c| c.get(&count_job).copied().unwrap_or(0)) {
+                                                    0 => "Comment".to_string(),
+                                                    n => format!("Comments ({n})"),
+                                                }}
+                                            </button>
+                                        }
+                                    }
                                 </td>
                             </tr>
                             <Show when=move || is_open.get()>

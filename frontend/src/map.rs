@@ -57,7 +57,7 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use crate::adhoc::AdHocDialog;
 use crate::canvas::{self, Frame, Palette, View};
 use crate::catalog::{AssignmentEditor, AssignmentForm, CatalogData};
-use crate::client::{api, authed, client, command_id};
+use crate::client::{api, command_id};
 use crate::config::message_view;
 use crate::desired::{
     AssignmentEntry, GroupTarget, HostStateExplorer, describe_selector, job_label,
@@ -2334,6 +2334,8 @@ pub fn Map() -> impl IntoView {
     let Theme(theme) = expect_context::<Theme>();
     let alive = Arc::new(AtomicBool::new(true));
     let dirty = Arc::new(AtomicBool::new(true));
+    // D38: hosts with comments get a badge
+    let notes = expect_context::<crate::team::Team>().notes;
     // the group cards' positions, as drawn (they glide and are dragged too)
     let cards = RwSignal::new(HashMap::<String, (f64, f64)>::new());
     on_cleanup({
@@ -2361,6 +2363,7 @@ pub fn Map() -> impl IntoView {
             picks.track();
             previewed.track();
             repl_frame.track();
+            notes.track();
             dirty.store(true, Ordering::Relaxed);
         }
     });
@@ -2466,6 +2469,12 @@ pub fn Map() -> impl IntoView {
                 cards.set(now_cards);
             }
             let repl_now = repl_frame.get_untracked();
+            let noted: std::collections::HashSet<String> = notes.with_untracked(|n| {
+                n.iter()
+                    .filter(|(_, c)| !c.is_empty())
+                    .map(|(h, _)| h.clone())
+                    .collect()
+            });
             let draw = |layout: &Layout| {
                 // hosts picked on their own
                 let picked = picks.with_untracked(|p| {
@@ -2532,6 +2541,7 @@ pub fn Map() -> impl IntoView {
                             picked: &picked,
                             names,
                             repl: repl_now.as_ref(),
+                            noted: &noted,
                         };
                         if redraw && let Some(ctx) = context(&hosts_canvas) {
                             canvas::draw_hosts(&ctx, w, h, dpr, &palette, &frame);
@@ -2657,9 +2667,11 @@ pub fn Map() -> impl IntoView {
                 mode: run.job as i32,
                 pool: String::new(),
                 ad_hoc_yaml: String::new(),
+                confirm_concurrent: false,
+                reason: String::new(),
             };
             let kept_id = request.command_id.clone();
-            let result = match client().run_now(authed(request, &session.token())).await {
+            let result = match crate::team::run_now(session, request).await {
                 Ok(_) => RunStatus::Accepted,
                 Err(status) => {
                     session.check(&status);
@@ -2903,6 +2915,8 @@ pub fn Map() -> impl IntoView {
                     });
                     Some(view! {
                         <div class="live-tip" style=tip_style>
+                            // D38: what the team wrote about it, first
+                            <crate::team::HostNotes host_id=id />
                             <HostTip host=host running=running />
                         </div>
                     }.into_any())
@@ -3584,6 +3598,14 @@ pub fn Map() -> impl IntoView {
                         }>"Details"</button>
                         <button title="Close" on:click=move |_| selected.set(None)>"×"</button>
                     </div>
+                    // D38: the team's notes on this host, before its state
+                    {move || selected.get().map(|id| view! {
+                        <crate::team::HostNotes host_id=id.clone() />
+                        <details class="panel-comments">
+                            <summary>"Comments"</summary>
+                            <crate::team::Comments target=format!("host:{id}") />
+                        </details>
+                    })}
                     {move || match selected_host.get() {
                         None => view! { <p class="muted">"This host is not on the map (deleted, or not visible to you)."</p> }.into_any(),
                         Some((host, job)) => view! {

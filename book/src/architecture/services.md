@@ -49,6 +49,15 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
   and publishes the differences as catalog commands with the commit sha.
 - Sources are sharded across replicas like the scheduler's schedules.
 
+## notifier
+
+- Follows the same CouchDB feeds as api and notices what subscriptions ask
+  for: jobs failing, hosts turning non-compliant, failed or silent,
+  certificates waiting, Applies starting or waiting for approval.
+- Sends each event once, whatever the number of replicas (events are
+  sharded like the scheduler's schedules), grouped per subscription, by
+  e-mail, Slack, PagerDuty or webhook.
+
 ## recorder
 
 - Consumes reports, job events, dead-lettered tasks, commands and instance

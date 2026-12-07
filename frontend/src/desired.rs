@@ -388,8 +388,10 @@ pub fn HostStateExplorer(
                 mode: job as i32,
                 pool: String::new(),
                 ad_hoc_yaml: String::new(),
+                confirm_concurrent: false,
+                reason: String::new(),
             };
-            let text = match client().run_now(authed(request, &session.token())).await {
+            let text = match crate::team::run_now(session, request).await {
                 Ok(_) => format!("{} accepted", job_label(job as i32)),
                 Err(status) => {
                     session.check(&status);

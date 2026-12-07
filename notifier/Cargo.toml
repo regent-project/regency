@@ -1,0 +1,66 @@
+[package]
+name = "notifier"
+description = "regency notifier: notifications on job and host events (D38)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "regency-notifier"
+path = "src/main.rs"
+
+[dependencies]
+regencylib = { workspace = true }
+regent-sdk = { workspace = true }
+lettre = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
+prometheus = { workspace = true }
+
+[dev-dependencies]
+regencylib = { workspace = true, features = ["testing"] }
+
+# Packages (D15, D20: one version, released with tag v<version>): cargo deb -p notifier / cargo generate-rpm -p notifier
+[package.metadata.deb]
+name = "regency-notifier"
+maintainer = "Romain SUZANNE <romzorus591@gmail.com>"
+copyright = "2026, Romain SUZANNE"
+license-file = ["../LICENSE", "0"]
+extended-description = "regency notifier: e-mail, Slack, PagerDuty and webhook notifications on job and host events."
+depends = "$auto, systemd, adduser"
+section = "admin"
+priority = "optional"
+maintainer-scripts = "../packaging/debian/"
+conf-files = ["/etc/regency/notifier.toml"]
+assets = [
+    ["target/release/regency-notifier", "usr/bin/", "755"],
+    ["../packaging/systemd/regency-notifier.service", "lib/systemd/system/", "644"],
+    ["../packaging/config/notifier.toml", "etc/regency/", "640"],
+    ["../CHANGELOG.md", "usr/share/doc/regency-notifier/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "regency-notifier"
+summary = "regency notifier: notifications on job and host events"
+release = "1"
+assets = [
+    { source = "target/release/regency-notifier", dest = "/usr/bin/regency-notifier", mode = "755" },
+    { source = "../packaging/systemd/regency-notifier.service", dest = "/usr/lib/systemd/system/regency-notifier.service", mode = "644" },
+    { source = "../packaging/config/notifier.toml", dest = "/etc/regency/notifier.toml", mode = "640", config = "noreplace" },
+    { source = "../CHANGELOG.md", dest = "/usr/share/doc/regency-notifier/CHANGELOG.md", mode = "644", doc = true },
+]
+post_install_script = "../packaging/rpm/notifier/postinst"
+pre_uninstall_script = "../packaging/rpm/notifier/preun"
+post_uninstall_script = "../packaging/rpm/notifier/postun"
+
+[package.metadata.generate-rpm.requires]
+systemd = "*"

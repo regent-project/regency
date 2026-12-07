@@ -1,0 +1,1231 @@
+//! D38: collaborative teamwork in the web client: the activity stream
+//! (Activity page, masthead presence), Apply approvals during a change
+//! freeze, comments on hosts / jobs / assignments, saved views and
+//! notification subscriptions. Also `run_now`, the one way pages start a
+//! run: it asks before an Apply concurrent with someone else's and says
+//! when an Apply waits for approval.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+
+use crate::Session;
+use crate::client::{api, authed, client, command_id};
+use crate::icons::Icon;
+use crate::pages::{next_batch, spawn_scoped};
+use crate::ux;
+
+const RETRY_MS: u64 = 5_000;
+const APPROVALS_POLL: Duration = Duration::from_secs(30);
+/// api's prefix of a refused concurrent Apply.
+const CONCURRENT_PREFIX: &str = "concurrent apply: ";
+
+/// `User::"alice"` → `alice`; other principals with their kind.
+pub fn who(principal: &str) -> String {
+    match principal.split_once("::") {
+        Some(("User", name)) => name.trim_matches('"').to_string(),
+        Some((kind, name)) => format!("{} ({kind})", name.trim_matches('"')),
+        None => principal.to_string(),
+    }
+}
+
+/// The styled confirmation as a future: `true` if confirmed.
+pub async fn confirm(ask: ux::Ask) -> bool {
+    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+    ux::confirm_then(ask, move || {
+        let _ = tx.send(());
+    });
+    rx.await.is_ok()
+}
+
+/// Start a run. An Apply on hosts where someone else's Apply is in
+/// progress is confirmed first; during a change freeze the answer says the
+/// Apply waits for approval (a toast says so too).
+pub async fn run_now(
+    session: Session,
+    mut request: api::RunNowRequest,
+) -> Result<tonic::Response<api::Accepted>, tonic::Status> {
+    let mut answer = client()
+        .run_now(authed(request.clone(), &session.token()))
+        .await;
+    if let Err(status) = &answer
+        && status.code() == tonic::Code::FailedPrecondition
+        && let Some(who) = status.message().strip_prefix(CONCURRENT_PREFIX)
+    {
+        let ask = ux::Ask::danger(
+            "Another Apply is in progress",
+            format!("Apply already in progress on: {who}. Apply anyway?"),
+            "Apply anyway",
+        );
+        if !confirm(ask).await {
+            return Err(tonic::Status::cancelled("not confirmed"));
+        }
+        request.confirm_concurrent = true;
+        answer = client().run_now(authed(request, &session.token())).await;
+    }
+    if let Ok(response) = &answer
+        && response.get_ref().pending_approval
+    {
+        ux::toast("Change freeze: your Apply waits for someone's approval (Activity → Approvals)");
+        if let Some(team) = use_context::<Team>() {
+            load_approvals(session, team);
+        }
+    }
+    answer
+}
+
+// ---------------------------------------------------------------- context
+
+#[derive(Clone, Copy)]
+pub struct Team {
+    pub activity: RwSignal<BTreeMap<String, api::ActivityEntry>>,
+    /// The activity stream is readable (Cedar `activity.read`).
+    pub allowed: RwSignal<bool>,
+    pub approvals: RwSignal<Vec<api::Approval>>,
+    pub freeze: RwSignal<Option<api::ChangeFreeze>>,
+    /// Comments on hosts, by host id (oldest first): the map's badges and
+    /// hover tips, the Hosts table.
+    pub notes: RwSignal<HashMap<String, Vec<api::Comment>>>,
+}
+
+impl Team {
+    pub fn new() -> Self {
+        Self {
+            activity: RwSignal::new(BTreeMap::new()),
+            allowed: RwSignal::new(true),
+            approvals: RwSignal::new(Vec::new()),
+            freeze: RwSignal::new(None),
+            notes: RwSignal::new(HashMap::new()),
+        }
+    }
+}
+
+pub fn load_approvals(session: Session, team: Team) {
+    spawn_local(async move {
+        let request = api::ListApprovalsRequest {
+            include_closed: true,
+        };
+        match client()
+            .list_approvals(authed(request, &session.token()))
+            .await
+        {
+            Ok(response) => {
+                let response = response.into_inner();
+                let _ = team.approvals.try_set(response.approvals);
+                let _ = team.freeze.try_set(response.freeze.filter(|f| f.active));
+            }
+            Err(status) => session.check(&status),
+        }
+    });
+}
+
+/// Every readable comment on a host, into `team.notes`.
+pub fn load_notes(session: Session, team: Team) {
+    spawn_local(async move {
+        let request = api::ListCommentsRequest {
+            targets: Vec::new(),
+            target_prefix: "host:".to_string(),
+        };
+        match client()
+            .list_comments(authed(request, &session.token()))
+            .await
+        {
+            Ok(response) => {
+                let mut notes: HashMap<String, Vec<api::Comment>> = HashMap::new();
+                for comment in response.into_inner().comments {
+                    if let Some(host) = comment.target.strip_prefix("host:") {
+                        notes.entry(host.to_string()).or_default().push(comment);
+                    }
+                }
+                if team.notes.with_untracked(|n| *n != notes) {
+                    let _ = team.notes.try_set(notes);
+                }
+            }
+            Err(status) => session.check(&status),
+        }
+    });
+}
+
+/// Follows the activity stream and the approvals while mounted.
+#[component]
+pub fn TeamRunner() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let team = expect_context::<Team>();
+    let generation = RwSignal::new(0u32);
+    load_approvals(session, team);
+    load_notes(session, team);
+    if let Ok(handle) = set_interval_with_handle(
+        move || {
+            load_approvals(session, team);
+            load_notes(session, team);
+        },
+        APPROVALS_POLL,
+    ) {
+        on_cleanup(move || handle.clear());
+    }
+    // someone commented (the activity stream says so): read the notes again
+    let comment_events = Memo::new(move |_| {
+        team.activity.with(|a| {
+            a.values()
+                .filter(|e| e.action.starts_with("comment."))
+                .map(|e| e.id.clone())
+                .max()
+        })
+    });
+    Effect::new(move |previous: Option<Option<String>>| {
+        let latest = comment_events.get();
+        if previous.is_some_and(|p| p != latest) {
+            // the entry is published before recorder writes the comment
+            set_timeout(
+                move || load_notes(session, team),
+                Duration::from_millis(1000),
+            );
+        }
+        latest
+    });
+    move || {
+        generation.track();
+        untrack(|| {
+            spawn_scoped(async move {
+                let request = api::WatchActivityRequest { since_hours: 24 };
+                let mut stream = match client()
+                    .watch_activity(authed(request, &session.token()))
+                    .await
+                {
+                    Ok(response) => response.into_inner(),
+                    Err(status) => {
+                        session.check(&status);
+                        if status.code() == tonic::Code::PermissionDenied {
+                            let _ = team.allowed.try_set(false);
+                        } else {
+                            retry(generation);
+                        }
+                        return;
+                    }
+                };
+                let _ = team.activity.try_set(BTreeMap::new());
+                loop {
+                    let (batch, end) = next_batch(&mut stream).await;
+                    let entries: Vec<api::ActivityEntry> = batch
+                        .into_iter()
+                        .filter_map(|m| match m.event {
+                            Some(api::activity_event::Event::Upsert(entry)) => Some(entry),
+                            _ => None,
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        let _ = team.activity.try_update(|map| {
+                            for entry in entries {
+                                map.insert(entry.id.clone(), entry);
+                            }
+                            // the last day only
+                            let horizon = js_sys::Date::now() as i64 - 24 * 3_600_000;
+                            map.retain(|_, e| e.at >= horizon);
+                        });
+                    }
+                    if let Some(end) = end {
+                        if let Err(status) = end {
+                            session.check(&status);
+                        }
+                        retry(generation);
+                        return;
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn retry(generation: RwSignal<u32>) {
+    set_timeout(
+        move || {
+            let _ = generation.try_update(|g| *g += 1);
+        },
+        Duration::from_millis(RETRY_MS),
+    );
+}
+
+fn mode_label(mode: i32) -> &'static str {
+    if mode == api::Mode::Apply as i32 {
+        "Apply"
+    } else if mode == api::Mode::Assess as i32 {
+        "Assess"
+    } else {
+        ""
+    }
+}
+
+/// "ran Apply on assignments web", "commented on host web-01"…
+fn what(entry: &api::ActivityEntry) -> String {
+    let target = entry.target.as_str();
+    match entry.action.as_str() {
+        "run" => {
+            let on = target
+                .split_once(": ")
+                .map(|(_, rest)| rest)
+                .unwrap_or(target);
+            match mode_label(entry.mode) {
+                "" if target.starts_with("repl") => format!("REPL on {on}"),
+                "" => format!("ad hoc run on {on}"),
+                mode => format!("{mode} on {on}"),
+            }
+        }
+        "approval.request" => format!("asked approval to {target}"),
+        "approval.decide" => format!("decided on approval {target}"),
+        "cancel" => format!("cancelled {target}"),
+        "comment.upsert" => format!("commented on {}", target.replacen(':', " ", 1)),
+        "comment.delete" => "deleted a comment".to_string(),
+        "settings.set" => "changed the change freeze".to_string(),
+        "schedule.upsert" => format!("saved schedule {target}"),
+        "schedule.delete" => format!("deleted schedule {target}"),
+        "catalog.upsert" => format!("saved {}", target.replacen(':', " ", 1)),
+        "catalog.delete" => format!("deleted {}", target.replacen(':', " ", 1)),
+        "host.delete" => format!("deleted host {target}"),
+        "host.approve_cert" => format!("approved the certificate of {target}"),
+        "source.refresh" => format!("refreshed source {target}"),
+        other => format!("{other} {target}"),
+    }
+}
+
+fn progress(entry: &api::ActivityEntry) -> String {
+    if entry.jobs.is_empty() {
+        return String::new();
+    }
+    let total: u32 = entry.jobs.values().sum();
+    let done: u32 = ["COMPLETED", "CANCELLED", "EXPIRED", "FAILED"]
+        .iter()
+        .filter_map(|s| entry.jobs.get(*s))
+        .sum();
+    let failed = entry.jobs.get("FAILED").copied().unwrap_or(0);
+    if failed > 0 {
+        format!("{done}/{total} jobs, {failed} failed")
+    } else {
+        format!("{done}/{total} jobs")
+    }
+}
+
+/// Masthead: change freeze, runs in progress (who does what) and approvals
+/// waiting for the user.
+#[component]
+pub fn Presence() -> impl IntoView {
+    let team = expect_context::<Team>();
+    let running = Memo::new(move |_| {
+        team.activity.with(|a| {
+            let mut list: Vec<api::ActivityEntry> =
+                a.values().filter(|e| e.in_progress).cloned().collect();
+            list.sort_by_key(|e| std::cmp::Reverse(e.at));
+            list
+        })
+    });
+    let to_decide = Memo::new(move |_| {
+        team.approvals
+            .with(|a| a.iter().filter(|a| a.can_decide).count())
+    });
+    view! {
+        {move || team.freeze.get().map(|f| {
+            let until = if f.until > 0 {
+                format!(" until {}", crate::client::format_ms(f.until * 1000))
+            } else {
+                String::new()
+            };
+            view! {
+                <a href="/approvals" class="presence freeze"
+                    title=format!("Change freeze{until}: {} (by {}). Applies need someone's approval.", f.reason, who(&f.by))>
+                    <Icon name="lock" />" Change freeze"
+                </a>
+            }
+        })}
+        <Show when=move || { to_decide.get() > 0 }>
+            <a href="/approvals" class="presence approvals" title="Applies waiting for your approval">
+                {move || format!("{} to approve", to_decide.get())}
+            </a>
+        </Show>
+        <Show when=move || !running.with(Vec::is_empty)>
+            <a href="/activity" class="presence running">
+                <span class="presence-dot"></span>
+                {move || {
+                    let list = running.get();
+                    match list.as_slice() {
+                        [one] => format!("{}: {}", who(&one.principal), what(one)),
+                        many => format!("{} runs in progress", many.len()),
+                    }
+                }}
+                <span class="presence-tip" role="tooltip">
+                    {move || running.get().into_iter().take(8).map(|e| view! {
+                        <span class="presence-line"><b>{who(&e.principal)}</b>" "{what(&e)}<span class="muted">" · "{progress(&e)}</span></span>
+                    }).collect_view()}
+                </span>
+            </a>
+        </Show>
+    }
+}
+
+// ---------------------------------------------------------------- pages
+
+/// `/activity`: what people did to the fleet in the last day.
+#[component]
+pub fn ActivityPage() -> impl IntoView {
+    let team = expect_context::<Team>();
+    let person = RwSignal::new(String::new());
+    let only_running = RwSignal::new(false);
+    let shown = Memo::new(move |_| {
+        let person = person.get().to_lowercase();
+        let only_running = only_running.get();
+        team.activity.with(|a| {
+            let mut list: Vec<api::ActivityEntry> = a
+                .values()
+                .filter(|e| !only_running || e.in_progress)
+                .filter(|e| person.is_empty() || e.principal.to_lowercase().contains(&person))
+                .cloned()
+                .collect();
+            list.sort_by_key(|e| std::cmp::Reverse(e.id.clone()));
+            list
+        })
+    });
+    view! {
+        <h1>"Activity"</h1>
+        <Show when=move || team.allowed.get()
+            fallback=|| view! { <p class="muted">"The policies do not let you read the activity stream."</p> }>
+            <div class="toolbar">
+                <label class="filter">"Who"
+                    <input type="search" placeholder="name" prop:value=move || person.get()
+                        on:input=move |ev| person.set(event_target_value(&ev)) />
+                </label>
+                <label class="check"><input type="checkbox" prop:checked=move || only_running.get()
+                    on:change=move |ev| only_running.set(event_target_checked(&ev)) />"In progress only"</label>
+                <span class="spacer"></span>
+                <span class="muted small">"The last 24 hours, live. Sign-ins and administration are in the audit log."</span>
+            </div>
+            <table class="table">
+                <thead><tr><th>"When"</th><th>"Who"</th><th>"What"</th><th>"Progress"</th></tr></thead>
+                <tbody>
+                    {move || shown.get().into_iter().map(|e| {
+                        let link = e.target.strip_prefix("host:").map(|h| format!("/hosts/{h}"));
+                        let text = what(&e);
+                        view! {
+                            <tr class:in-progress=e.in_progress>
+                                <td>{ux::when(e.at)}</td>
+                                <td><b>{who(&e.principal)}</b></td>
+                                <td>{match link {
+                                    Some(href) => view! { <a href=href>{text}</a> }.into_any(),
+                                    None => view! { <span>{text}</span> }.into_any(),
+                                }}
+                                    {(!e.detail.is_empty()).then(|| view! { <span class="muted small">" — "{e.detail.clone()}</span> })}
+                                </td>
+                                <td>
+                                    {e.in_progress.then(|| view! { <span class="badge running">"in progress"</span>" " })}
+                                    <span class="muted">{progress(&e)}</span>
+                                </td>
+                            </tr>
+                        }
+                    }).collect_view()}
+                </tbody>
+            </table>
+            <Show when=move || shown.with(Vec::is_empty)>
+                <p class="muted">"Nothing yet."</p>
+            </Show>
+        </Show>
+    }
+}
+
+fn freeze_until_ms(text: &str) -> Option<i64> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let date = js_sys::Date::new(&js_sys::wasm_bindgen::JsValue::from_str(text));
+    let ms = date.get_time();
+    (!ms.is_nan()).then_some(ms as i64)
+}
+
+/// `/approvals`: the change freeze and the Applies waiting for approval.
+#[component]
+pub fn ApprovalsPage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let team = expect_context::<Team>();
+    load_approvals(session, team);
+    let reason = RwSignal::new(String::new());
+    let until = RwSignal::new(String::new());
+    let set_freeze = move |value: String, done: &'static str| {
+        spawn_local(async move {
+            let request = api::SetSettingsRequest {
+                command_id: command_id("freeze"),
+                key: "change_freeze".to_string(),
+                value_json: value,
+            };
+            match client()
+                .set_settings(authed(request, &session.token()))
+                .await
+            {
+                Ok(_) => {
+                    ux::toast(done);
+                    set_timeout(
+                        move || load_approvals(session, team),
+                        Duration::from_millis(1500),
+                    );
+                }
+                Err(status) => {
+                    session.check(&status);
+                    ux::toast_error(format!("Not changed: {}", status.message()));
+                }
+            }
+        });
+    };
+    let start_freeze = move |_| {
+        let text = reason.get_untracked();
+        if text.trim().is_empty() {
+            ux::toast_error("Say why (the reason is shown to everyone)");
+            return;
+        }
+        let until = freeze_until_ms(&until.get_untracked()).map(|ms| ms / 1000);
+        let value = serde_json::json!({ "reason": text.trim(), "until": until }).to_string();
+        ux::confirm_then(
+            ux::Ask::plain(
+                "Start a change freeze?",
+                "Until it ends, every Apply asked from regency waits for someone else's approval. Schedules keep running.",
+                "Start the freeze",
+            ),
+            move || set_freeze(value, "Change freeze started"),
+        );
+    };
+    let decide = move |approval: api::Approval, decision: &'static str| {
+        let label = match decision {
+            "approve" => "Approve",
+            "reject" => "Reject",
+            _ => "Withdraw",
+        };
+        let ask = if decision == "approve" {
+            ux::Ask::danger(
+                format!("Approve this Apply on {} host(s)?", approval.hosts.len()),
+                format!(
+                    "{} asked to {}. It runs at once once approved.",
+                    who(&approval.requested_by),
+                    approval.summary
+                ),
+                label,
+            )
+        } else {
+            ux::Ask::plain(
+                format!("{label} this request?"),
+                approval.summary.clone(),
+                label,
+            )
+        };
+        ux::confirm_then(ask, move || {
+            spawn_local(async move {
+                let request = api::DecideApprovalRequest {
+                    command_id: command_id("approval"),
+                    approval_id: approval.approval_id.clone(),
+                    decision: decision.to_string(),
+                    note: String::new(),
+                };
+                match client()
+                    .decide_approval(authed(request, &session.token()))
+                    .await
+                {
+                    Ok(_) => {
+                        ux::toast(format!("{label}: done"));
+                        set_timeout(
+                            move || load_approvals(session, team),
+                            Duration::from_millis(1500),
+                        );
+                    }
+                    Err(status) => {
+                        session.check(&status);
+                        ux::toast_error(format!("{label} refused: {}", status.message()));
+                    }
+                }
+            });
+        });
+    };
+    view! {
+        <h1>"Approvals"</h1>
+        <section class="card form">
+            <h2>"Change freeze"</h2>
+            {move || match team.freeze.get() {
+                Some(f) => view! {
+                    <p><span class="badge non_compliant">"active"</span>" "{f.reason.clone()}
+                        <span class="muted">{format!(" — by {}", who(&f.by))}
+                        {(f.until > 0).then(|| format!(", until {}", crate::client::format_ms(f.until * 1000)))}</span></p>
+                    <p class="muted small">"Applies asked from regency wait for someone else's approval; schedules keep running."</p>
+                    <div class="toolbar"><button on:click=move |_| set_freeze("null".to_string(), "Change freeze lifted")>"Lift the freeze"</button></div>
+                }.into_any(),
+                None => view! {
+                    <p class="muted small">"No freeze: Applies run as soon as they are asked. During a freeze, an Apply needs someone else's approval (four eyes)."</p>
+                    <label>"Reason"<input type="text" placeholder="e.g. end-of-year release" prop:value=move || reason.get()
+                        on:input=move |ev| reason.set(event_target_value(&ev)) /></label>
+                    <label>"Until (optional)"<input type="datetime-local" prop:value=move || until.get()
+                        on:input=move |ev| until.set(event_target_value(&ev)) /></label>
+                    <div class="toolbar"><button class="primary" on:click=start_freeze>"Start a freeze"</button></div>
+                }.into_any(),
+            }}
+        </section>
+        <section class="card">
+            <h2>"Requests"</h2>
+            <table class="table">
+                <thead><tr><th>"Asked"</th><th>"By"</th><th>"What"</th><th>"Hosts"</th><th>"Status"</th><th></th></tr></thead>
+                <tbody>
+                    {move || team.approvals.get().into_iter().map(|a| {
+                        let (approve, reject, withdraw) = (a.clone(), a.clone(), a.clone());
+                        let open = a.status == "pending";
+                        let hosts = a.hosts.len();
+                        let host_list = a.hosts.iter().take(30).cloned().collect::<Vec<_>>().join(", ");
+                        view! {
+                            <tr>
+                                <td>{ux::when(a.requested_at)}</td>
+                                <td><b>{who(&a.requested_by)}</b></td>
+                                <td>{a.summary.clone()}
+                                    {(!a.reason.is_empty()).then(|| view! { <div class="muted small">{format!("Why: {}", a.reason)}</div> })}
+                                    {(!a.note.is_empty()).then(|| view! { <div class="muted small">{format!("Note: {}", a.note)}</div> })}
+                                </td>
+                                <td title=host_list>{hosts}</td>
+                                <td><span class=format!("badge {}", status_class(&a.status))>{a.status.clone()}</span>
+                                    {(!a.decided_by.is_empty()).then(|| view! { <span class="muted small">{format!(" by {}", who(&a.decided_by))}</span> })}
+                                </td>
+                                <td class="actions">
+                                    {(open && a.can_decide).then(|| view! {
+                                        <button class="small danger" on:click=move |_| decide(approve.clone(), "approve")>"Approve"</button>
+                                        <button class="small" on:click=move |_| decide(reject.clone(), "reject")>"Reject"</button>
+                                    })}
+                                    {(open && a.mine).then(|| view! {
+                                        <button class="small" on:click=move |_| decide(withdraw.clone(), "withdraw")>"Withdraw"</button>
+                                    })}
+                                </td>
+                            </tr>
+                        }
+                    }).collect_view()}
+                </tbody>
+            </table>
+            <Show when=move || team.approvals.with(Vec::is_empty)>
+                <p class="muted">"No request in the last 7 days."</p>
+            </Show>
+        </section>
+    }
+}
+
+fn status_class(status: &str) -> &'static str {
+    match status {
+        "pending" => "running",
+        "approved" => "compliant",
+        "rejected" => "non_compliant",
+        _ => "unknown",
+    }
+}
+
+// ---------------------------------------------------------------- comments
+
+/// Comments on `target` (`host:<id>`, `job:<id>`, `assignment:<src>/<name>`),
+/// oldest first, with a box to add one.
+#[component]
+pub fn Comments(
+    #[prop(into)] target: String,
+    /// A job comment's host.
+    #[prop(optional, into)]
+    host_id: String,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let comments = RwSignal::new(Vec::<api::Comment>::new());
+    let text = RwSignal::new(String::new());
+    let editing = RwSignal::new(None::<String>);
+    let target = StoredValue::new(target);
+    let host_id = StoredValue::new(host_id);
+    let load = move || {
+        let request = api::ListCommentsRequest {
+            targets: vec![target.get_value()],
+            target_prefix: String::new(),
+        };
+        spawn_local(async move {
+            match client()
+                .list_comments(authed(request, &session.token()))
+                .await
+            {
+                Ok(response) => {
+                    let _ = comments.try_set(response.into_inner().comments);
+                }
+                Err(status) => session.check(&status),
+            }
+        });
+    };
+    load();
+    // the write goes through recorder: read again a moment later
+    let team = use_context::<Team>();
+    let reload_soon = move || {
+        set_timeout(load, Duration::from_millis(700));
+        set_timeout(load, Duration::from_millis(2500));
+        if let Some(team) = team {
+            set_timeout(
+                move || load_notes(session, team),
+                Duration::from_millis(1500),
+            );
+        }
+    };
+    let post = move |_| {
+        let body = text.get_untracked();
+        if body.trim().is_empty() {
+            return;
+        }
+        let comment_id = editing
+            .get_untracked()
+            .unwrap_or_else(|| command_id("c").trim_start_matches("ui-").to_string());
+        let request = api::UpsertCommentRequest {
+            command_id: command_id("comment"),
+            comment_id,
+            target: target.get_value(),
+            text: body,
+            host_id: host_id.get_value(),
+        };
+        spawn_local(async move {
+            match client()
+                .upsert_comment(authed(request, &session.token()))
+                .await
+            {
+                Ok(_) => {
+                    text.set(String::new());
+                    editing.set(None);
+                    reload_soon();
+                }
+                Err(status) => {
+                    session.check(&status);
+                    ux::toast_error(format!("Comment not saved: {}", status.message()));
+                }
+            }
+        });
+    };
+    let delete = move |comment_id: String| {
+        ux::confirm_then(
+            ux::Ask::danger("Delete this comment?", "Everyone sees it go.", "Delete"),
+            move || {
+                let request = api::DeleteCommentRequest {
+                    command_id: command_id("comment-delete"),
+                    comment_id,
+                };
+                spawn_local(async move {
+                    match client()
+                        .delete_comment(authed(request, &session.token()))
+                        .await
+                    {
+                        Ok(_) => reload_soon(),
+                        Err(status) => {
+                            session.check(&status);
+                            ux::toast_error(format!("Not deleted: {}", status.message()));
+                        }
+                    }
+                });
+            },
+        );
+    };
+    view! {
+        <div class="comments">
+            {move || comments.get().into_iter().map(|c| {
+                let (edit_id, edit_text, delete_id) = (c.comment_id.clone(), c.text.clone(), c.comment_id.clone());
+                view! {
+                    <div class="comment">
+                        <div class="comment-head">
+                            <b>{who(&c.author)}</b>" "<span class="muted small">{ux::when(c.at)}
+                                {(c.edited_at > 0).then_some(" (edited)")}</span>
+                            <span class="spacer"></span>
+                            {c.mine.then(|| view! {
+                                <button class="link small" on:click=move |_| {
+                                    editing.set(Some(edit_id.clone()));
+                                    text.set(edit_text.clone());
+                                }>"Edit"</button>
+                            })}
+                            {c.can_delete.then(|| view! {
+                                <button class="link small" on:click=move |_| delete(delete_id.clone())>"Delete"</button>
+                            })}
+                        </div>
+                        <p class="comment-text">{c.text.clone()}</p>
+                    </div>
+                }
+            }).collect_view()}
+            <Show when=move || comments.with(Vec::is_empty)>
+                <p class="muted small">"No comment yet. Leave a note for your team (e.g. \"draining until Friday\")."</p>
+            </Show>
+            <textarea rows="2" placeholder="Add a comment for the team…" prop:value=move || text.get()
+                on:input=move |ev| text.set(event_target_value(&ev))></textarea>
+            <div class="toolbar">
+                <button class="small primary" on:click=post>{move || if editing.get().is_some() { "Save" } else { "Comment" }}</button>
+                <Show when=move || editing.get().is_some()>
+                    <button class="small" on:click=move |_| { editing.set(None); text.set(String::new()); }>"Cancel"</button>
+                </Show>
+            </div>
+        </div>
+    }
+}
+
+/// A host's comment count, its latest comment on hover (tables).
+#[component]
+pub fn NoteMark(host_id: String) -> impl IntoView {
+    let team = expect_context::<Team>();
+    move || {
+        team.notes.with(|n| {
+            let notes = n.get(&host_id)?;
+            let last = notes.last()?;
+            let title = format!("{}: {}", who(&last.author), last.text);
+            let count = notes.len();
+            Some(view! { " " <span class="note-mark" title=title><Icon name="info" />{count}</span> })
+        })
+    }
+}
+
+/// The latest comments on a host, short (map hover tip).
+#[component]
+pub fn HostNotes(host_id: String) -> impl IntoView {
+    let team = expect_context::<Team>();
+    move || {
+        let notes = team
+            .notes
+            .with(|n| n.get(&host_id).cloned().unwrap_or_default());
+        (!notes.is_empty()).then(|| {
+            let total = notes.len();
+            view! {
+                <div class="tip-notes" role="note">
+                    <div class="tip-notes-head"><Icon name="info" />
+                        {if total == 1 { "1 comment".to_string() } else { format!("{total} comments") }}
+                    </div>
+                    {notes.iter().rev().take(3).map(|c| view! {
+                        <div class="tip-note">
+                            <b>{who(&c.author)}</b>" "<span class="muted small">{ux::when(c.at)}</span>
+                            <p>{crate::map::truncate(&c.text, 280)}</p>
+                        </div>
+                    }).collect_view()}
+                    {(total > 3).then(|| view! { <p class="muted small">"Older ones on the host page."</p> })}
+                </div>
+            }
+        })
+    }
+}
+
+/// A job's comments in a dialog.
+#[component]
+pub fn JobCommentsDialog(job_id: String, host_id: String, on_close: Callback<()>) -> impl IntoView {
+    view! {
+        <div class="overlay" on:click=move |_| on_close.run(())>
+            <div class="dialog" on:click=|ev| ev.stop_propagation()>
+                <div class="dialog-head">
+                    <h2>{format!("Comments on the job of {host_id}")}</h2>
+                    <button class="icon-button" aria-label="Close" on:click=move |_| on_close.run(())><Icon name="close" /></button>
+                </div>
+                <p class="muted small"><code>{job_id.clone()}</code></p>
+                <Comments target=format!("job:{job_id}") host_id=host_id.clone() />
+            </div>
+        </div>
+    }
+}
+
+/// Number of comments per job id (Jobs page).
+pub fn load_job_comment_counts(session: Session, counts: RwSignal<BTreeMap<String, usize>>) {
+    spawn_local(async move {
+        let request = api::ListCommentsRequest {
+            targets: Vec::new(),
+            target_prefix: "job:".to_string(),
+        };
+        if let Ok(response) = client()
+            .list_comments(authed(request, &session.token()))
+            .await
+        {
+            let mut map = BTreeMap::new();
+            for c in response.into_inner().comments {
+                if let Some(job) = c.target.strip_prefix("job:") {
+                    *map.entry(job.to_string()).or_insert(0) += 1;
+                }
+            }
+            let _ = counts.try_set(map);
+        }
+    });
+}
+
+// ---------------------------------------------------------------- saved views
+
+/// Saved views of a page: pick one to open it, save the current filters.
+#[component]
+pub fn SavedViews(
+    page: &'static str,
+    /// The page's URL path (`/hosts`).
+    path: &'static str,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let location = leptos_router::hooks::use_location();
+    let views = RwSignal::new(Vec::<api::SavedView>::new());
+    let open = RwSignal::new(false);
+    let name = RwSignal::new(String::new());
+    let scope = RwSignal::new("private".to_string());
+    let load = move || {
+        spawn_local(async move {
+            let request = api::ListViewsRequest {
+                page: page.to_string(),
+            };
+            if let Ok(response) = client().list_views(authed(request, &session.token())).await {
+                let _ = views.try_set(response.into_inner().views);
+            }
+        });
+    };
+    load();
+    let save = move |_| {
+        let title = name.get_untracked();
+        if title.trim().is_empty() {
+            ux::toast_error("Name the view");
+            return;
+        }
+        let query = location.search.get_untracked();
+        let view_id = command_id("v").trim_start_matches("ui-").to_string();
+        let request = api::UpsertViewRequest {
+            command_id: command_id("view"),
+            view: Some(api::SavedView {
+                view_id,
+                name: title.trim().to_string(),
+                page: page.to_string(),
+                query,
+                scope: scope.get_untracked(),
+                ..Default::default()
+            }),
+        };
+        spawn_local(async move {
+            match client()
+                .upsert_view(authed(request, &session.token()))
+                .await
+            {
+                Ok(_) => {
+                    ux::toast("View saved");
+                    name.set(String::new());
+                    set_timeout(load, Duration::from_millis(1000));
+                }
+                Err(status) => {
+                    session.check(&status);
+                    ux::toast_error(format!("View not saved: {}", status.message()));
+                }
+            }
+        });
+    };
+    let delete = move |view: api::SavedView| {
+        ux::confirm_then(
+            ux::Ask::danger(format!("Delete the view \"{}\"?", view.name), "", "Delete"),
+            move || {
+                let request = api::DeleteViewRequest {
+                    command_id: command_id("view-delete"),
+                    view_id: view.view_id.clone(),
+                };
+                spawn_local(async move {
+                    match client()
+                        .delete_view(authed(request, &session.token()))
+                        .await
+                    {
+                        Ok(_) => set_timeout(load, Duration::from_millis(1000)),
+                        Err(status) => {
+                            ux::toast_error(format!("Not deleted: {}", status.message()))
+                        }
+                    }
+                });
+            },
+        );
+    };
+    view! {
+        <span class="saved-views">
+            <button class="small" on:click=move |_| open.update(|o| *o = !*o) title="Named filters, yours or your team's">
+                <Icon name="bookmark" />" Views"
+            </button>
+            <Show when=move || open.get()>
+                <div class="popover saved-views-menu">
+                    {move || {
+                        let list = views.get();
+                        if list.is_empty() {
+                            view! { <p class="muted small">"No saved view yet."</p> }.into_any()
+                        } else {
+                            list.into_iter().map(|v| {
+                                let href = if v.query.is_empty() { path.to_string() } else { format!("{path}?{}", v.query) };
+                                let removable = v.clone();
+                                let shared = match v.scope.as_str() {
+                                    "private" => String::new(),
+                                    "everyone" => "everyone".to_string(),
+                                    group => group.trim_start_matches("group:").to_string(),
+                                };
+                                view! {
+                                    <div class="saved-view">
+                                        <a href=href on:click=move |_| open.set(false)>{v.name.clone()}</a>
+                                        {(!shared.is_empty()).then(|| view! { <span class="badge unknown small" title="Shared with">{shared}</span> })}
+                                        {(!v.mine).then(|| view! { <span class="muted small">{format!(" by {}", who(&v.owner))}</span> })}
+                                        <span class="spacer"></span>
+                                        {v.mine.then(|| view! { <button class="link small" on:click=move |_| delete(removable.clone())>"Delete"</button> })}
+                                    </div>
+                                }
+                            }).collect_view().into_any()
+                        }
+                    }}
+                    <hr />
+                    <label>"Save the current filters as"
+                        <input type="text" placeholder="e.g. web-prod fleet" prop:value=move || name.get()
+                            on:input=move |ev| name.set(event_target_value(&ev)) />
+                    </label>
+                    <label>"Shared with"
+                        <select on:change=move |ev| scope.set(event_target_value(&ev))>
+                            <option value="private" selected=move || scope.get() == "private">"Only me"</option>
+                            <option value="everyone" selected=move || scope.get() == "everyone">"Everyone"</option>
+                        </select>
+                    </label>
+                    <label>"…or a team (group name)"
+                        <input type="text" placeholder="e.g. ops" on:change=move |ev| {
+                            let group = event_target_value(&ev);
+                            scope.set(if group.trim().is_empty() { "private".to_string() } else { format!("group:{}", group.trim()) });
+                        } />
+                    </label>
+                    <div class="toolbar"><button class="small primary" on:click=save>"Save view"</button></div>
+                </div>
+            </Show>
+        </span>
+    }
+}
+
+// ---------------------------------------------------------------- notifications
+
+const EVENTS: [(&str, &str); 7] = [
+    ("job_failed", "A job failed"),
+    ("host_non_compliant", "A host became non-compliant"),
+    ("host_failed", "A host failed (error)"),
+    ("host_offline", "An agent stopped reporting"),
+    ("cert_pending", "A certificate awaits approval"),
+    ("apply_started", "An Apply started"),
+    ("approval_requested", "An Apply awaits approval"),
+];
+
+fn split_list(text: &str) -> Vec<String> {
+    text.split([',', ' ', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Profile card: the user's (and their teams') notification subscriptions.
+#[component]
+pub fn NotificationsCard() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let data = RwSignal::new(None::<api::ListSubscriptionsResponse>);
+    let editing = RwSignal::new(None::<api::Subscription>);
+    let load = move || {
+        spawn_local(async move {
+            match client()
+                .list_subscriptions(authed(api::ListSubscriptionsRequest {}, &session.token()))
+                .await
+            {
+                Ok(response) => {
+                    let _ = data.try_set(Some(response.into_inner()));
+                }
+                Err(status) => session.check(&status),
+            }
+        });
+    };
+    load();
+    let new_subscription = move |_| {
+        editing.set(Some(api::Subscription {
+            subscription_id: command_id("s").trim_start_matches("ui-").to_string(),
+            events: vec!["job_failed".to_string(), "host_failed".to_string()],
+            enabled: true,
+            can_edit: true,
+            ..Default::default()
+        }))
+    };
+    let delete = move |s: api::Subscription| {
+        ux::confirm_then(
+            ux::Ask::danger(
+                format!("Delete \"{}\"?", s.name),
+                "No more notifications from it.",
+                "Delete",
+            ),
+            move || {
+                let request = api::DeleteSubscriptionRequest {
+                    command_id: command_id("subscription-delete"),
+                    subscription_id: s.subscription_id.clone(),
+                };
+                spawn_local(async move {
+                    match client()
+                        .delete_subscription(authed(request, &session.token()))
+                        .await
+                    {
+                        Ok(_) => set_timeout(load, Duration::from_millis(1000)),
+                        Err(status) => {
+                            ux::toast_error(format!("Not deleted: {}", status.message()))
+                        }
+                    }
+                });
+            },
+        );
+    };
+    view! {
+        <section class="card">
+            <h2>"Notifications"</h2>
+            {move || data.get().map(|d| {
+                let warning = if !d.notifier_running {
+                    Some("No notifier is running: subscriptions are kept, nothing is sent until one runs.")
+                } else if d.channels.is_empty() && !d.email_available {
+                    Some("The notifier has neither e-mail nor channels configured yet (ask an administrator).")
+                } else {
+                    None
+                };
+                view! {
+                    {warning.map(|w| view! { <p class="muted small">{w}</p> })}
+                    <table class="table">
+                        <thead><tr><th>"Name"</th><th>"Events"</th><th>"To"</th><th></th></tr></thead>
+                        <tbody>
+                            {d.subscriptions.clone().into_iter().map(|s| {
+                                let (edit, remove) = (s.clone(), s.clone());
+                                let to: Vec<String> = s.email.iter().chain(s.channels.iter()).cloned().collect();
+                                view! {
+                                    <tr class:muted=!s.enabled>
+                                        <td><b>{s.name.clone()}</b>
+                                            {(!s.team.is_empty()).then(|| view! { " "<span class="badge unknown">{format!("team {}", s.team)}</span> })}
+                                            {(!s.enabled).then_some(" (paused)")}
+                                        </td>
+                                        <td class="small">{s.events.join(", ").replace('_', " ")}</td>
+                                        <td class="small">{to.join(", ")}</td>
+                                        <td class="actions">{s.can_edit.then(|| view! {
+                                            <button class="small" on:click=move |_| editing.set(Some(edit.clone()))>"Edit"</button>
+                                            <button class="small" on:click=move |_| delete(remove.clone())>"Delete"</button>
+                                        })}</td>
+                                    </tr>
+                                }
+                            }).collect_view()}
+                        </tbody>
+                    </table>
+                    <div class="toolbar"><button class="primary" on:click=new_subscription>"New subscription"</button></div>
+                }
+            })}
+            {move || editing.get().map(|s| {
+                let options = data.get_untracked().unwrap_or_default();
+                view! { <SubscriptionForm subscription=s options=options
+                    on_done=Callback::new(move |saved: bool| {
+                        editing.set(None);
+                        if saved { set_timeout(load, Duration::from_millis(1000)); }
+                    }) /> }
+            })}
+        </section>
+    }
+}
+
+#[component]
+fn SubscriptionForm(
+    subscription: api::Subscription,
+    options: api::ListSubscriptionsResponse,
+    on_done: Callback<bool>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let name = RwSignal::new(subscription.name.clone());
+    let events = RwSignal::new(subscription.events.clone());
+    let team = RwSignal::new(subscription.team.clone());
+    let selector = RwSignal::new(subscription.selector.clone());
+    let assignments = RwSignal::new(subscription.assignments.join(", "));
+    let email = RwSignal::new(subscription.email.join(", "));
+    let channels = RwSignal::new(subscription.channels.clone());
+    let enabled = RwSignal::new(subscription.enabled);
+    let id = subscription.subscription_id.clone();
+    let save = move |_| {
+        let request = api::UpsertSubscriptionRequest {
+            command_id: command_id("subscription"),
+            subscription: Some(api::Subscription {
+                subscription_id: id.clone(),
+                name: name.get_untracked(),
+                team: team.get_untracked(),
+                events: events.get_untracked(),
+                selector: selector.get_untracked(),
+                assignments: split_list(&assignments.get_untracked()),
+                email: split_list(&email.get_untracked()),
+                channels: channels.get_untracked(),
+                enabled: enabled.get_untracked(),
+                ..Default::default()
+            }),
+        };
+        spawn_local(async move {
+            match client()
+                .upsert_subscription(authed(request, &session.token()))
+                .await
+            {
+                Ok(_) => {
+                    ux::toast("Subscription saved");
+                    on_done.run(true);
+                }
+                Err(status) => {
+                    session.check(&status);
+                    ux::toast_error(format!("Not saved: {}", status.message()));
+                }
+            }
+        });
+    };
+    let toggle = |list: RwSignal<Vec<String>>, value: String, on: bool| {
+        list.update(|l| {
+            l.retain(|v| *v != value);
+            if on {
+                l.push(value);
+            }
+        })
+    };
+    view! {
+        <div class="overlay" on:click=move |_| on_done.run(false)>
+            <form class="dialog form" on:click=|ev| { ev.stop_propagation(); } on:submit=|ev| ev.prevent_default()>
+                <div class="dialog-head"><h2>"Subscription"</h2></div>
+                <label>"Name"<input type="text" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></label>
+                <fieldset><legend>"Tell me when"</legend>
+                    {EVENTS.iter().map(|(key, label)| {
+                        let key = key.to_string();
+                        let checked = key.clone();
+                        view! { <label class="check"><input type="checkbox"
+                            prop:checked=move || events.with(|e| e.contains(&checked))
+                            on:change=move |ev| toggle(events, key.clone(), event_target_checked(&ev)) />{*label}</label> }
+                    }).collect_view()}
+                </fieldset>
+                <label>"Only hosts matching (label selector, empty = every host you may read)"
+                    <input type="text" placeholder="{env=\"prod\"}" prop:value=move || selector.get()
+                        on:input=move |ev| selector.set(event_target_value(&ev)) /></label>
+                <label>"Only hosts of these assignments (source/name, comma separated)"
+                    <input type="text" placeholder="git/web" prop:value=move || assignments.get()
+                        on:input=move |ev| assignments.set(event_target_value(&ev)) /></label>
+                <label>"E-mail to (comma separated)"
+                    <input type="text" placeholder="me@example.com" disabled=!options.email_available
+                        title=if options.email_available { "" } else { "E-mail is not configured on the notifier" }
+                        prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
+                <fieldset><legend>"Channels"</legend>
+                    {if options.channels.is_empty() {
+                        view! { <p class="muted small">"No channel configured on the notifier."</p> }.into_any()
+                    } else {
+                        options.channels.iter().map(|c| {
+                            let (c1, c2) = (c.clone(), c.clone());
+                            view! { <label class="check"><input type="checkbox"
+                                prop:checked=move || channels.with(|l| l.contains(&c1))
+                                on:change=move |ev| toggle(channels, c2.clone(), event_target_checked(&ev)) />{c.clone()}</label> }
+                        }).collect_view().into_any()
+                    }}
+                </fieldset>
+                {options.can_manage_teams.then(|| view! {
+                    <label>"Team (a group: its members' read rights filter the events; empty = just me)"
+                        <input type="text" placeholder="ops" prop:value=move || team.get()
+                            on:input=move |ev| team.set(event_target_value(&ev)) /></label>
+                })}
+                <label class="check"><input type="checkbox" prop:checked=move || enabled.get()
+                    on:change=move |ev| enabled.set(event_target_checked(&ev)) />"Enabled"</label>
+                <div class="toolbar">
+                    <button type="button" class="primary" on:click=save>"Save"</button>
+                    <button type="button" on:click=move |_| on_done.run(false)>"Cancel"</button>
+                </div>
+            </form>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_reads_like_a_sentence() {
+        let entry = api::ActivityEntry {
+            action: "run".into(),
+            target: "apply: assignments web".into(),
+            mode: api::Mode::Apply as i32,
+            jobs: [("COMPLETED".to_string(), 3), ("RUNNING".to_string(), 1)].into(),
+            ..Default::default()
+        };
+        assert_eq!(what(&entry), "Apply on assignments web");
+        assert_eq!(progress(&entry), "3/4 jobs");
+        assert_eq!(who("User::\"alice\""), "alice");
+        assert_eq!(split_list("a@x.io, b@x.io\nc"), ["a@x.io", "b@x.io", "c"]);
+    }
+}

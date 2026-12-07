@@ -17,6 +17,18 @@ action "assess", "apply", "cancel", "host.delete", "host.approve_cert", "host.en
   principal: [User, ServiceAccount],
   resource: [Host],
 };
+action "comment.write", "comment.moderate" appliesTo {
+  principal: [User, ServiceAccount],
+  resource: [Host, Assignment],
+};
+action "apply.approve" appliesTo {
+  principal: [User, ServiceAccount],
+  resource: [Host],
+};
+action "activity.read", "view.share", "notification.manage" appliesTo {
+  principal: [User, ServiceAccount],
+  resource: [Settings],
+};
 action "schedule.upsert", "schedule.delete" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Schedule],

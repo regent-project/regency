@@ -16,6 +16,7 @@ mod jobchart;
 mod labelpicker;
 mod schedules;
 mod selectorinput;
+mod team;
 mod term;
 mod ux;
 // D26: the same label selectors as the services (regencylib), for previews
@@ -216,6 +217,25 @@ fn AttentionNav() -> impl IntoView {
     }
 }
 
+/// D38: approvals, with the number waiting for the user.
+#[component]
+fn ApprovalsNav() -> impl IntoView {
+    let team = expect_context::<team::Team>();
+    let count = Memo::new(move |_| {
+        team.approvals
+            .with(|a| a.iter().filter(|a| a.can_decide).count())
+    });
+    view! {
+        <A href="/approvals" attr:title="Applies waiting for approval (change freeze)">
+            <span class="nav-icon"><icons::Icon name="stamp" /></span>
+            <span class="nav-label">"Approvals"</span>
+            <Show when=move || { count.get() > 0 }>
+                <span class="nav-count">{move || count.get()}</span>
+            </Show>
+        </A>
+    }
+}
+
 #[component]
 fn App() -> impl IntoView {
     let session = Session {
@@ -228,6 +248,8 @@ fn App() -> impl IntoView {
     // masthead and the pages (run by feeds::FeedsRunner once logged in)
     let feeds = feeds::Feeds::new();
     provide_context(feeds);
+    // D38: activity stream, approvals, change freeze
+    provide_context(team::Team::new());
     let nav_folded = RwSignal::new(
         storage()
             .and_then(|s| s.get_item(NAV_KEY).ok().flatten())
@@ -256,6 +278,8 @@ fn App() -> impl IntoView {
                         <NavItem href="/states" icon="clipboard" label="States" />
                         <NavItem href="/assignments" icon="layers" label="Assignments" />
                         <div class="nav-section">"Activity"</div>
+                        <NavItem href="/activity" icon="activity" label="Activity" />
+                        <ApprovalsNav />
                         <NavItem href="/jobs" icon="clock" label="Jobs" />
                         <NavItem href="/schedules" icon="calendar" label="Schedules" />
                         <NavItem href="/repl" icon="terminal" label="REPL" />
@@ -286,6 +310,8 @@ fn App() -> impl IntoView {
                         <A href="/jobs" attr:class="stats-label" attr:title="All jobs">"Jobs in progress"</A>
                         <jobchart::JobChart jobs=feeds.jobs compact=true />
                     </div>
+                    <team::TeamRunner />
+                    <team::Presence />
                     <span class="spacer"></span>
                     <button class="icon-button round" title="Light / dark theme (kept in your profile)" aria-label="Light / dark theme"
                         on:click=move |_| prefs::toggle_theme(session, theme)>
@@ -311,6 +337,8 @@ fn App() -> impl IntoView {
                         <Route path=path!("/states") view=catalog::DesiredStatesConfig />
                         <Route path=path!("/assignments") view=catalog::AssignmentsConfig />
                         <Route path=path!("/jobs") view=pages::Jobs />
+                        <Route path=path!("/activity") view=team::ActivityPage />
+                        <Route path=path!("/approvals") view=team::ApprovalsPage />
                         <Route path=path!("/schedules") view=schedules::Schedules />
                         <Route path=path!("/repl") view=repl::ReplSessions />
                         // host definitions are on the Hosts pages now

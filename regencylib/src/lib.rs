@@ -8,11 +8,13 @@
 //! - [`validate`]: inline-secret rejection (D9);
 //! - [`hashing`], [`amqp`], [`topology`], [`shard`]: RabbitMQ (D3, D4);
 //! - [`couch`]: thin CouchDB client (D18);
-//! - [`policy`]: Cedar authorization (D12).
+//! - [`policy`]: Cedar authorization (D12);
+//! - [`collab`]: comments, saved views, subscriptions, approvals (D38).
 
 pub mod amqp;
 pub mod assignment;
 pub mod central;
+pub mod collab;
 pub mod config;
 pub mod control;
 pub mod couch;

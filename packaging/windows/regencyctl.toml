@@ -45,3 +45,6 @@ couchdb_password = { SecRef = 'C:\ProgramData\regency\secrets\agent-gateway.couc
 [accounts.sourcesync]
 rabbitmq_password = { SecRef = 'C:\ProgramData\regency\secrets\sourcesync.rabbitmq' }
 couchdb_password = { SecRef = 'C:\ProgramData\regency\secrets\sourcesync.couchdb' }
+[accounts.notifier]
+rabbitmq_password = { SecRef = 'C:\ProgramData\regency\secrets\notifier.rabbitmq' }
+couchdb_password = { SecRef = 'C:\ProgramData\regency\secrets\notifier.couchdb' }
