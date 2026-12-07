@@ -1743,10 +1743,69 @@ pub struct UserDoc {
     /// The bootstrap admin: can be disabled, not deleted (D12).
     #[serde(default)]
     pub bootstrap: bool,
+    /// D36: session tokens issued before (Unix seconds) are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_after: Option<i64>,
 }
 
 pub fn user_doc_id(name: &str) -> String {
     format!("user:{name}")
+}
+
+/// D36: a principal's own preferences, `profile:{principal}` in
+/// `regency_users` (any principal, OIDC ones included). Empty values mean
+/// the default; values a reader does not know read as the default too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preferences {
+    /// `system`, `light`, `dark`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub theme: String,
+    /// `relative`, `absolute`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub timestamps: String,
+    /// `local`, `utc`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub timezone: String,
+    /// `map`, `attention`, `hosts`, `jobs`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub start_page: String,
+}
+
+impl Preferences {
+    pub const THEMES: &[&str] = &["system", "light", "dark"];
+    pub const TIMESTAMPS: &[&str] = &["relative", "absolute"];
+    pub const TIMEZONES: &[&str] = &["local", "utc"];
+    pub const START_PAGES: &[&str] = &["map", "attention", "hosts", "jobs"];
+
+    pub fn validate(&self) -> Result<(), String> {
+        let fields: [(&str, &str, &[&str]); 4] = [
+            ("theme", &self.theme, Self::THEMES),
+            ("timestamps", &self.timestamps, Self::TIMESTAMPS),
+            ("timezone", &self.timezone, Self::TIMEZONES),
+            ("start_page", &self.start_page, Self::START_PAGES),
+        ];
+        for (name, value, allowed) in fields {
+            if !value.is_empty() && !allowed.contains(&value) {
+                return Err(format!(
+                    "{name} must be one of {} (or empty for the default)",
+                    allowed.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDoc {
+    /// [`crate::policy::Principal::display`], e.g. `User::"alice"`.
+    pub principal: String,
+    #[serde(default)]
+    pub preferences: Preferences,
+}
+
+pub fn profile_doc_id(principal: &str) -> String {
+    format!("profile:{principal}")
 }
 
 /// A Cedar policy in `regency_policies` (`policy:{id}`).
@@ -1770,6 +1829,20 @@ mod tests {
 
     fn at(s: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(1_800_000_000 + s, 0).unwrap()
+    }
+
+    #[test]
+    fn preferences_take_known_values_or_the_default() {
+        let mut preferences = Preferences::default();
+        assert!(preferences.validate().is_ok());
+        preferences.theme = "dark".to_string();
+        preferences.start_page = "attention".to_string();
+        assert!(preferences.validate().is_ok());
+        preferences.timezone = "Europe/Paris".to_string();
+        assert!(preferences.validate().unwrap_err().starts_with("timezone"));
+        let newer: Preferences =
+            serde_json::from_str(r#"{"theme":"dark","density":"compact"}"#).unwrap();
+        assert_eq!(newer.theme, "dark");
     }
 
     fn event(state: JobState, t: i64) -> JobDoc {

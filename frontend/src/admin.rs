@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use crate::Session;
 use crate::client::{api, authed, client, command_id};
-use crate::config::{confirm, message_view, report};
+use crate::config::{message_view, report};
+use crate::ux::Ask;
 
 /// How long recorder usually needs to apply a command.
 const RELOAD_AFTER: Duration = Duration::from_millis(1200);
@@ -347,9 +348,11 @@ pub fn UsersConfig() -> impl IntoView {
                                 <span class="chip">
                                     <code class="chip-text">{label}</code>
                                     <button class="chip-x" title="Revoke this token" on:click=move |_| {
-                                        if confirm(&format!("Revoke the API token {token_id} of {account}? Clients using it are refused at once.")) {
-                                            revoke_token(account.clone(), token_id.clone());
-                                        }
+                                        let (account, token_id) = (account.clone(), token_id.clone());
+                                        crate::ux::confirm_then(
+                                            Ask::danger("Revoke this API token?", format!("Revoke the API token {token_id} of {account}? Clients using it are refused at once."), "Revoke"),
+                                            move || revoke_token(account, token_id),
+                                        );
                                     }>"✕"</button>
                                 </span>
                             }
@@ -379,17 +382,18 @@ pub fn UsersConfig() -> impl IntoView {
                                     <button on:click=move |_| {
                                         let user = to_toggle.clone();
                                         let warn = if user.bootstrap && !disabled { " It is the bootstrap admin: make sure another admin can log in first." } else { "" };
-                                        if confirm(&format!("{} {}?{warn}", if disabled { "Enable" } else { "Disable" }, user.name)) {
-                                            upsert_user(session, message, toggle_request(&user, !disabled), || {}, reload);
-                                        }
+                                        let verb = if disabled { "Enable" } else { "Disable" };
+                                        let ask = Ask { danger: !disabled, ..Ask::plain(format!("{verb} {}?", user.name), format!("{verb} the account {}?{warn}", user.name), verb) };
+                                        crate::ux::confirm_then(ask, move || upsert_user(session, message, toggle_request(&user, !disabled), || {}, reload));
                                     }>{if disabled { "Enable" } else { "Disable" }}</button>
                                     <button title="Create an API token for this account" on:click=move |_| create_token(token_for.clone())>"New API token"</button>
                                     {(!bootstrap).then(|| view! {
                                         <button on:click=move |_| {
                                             let name = delete_name.clone();
-                                            if confirm(&format!("Delete the account {name} and its API tokens?")) {
-                                                delete_user(name);
-                                            }
+                                            crate::ux::confirm_then(
+                                                Ask::danger("Delete this account?", format!("Delete the account {name} and its API tokens?"), "Delete"),
+                                                move || delete_user(name),
+                                            );
                                         }>"Delete"</button>
                                     })}
                                 </td>
@@ -599,9 +603,10 @@ pub fn PoliciesConfig() -> impl IntoView {
                                 <button on:click=move |_| { message.set(None); form.set(Some(PolicyForm::from_policy(&to_edit))) }>"Edit"</button>
                                 <button on:click=move |_| {
                                     let id = id.clone();
-                                    if confirm(&format!("Delete the policy {id}? The rights it grants are withdrawn at once.")) {
-                                        delete(id);
-                                    }
+                                    crate::ux::confirm_then(
+                                        Ask::danger("Delete this policy?", format!("Delete the policy {id}? The rights it grants are withdrawn at once."), "Delete"),
+                                        move || delete(id),
+                                    );
                                 }>"Delete"</button>
                             </div>
                         })}

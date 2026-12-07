@@ -13,7 +13,7 @@ use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
     AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_POLICIES, DB_STATE, DB_USERS, HostDef,
-    HostDoc, JobDoc, PolicyDoc, SourceHeadDoc, UserDoc, jobs_db, month_offset,
+    HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc, SourceHeadDoc, UserDoc, jobs_db, month_offset,
 };
 use regencylib::policy::Authorizer;
 use regencylib::selector::{DefaultPools, HostSelector, conflicting_hosts, resolve};
@@ -56,6 +56,8 @@ pub struct View {
     catalog: RwLock<Catalog>,
     catalog_version: AtomicU64,
     users: RwLock<HashMap<String, UserDoc>>,
+    /// D36: by principal (`User::"alice"`)
+    profiles: RwLock<HashMap<String, Preferences>>,
     policies: RwLock<HashMap<String, PolicyDoc>>,
     /// D21 instance statuses, by doc id.
     instances: RwLock<std::collections::BTreeMap<String, regencylib::central::InstanceStatus>>,
@@ -91,6 +93,7 @@ impl View {
             catalog: RwLock::default(),
             catalog_version: AtomicU64::new(0),
             users: RwLock::default(),
+            profiles: RwLock::default(),
             policies: RwLock::default(),
             instances: RwLock::default(),
             authorizer: RwLock::new(Authorizer::new(&[], Some(bootstrap_admin.clone()))),
@@ -229,6 +232,16 @@ impl View {
                 catalog.dirty = true;
             }
             DB_USERS => {
+                if let Some(principal) = change.id.strip_prefix("profile:") {
+                    let mut profiles = self.profiles.write().expect("profiles");
+                    profiles.remove(principal);
+                    if !change.deleted
+                        && let Some(profile) = parse::<ProfileDoc>(&change)
+                    {
+                        profiles.insert(principal.to_string(), profile.preferences);
+                    }
+                    return;
+                }
                 let Some(name) = change.id.strip_prefix("user:") else {
                     return;
                 };
@@ -308,6 +321,15 @@ impl View {
 
     pub fn user(&self, name: &str) -> Option<UserDoc> {
         self.users.read().expect("users").get(name).cloned()
+    }
+
+    pub fn preferences(&self, principal: &str) -> Preferences {
+        self.profiles
+            .read()
+            .expect("profiles")
+            .get(principal)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn users(&self) -> Vec<UserDoc> {

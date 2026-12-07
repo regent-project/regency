@@ -17,8 +17,10 @@ mod labelpicker;
 mod schedules;
 mod selectorinput;
 mod term;
+mod ux;
 // D26: the same label selectors as the services (regencylib), for previews
 mod adhoc;
+mod attention;
 #[path = "../../regencylib/src/labels.rs"]
 #[allow(dead_code)] // parts only the services use
 mod labels;
@@ -26,6 +28,7 @@ mod live;
 mod map;
 mod onboarding;
 mod pages;
+mod prefs;
 mod repl;
 mod runs;
 
@@ -63,7 +66,7 @@ impl Session {
 pub struct Theme(pub RwSignal<&'static str>);
 
 impl Theme {
-    const KEY: &'static str = "regency.theme";
+    pub const KEY: &'static str = "regency.theme";
 
     fn load() -> Self {
         let current = web_sys::window()
@@ -74,24 +77,6 @@ impl Theme {
             Some("dark") => "dark",
             _ => "light",
         }))
-    }
-
-    fn toggle(self) {
-        let next = if self.0.get_untracked() == "dark" {
-            "light"
-        } else {
-            "dark"
-        };
-        if let Some(root) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.document_element())
-        {
-            let _ = root.set_attribute("data-theme", next);
-        }
-        if let Some(storage) = storage() {
-            let _ = storage.set_item(Self::KEY, next);
-        }
-        self.0.set(next);
     }
 }
 
@@ -108,8 +93,11 @@ fn NavItem(href: &'static str, icon: &'static str, label: &'static str) -> impl 
     }
 }
 
-/// The masthead's fleet counts: hosts per state, each a link to the Hosts
-/// page filtered on that state (`/hosts?state=…`; the one shown is marked).
+/// The masthead's fleet counts: hosts per state. States needing action link
+/// to the Needs attention page (`/attention?state=…`), the others to the
+/// Hosts page filtered on that state (`/hosts?state=…`); the one shown is
+/// marked. Each pill keeps its state's name (B4): only the less important
+/// parts of the masthead give way on narrow screens.
 #[component]
 fn FleetStats() -> impl IntoView {
     let feeds = expect_context::<feeds::Feeds>();
@@ -122,7 +110,7 @@ fn FleetStats() -> impl IntoView {
     let location = use_location();
     let query = use_query_map();
     let shown_state = Memo::new(move |_| {
-        (location.pathname.get() == "/hosts")
+        matches!(location.pathname.get().as_str(), "/hosts" | "/attention")
             .then(|| query.with(|q| q.get("state")))
             .flatten()
     });
@@ -138,7 +126,8 @@ fn FleetStats() -> impl IntoView {
         </span>
         // each state: a link to the Hosts page filtered on it
         {move || fleet.get().into_iter().map(|(state, n)| {
-            let href = format!("/hosts?state={}", js_sys::encode_uri_component(&state));
+            let page = if attention::needs_attention(&state) { "/attention" } else { "/hosts" };
+            let href = format!("{page}?state={}", js_sys::encode_uri_component(&state));
             let title = format!("Show the {} hosts", state.replace('_', " "));
             let current = {
                 let state = state.clone();
@@ -165,7 +154,11 @@ fn FleetStats() -> impl IntoView {
 fn UserMenu() -> impl IntoView {
     let session = expect_context::<Session>();
     let open = RwSignal::new(false);
+    let about = RwSignal::new(false);
     view! {
+        <Show when=move || about.get()>
+            <ux::AboutDialog on_close=Callback::new(move |()| about.set(false)) />
+        </Show>
         <div class="user-menu">
             <button class="user" aria-haspopup="menu" aria-expanded=move || open.get().to_string()
                 on:click=move |_| open.update(|o| *o = !*o)>
@@ -176,6 +169,18 @@ fn UserMenu() -> impl IntoView {
                 // a click anywhere else closes the menu
                 <div class="menu-backdrop" on:click=move |_| open.set(false)></div>
                 <div class="dropdown" role="menu">
+                    <A href="/profile" attr:role="menuitem" on:click=move |_| open.set(false)>
+                        <icons::Icon name="user" />"Profile and preferences"</A>
+                    <div class="dropdown-sep"></div>
+                    <a role="menuitem" href=ux::BOOK_URL target="_blank" rel="noopener"
+                        on:click=move |_| open.set(false)><icons::Icon name="book" />"Documentation ↗"</a>
+                    <button role="menuitem" on:click=move |_| { open.set(false); about.set(true); }>
+                        <icons::Icon name="info" />"About regency"</button>
+                    <button role="menuitem" title="Or press ? anywhere" on:click=move |_| {
+                        open.set(false);
+                        ux::show_shortcuts();
+                    }><icons::Icon name="keyboard" />"Keyboard shortcuts"</button>
+                    <div class="dropdown-sep"></div>
                     <button role="menuitem" on:click=move |_| {
                         save_token(None);
                         session.token.set(None);
@@ -183,6 +188,29 @@ fn UserMenu() -> impl IntoView {
                 </div>
             </Show>
         </div>
+    }
+}
+
+/// "Needs attention" in the menu, with its count (A1).
+#[component]
+fn AttentionNav() -> impl IntoView {
+    let feeds = expect_context::<feeds::Feeds>();
+    let count = Memo::new(move |_| {
+        feeds.hosts.with(|hosts| {
+            hosts
+                .values()
+                .filter(|h| !attention::reasons(h).is_empty())
+                .count()
+        })
+    });
+    view! {
+        <A href="/attention" attr:title="Hosts needing action">
+            <span class="nav-icon"><icons::Icon name="warning" /></span>
+            <span class="nav-label">"Needs attention"</span>
+            <Show when=move || { count.get() > 0 }>
+                <span class="nav-count">{move || count.get()}</span>
+            </Show>
+        </A>
     }
 }
 
@@ -221,13 +249,14 @@ fn App() -> impl IntoView {
                     <nav>
                         <div class="nav-section">"Menu"</div>
                         <NavItem href="/" icon="dashboard" label="Live view" />
+                        <AttentionNav />
                         <NavItem href="/hosts" icon="server" label="Hosts" />
                         <NavItem href="/states" icon="clipboard" label="States" />
                         <NavItem href="/assignments" icon="layers" label="Assignments" />
                         <div class="nav-section">"Activity"</div>
                         <NavItem href="/jobs" icon="clock" label="Jobs" />
                         <NavItem href="/schedules" icon="calendar" label="Schedules" />
-                        <NavItem href="/repl" icon="terminal" label="REPL sessions" />
+                        <NavItem href="/repl" icon="terminal" label="REPL" />
                         <div class="nav-section">"Administration"</div>
                         <NavItem href="/config/sources" icon="branch" label="Sources" />
                         <NavItem href="/config/services" icon="box" label="Services" />
@@ -236,6 +265,12 @@ fn App() -> impl IntoView {
                         <NavItem href="/config/security" icon="shield" label="Security" />
                         <NavItem href="/config/settings" icon="sliders" label="Settings" />
                     </nav>
+                    <div class="sidebar-foot">
+                        <a href=ux::BOOK_URL target="_blank" rel="noopener" title="The regency book (documentation)">
+                            <span class="nav-icon"><icons::Icon name="book" /></span><span class="nav-label">"Help"</span>
+                        </a>
+                        <span class="nav-label muted small" title="Version of this web client">{concat!("v", env!("CARGO_PKG_VERSION"))}</span>
+                    </div>
                 </aside>
                 <div class="content">
                 <header class="topbar">
@@ -249,8 +284,8 @@ fn App() -> impl IntoView {
                         <jobchart::JobChart jobs=feeds.jobs compact=true />
                     </div>
                     <span class="spacer"></span>
-                    <button class="icon-button round" title="Light / dark theme" aria-label="Light / dark theme"
-                        on:click=move |_| theme.toggle()>
+                    <button class="icon-button round" title="Light / dark theme (kept in your profile)" aria-label="Light / dark theme"
+                        on:click=move |_| prefs::toggle_theme(session, theme)>
                         {move || if theme.0.get() == "dark" {
                             view! { <icons::Icon name="sun" /> }.into_any()
                         } else {
@@ -259,9 +294,13 @@ fn App() -> impl IntoView {
                     </button>
                     <UserMenu />
                 </header>
+                <ux::UxHost />
+                <prefs::PrefsLoader />
                 <main>
                     <Routes fallback=|| view! { <p>"Not found."</p> }>
                         <Route path=path!("/") view=map::Map />
+                        <Route path=path!("/attention") view=attention::Attention />
+                        <Route path=path!("/profile") view=prefs::ProfilePage />
                         <Route path=path!("/hosts") view=pages::Hosts />
                         <Route path=path!("/hosts/:id") view=pages::HostPage />
                         // D29: inventories are gone, assignments select their hosts

@@ -17,7 +17,7 @@ use regent_sdk::engine::EngineKind;
 use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CatalogItem, PolicyDoc, Schedule, UserDoc};
+use crate::model::{CatalogItem, PolicyDoc, ProfileDoc, Schedule, UserDoc};
 use crate::selector::HostSelector;
 
 /// Current version of every regency message layout.
@@ -603,6 +603,19 @@ pub enum CommandBody {
     UserUpsert(UserDoc),
     #[serde(rename = "user.delete")]
     UserDelete { name: String },
+    /// D36: a local user's own password change (a hash; `None` keeps it)
+    /// and the time before which its sessions end. Applied to the stored
+    /// account, whatever else changed meanwhile.
+    #[serde(rename = "user.credentials")]
+    UserCredentials {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password_hash: Option<String>,
+        sessions_after: i64,
+    },
+    /// D36: a principal's own preferences.
+    #[serde(rename = "user.profile")]
+    UserProfile(ProfileDoc),
     #[serde(rename = "policy.upsert")]
     PolicyUpsert(PolicyDoc),
     #[serde(rename = "policy.delete")]
@@ -635,6 +648,12 @@ impl CommandBody {
             CommandBody::CatalogSourceSynced(_) => "catalog.source_synced",
             CommandBody::UserUpsert(_) => "user.upsert",
             CommandBody::UserDelete { .. } => "user.delete",
+            CommandBody::UserCredentials {
+                name: _,
+                password_hash: _,
+                sessions_after: _,
+            } => "user.credentials",
+            CommandBody::UserProfile(_) => "user.profile",
             CommandBody::PolicyUpsert(_) => "policy.upsert",
             CommandBody::PolicyDelete { .. } => "policy.delete",
             CommandBody::ConfigSet { .. } => "config.set",
@@ -735,6 +754,42 @@ mod tests {
         assert_eq!(json["body"]["host_id"], "web-01");
         let back = Command::from_bytes(&command.to_bytes().unwrap()).unwrap();
         assert_eq!(back.routing_key(), "host.delete");
+    }
+
+    #[test]
+    fn self_service_commands_share_the_user_binding() {
+        let profile = Command::new(
+            "c2",
+            "User::\"alice\"",
+            CommandBody::UserProfile(ProfileDoc {
+                principal: "User::\"alice\"".to_string(),
+                preferences: crate::model::Preferences {
+                    theme: "dark".to_string(),
+                    timestamps: String::new(),
+                    timezone: "utc".to_string(),
+                    start_page: String::new(),
+                },
+            }),
+        );
+        let json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(json["kind"], "user.profile");
+        assert_eq!(
+            json["body"]["preferences"],
+            serde_json::json!({"theme": "dark", "timezone": "utc"})
+        );
+        let credentials = Command::new(
+            "c3",
+            "User::\"alice\"",
+            CommandBody::UserCredentials {
+                name: "alice".to_string(),
+                password_hash: None,
+                sessions_after: 1_800_000_000,
+            },
+        );
+        let back = Command::from_bytes(&credentials.to_bytes().unwrap()).unwrap();
+        assert_eq!(back.routing_key(), "user.credentials");
+        // recorder's queue binds `user.*` (D10): no topology change
+        assert!(crate::topology::RECORDER_COMMAND_KEYS.contains(&"user.*"));
     }
 
     #[test]

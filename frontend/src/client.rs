@@ -65,13 +65,25 @@ pub fn command_id(kind: &str) -> String {
     )
 }
 
-/// `"2026-11-04 10:05:00"` (local time) from Unix milliseconds.
+/// `"2026-11-04 10:05:00"` from Unix milliseconds, in the browser's time
+/// zone, or `"2026-11-04 09:05:00 UTC"` when the user prefers UTC (D36).
 pub fn format_ms(ms: i64) -> String {
     if ms <= 0 {
         return "—".to_string();
     }
     let date = js_sys::Date::new(&wasm_bindgen_value(ms as f64));
     let pad = |v: u32| format!("{v:02}");
+    if crate::prefs::utc() {
+        return format!(
+            "{}-{}-{} {}:{}:{} UTC",
+            date.get_utc_full_year(),
+            pad(date.get_utc_month() + 1),
+            pad(date.get_utc_date()),
+            pad(date.get_utc_hours()),
+            pad(date.get_utc_minutes()),
+            pad(date.get_utc_seconds())
+        );
+    }
     format!(
         "{}-{}-{} {}:{}:{}",
         date.get_full_year(),

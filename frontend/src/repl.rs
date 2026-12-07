@@ -915,17 +915,19 @@ pub fn ReplPanel(
 
     let leave = move |_| {
         let running = repl.running();
-        let ok = running == 0
-            || web_sys::window()
-                .and_then(|w| {
-                    w.confirm_with_message(&format!(
-                        "{running} REPL command(s) still running: they go on and stay in the REPL history. Leave REPL mode?"
-                    ))
-                    .ok()
-                })
-                .unwrap_or(true);
-        if ok {
+        if running == 0 {
             on_exit.run(());
+        } else {
+            crate::ux::confirm_then(
+                crate::ux::Ask::plain(
+                    "Leave REPL mode?",
+                    format!(
+                        "{running} REPL command(s) still running: they go on and stay in the REPL history."
+                    ),
+                    "Leave",
+                ),
+                move || on_exit.run(()),
+            );
         }
     };
 
@@ -2299,7 +2301,7 @@ fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
     let items = entry.items_json.clone();
     view! {
         <tr>
-            <td>{format_ms(entry.created_at)}</td>
+            <td>{crate::ux::when(entry.created_at)}</td>
             <td>{who}</td>
             <td>{mode}</td>
             <td><code class="repl-input-cell">{input}</code></td>
@@ -2354,7 +2356,15 @@ pub fn ReplSessions() -> impl IntoView {
         }
     });
     view! {
-        <h1 title="Commands typed in the map's REPL mode, kept apart from regular jobs (same retention)">"REPL sessions"</h1>
+        // B2: one REPL, run on the map; this page is its history
+        <h1>"REPL"</h1>
+        <div class="card repl-intro">
+            <p>"The REPL runs commands on hosts picked by labels or clicks (Regent attribute, Ansible module, raw shell). "
+                "It opens as a temporary overlay on the Live view, the map paused; exiting brings the live map back. "
+                "Every session is kept below, apart from regular jobs (same retention)."</p>
+            <a class="button primary" href="/?repl=1">"Start REPL mode on the map"</a>
+        </div>
+        <h2>"Past sessions"</h2>
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         {move || match sessions.get() {
             None => view! { <p class="muted">"Loading…"</p> }.into_any(),
@@ -2372,8 +2382,8 @@ pub fn ReplSessions() -> impl IntoView {
                             let shown_row = shown.clone();
                             view! {
                                 <tr>
-                                    <td>{format_ms(s.started_at)}</td>
-                                    <td>{format_ms(s.last_at)}</td>
+                                    <td>{crate::ux::when(s.started_at)}</td>
+                                    <td>{crate::ux::when(s.last_at)}</td>
                                     <td>{s.principal.clone()}</td>
                                     <td>{s.jobs}</td>
                                     <td><button on:click=move |_| opened.update(|o| {

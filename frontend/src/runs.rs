@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use leptos::prelude::*;
 
 use crate::client::api;
-use crate::client::format_ms;
 use crate::desired::job_label;
 use crate::pages::{badge, watch_jobs_of};
 
@@ -268,7 +267,7 @@ pub fn RunPanel(
                 _ if progress.with(Progress::finished) => view! { <span class="finished-mark">"COMPLETED"</span> }.into_any(),
                 _ => view! { <span class="live-mark"><i></i>"LIVE"</span> }.into_any(),
             }}
-            <span class="muted">"started " <span class="ts">{format_ms(run.started_at)}</span></span>
+            <span class="muted">"started " {crate::ux::when(run.started_at)}</span>
         </div>
         {move || match status.get() {
             RunStatus::Refused(reason) => Some(view! { <p class="error">{reason}</p> }),

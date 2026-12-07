@@ -60,6 +60,18 @@ fn paths(name: &str) -> &'static str {
         "logout" => {
             r#"<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="m10 8-4 4 4 4M6 12h10"/>"#
         }
+        "book" => {
+            r#"<path d="M4.5 5.5A2 2 0 0 1 6.5 3.5H19.5V17.5H6.5a2 2 0 0 0-2 2z"/><path d="M4.5 19.5a2 2 0 0 0 2 2h13v-4"/>"#
+        }
+        "user" => {
+            r#"<circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c0-3.9 3.1-7 7-7s7 3.1 7 7"/>"#
+        }
+        "info" => r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>"#,
+        "keyboard" => {
+            r#"<rect x="2.5" y="6" width="19" height="12" rx="1.5"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01M7.5 14.5h9"/>"#
+        }
+        "search" => r#"<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>"#,
+        "download" => r#"<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M4.5 19.5h15"/>"#,
         "warning" => r#"<path d="M12 4 21 19.5H3z"/><path d="M12 10v4M12 17h.01"/>"#,
         _ => "",
     }

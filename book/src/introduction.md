@@ -2,31 +2,13 @@
 
 **regency** is a fleet-scale control plane for configuration management. You
 describe what your machines should look like (*desired states*), regency
-checks them (**Assess**) and fixes them (**Apply**) on thousands of hosts,
-records every report, and shows the live state of the fleet in a web UI.
+checks them (*Assess*) and fixes them (*Apply*), records every report,
+and offers a nice graphical live view.
 
-It is built on [regent-sdk](https://github.com/regent-project/regent-sdk), a
-Rust library for declarative configuration management, and on two proven
-pieces of infrastructure: **RabbitMQ** distributes the work, **CouchDB**
-keeps the state.
+It is built on 2 battle-tested tools: **RabbitMQ** for internal communications, **CouchDB**
+for storage. The rest are rust-written stateless and scalable components. 
 
-```text
-          you (web UI, API)                 Git (hosts, desired states)
-                  │                                     │
-                  ▼                                     ▼
-            ┌──────────┐   commands    ┌─────────────────────────────┐
-            │ api  │──────────────▶│ RabbitMQ                    │
-            └──────────┘               │  tasks · reports · events  │
-                  ▲ live views         └─────────────────────────────┘
-                  │                       │            ▲          │
-            ┌──────────┐            ┌──────────┐ ┌──────────┐ ┌──────────┐
-            │ CouchDB  │◀───────────│ recorder │ │ runners  │ │scheduler │
-            └──────────┘            └──────────┘ └──────────┘ └──────────┘
-                                                      │ SSH / SSHOQ
-                                                      ▼
-                                              agentless hosts
-            regops agents on agent-based hosts ──▶ agent gateway ──▶ RabbitMQ
-```
+<p align="center"><img src="images/architecture.svg" alt="regency architecture" width="900" /></p>
 
 ## What you get
 

@@ -16,10 +16,11 @@ use crate::Session;
 use crate::adhoc::{Input, convert};
 use crate::client::{api, authed, client, command_id};
 use crate::config::{
-    Entry, confirm, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
+    Entry, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
 };
 use crate::desired::job_label;
 use crate::labels::{HostLabels, LabelSelector};
+use crate::ux::Ask;
 
 /// How long recorder usually needs to apply a catalog command.
 const RELOAD_AFTER: Duration = Duration::from_millis(1200);
@@ -297,6 +298,8 @@ struct StateForm {
     source_id: String,
     name: String,
     yaml: String,
+    /// The YAML as opened, to show what an edit changes (A5).
+    original: String,
     existing: bool,
     read_only: bool,
     /// D33: an Ansible role and its vars instead of attributes.
@@ -427,6 +430,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
             source_id: str_of(&item, "source_id"),
             name: str_of(&item, "name"),
             yaml: String::new(),
+            original: String::new(),
             existing: true,
             read_only,
             ansible: false,
@@ -461,7 +465,11 @@ pub fn DesiredStatesConfig() -> impl IntoView {
         spawn_local(async move {
             match convert(session, Input::Json(attributes.to_string())).await {
                 Ok((yaml, _, _)) => {
-                    let _ = form.try_set(Some(StateForm { yaml, ..base }));
+                    let _ = form.try_set(Some(StateForm {
+                        original: yaml.clone(),
+                        yaml,
+                        ..base
+                    }));
                 }
                 Err(e) => report(message, session, Err(tonic::Status::internal(e))),
             }
@@ -615,6 +623,9 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                             prop:value=move || form.get().map(|f| f.yaml).unwrap_or_default()
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.yaml = v }); }></textarea>
                     </label>
+                    // A5: what saving would change
+                    {move || form.with(|f| f.as_ref().filter(|f| f.existing && f.yaml != f.original)
+                        .map(|f| crate::ux::diff_view(&f.original, &f.yaml)))}
                 }>
                     <div class="form-row">
                         <label>"Role"
@@ -708,9 +719,10 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                                                 format!(" It is used by {}: their hosts can then not be checked.", users.join(", "))
                                             };
                                             let (doc_id, source_id) = (doc_id.clone(), source_id.clone());
-                                            if confirm(&format!("Delete the desired state {}?{warning}", delete_ref)) {
-                                                remove_item(session, message, doc_id, source_id, reload);
-                                            }
+                                            crate::ux::confirm_then(
+                                                Ask::danger("Delete this desired state?", format!("Delete the desired state {}?{warning}", delete_ref), "Delete"),
+                                                move || remove_item(session, message, doc_id, source_id, reload),
+                                            );
                                         }>"Delete"</button>
                                     })}
                                 </td>
@@ -1350,10 +1362,14 @@ pub fn AssignmentsConfig() -> impl IntoView {
                         let run_ref = reference.clone();
                         let run = move |job: api::Mode| {
                             let label = job_label(job as i32);
-                            if !confirm(&format!("{label} the {count} host(s) of assignment {run_ref} (each against its whole desired state)?")) {
-                                return;
-                            }
-                            run_now(session, message, run_selector.clone(), job);
+                            let selector = run_selector.clone();
+                            let text = format!("{label} the {count} host(s) of assignment {run_ref} (each against its whole desired state)?");
+                            let ask = if job == api::Mode::Apply {
+                                Ask::danger(format!("Apply {run_ref}?"), format!("{text} Apply changes these hosts."), "Apply")
+                            } else {
+                                Ask::plain(format!("Assess {run_ref}?"), text, "Assess")
+                            };
+                            crate::ux::confirm_then(ask, move || run_now(session, message, selector, job));
                         };
                         let run_apply = run.clone();
                         let (edit_item, doc_id, delete_ref, details_ref) = (item.clone(), entry.doc_id.clone(), reference.clone(), reference.clone());
@@ -1375,9 +1391,10 @@ pub fn AssignmentsConfig() -> impl IntoView {
                                     <button on:click=move |_| open_form(AssignmentForm::from_item(&edit_item))>"Edit"</button>
                                     <button on:click=move |_| {
                                         let (doc_id, source_id) = (doc_id.clone(), source_id.clone());
-                                        if confirm(&format!("Delete the assignment {delete_ref}? Its hosts no longer get its desired states.")) {
-                                            remove_item(session, message, doc_id, source_id, reload);
-                                        }
+                                        crate::ux::confirm_then(
+                                            Ask::danger("Delete this assignment?", format!("Delete the assignment {delete_ref}? Its hosts no longer get its desired states."), "Delete"),
+                                            move || remove_item(session, message, doc_id, source_id, reload),
+                                        );
                                     }>"Delete"</button>
                                 })}
                                 </td>

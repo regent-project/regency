@@ -884,23 +884,27 @@ async fn sync_catalog(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     loop {
         let current = catalog(client, token).await?;
-        let pending = expected
+        let pending: Vec<&String> = expected
             .iter()
             .filter(|(id, json)| !current.get(*id).is_some_and(|s| same_item(json, s)))
-            .count()
-            + current
-                .keys()
-                .filter(|id| !expected.contains_key(*id))
-                .count();
+            .map(|(id, _)| id)
+            .chain(current.keys().filter(|id| !expected.contains_key(*id)))
+            .collect();
+        let first: Vec<&str> = pending.iter().take(5).map(|id| id.as_str()).collect();
+        let pending = pending.len();
         if pending == 0 {
             println!("catalog written by recorder");
             return Ok(());
         }
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
-            "{pending} catalog items still not written after 10 min (see recorder's logs)"
+            "{pending} catalog items still not written after 10 min (see recorder's logs): {}",
+            first.join(", ")
         );
-        println!("waiting for recorder: {pending} catalog items to go");
+        println!(
+            "waiting for recorder: {pending} catalog items to go ({})",
+            first.join(", ")
+        );
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }

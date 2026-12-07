@@ -112,6 +112,7 @@ async fn bootstrap_admin(
             groups: Default::default(),
             disabled: false,
             bootstrap: true,
+            sessions_after: None,
         }),
     );
     let Some(publisher) = publisher.wait(Duration::from_secs(60)).await else {

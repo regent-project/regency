@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use js_sys::wasm_bindgen::JsCast;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::{Value, json};
@@ -293,22 +292,6 @@ impl SshHostForm {
     }
 }
 
-fn copy(text: &str) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let clipboard = js_sys::Reflect::get(&window, &"navigator".into())
-        .and_then(|navigator| js_sys::Reflect::get(&navigator, &"clipboard".into()))
-        .ok();
-    let write = clipboard
-        .as_ref()
-        .and_then(|c| js_sys::Reflect::get(c, &"writeText".into()).ok())
-        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
-    if let (Some(clipboard), Some(write)) = (clipboard, write) {
-        let _ = write.call1(&clipboard, &text.into());
-    }
-}
-
 /// A block of text to paste somewhere, with a Copy button.
 pub(crate) fn snippet(text: String) -> impl IntoView {
     let copied = RwSignal::new(false);
@@ -316,7 +299,7 @@ pub(crate) fn snippet(text: String) -> impl IntoView {
     view! {
         <div class="snippet">
             <button class="copy" on:click=move |_| {
-                copy(&to_copy);
+                crate::ux::copy_text(&to_copy);
                 copied.set(true);
                 set_timeout(move || { let _ = copied.try_set(false); }, Duration::from_secs(2));
             }>{move || if copied.get() { "Copied" } else { "Copy" }}</button>

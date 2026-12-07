@@ -353,7 +353,7 @@ pub fn JobChart(
             let (pending, running) = (*c.pending.get(index)?, *c.running.get(index)?);
             let from = c.start + (index as f64 * c.slot) as i64;
             let to = c.start + ((index + 1) as f64 * c.slot) as i64;
-            let clock = |ms: i64| format_ms(ms).get(11..).unwrap_or_default().to_string();
+            let clock = |ms: i64| format_ms(ms).get(11..19).unwrap_or_default().to_string();
             let left = (index as f64 + 0.5) / BUCKETS as f64 * 100.0;
             // keep the box inside the chart: right of the line, or left of it
             let side = if left < 55.0 {

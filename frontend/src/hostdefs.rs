@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::client::api;
 use crate::config::{
-    Entry, InstanceView, confirm, delete_item, load_catalog_with, load_instances, message_view,
-    parse_pairs, report, str_of, upsert_item,
+    Entry, InstanceView, delete_item, load_catalog_with, load_instances, message_view, parse_pairs,
+    report, str_of, upsert_item,
 };
 use crate::labels::{HostLabels, LabelSelector};
+use crate::ux::Ask;
 
 const SSH_TEMPLATE: &str = r#"{
   "Ssh2": {
@@ -389,12 +390,13 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                                 <button on:click=move |_| { adding.set(false); form.set(Some(HostForm::from_item(&edit_item))); }>"Edit"</button>
                                 <button on:click=move |_| {
                                     let (doc_id, source_id) = (doc_id.clone(), delete_source.clone());
-                                    if confirm(&format!("Delete the definition of this host in source {source_id}? Its history stays.")) {
-                                        spawn_local(async move {
+                                    crate::ux::confirm_then(
+                                        Ask::danger("Delete this host definition?", format!("Delete the definition of this host in source {source_id}? Its history stays."), "Delete"),
+                                        move || spawn_local(async move {
                                             report(message, session, delete_item(session, doc_id, source_id).await);
                                             set_timeout(reload, std::time::Duration::from_millis(1500));
-                                        });
-                                    }
+                                        }),
+                                    );
                                 }>"Delete"</button>
                             </div>
                         })}

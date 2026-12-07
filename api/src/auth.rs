@@ -27,6 +27,28 @@ pub use regencylib::passwords::{hash as hash_secret, verify as verify_secret};
 pub struct Caller {
     pub principal: Principal,
     pub bootstrap: bool,
+    pub via: Via,
+}
+
+/// How a caller proved who it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Session,
+    ApiToken,
+    Oidc,
+    /// D19 level 0: no credentials, acting as the bootstrap admin.
+    Anonymous,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Session => "session",
+            Via::ApiToken => "api_token",
+            Via::Oidc => "oidc",
+            Via::Anonymous => "anonymous",
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -85,7 +107,7 @@ impl Authenticator {
         }
     }
 
-    fn local_caller(&self, name: &str) -> Result<Caller, Status> {
+    fn local_caller(&self, name: &str, via: Via) -> Result<Caller, Status> {
         let user = self
             .view
             .user(name)
@@ -98,6 +120,7 @@ impl Authenticator {
             AccountKind::ServiceAccount => PrincipalKind::ServiceAccount,
         };
         Ok(Caller {
+            via,
             bootstrap: user.bootstrap
                 && kind == PrincipalKind::User
                 && name == self.bootstrap_admin,
@@ -109,14 +132,30 @@ impl Authenticator {
         })
     }
 
+    /// D19 level 3: passwords only as break-glass for the bootstrap admin.
+    pub fn password_login_allowed(&self, username: &str) -> bool {
+        self.level < Level::Hardened || username == self.bootstrap_admin
+    }
+
     /// Password login → session token.
     pub async fn login(&self, username: &str, password: &str) -> Result<(String, i64), Status> {
-        // D19 level 3: passwords only as break-glass for the bootstrap admin
-        if self.level >= Level::Hardened && username != self.bootstrap_admin {
+        if !self.password_login_allowed(username) {
             return Err(Status::permission_denied(
                 "password login is disabled at security level 3: use OIDC or an API token",
             ));
         }
+        if !self.check_password(username, password).await {
+            warn!(user = username, "login refused");
+            return Err(Status::unauthenticated("invalid username or password"));
+        }
+        let session = self.session(username)?;
+        info!(user = username, "login");
+        Ok(session)
+    }
+
+    /// The password of an enabled local user, at the hashing cost whatever
+    /// the account (no user enumeration by timing).
+    pub async fn check_password(&self, username: &str, password: &str) -> bool {
         let user = self.view.user(username);
         let hash = user
             .as_ref()
@@ -124,7 +163,7 @@ impl Authenticator {
             .and_then(|u| u.password_hash.clone());
         let password = password.to_string();
         // always pay the hashing cost (no user enumeration by timing)
-        let ok = tokio::task::spawn_blocking(move || match hash {
+        tokio::task::spawn_blocking(move || match hash {
             Some(hash) => verify_secret(&password, &hash),
             None => {
                 let _ = hash_secret(&password);
@@ -132,12 +171,17 @@ impl Authenticator {
             }
         })
         .await
-        .unwrap_or(false);
-        if !ok {
-            warn!(user = username, "login refused");
-            return Err(Status::unauthenticated("invalid username or password"));
-        }
-        let now = chrono::Utc::now().timestamp();
+        .unwrap_or(false)
+    }
+
+    /// A new session token of `username`, issued now.
+    pub fn session(&self, username: &str) -> Result<(String, i64), Status> {
+        self.session_at(username, chrono::Utc::now().timestamp())
+    }
+
+    /// A session token issued at `now` (D36: not before the account's
+    /// `sessions_after`, or it would be refused at once).
+    pub fn session_at(&self, username: &str, now: i64) -> Result<(String, i64), Status> {
         let exp = now + self.session_ttl;
         let token = self
             .sessions
@@ -148,7 +192,6 @@ impl Authenticator {
                 iat: now,
             })
             .map_err(|e| Status::internal(e.to_string()))?;
-        info!(user = username, "login");
         Ok((token, exp))
     }
 
@@ -164,6 +207,7 @@ impl Authenticator {
                 return Ok(Caller {
                     principal: Principal::user(&self.bootstrap_admin, &[]),
                     bootstrap: true,
+                    via: Via::Anonymous,
                 });
             }
             return Err(Status::unauthenticated("missing authorization metadata"));
@@ -180,7 +224,16 @@ impl Authenticator {
             .sessions
             .verify::<SessionClaims>(token, SESSION_AUDIENCE)
         {
-            return self.local_caller(&claims.sub);
+            // D36: sessions issued before a password change or a sign-out
+            if self
+                .view
+                .user(&claims.sub)
+                .and_then(|u| u.sessions_after)
+                .is_some_and(|after| claims.iat < after)
+            {
+                return Err(Status::unauthenticated("session ended, log in again"));
+            }
+            return self.local_caller(&claims.sub, Via::Session);
         }
         self.oidc_token(token).await
     }
@@ -214,7 +267,7 @@ impl Authenticator {
             && at.elapsed() < TOKEN_CACHE
             && cached == account
         {
-            return self.local_caller(account);
+            return self.local_caller(account, Via::ApiToken);
         }
         let secret = secret.to_string();
         let ok = tokio::task::spawn_blocking(move || verify_secret(&secret, &hash))
@@ -227,7 +280,7 @@ impl Authenticator {
             .lock()
             .expect("tokens")
             .insert(digest, (account.to_string(), Instant::now()));
-        self.local_caller(account)
+        self.local_caller(account, Via::ApiToken)
     }
 
     async fn jwks(&self, provider: &OidcState, refresh: bool) -> Result<JwkSet, Status> {
@@ -319,6 +372,7 @@ impl Authenticator {
                 groups,
             },
             bootstrap: false,
+            via: Via::Oidc,
         })
     }
 }

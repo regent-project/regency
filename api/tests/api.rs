@@ -60,6 +60,7 @@ async fn backend_authenticates_authorizes_and_streams() {
                     groups: BTreeSet::from(["operators".to_string()]),
                     disabled: false,
                     bootstrap: false,
+                    sessions_after: None,
                 },
             ),
         )
@@ -683,6 +684,154 @@ external = 1
             .code(),
         tonic::Code::PermissionDenied
     );
+
+    // D36: the caller's own profile, preferences and password
+    let profile = client
+        .get_profile(authed(api::GetProfileRequest::new(), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(profile.name().to_string(), alice);
+    assert_eq!(profile.authenticated_by().to_string(), "session");
+    assert!(profile.local_account() && profile.password_change());
+    assert!(profile.preferences().theme().to_string().is_empty());
+    let set = |theme: &str| {
+        let mut request = api::SetPreferencesRequest::new();
+        request.set_command_id(unique("c"));
+        let mut preferences = api::Preferences::new();
+        preferences.set_theme(theme);
+        preferences.set_start_page("attention");
+        request.set_preferences(preferences);
+        request
+    };
+    assert_eq!(
+        client
+            .set_preferences(authed(set("pink"), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    client
+        .set_preferences(authed(set("dark"), &token))
+        .await
+        .unwrap();
+    let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let principal = format!("User::\"{alice}\"");
+    let written = match Command::from_bytes(&delivery.data).unwrap().body {
+        CommandBody::UserProfile(profile) => profile,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(written.principal, principal);
+    assert_eq!(written.preferences.theme, "dark");
+    couch
+        .put(
+            DB_USERS,
+            &Stored::new(profile_doc_id(&principal), written),
+        )
+        .await
+        .unwrap();
+    let mut seen = String::new();
+    for _ in 0..50 {
+        seen = client
+            .get_profile(authed(api::GetProfileRequest::new(), &token))
+            .await
+            .unwrap()
+            .into_inner()
+            .preferences()
+            .start_page()
+            .to_string();
+        if seen == "attention" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen, "attention");
+    // sessions_after has a one-second resolution
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let change = |current: &str, new: &str| {
+        let mut request = api::ChangePasswordRequest::new();
+        request.set_command_id(unique("c"));
+        request.set_current_password(current);
+        request.set_new_password(new);
+        request
+    };
+    assert_eq!(
+        client
+            .change_password(authed(change("wrong", "alice-password-456"), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .change_password(authed(change("alice-password-123", "short"), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    let new_token = client
+        .change_password(authed(
+            change("alice-password-123", "alice-password-456"),
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .token()
+        .to_string();
+    let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (hash, after) = match Command::from_bytes(&delivery.data).unwrap().body {
+        CommandBody::UserCredentials {
+            name,
+            password_hash,
+            sessions_after,
+        } => {
+            assert_eq!(name, alice);
+            (password_hash.expect("new hash"), sessions_after)
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    let mut account = couch
+        .get::<UserDoc>(DB_USERS, &user_doc_id(&alice))
+        .await
+        .unwrap()
+        .unwrap();
+    account.doc.password_hash = Some(hash);
+    account.doc.sessions_after = Some(after);
+    couch.put(DB_USERS, &account).await.unwrap();
+    let mut old_refused = false;
+    for _ in 0..50 {
+        if client
+            .who_am_i(authed(api::WhoAmIRequest::new(), &token))
+            .await
+            .is_err_and(|e| e.code() == tonic::Code::Unauthenticated)
+        {
+            old_refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(old_refused, "sessions before the change end");
+    let token = new_token;
+    client
+        .who_am_i(authed(api::WhoAmIRequest::new(), &token))
+        .await
+        .unwrap();
+    let mut login = api::LoginRequest::new();
+    login.set_username(alice.as_str());
+    login.set_password("alice-password-456");
+    client.login(login).await.unwrap();
 
     // gRPC-Web over HTTP/1.1 (browsers, D14)
     let response = reqwest::Client::new()

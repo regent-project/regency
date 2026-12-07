@@ -57,7 +57,7 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use crate::adhoc::AdHocDialog;
 use crate::canvas::{self, Frame, Palette, View};
 use crate::catalog::{AssignmentEditor, AssignmentForm, CatalogData};
-use crate::client::{api, authed, client, command_id, format_ms};
+use crate::client::{api, authed, client, command_id};
 use crate::config::message_view;
 use crate::desired::{
     AssignmentEntry, GroupTarget, HostStateExplorer, describe_selector, job_label,
@@ -1728,6 +1728,13 @@ pub fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+/// The legend folded or not (`open` / `folded`), remembered by the browser.
+const LEGEND_KEY: &str = "regency.map.legend";
+/// Hosts suggested by the find box.
+const FIND_SUGGESTIONS: usize = 50;
+/// Zoom (at least) on a found host.
+const FIND_ZOOM: f64 = 3.0;
+
 /// A run asked from a group card, waiting for confirmation.
 #[derive(Clone)]
 struct PendingRun {
@@ -2250,6 +2257,54 @@ pub fn Map() -> impl IntoView {
         })
     });
     let navigate = use_navigate();
+    // B6: the legend, open until the user folds it
+    let legend_open = crate::client::storage()
+        .and_then(|s| s.get_item(LEGEND_KEY).ok().flatten())
+        .is_none_or(|v| v != "folded");
+    // A2: the toolbar's find box
+    let find_text = RwSignal::new(String::new());
+    let find_suggestions = Memo::new(move |_| {
+        let text = find_text.get().trim().to_lowercase();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        hosts.with(|hosts| {
+            hosts
+                .keys()
+                .filter(|id| id.to_lowercase().contains(&text))
+                .take(FIND_SUGGESTIONS)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let find_host = move |text: String| {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let id = if hosts.with_untracked(|h| h.contains_key(&text)) {
+            Some(text.clone())
+        } else {
+            // the only (else the first) host whose id contains the text
+            find_suggestions.get_untracked().into_iter().next()
+        };
+        let Some(id) = id else {
+            crate::ux::toast_error(format!("No host matches “{text}”"));
+            return;
+        };
+        let at = map.with_untracked(|m| m.placements(&id).next().map(|p| (p.x, p.y)));
+        if !repl.active.get_untracked() {
+            selected.set(Some(id.clone()));
+        }
+        match at {
+            Some((x, y)) => {
+                scale.set(scale.get_untracked().max(FIND_ZOOM));
+                center.set(Some((x, y)));
+            }
+            None => crate::ux::toast(format!("{id} is not drawn in this display")),
+        }
+        find_text.set(id);
+    };
     Effect::new({
         let navigate = navigate.clone();
         move |previous: Option<Option<String>>| {
@@ -2852,9 +2907,29 @@ pub fn Map() -> impl IntoView {
                         </div>
                     }.into_any())
                 }}
-                // while the right panel floats over the map, the toolbar stops
-                // at its left edge (the runs' buttons stay visible)
-                <div class="toolbar" class:beside-panel=move || panel_open.get()>
+                // one line, never reflowed: the right panel opens below it (B5)
+                <div class="toolbar map-toolbar">
+                    // A2: find a host on the map
+                    <form class="map-find" role="search" on:submit=move |ev| {
+                        ev.prevent_default();
+                        find_host(find_text.get_untracked());
+                    }>
+                        <crate::icons::Icon name="search" />
+                        <input type="search" list="map-find-hosts" placeholder="Find a host  ( / )" data-search=""
+                            aria-label="Find a host on the map"
+                            prop:value=move || find_text.get()
+                            on:input=move |ev| find_text.set(event_target_value(&ev))
+                            on:change=move |ev| {
+                                // a pick in the suggestions: go at once
+                                let value = event_target_value(&ev);
+                                if hosts.with_untracked(|h| h.contains_key(&value)) {
+                                    find_host(value);
+                                }
+                            } />
+                        <datalist id="map-find-hosts">
+                            {move || find_suggestions.get().into_iter().map(|id| view! { <option value=id /> }).collect_view()}
+                        </datalist>
+                    </form>
                     <select title="Show hosts by assignment (the graph) or in boxes by label values"
                         on:change=move |ev| {
                             let by_labels = event_target_value(&ev) == "labels";
@@ -2986,7 +3061,11 @@ pub fn Map() -> impl IntoView {
                     </button>
                     // D34
                     <button class="repl-toggle" class:active=move || repl.active.get()
-                        title="REPL mode: freeze the map and run commands on hosts picked by labels or clicks (Regent attribute, Ansible module, or raw shell)"
+                        title=move || if repl.active.get() {
+                            "Leave REPL mode: back to the live map (past sessions stay on the REPL page)"
+                        } else {
+                            "REPL mode: a temporary overlay on a paused map, to run commands on hosts picked by labels or clicks (Regent attribute, Ansible module, or raw shell); Exit brings the live map back"
+                        }
                         on:click=move |_| {
                             if repl.active.get_untracked() {
                                 repl.leave();
@@ -2998,7 +3077,7 @@ pub fn Map() -> impl IntoView {
                                 crate::repl::set_url_flag(true);
                             }
                         }>
-                        <crate::icons::Icon name="terminal" />" REPL mode"
+                        <crate::icons::Icon name="terminal" />{move || if repl.active.get() { " Exit REPL mode" } else { " REPL mode" }}
                     </button>
                     <span class="muted">{move || if ready.get() { format!("{} hosts, live", hosts.with(|h| h.len())) } else { "loading…".into() }}</span>
                     <span class="muted">{move || message.get()}</span>
@@ -3038,6 +3117,14 @@ pub fn Map() -> impl IntoView {
                     <p class="error">{move || error.get()}</p>
                 </Show>
                 <div class="map-view">
+                // B2: REPL mode is a temporary overlay on a paused map
+                <Show when=move || repl.active.get()>
+                    <div class="repl-banner" role="status">
+                        <crate::icons::Icon name="terminal" />
+                        <span><b>"REPL mode"</b>" — the map is paused (hosts keep their place and colour) while you run commands. "
+                            "Exit REPL mode to get the live map back; every command stays on the "<a href="/repl">"REPL page"</a>"."</span>
+                    </div>
+                </Show>
                 <canvas node_ref=canvas_ref />
                 <canvas class="flow" node_ref=flow_ref />
                 <svg class=svg_class viewBox=view_box
@@ -3416,8 +3503,24 @@ pub fn Map() -> impl IntoView {
                     })}
                 </svg>
                 // legend: a layer on top of the hosts, bottom left
-                        <details class="map-legend">
+                        // B6: open on a first visit, then as the user left it
+                        <details class="map-legend" prop:open=legend_open
+                            on:toggle=move |ev| {
+                                let open = ev.target()
+                                    .and_then(|t| js_sys::Reflect::get(&t, &"open".into()).ok())
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if let Some(storage) = crate::client::storage() {
+                                    let _ = storage.set_item(LEGEND_KEY, if open { "open" } else { "folded" });
+                                }
+                            }>
                             <summary>"Legend"</summary>
+                            // B10: what the assignment cards' buttons do
+                            <ul class="legend card-actions">
+                                <li><span class="mini-btn">"Assess"</span>" check its hosts, read only"</li>
+                                <li><span class="mini-btn apply">"Apply"</span>" change its hosts to match (asks first)"</li>
+                                <li><span class="mini-btn">"Run"</span>" one hand-written attribute, once (history only)"</li>
+                            </ul>
                             <ul class="legend">
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--ok)" /></svg> " compliant"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--bad)" /></svg> " not compliant / error"</li>
@@ -3593,8 +3696,8 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
             {job.map(|state| view! { <dt>"Job"</dt><dd>{badge(state)}</dd> })}
             {host.conflicting.then(|| view! { <dt>"Flag"</dt><dd>"conflicting definitions"</dd> })}
             {(!host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Flag"</dt><dd>"certificate pending"</dd> })}
-            <dt>"Last report"</dt><dd><span class="ts">{format_ms(host.state_at)}</span></dd>
-            <dt>"Last seen"</dt><dd><span class="ts">{format_ms(host.last_seen)}</span></dd>
+            <dt>"Last report"</dt><dd>{crate::ux::when(host.state_at)}</dd>
+            <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
             <dt>"Labels"</dt><dd>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</dd>
         </dl>
         {(!host.error.is_empty()).then(|| view! { <p class="error">{host.error.clone()}</p> })}

@@ -7,12 +7,12 @@ use chrono::Utc;
 use regencylib::couch::{Couch, CouchError};
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
-    CatalogBody, CatalogItem, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE,
+    AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE,
     DB_USERS, HostDoc, JOBS_PREFIX, OUTCOMES_PREFIX, SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc,
-    SourceKind, SourceRevision, Stored, UserDoc, host_doc_id, policy_doc_id, schedule_doc_id,
-    source_head_doc_id, user_doc_id,
+    SourceKind, SourceRevision, Stored, UserDoc, host_doc_id, policy_doc_id, profile_doc_id,
+    schedule_doc_id, source_head_doc_id, user_doc_id,
 };
-use regencylib::policy::Authorizer;
+use regencylib::policy::{Authorizer, Principal};
 use regencylib::validate::reject_inline_secrets;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -327,6 +327,51 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 }
                 delete_doc(couch, DB_USERS, &user_doc_id(name)).await?;
                 info!(user = %name, "account deleted");
+            }
+            let profile = profile_doc_id(&Principal::user(name, &[]).display());
+            if delete_doc(couch, DB_USERS, &profile).await? {
+                info!(user = %name, "profile deleted");
+            }
+        }
+        CommandBody::UserCredentials {
+            name,
+            password_hash,
+            sessions_after,
+        } => {
+            // D36: self-service only
+            if issuer != Principal::user(name, &[]).display() {
+                return refuse("only the account itself changes its credentials");
+            }
+            let Some(stored) = couch.get::<UserDoc>(DB_USERS, &user_doc_id(name)).await? else {
+                return refuse("no such account");
+            };
+            let mut user = stored.doc;
+            if user.account != AccountKind::User {
+                return refuse("service accounts have no password");
+            }
+            if let Some(hash) = password_hash {
+                user.password_hash = Some(hash.clone());
+            }
+            user.sessions_after = Some(user.sessions_after.unwrap_or(0).max(*sessions_after));
+            if put_if_changed(couch, DB_USERS, &user_doc_id(name), &user).await? {
+                info!(
+                    user = %name,
+                    password_changed = password_hash.is_some(),
+                    "credentials written"
+                );
+            }
+        }
+        CommandBody::UserProfile(profile) => {
+            if issuer != profile.principal {
+                return refuse("only the principal itself changes its profile");
+            }
+            profile
+                .preferences
+                .validate()
+                .map_err(CommandError::Refused)?;
+            let id = profile_doc_id(&profile.principal);
+            if put_if_changed(couch, DB_USERS, &id, profile).await? {
+                info!(principal = %profile.principal, "profile written");
             }
         }
         CommandBody::PolicyUpsert(policy) => {

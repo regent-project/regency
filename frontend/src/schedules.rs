@@ -12,9 +12,74 @@ use leptos::task::spawn_local;
 
 use crate::Session;
 use crate::client::{api, authed, client, command_id, format_ms};
-use crate::config::{Entry, confirm, load_catalog_with, message_view, report, str_of};
+use crate::config::{Entry, load_catalog_with, message_view, report, str_of};
 use crate::desired::job_label;
 use crate::feeds::Feeds;
+use crate::ux::Ask;
+
+/// Command ids of "Run now" (A10): `ui-now-<schedule>-<time>-<random>`, so
+/// its jobs' origin names the schedule.
+const RUN_NOW: &str = "ui-now-";
+
+/// The schedule a job's origin was a "Run now" of.
+pub fn run_now_schedule(origin: &str) -> Option<&str> {
+    let rest = origin.strip_prefix(RUN_NOW)?;
+    let (rest, _random) = rest.rsplit_once('-')?;
+    let (schedule, _time) = rest.rsplit_once('-')?;
+    Some(schedule)
+}
+
+/// One extra run of `schedule` now: its assignment, mode and pool.
+fn run_now(session: Session, schedule: api::Schedule) {
+    let label = job_label(schedule.mode);
+    let apply = schedule.mode == api::Mode::Apply as i32;
+    let id = schedule.schedule_id.clone();
+    let text = format!(
+        "{label} the hosts of assignment {} once now, as schedule {id} would? Its recurrence is unchanged.",
+        schedule.assignment
+    );
+    let ask = if apply {
+        Ask::danger(
+            format!("Run {id} now?"),
+            format!("{text} Apply changes these hosts."),
+            "Apply now",
+        )
+    } else {
+        Ask::plain(format!("Run {id} now?"), text, "Assess now")
+    };
+    crate::ux::confirm_then(ask, move || {
+        // no `:` in command ids: they are parts of job keys
+        let safe: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let request = api::RunNowRequest {
+            command_id: command_id(&format!("now-{safe}")),
+            selector: Some(api::HostSelector {
+                assignments: vec![schedule.assignment.clone()],
+                ..Default::default()
+            }),
+            mode: schedule.mode,
+            pool: schedule.pool.clone(),
+            ad_hoc_yaml: String::new(),
+        };
+        spawn_local(async move {
+            match client().run_now(authed(request, &session.token())).await {
+                Ok(_) => crate::ux::toast(format!("{label} of {id} accepted: see the Jobs page")),
+                Err(status) => {
+                    session.check(&status);
+                    crate::ux::toast_error(format!("Run now refused: {}", status.message()));
+                }
+            }
+        });
+    });
+}
 
 /// How long recorder usually needs to apply a schedule command.
 const RELOAD_AFTER: Duration = Duration::from_millis(1200);
@@ -435,7 +500,7 @@ pub fn Schedules() -> impl IntoView {
                 <For each=move || schedules.get() key=|o| (o.schedule_id.clone(), o.rev.clone()) let:schedule>
                     {
                         let schedule_id = schedule.schedule_id.clone();
-                        let (toggle, to_edit, to_delete) = (schedule.clone(), schedule.clone(), schedule_id.clone());
+                        let (toggle, to_edit, to_delete, to_run) = (schedule.clone(), schedule.clone(), schedule_id.clone(), schedule.clone());
                         let enabled = schedule.enabled;
                         let next = {
                             let schedule = schedule.clone();
@@ -474,15 +539,18 @@ pub fn Schedules() -> impl IntoView {
                                 <td>{activity}</td>
                                 <td class="muted">{schedule.author.clone()}</td>
                                 <td>
+                                    <button title="Run it once now, besides its recurrence (marked “run now” in the jobs' origin)"
+                                        on:click=move |_| run_now(session, to_run.clone())>"Run now"</button>
                                     <button on:click=move |_| set_enabled(toggle.clone(), !enabled)>
                                         {if enabled { "Disable" } else { "Enable" }}
                                     </button>
                                     <button on:click=move |_| { message.set(None); form.set(Some(ScheduleForm::from_schedule(&to_edit))) }>"Edit"</button>
                                     <button on:click=move |_| {
                                         let schedule_id = to_delete.clone();
-                                        if confirm(&format!("Delete the Schedules {schedule_id}? Jobs already queued still run.")) {
-                                            remove(session, message, schedule_id, reload);
-                                        }
+                                        crate::ux::confirm_then(
+                                            Ask::danger("Delete this schedule?", format!("Delete the schedule {schedule_id}? Jobs already queued still run."), "Delete"),
+                                            move || remove(session, message, schedule_id, reload),
+                                        );
                                     }>"Delete"</button>
                                 </td>
                             </tr>
@@ -500,6 +568,16 @@ pub fn Schedules() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_now_origins_name_their_schedule() {
+        assert_eq!(
+            run_now_schedule("ui-now-nightly-apply-1765000000000-0a1b2c3d"),
+            Some("nightly-apply")
+        );
+        assert_eq!(run_now_schedule("ui-run-1765000000000-0a1b2c3d"), None);
+        assert_eq!(run_now_schedule("nightly"), None);
+    }
 
     #[test]
     fn durations_both_ways() {

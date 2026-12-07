@@ -16,11 +16,14 @@ use regencylib::messages::{
 };
 use regencylib::model::{
     AccountKind, CatalogBody, CatalogItem, CatalogState, DB_ORDERS, DB_SETTINGS, JOBS_PREFIX,
-    JobDoc, OUTCOME_ATTACHMENT, OUTCOMES_PREFIX, PolicyDoc, RUN_LOG_ATTACHMENT, ReportDoc,
+    JobDoc, OUTCOME_ATTACHMENT, OUTCOMES_PREFIX, PolicyDoc, Preferences, ProfileDoc,
+    RUN_LOG_ATTACHMENT, ReportDoc,
     SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceKind, TokenHash, UserDoc, assignment_doc_id,
     job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
 };
-use regencylib::policy::{Authorizer, DecisionCache, Resource, TEMPLATES, job_action};
+use regencylib::policy::{
+    Authorizer, DecisionCache, PrincipalKind, Resource, TEMPLATES, job_action,
+};
 use regencylib::proto as api;
 use regencylib::selector::{DefaultPools, HostSelector, resolve};
 use regencylib::tokens::{KeyRing, issue_enrollment};
@@ -33,7 +36,7 @@ use tokio::sync::{broadcast, mpsc};
 use tonic::{Request, Response, Status};
 use tracing::{Instrument, Span, info, info_span, warn};
 
-use crate::auth::{Authenticator, Caller, hash_secret};
+use crate::auth::{Authenticator, Caller, Via, hash_secret};
 use crate::convert::*;
 use crate::view::{HostChange, View};
 
@@ -293,6 +296,48 @@ impl Api {
         }
     }
 
+    /// D36: the caller's own local user account (not a service account, not
+    /// an OIDC user of the same name).
+    fn local_user(&self, caller: &Caller) -> Option<UserDoc> {
+        if !matches!(caller.via, Via::Session | Via::Anonymous)
+            || caller.principal.kind != PrincipalKind::User
+        {
+            return None;
+        }
+        self.view
+            .user(&caller.principal.name)
+            .filter(|u| u.account == AccountKind::User)
+    }
+
+    /// D36: every session of the caller issued before now ends; this one
+    /// goes on with the new token answered.
+    async fn end_other_sessions(
+        &self,
+        caller: &Caller,
+        command_id: &str,
+        password_hash: Option<String>,
+    ) -> Result<Response<api::LoginResponse>, Status> {
+        let now = chrono::Utc::now().timestamp();
+        let name = caller.principal.name.clone();
+        let changed = password_hash.is_some();
+        self.publish_command(
+            caller,
+            command_id,
+            CommandBody::UserCredentials {
+                name: name.clone(),
+                password_hash,
+                sessions_after: now,
+            },
+        )
+        .await?;
+        info!(user = %name, password_changed = changed, "other sessions ended");
+        let (token, expires_at) = self.auth.session_at(&name, now)?;
+        let mut response = api::LoginResponse::new();
+        response.set_token(token);
+        response.set_expires_at(expires_at);
+        Ok(Response::new(response))
+    }
+
     async fn upsert_user(
         &self,
         caller: &Caller,
@@ -302,6 +347,18 @@ impl Api {
         self.publish_command(caller, command_id, CommandBody::UserUpsert(user))
             .await
     }
+}
+
+/// D12 local passwords.
+const MIN_PASSWORD: usize = 12;
+
+fn preferences_message(preferences: &Preferences) -> api::Preferences {
+    let mut message = api::Preferences::new();
+    message.set_theme(preferences.theme.as_str());
+    message.set_timestamps(preferences.timestamps.as_str());
+    message.set_timezone(preferences.timezone.as_str());
+    message.set_start_page(preferences.start_page.as_str());
+    message
 }
 
 fn blame_message(blame: &regencylib::assignment::Blame) -> api::AttributeBlame {
@@ -533,6 +590,141 @@ impl Regency for Api {
         .instrument(rpc_span("WhoAmI"))
         .await
         .pipe(|r| self.done("WhoAmI", started, r))
+    }
+
+    async fn get_profile(
+        &self,
+        request: Request<api::GetProfileRequest>,
+    ) -> Result<Response<api::Profile>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let principal = caller.principal.display();
+            let account = self.local_user(&caller);
+            let mut profile = api::Profile::new();
+            profile.set_principal(principal.as_str());
+            profile.set_name(caller.principal.name.as_str());
+            for group in &caller.principal.groups {
+                profile.groups_mut().push(group.as_str());
+            }
+            profile.set_bootstrap_admin(caller.bootstrap);
+            profile.set_authenticated_by(caller.via.as_str());
+            profile.set_local_account(account.is_some());
+            profile.set_password_change(
+                account.as_ref().is_some_and(|u| u.password_hash.is_some())
+                    && self.auth.password_login_allowed(&caller.principal.name),
+            );
+            profile.set_sessions_after(
+                account
+                    .as_ref()
+                    .and_then(|u| u.sessions_after)
+                    .unwrap_or(0),
+            );
+            profile.set_preferences(preferences_message(&self.view.preferences(&principal)));
+            Ok(Response::new(profile))
+        }
+        .instrument(rpc_span("GetProfile"))
+        .await
+        .pipe(|r| self.done("GetProfile", started, r))
+    }
+
+    async fn set_preferences(
+        &self,
+        request: Request<api::SetPreferencesRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let wanted = message.preferences();
+            let preferences = Preferences {
+                theme: wanted.theme().to_string(),
+                timestamps: wanted.timestamps().to_string(),
+                timezone: wanted.timezone().to_string(),
+                start_page: wanted.start_page().to_string(),
+            };
+            preferences.validate().map_err(Status::invalid_argument)?;
+            let profile = ProfileDoc {
+                principal: caller.principal.display(),
+                preferences,
+            };
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::UserProfile(profile),
+            )
+            .await
+        }
+        .instrument(rpc_span("SetPreferences"))
+        .await
+        .pipe(|r| self.done("SetPreferences", started, r))
+    }
+
+    async fn change_password(
+        &self,
+        request: Request<api::ChangePasswordRequest>,
+    ) -> Result<Response<api::LoginResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let name = caller.principal.name.clone();
+            if self.local_user(&caller).is_none() {
+                return Err(Status::failed_precondition(
+                    "only local user accounts have a password here",
+                ));
+            }
+            if !self.auth.password_login_allowed(&name) {
+                return Err(Status::failed_precondition(
+                    "password login is disabled at security level 3",
+                ));
+            }
+            let message = request.get_ref();
+            let current = message.current_password().to_string();
+            let new = message.new_password().to_string();
+            if new.len() < MIN_PASSWORD {
+                return Err(Status::invalid_argument(format!(
+                    "passwords need at least {MIN_PASSWORD} characters"
+                )));
+            }
+            if new == current {
+                return Err(Status::invalid_argument(
+                    "the new password is the current one",
+                ));
+            }
+            if !self.auth.check_password(&name, &current).await {
+                warn!(user = %name, "password change refused: wrong current password");
+                return Err(Status::permission_denied("the current password is wrong"));
+            }
+            let hash = tokio::task::spawn_blocking(move || hash_secret(&new))
+                .await
+                .map_err(internal)?
+                .map_err(internal)?;
+            self.end_other_sessions(&caller, &message.command_id().to_string(), Some(hash))
+                .await
+        }
+        .instrument(rpc_span("ChangePassword"))
+        .await
+        .pipe(|r| self.done("ChangePassword", started, r))
+    }
+
+    async fn sign_out_other_sessions(
+        &self,
+        request: Request<api::SignOutOtherSessionsRequest>,
+    ) -> Result<Response<api::LoginResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            if caller.via != Via::Session || self.local_user(&caller).is_none() {
+                return Err(Status::failed_precondition(
+                    "only local users signed in with a password have sessions here",
+                ));
+            }
+            self.end_other_sessions(&caller, &request.get_ref().command_id().to_string(), None)
+                .await
+        }
+        .instrument(rpc_span("SignOutOtherSessions"))
+        .await
+        .pipe(|r| self.done("SignOutOtherSessions", started, r))
     }
 
     async fn watch_hosts(
@@ -2020,14 +2212,20 @@ impl Regency for Api {
             }
             let existing = self.view.user(&name);
             let password = message.password().to_string();
+            // D36: a password set by an admin ends the account's sessions
+            let sessions_after = if password.is_empty() {
+                existing.as_ref().and_then(|u| u.sessions_after)
+            } else {
+                Some(chrono::Utc::now().timestamp())
+            };
             // D12: hashed here, never sent in clear over RabbitMQ
             let password_hash = if password.is_empty() {
                 existing.as_ref().and_then(|u| u.password_hash.clone())
             } else {
-                if password.len() < 12 {
-                    return Err(Status::invalid_argument(
-                        "passwords need at least 12 characters",
-                    ));
+                if password.len() < MIN_PASSWORD {
+                    return Err(Status::invalid_argument(format!(
+                        "passwords need at least {MIN_PASSWORD} characters"
+                    )));
                 }
                 Some(
                     tokio::task::spawn_blocking(move || hash_secret(&password))
@@ -2051,6 +2249,7 @@ impl Regency for Api {
                 groups: message.groups().iter().map(|g| g.to_string()).collect(),
                 disabled: message.disabled(),
                 bootstrap: existing.is_some_and(|u| u.bootstrap),
+                sessions_after,
             };
             self.upsert_user(&caller, &message.command_id().to_string(), user)
                 .await

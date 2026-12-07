@@ -623,7 +623,7 @@ pub fn HostTip(host: api::HostSummary, running: Option<api::JobSummary>) -> impl
                 <div class="tip-finished">
                     <div class="live-head">
                         {finished_mark()}
-                        <span class="muted">"last report " {format_ms(host.state_at)}</span>
+                        <span class="muted">"last report " {crate::ux::when(host.state_at)}</span>
                     </div>
                     {(!host.error.is_empty()).then(|| view! { <p class="error">{crate::map::truncate(&host.error, 200)}</p> })}
                     <p class="muted">"No job running. Click the host for its last known state."</p>

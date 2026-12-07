@@ -22,6 +22,14 @@ service Regency {
   // --- authentication
   rpc Login(LoginRequest) returns (LoginResponse);
   rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+  // D36: the caller's own profile; no Cedar action (every principal may read
+  // and change its own).
+  rpc GetProfile(GetProfileRequest) returns (Profile);
+  rpc SetPreferences(SetPreferencesRequest) returns (Accepted);
+  // Local users: checks the current password, ends every other session and
+  // answers a new session token for this one.
+  rpc ChangePassword(ChangePasswordRequest) returns (LoginResponse);
+  rpc SignOutOtherSessions(SignOutOtherSessionsRequest) returns (LoginResponse);
 
   // --- live view: snapshot, then updates (server streaming)
   rpc WatchHosts(WatchHostsRequest) returns (stream HostEvent);
@@ -125,6 +133,49 @@ message WhoAmIResponse {
   string principal = 1;  // e.g. User::"alice"
   repeated string groups = 2;
   bool bootstrap_admin = 3;
+}
+
+message GetProfileRequest {}
+
+// Empty fields = the default. Allowed values: theme system | light | dark,
+// timestamps relative | absolute, timezone local | utc, start_page map |
+// attention | hosts | jobs.
+message Preferences {
+  string theme = 1;
+  string timestamps = 2;
+  string timezone = 3;
+  string start_page = 4;
+}
+
+message Profile {
+  string principal = 1;
+  string name = 2;
+  repeated string groups = 3;
+  bool bootstrap_admin = 4;
+  // how this call was authenticated: session, api_token, oidc, anonymous
+  string authenticated_by = 5;
+  // a local user account (password, sessions)
+  bool local_account = 6;
+  // ChangePassword allowed (local user, password login possible at the
+  // security level)
+  bool password_change = 7;
+  Preferences preferences = 8;
+  int64 sessions_after = 9;  // Unix seconds, 0 = never reset
+}
+
+message SetPreferencesRequest {
+  string command_id = 1;
+  Preferences preferences = 2;
+}
+
+message ChangePasswordRequest {
+  string command_id = 1;
+  string current_password = 2;
+  string new_password = 3;
+}
+
+message SignOutOtherSessionsRequest {
+  string command_id = 1;
 }
 
 // ------------------------------------------------------------ live view

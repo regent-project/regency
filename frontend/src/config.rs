@@ -12,6 +12,7 @@ use crate::Session;
 use crate::client::api;
 use crate::client::{authed, client, command_id, format_ms};
 use crate::pages::spawn_scoped;
+use crate::ux::Ask;
 
 const SERVICES: [&str; 6] = [
     "scheduler",
@@ -77,7 +78,22 @@ pub(crate) fn report(
             (false, status.message().to_string())
         }
     };
+    // A7: a toast as well, the inline message may be out of view
+    if value.0 {
+        crate::ux::toast(humanize_message(&value.1));
+    } else {
+        crate::ux::toast_error(format!("Refused: {}", value.1));
+    }
     let _ = message.try_set(Some(value));
+}
+
+/// `"deletion accepted"` → `"Deletion accepted"`.
+fn humanize_message(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 pub(crate) fn message_view(message: RwSignal<Option<(bool, String)>>) -> impl IntoView {
@@ -212,12 +228,6 @@ pub(crate) async fn delete_item(
         .delete_catalog_item(authed(request, &session.token()))
         .await
         .map(|_| "deletion accepted".to_string())
-}
-
-pub(crate) fn confirm(text: &str) -> bool {
-    web_sys::window()
-        .and_then(|w| w.confirm_with_message(text).ok())
-        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------- sources
@@ -392,9 +402,10 @@ pub fn SourcesConfig() -> impl IntoView {
                                     <button on:click=move |_| form.set(Some(SourceForm::from_item(&edit)))>"Edit"</button>
                                     <button on:click=move |_| {
                                         let (doc_id, source_id) = (doc_id.clone(), id_delete.clone());
-                                        if confirm(&format!("Delete the source {source_id}? Its items stay until removed.")) {
-                                            spawn_local(async move { report(message, session, delete_item(session, doc_id, source_id).await); });
-                                        }
+                                        crate::ux::confirm_then(
+                                            Ask::danger("Delete this source?", format!("Delete the source {source_id}? Its items stay until removed."), "Delete"),
+                                            move || spawn_local(async move { report(message, session, delete_item(session, doc_id, source_id).await); }),
+                                        );
                                     }>"Delete"</button>
                                 </td>
                             </tr>
@@ -603,8 +614,8 @@ pub fn ServicesConfig() -> impl IntoView {
                                 <td><span class=format!("badge {state}")>{label}</span>
                                     {(!s.config_error.is_empty()).then(|| view! { <div class="error">{s.config_error.clone()}</div> })}</td>
                                 <td>{format!("internal {} · external {}", s.security_internal, s.security_external)}</td>
-                                <td><span class="ts">{format_ms(s.started_at)}</span></td>
-                                <td><span class="ts">{format_ms(s.last_seen)}</span></td>
+                                <td>{crate::ux::when(s.started_at)}</td>
+                                <td>{crate::ux::when(s.last_seen)}</td>
                                 <td><button on:click=move |_| selected.set(Some(id.clone()))>"Effective config"</button></td>
                             </tr>
                         }
@@ -772,9 +783,10 @@ pub fn SecurityConfig() -> impl IntoView {
                                     <select on:change=move |ev| {
                                         if let Ok(level) = event_target_value(&ev).parse::<u32>() {
                                             let service = set_service.clone();
-                                            if confirm(&format!("Set the external level of {service} to {}?", level_name(level))) {
-                                                set_external(service, level);
-                                            }
+                                            crate::ux::confirm_then(
+                                                Ask::plain("Change the security level?", format!("Set the external level of {service} to {}?", level_name(level)), "Set level"),
+                                                move || set_external(service, level),
+                                            );
                                         }
                                     }>
                                         <option value="">"—"</option>
