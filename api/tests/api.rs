@@ -21,6 +21,22 @@ use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use tonic::Request;
 use tonic::transport::Channel;
 
+/// RFC 6238 code of `secret` at `step` (30 s steps, 6 digits).
+fn totp(secret: &[u8], step: i64) -> String {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(secret).unwrap();
+    mac.update(&(step as u64).to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[19] & 0x0f) as usize;
+    let value = u32::from_be_bytes([
+        digest[offset] & 0x7f,
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]);
+    format!("{:06}", value % 1_000_000)
+}
+
 fn authed<T>(message: T, token: &str) -> Request<T> {
     let mut request = Request::new(message);
     request
@@ -61,6 +77,7 @@ async fn backend_authenticates_authorizes_and_streams() {
                     disabled: false,
                     bootstrap: false,
                     sessions_after: None,
+                    mfa: None,
                 },
             ),
         )
@@ -186,30 +203,61 @@ async fn backend_authenticates_authorizes_and_streams() {
         .await
         .unwrap();
     let queue = unique("test.api.");
-    channel
-        .queue_declare(
-            queue.as_str().into(),
-            QueueDeclareOptions {
-                exclusive: true,
-                ..Default::default()
-            },
-            FieldTable::default(),
-        )
-        .await
-        .unwrap();
-    channel
-        .queue_bind(
-            queue.as_str().into(),
-            EX_COMMANDS.into(),
-            "#".into(),
-            QueueBindOptions::default(),
-            FieldTable::default(),
-        )
-        .await
-        .unwrap();
+    // D37: audit entries apart from the commands checked one by one
+    let audit_queue = unique("test.api.audit.");
+    for (name, keys) in [
+        (
+            &queue,
+            &[
+                "run",
+                "source.*",
+                "schedule.*",
+                "settings.*",
+                "host.*",
+                "catalog.*",
+                "user.*",
+                "policy.*",
+                "config.*",
+            ][..],
+        ),
+        (&audit_queue, &["audit.*"][..]),
+    ] {
+        channel
+            .queue_declare(
+                name.as_str().into(),
+                QueueDeclareOptions {
+                    exclusive: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .unwrap();
+        for key in keys {
+            channel
+                .queue_bind(
+                    name.as_str().into(),
+                    EX_COMMANDS.into(),
+                    (*key).into(),
+                    QueueBindOptions::default(),
+                    FieldTable::default(),
+                )
+                .await
+                .unwrap();
+        }
+    }
     let mut commands = channel
         .basic_consume(
             queue.as_str().into(),
+            "".into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    let mut audits = channel
+        .basic_consume(
+            audit_queue.as_str().into(),
             "".into(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
@@ -729,10 +777,7 @@ external = 1
     assert_eq!(written.principal, principal);
     assert_eq!(written.preferences.theme, "dark");
     couch
-        .put(
-            DB_USERS,
-            &Stored::new(profile_doc_id(&principal), written),
-        )
+        .put(DB_USERS, &Stored::new(profile_doc_id(&principal), written))
         .await
         .unwrap();
     let mut seen = String::new();
@@ -831,7 +876,168 @@ external = 1
     let mut login = api::LoginRequest::new();
     login.set_username(alice.as_str());
     login.set_password("alice-password-456");
-    client.login(login).await.unwrap();
+    client.login(login.clone()).await.unwrap();
+
+    // D37: a second factor, asked for at the next login
+    let enrollment = client
+        .begin_mfa_enrollment(authed(api::BeginMfaEnrollmentRequest::new(), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        enrollment
+            .otpauth_uri()
+            .to_string()
+            .starts_with("otpauth://totp/regency%3A")
+    );
+    let secret = data_encoding::BASE32_NOPAD
+        .decode(enrollment.secret().to_string().as_bytes())
+        .unwrap();
+    let confirm = |code: String, password: &str| {
+        let mut request = api::ConfirmMfaEnrollmentRequest::new();
+        request.set_command_id(unique("c"));
+        request.set_enrollment(enrollment.enrollment().to_string());
+        request.set_code(code);
+        request.set_current_password(password);
+        request
+    };
+    let step = chrono::Utc::now().timestamp() / 30;
+    assert_eq!(
+        client
+            .confirm_mfa_enrollment(authed(confirm(totp(&secret, step), "wrong"), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .confirm_mfa_enrollment(authed(
+                confirm(totp(&secret, step + 5), "alice-password-456"),
+                &token
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    let codes = client
+        .confirm_mfa_enrollment(authed(
+            confirm(totp(&secret, step), "alice-password-456"),
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .codes()
+        .iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(codes.len(), 10);
+    let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let factor = match Command::from_bytes(&delivery.data).unwrap().body {
+        CommandBody::UserMfa {
+            name,
+            change: MfaChange::Enable(factor),
+        } => {
+            assert_eq!(name, alice);
+            factor
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(factor.totp_secret.starts_with("v1:"), "stored sealed");
+    assert_eq!(factor.recovery_codes.len(), 10);
+    let mut account = couch
+        .get::<UserDoc>(DB_USERS, &user_doc_id(&alice))
+        .await
+        .unwrap()
+        .unwrap();
+    account.doc.mfa = Some(factor);
+    couch.put(DB_USERS, &account).await.unwrap();
+    let mut ticket = String::new();
+    for _ in 0..50 {
+        let answer = client.login(login.clone()).await.unwrap().into_inner();
+        if answer.mfa_required() {
+            assert!(answer.token().to_string().is_empty());
+            ticket = answer.mfa_ticket().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!ticket.is_empty(), "the login asks for the second factor");
+    let second = |code: &str| {
+        let mut request = api::LoginMfaRequest::new();
+        request.set_ticket(ticket.as_str());
+        request.set_code(code);
+        request
+    };
+    assert_eq!(
+        client.login_mfa(second("000000")).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    // the enrollment's step is spent: the next one signs in
+    client
+        .login_mfa(second(&totp(&secret, step + 1)))
+        .await
+        .unwrap();
+    let by_recovery = client
+        .login_mfa(second(&codes[0].to_uppercase()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!by_recovery.token().to_string().is_empty());
+    let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        Command::from_bytes(&delivery.data).unwrap().body,
+        CommandBody::UserMfa {
+            name: _,
+            change: MfaChange::UseRecoveryCode { code_hash: _ },
+        }
+    ));
+
+    // D37: what was audited meanwhile
+    let mut seen = Vec::new();
+    while let Ok(Some(Ok(delivery))) =
+        tokio::time::timeout(Duration::from_secs(2), audits.next()).await
+    {
+        if let CommandBody::AuditRecord(event) = Command::from_bytes(&delivery.data).unwrap().body {
+            seen.push((event.action, event.outcome, event.principal));
+        }
+    }
+    let principal = format!("User::\"{alice}\"");
+    for (action, outcome) in [
+        ("login", AuditOutcome::Denied),
+        ("login", AuditOutcome::Ok),
+        ("run", AuditOutcome::Ok),
+        ("apply", AuditOutcome::Denied),
+        ("user.mfa", AuditOutcome::Denied),
+        ("user.mfa", AuditOutcome::Ok),
+        ("login.mfa", AuditOutcome::Denied),
+        ("login.mfa", AuditOutcome::Ok),
+    ] {
+        assert!(
+            seen.iter()
+                .any(|(a, o, p)| a == action && *o == outcome && *p == principal),
+            "{action} {outcome:?} in {seen:?}"
+        );
+    }
+    // the log is the admins': alice (an operator) cannot read it
+    assert_eq!(
+        client
+            .list_audit_events(authed(api::ListAuditEventsRequest::new(), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
 
     // gRPC-Web over HTTP/1.1 (browsers, D14)
     let response = reqwest::Client::new()

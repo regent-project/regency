@@ -7,10 +7,10 @@ use chrono::Utc;
 use regencylib::couch::{Couch, CouchError};
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
-    AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE,
-    DB_USERS, HostDoc, JOBS_PREFIX, OUTCOMES_PREFIX, SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc,
-    SourceKind, SourceRevision, Stored, UserDoc, host_doc_id, policy_doc_id, profile_doc_id,
-    schedule_doc_id, source_head_doc_id, user_doc_id,
+    AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES,
+    DB_SETTINGS, DB_STATE, DB_USERS, HostDoc, JOBS_PREFIX, MfaChange, OUTCOMES_PREFIX,
+    SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc, SourceKind, SourceRevision, Stored, UserDoc,
+    host_doc_id, policy_doc_id, profile_doc_id, schedule_doc_id, source_head_doc_id, user_doc_id,
 };
 use regencylib::policy::{Authorizer, Principal};
 use regencylib::validate::reject_inline_secrets;
@@ -316,6 +316,8 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 Some(stored) => stored.doc.bootstrap,
                 None => user.bootstrap && issuer.starts_with("service:"),
             };
+            // D37: the second factor changes through user.mfa only
+            user.mfa = existing.and_then(|stored| stored.doc.mfa);
             if put_if_changed(couch, DB_USERS, &id, &user).await? {
                 info!(user = %user.name, disabled = user.disabled, "account written");
             }
@@ -360,6 +362,30 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                     "credentials written"
                 );
             }
+        }
+        CommandBody::UserMfa { name, change } => {
+            // D37: enrolment and recovery are the account's own; a reset
+            // (Disable) may come from an admin, authorized by api
+            let own = issuer == Principal::user(name, &[]).display();
+            if !own && *change != MfaChange::Disable {
+                return refuse("only the account itself enrols a second factor");
+            }
+            let Some(stored) = couch.get::<UserDoc>(DB_USERS, &user_doc_id(name)).await? else {
+                return refuse("no such account");
+            };
+            let mut user = stored.doc;
+            if user.account != AccountKind::User {
+                return refuse("service accounts have no second factor");
+            }
+            user.mfa = change
+                .apply(user.mfa.as_ref())
+                .map_err(CommandError::Refused)?;
+            if put_if_changed(couch, DB_USERS, &user_doc_id(name), &user).await? {
+                info!(user = %name, enabled = user.mfa.is_some(), "second factor written");
+            }
+        }
+        CommandBody::AuditRecord(_) => {
+            return refuse("audit events are written by the writer");
         }
         CommandBody::UserProfile(profile) => {
             if issuer != profile.principal {

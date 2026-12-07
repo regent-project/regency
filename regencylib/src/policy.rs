@@ -11,6 +11,7 @@
 //!   (Assess, cancel), `enforcers` (+ Apply), `admins` (everything). D34:
 //!   operators and enforcers get `repl.run` (REPL Regent / Ansible, with
 //!   their own `assess` / `apply`); only admins get `repl.raw` (raw shell).
+//!   D37: `audit.read` (the audit log) is for admins only.
 //! - The bootstrap admin is always permitted (lockout guard).
 //!
 //! Live-view filtering evaluates each host once per subscription and caches
@@ -420,6 +421,9 @@ mod tests {
         assert!(!authz.is_authorized(&enforcer, "repl.raw", &h));
         let admin = Principal::user("a", &["admins"]);
         assert!(authz.is_authorized(&admin, "repl.raw", &h));
+        // D37
+        assert!(authz.is_authorized(&admin, "audit.read", &Resource::Settings));
+        assert!(!authz.is_authorized(&enforcer, "audit.read", &Resource::Settings));
         assert!(!authz.is_authorized(&nobody, "read", &h));
         assert!(authz.is_authorized(
             &Principal::user("admin", &[]),

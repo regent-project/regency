@@ -36,7 +36,7 @@ pub const DEAD_KEY_TASK: &str = "task";
 pub const DEAD_KEY_PARKED: &str = "parked";
 
 /// Command kinds handled by recorder (D10).
-pub const RECORDER_COMMAND_KEYS: [&str; 7] = [
+pub const RECORDER_COMMAND_KEYS: [&str; 8] = [
     "schedule.*",
     "settings.*",
     "host.*",
@@ -44,6 +44,8 @@ pub const RECORDER_COMMAND_KEYS: [&str; 7] = [
     "user.*",
     "policy.*",
     "config.*",
+    // D37: an added binding (D20: a queue's arguments stay unchanged)
+    "audit.*",
 ];
 
 /// Tunables of the topology.

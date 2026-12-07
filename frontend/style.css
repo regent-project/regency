@@ -985,3 +985,12 @@ time.ts { white-space: nowrap; cursor: help; }
 .profile { max-width: 46rem; }
 .profile .card > h2:first-child { margin-top: 0; }
 .profile .toolbar .muted { align-self: center; }
+/* D37: two-factor authentication */
+.mfa-steps { margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: .6rem; }
+.mfa-enroll { display: flex; gap: 1.2rem; align-items: center; flex-wrap: wrap; margin-top: .6rem; }
+.mfa-enroll .qr { width: 176px; height: 176px; border-radius: 6px; overflow: hidden; border: 1px solid var(--line); }
+.mfa-enroll .qr svg { display: block; width: 100%; height: 100%; }
+.mfa-enroll > div:last-child { display: flex; flex-direction: column; gap: .3rem; }
+.mfa-secret { font-size: 15px; letter-spacing: .04em; user-select: all; }
+.recovery-codes { display: grid; grid-template-columns: repeat(2, max-content); gap: .35rem 2.5rem; margin: 0; padding-left: 1.6rem; }
+.recovery-codes code { font-size: 15px; }

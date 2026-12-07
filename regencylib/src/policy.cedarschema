@@ -21,7 +21,7 @@ action "schedule.upsert", "schedule.delete" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Schedule],
 };
-action "settings.set", "config.set", "user.upsert", "user.delete" appliesTo {
+action "settings.set", "config.set", "user.upsert", "user.delete", "audit.read" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Settings],
 };

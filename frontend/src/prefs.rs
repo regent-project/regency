@@ -155,8 +155,7 @@ pub fn PrefsLoader() -> impl IntoView {
 fn on_live_view() -> bool {
     web_sys::window().is_some_and(|w| {
         let location = w.location();
-        location.pathname().is_ok_and(|p| p == "/")
-            && location.search().is_ok_and(|s| s.is_empty())
+        location.pathname().is_ok_and(|p| p == "/") && location.search().is_ok_and(|s| s.is_empty())
     })
 }
 
@@ -276,7 +275,10 @@ pub fn ProfilePage() -> impl IntoView {
         }
     });
     let can_change = move || {
-        !current.get().is_empty() && !new.get().is_empty() && new.get() == again.get() && problem.get().is_none()
+        !current.get().is_empty()
+            && !new.get().is_empty()
+            && new.get() == again.get()
+            && problem.get().is_none()
     };
     let use_token = move |response: api::LoginResponse| {
         save_token(Some(&response.token));
@@ -390,6 +392,10 @@ pub fn ProfilePage() -> impl IntoView {
                             <span class="muted small">"Your other sessions are signed out."</span>
                         </div>
                     </section>
+                })}
+                {p.mfa_available.then(|| view! {
+                    <crate::mfa::TwoFactorCard enabled=p.mfa_enabled codes_left=p.recovery_codes_left
+                        reload=Callback::new(move |()| load()) />
                 })}
                 {(local && !password).then(|| view! {
                     <section class="card">

@@ -225,31 +225,59 @@ pub fn Login() -> impl IntoView {
     let session = expect_context::<Session>();
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    // D37: the password was accepted, a second factor is asked for
+    let ticket = RwSignal::new(None::<String>);
+    let code = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let signed_in = move |response: api::LoginResponse| {
+        if response.mfa_required {
+            password.set(String::new());
+            code.set(String::new());
+            ticket.set(Some(response.mfa_ticket));
+            return;
+        }
+        save_token(Some(&response.token));
+        session.token.set(Some(response.token));
+    };
     let submit = move || {
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            let request = api::LoginRequest {
-                username: username.get_untracked(),
-                password: password.get_untracked(),
-            };
-            match client().login(request).await {
-                Ok(response) => {
-                    let token = response.into_inner().token;
-                    save_token(Some(&token));
-                    session.token.set(Some(token));
+            let result = match ticket.get_untracked() {
+                Some(ticket) => {
+                    client()
+                        .login_mfa(api::LoginMfaRequest {
+                            ticket,
+                            code: code.get_untracked(),
+                        })
+                        .await
                 }
-                Err(status) => error.set(Some(status.message().to_string())),
+                None => {
+                    client()
+                        .login(api::LoginRequest {
+                            username: username.get_untracked(),
+                            password: password.get_untracked(),
+                        })
+                        .await
+                }
+            };
+            match result {
+                Ok(response) => signed_in(response.into_inner()),
+                Err(status) => {
+                    if status.code() == tonic::Code::Unauthenticated
+                        && status.message().contains("password again")
+                    {
+                        ticket.set(None);
+                    }
+                    error.set(Some(status.message().to_string()));
+                }
             }
             busy.set(false);
         });
     };
-    view! {
-        <div class="login-page">
-        <form class="login" on:submit=move |ev| { ev.prevent_default(); submit(); }>
-            <div class="login-brand"><img src="/regent-logo.png" alt="" /><span>"regency"</span></div>
+    let password_step = move || {
+        view! {
             <h1>"Sign in"</h1>
             <p class="muted">"Enter your username and password to sign in."</p>
             <label>"Username"
@@ -261,6 +289,25 @@ pub fn Login() -> impl IntoView {
                     prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) />
             </label>
             <button class="primary" type="submit" disabled=move || busy.get()>"Sign in"</button>
+        }
+    };
+    let code_step = move || {
+        view! {
+            <h1>"Two-factor authentication"</h1>
+            <p class="muted">"Enter the 6-digit code from your authenticator app, or one of your recovery codes."</p>
+            <label>"Code"
+                <input placeholder="123456" autocomplete="one-time-code" inputmode="numeric" autofocus
+                    prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev)) />
+            </label>
+            <button class="primary" type="submit" disabled=move || busy.get() || code.get().trim().is_empty()>"Verify"</button>
+            <button type="button" on:click=move |_| { ticket.set(None); error.set(None); }>"Back"</button>
+        }
+    };
+    view! {
+        <div class="login-page">
+        <form class="login" on:submit=move |ev| { ev.prevent_default(); submit(); }>
+            <div class="login-brand"><img src="/regent-logo.png" alt="" /><span>"regency"</span></div>
+            {move || if ticket.get().is_some() { code_step().into_any() } else { password_step().into_any() }}
             <Show when=move || error.get().is_some()>
                 <p class="error">{move || error.get()}</p>
             </Show>

@@ -30,6 +30,8 @@ pub const DB_STATE: &str = "regency_state";
 pub const DB_CONFIG: &str = "regency_config";
 pub const JOBS_PREFIX: &str = "regency_jobs_";
 pub const OUTCOMES_PREFIX: &str = "regency_reports_";
+/// Audit log (D37), monthly like jobs and reports.
+pub const AUDIT_PREFIX: &str = "regency_audit_";
 
 /// Databases that are never rotated.
 pub const STATIC_DATABASES: [&str; 6] = [
@@ -62,6 +64,10 @@ pub fn jobs_db(month: &str) -> String {
 
 pub fn outcomes_db(month: &str) -> String {
     format!("{OUTCOMES_PREFIX}{month}")
+}
+
+pub fn audit_db(month: &str) -> String {
+    format!("{AUDIT_PREFIX}{month}")
 }
 
 /// A stored document: CouchDB metadata + body.
@@ -1746,6 +1752,123 @@ pub struct UserDoc {
     /// D36: session tokens issued before (Unix seconds) are refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_after: Option<i64>,
+    /// D37: second factor of a local user; set only by `user.mfa`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa: Option<MfaDoc>,
+}
+
+/// D37: a local user's TOTP factor (RFC 6238) and recovery codes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MfaDoc {
+    /// The TOTP secret, encrypted by api (AES-256-GCM, key derived from
+    /// `api.session_key`): never in clear on RabbitMQ or in CouchDB.
+    pub totp_secret: String,
+    /// Unix seconds.
+    pub enabled_at: i64,
+    /// SHA-256 (hex) of the unused recovery codes.
+    #[serde(default)]
+    pub recovery_codes: Vec<String>,
+}
+
+/// D37: what a `user.mfa` command changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MfaChange {
+    Enable(MfaDoc),
+    /// By the user, or by an admin (api checked `user.upsert`).
+    Disable,
+    UseRecoveryCode {
+        code_hash: String,
+    },
+    NewRecoveryCodes {
+        code_hashes: Vec<String>,
+    },
+}
+
+impl MfaChange {
+    /// The account's factor after the change; `Err` when it does not apply.
+    pub fn apply(&self, current: Option<&MfaDoc>) -> Result<Option<MfaDoc>, String> {
+        match self {
+            MfaChange::Enable(mfa) => Ok(Some(mfa.clone())),
+            MfaChange::Disable => Ok(None),
+            MfaChange::UseRecoveryCode { code_hash } => {
+                let mut mfa = current.cloned().ok_or("no second factor to recover")?;
+                let before = mfa.recovery_codes.len();
+                mfa.recovery_codes.retain(|c| c != code_hash);
+                if mfa.recovery_codes.len() == before {
+                    return Err("recovery code already used or unknown".to_string());
+                }
+                Ok(Some(mfa))
+            }
+            MfaChange::NewRecoveryCodes { code_hashes } => {
+                let mut mfa = current.cloned().ok_or("no second factor")?;
+                mfa.recovery_codes = code_hashes.clone();
+                Ok(Some(mfa))
+            }
+        }
+    }
+}
+
+/// D37: one entry of the audit log, `audit:{id}` in `regency_audit_YYYYMM`
+/// (month of `at`). The id starts with the time, so `_all_docs` reads the
+/// log in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    /// `{Unix ms, 13 digits}-{random hex}`
+    pub id: String,
+    pub at: DateTime<Utc>,
+    /// `User::"alice"`; for a refused login, the name tried.
+    pub principal: String,
+    /// `session`, `api_token`, `oidc`, `anonymous`, `password`, empty.
+    #[serde(default)]
+    pub via: String,
+    /// `login`, `login.mfa`, `user.mfa.enable`, a command kind, a Cedar
+    /// action…
+    pub action: String,
+    #[serde(default)]
+    pub target: String,
+    pub outcome: AuditOutcome,
+    #[serde(default)]
+    pub detail: String,
+    /// Client address (and `X-Forwarded-For` when present).
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub command_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Ok,
+    /// Refused by authentication or Cedar.
+    Denied,
+    /// Refused for another reason (invalid request, unavailable…).
+    Failed,
+}
+
+impl AuditOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuditOutcome::Ok => "ok",
+            AuditOutcome::Denied => "denied",
+            AuditOutcome::Failed => "failed",
+        }
+    }
+}
+
+impl AuditEvent {
+    pub fn new_id(at: DateTime<Utc>, random: u32) -> String {
+        format!("{:013}-{random:08x}", at.timestamp_millis().max(0))
+    }
+
+    pub fn month(&self) -> String {
+        month_of(self.at)
+    }
+}
+
+pub fn audit_doc_id(id: &str) -> String {
+    format!("audit:{id}")
 }
 
 pub fn user_doc_id(name: &str) -> String {
@@ -1829,6 +1952,35 @@ mod tests {
 
     fn at(s: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(1_800_000_000 + s, 0).unwrap()
+    }
+
+    #[test]
+    fn recovery_codes_are_used_once() {
+        let factor = MfaDoc {
+            totp_secret: "v1:sealed".to_string(),
+            enabled_at: 1,
+            recovery_codes: vec!["a".to_string(), "b".to_string()],
+        };
+        let used = MfaChange::UseRecoveryCode {
+            code_hash: "a".to_string(),
+        };
+        let after = used.apply(Some(&factor)).unwrap().unwrap();
+        assert_eq!(after.recovery_codes, ["b"]);
+        assert!(used.apply(Some(&after)).is_err());
+        assert!(used.apply(None).is_err());
+        assert_eq!(MfaChange::Disable.apply(Some(&factor)), Ok(None));
+        let renewed = MfaChange::NewRecoveryCodes {
+            code_hashes: vec!["c".to_string()],
+        }
+        .apply(Some(&after))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (renewed.recovery_codes, renewed.totp_secret),
+            (vec!["c".to_string()], "v1:sealed".to_string())
+        );
+        let id = AuditEvent::new_id(at(0), 0xabc);
+        assert_eq!(id, "1800000000000-00000abc");
     }
 
     #[test]

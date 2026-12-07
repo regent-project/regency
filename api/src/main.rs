@@ -4,10 +4,12 @@
 //! `regency.commands`.
 
 mod api;
+mod audit;
 mod auth;
 mod config;
 mod convert;
 mod live;
+mod mfa;
 mod repl;
 mod view;
 
@@ -113,6 +115,7 @@ async fn bootstrap_admin(
             disabled: false,
             bootstrap: true,
             sessions_after: None,
+            mfa: None,
         }),
     );
     let Some(publisher) = publisher.wait(Duration::from_secs(60)).await else {
@@ -193,6 +196,7 @@ async fn run(
         section.bootstrap_admin.clone(),
         config.oidc.clone(),
         config.common.security.external,
+        mfa::SecretBox::from_session_key(session_key.as_bytes()),
     ));
     // D24: every replica follows regency.live (best effort: no readiness)
     let live = live::LiveHub::new(section.live_job_entries);
@@ -221,6 +225,10 @@ async fn run(
         view,
         live,
         auth: authenticator,
+        audit: audit::Auditor {
+            publisher: publisher.clone(),
+            wait: Duration::from_secs(section.publish_wait_sec),
+        },
         publisher,
         publish_wait: Duration::from_secs(section.publish_wait_sec),
         rabbitmq: config.common.rabbitmq.clone(),

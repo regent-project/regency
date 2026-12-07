@@ -551,6 +551,46 @@ pub struct RunCommand {
     pub repl: Option<crate::repl::ReplRequest>,
 }
 
+impl RunCommand {
+    /// e.g. `apply: assignments web; hosts web-01` (audit log, D37).
+    pub fn command_target(&self) -> String {
+        let HostSelector {
+            hosts,
+            assignments,
+            labels,
+            selector,
+        } = &self.selector;
+        let mut parts = Vec::new();
+        let join = |set: &std::collections::BTreeSet<String>| {
+            set.iter().map(String::as_str).collect::<Vec<_>>().join(",")
+        };
+        if !assignments.is_empty() {
+            parts.push(format!("assignments {}", join(assignments)));
+        }
+        if !hosts.is_empty() {
+            parts.push(format!("hosts {}", join(hosts)));
+        }
+        if !labels.is_empty() {
+            let pairs: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            parts.push(format!("labels {}", pairs.join(",")));
+        }
+        if let Some(selector) = selector {
+            parts.push(format!("selector {selector}"));
+        }
+        let what = if self.repl.is_some() {
+            "repl"
+        } else if self.ad_hoc.is_some() {
+            "ad hoc"
+        } else {
+            match self.mode {
+                Mode::Assess => "assess",
+                Mode::Apply => "apply",
+            }
+        };
+        format!("{what}: {}", parts.join("; "))
+    }
+}
+
 /// Command bodies; the serde tag is the routing key on `regency.commands`.
 #[allow(clippy::large_enum_variant)] // short-lived, serialized at once
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -616,6 +656,15 @@ pub enum CommandBody {
     /// D36: a principal's own preferences.
     #[serde(rename = "user.profile")]
     UserProfile(ProfileDoc),
+    /// D37: a local user's second factor, applied to the stored account.
+    #[serde(rename = "user.mfa")]
+    UserMfa {
+        name: String,
+        change: crate::model::MfaChange,
+    },
+    /// D37: one entry of the audit log (written by recorder).
+    #[serde(rename = "audit.record")]
+    AuditRecord(crate::model::AuditEvent),
     #[serde(rename = "policy.upsert")]
     PolicyUpsert(PolicyDoc),
     #[serde(rename = "policy.delete")]
@@ -654,9 +703,60 @@ impl CommandBody {
                 sessions_after: _,
             } => "user.credentials",
             CommandBody::UserProfile(_) => "user.profile",
+            CommandBody::UserMfa { name: _, change: _ } => "user.mfa",
+            CommandBody::AuditRecord(_) => "audit.record",
             CommandBody::PolicyUpsert(_) => "policy.upsert",
             CommandBody::PolicyDelete { .. } => "policy.delete",
             CommandBody::ConfigSet { .. } => "config.set",
+        }
+    }
+}
+
+impl CommandBody {
+    /// What the command acts on, for the audit log (D37).
+    pub fn target(&self) -> String {
+        match self {
+            CommandBody::Run(run) => run.command_target(),
+            CommandBody::ScheduleUpsert(schedule) => schedule.schedule_id.clone(),
+            CommandBody::ScheduleDelete { schedule_id } => schedule_id.clone(),
+            CommandBody::SettingsSet { key, value: _ } => key.clone(),
+            CommandBody::HostDelete { host_id } => host_id.clone(),
+            CommandBody::HostCertPending {
+                host_id,
+                fingerprint: _,
+                auto_approve: _,
+            } => host_id.clone(),
+            CommandBody::HostApproveCert {
+                host_id,
+                fingerprint: _,
+            } => host_id.clone(),
+            CommandBody::CatalogUpsert(item) => item.doc_id(),
+            CommandBody::CatalogDelete {
+                doc_id,
+                source_id: _,
+            } => doc_id.clone(),
+            CommandBody::SourceRefresh { source_id } => source_id.clone(),
+            CommandBody::CatalogSourceSynced(head) => head.source_id.clone(),
+            CommandBody::UserUpsert(user) => user.name.clone(),
+            CommandBody::UserDelete { name } => name.clone(),
+            CommandBody::UserCredentials {
+                name,
+                password_hash: _,
+                sessions_after: _,
+            } => name.clone(),
+            CommandBody::UserProfile(profile) => profile.principal.clone(),
+            CommandBody::UserMfa { name, change: _ } => name.clone(),
+            CommandBody::AuditRecord(event) => event.target.clone(),
+            CommandBody::PolicyUpsert(policy) => policy.policy_id.clone(),
+            CommandBody::PolicyDelete { policy_id } => policy_id.clone(),
+            CommandBody::ConfigSet {
+                service,
+                pool,
+                settings: _,
+            } => match pool {
+                Some(pool) => format!("{service}:{pool}"),
+                None => service.clone(),
+            },
         }
     }
 }
@@ -790,6 +890,39 @@ mod tests {
         assert_eq!(back.routing_key(), "user.credentials");
         // recorder's queue binds `user.*` (D10): no topology change
         assert!(crate::topology::RECORDER_COMMAND_KEYS.contains(&"user.*"));
+    }
+
+    #[test]
+    fn audit_and_mfa_commands_reach_recorder() {
+        let at = Utc::now();
+        let event = crate::model::AuditEvent {
+            id: crate::model::AuditEvent::new_id(at, 7),
+            at,
+            principal: "User::\"alice\"".to_string(),
+            via: "password".to_string(),
+            action: "login".to_string(),
+            target: String::new(),
+            outcome: crate::model::AuditOutcome::Denied,
+            detail: "invalid username or password".to_string(),
+            address: "10.0.0.1".to_string(),
+            command_id: String::new(),
+        };
+        let command = Command::new("audit:1", "service:api", CommandBody::AuditRecord(event));
+        let back = Command::from_bytes(&command.to_bytes().unwrap()).unwrap();
+        assert_eq!(back.routing_key(), "audit.record");
+        let mfa = Command::new(
+            "c4",
+            "User::\"alice\"",
+            CommandBody::UserMfa {
+                name: "alice".to_string(),
+                change: crate::model::MfaChange::Disable,
+            },
+        );
+        assert_eq!(mfa.body.target(), "alice");
+        let json = serde_json::to_value(&mfa).unwrap();
+        assert_eq!(json["body"]["change"], "disable");
+        let keys = crate::topology::RECORDER_COMMAND_KEYS;
+        assert!(keys.contains(&"user.*") && keys.contains(&"audit.*"));
     }
 
     #[test]

@@ -21,11 +21,13 @@ mod ux;
 // D26: the same label selectors as the services (regencylib), for previews
 mod adhoc;
 mod attention;
+mod audit;
 #[path = "../../regencylib/src/labels.rs"]
 #[allow(dead_code)] // parts only the services use
 mod labels;
 mod live;
 mod map;
+mod mfa;
 mod onboarding;
 mod pages;
 mod prefs;
@@ -262,6 +264,7 @@ fn App() -> impl IntoView {
                         <NavItem href="/config/services" icon="box" label="Services" />
                         <NavItem href="/config/users" icon="users" label="Users" />
                         <NavItem href="/config/policies" icon="key" label="Policies" />
+                        <NavItem href="/config/audit" icon="audit" label="Audit log" />
                         <NavItem href="/config/security" icon="shield" label="Security" />
                         <NavItem href="/config/settings" icon="sliders" label="Settings" />
                     </nav>
@@ -321,6 +324,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/config/services") view=config::ServicesConfig />
                         <Route path=path!("/config/users") view=admin::UsersConfig />
                         <Route path=path!("/config/policies") view=admin::PoliciesConfig />
+                        <Route path=path!("/config/audit") view=audit::AuditLog />
                         <Route path=path!("/config/security") view=config::SecurityConfig />
                         <Route path=path!("/config/settings") view=config::SettingsConfig />
                     </Routes>

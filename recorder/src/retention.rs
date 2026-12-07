@@ -6,8 +6,8 @@
 use chrono::{DateTime, Utc};
 use regencylib::couch::{Couch, CouchError};
 use regencylib::model::{
-    DB_SETTINGS, DB_STATE, HostDoc, JOBS_PREFIX, OUTCOMES_PREFIX, SETTINGS_DOC_ID, SettingsDoc,
-    Stored, month_offset,
+    AUDIT_PREFIX, DB_SETTINGS, DB_STATE, HostDoc, JOBS_PREFIX, OUTCOMES_PREFIX, SETTINGS_DOC_ID,
+    SettingsDoc, Stored, month_offset,
 };
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
@@ -50,6 +50,7 @@ pub fn months_to_drop(
         .filter_map(|db| {
             db.strip_prefix(JOBS_PREFIX)
                 .or_else(|| db.strip_prefix(OUTCOMES_PREFIX))
+                .or_else(|| db.strip_prefix(AUDIT_PREFIX))
         })
         .filter(|m| m.len() == 6 && m.chars().all(|c| c.is_ascii_digit()))
         .filter(|m| **m < *cutoff.as_str() && **m < *protected.as_str())
@@ -83,6 +84,7 @@ pub async fn run_once(writer: &Writer) -> Result<(), CouchError> {
         for db in [
             format!("{JOBS_PREFIX}{month}"),
             format!("{OUTCOMES_PREFIX}{month}"),
+            format!("{AUDIT_PREFIX}{month}"),
         ] {
             if couch.delete_db(&db).await? {
                 info!(
@@ -188,5 +190,8 @@ mod tests {
             months_to_drop(&dbs, now, Some(1)),
             ["202606", "202607", "202608", "202609"]
         );
+        // D37: the audit log follows the same months
+        let audit = vec!["regency_audit_202605".to_string()];
+        assert_eq!(months_to_drop(&audit, now, Some(3)), ["202605"]);
     }
 }

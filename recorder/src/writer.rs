@@ -7,9 +7,9 @@ use chrono::{DateTime, Utc};
 use regencylib::couch::{Couch, CouchError};
 use regencylib::messages::{DecodedRaw, DecodedReport, JobState, LifecycleEvent, TaskHeader};
 use regencylib::model::{
-    AgentReport, DB_STATE, HostDoc, JobDoc, OUTCOME_ATTACHMENT, OUTPUT_ATTACHMENT,
+    AgentReport, AuditEvent, DB_STATE, HostDoc, JobDoc, OUTCOME_ATTACHMENT, OUTPUT_ATTACHMENT,
     RAW_RESULT_ATTACHMENT, RUN_LOG_ATTACHMENT, ReportDoc, ReportRef, RunLogSummary, Stored,
-    host_doc_id, job_doc_id, jobs_db, month_of, outcomes_db, report_doc_id,
+    audit_db, audit_doc_id, host_doc_id, job_doc_id, jobs_db, month_of, outcomes_db, report_doc_id,
 };
 use regent_sdk::engine::EngineKind;
 use regent_sdk::proto::runtime::Parse;
@@ -39,10 +39,10 @@ impl Writer {
         }
     }
 
-    /// Make sure the month's jobs and reports databases exist (normally
-    /// pre-created by the cleanup; created on demand otherwise).
+    /// Make sure the month's jobs, reports and audit databases exist
+    /// (normally pre-created by the cleanup; created on demand otherwise).
     pub async fn ensure_month(&self, month: &str) -> Result<(), CouchError> {
-        for db in [jobs_db(month), outcomes_db(month)] {
+        for db in [jobs_db(month), outcomes_db(month), audit_db(month)] {
             if self.known.lock().expect("known lock").contains(&db) {
                 continue;
             }
@@ -57,6 +57,18 @@ impl Writer {
     /// Forget a dropped database (retention).
     pub fn forget(&self, db: &str) {
         self.known.lock().expect("known lock").remove(db);
+    }
+
+    /// D37: an audit entry, created once (a redelivery finds it there).
+    pub async fn audit(&self, event: &AuditEvent) -> Result<(), CouchError> {
+        let month = event.month();
+        self.ensure_month(&month).await?;
+        let doc = Stored::new(audit_doc_id(&event.id), event);
+        match self.couch.put(&audit_db(&month), &doc).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_conflict() => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Report → `report:` (created once), `job:` and `host:` (merged).

@@ -15,14 +15,14 @@ use regencylib::messages::{
     CancelRequest, Command, CommandBody, JobState, LifecycleEvent, RunCommand,
 };
 use regencylib::model::{
-    AccountKind, CatalogBody, CatalogItem, CatalogState, DB_ORDERS, DB_SETTINGS, JOBS_PREFIX,
-    JobDoc, OUTCOME_ATTACHMENT, OUTCOMES_PREFIX, PolicyDoc, Preferences, ProfileDoc,
-    RUN_LOG_ATTACHMENT, ReportDoc,
+    AUDIT_PREFIX, AccountKind, AuditEvent, AuditOutcome, CatalogBody, CatalogItem, CatalogState,
+    DB_ORDERS, DB_SETTINGS, JOBS_PREFIX, JobDoc, MfaChange, MfaDoc, OUTCOME_ATTACHMENT,
+    OUTCOMES_PREFIX, PolicyDoc, Preferences, ProfileDoc, RUN_LOG_ATTACHMENT, ReportDoc,
     SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceKind, TokenHash, UserDoc, assignment_doc_id,
-    job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
+    audit_db, job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
-    Authorizer, DecisionCache, PrincipalKind, Resource, TEMPLATES, job_action,
+    Authorizer, DecisionCache, Principal, PrincipalKind, Resource, TEMPLATES, job_action,
 };
 use regencylib::proto as api;
 use regencylib::selector::{DefaultPools, HostSelector, resolve};
@@ -36,7 +36,8 @@ use tokio::sync::{broadcast, mpsc};
 use tonic::{Request, Response, Status};
 use tracing::{Instrument, Span, info, info_span, warn};
 
-use crate::auth::{Authenticator, Caller, Via, hash_secret};
+use crate::audit::Entry;
+use crate::auth::{Authenticator, Caller, LoginOutcome, Via, hash_secret};
 use crate::convert::*;
 use crate::view::{HostChange, View};
 
@@ -47,6 +48,7 @@ pub struct Api {
     /// D24: recent live updates of running jobs.
     pub live: Arc<crate::live::LiveHub>,
     pub auth: Arc<Authenticator>,
+    pub audit: crate::audit::Auditor,
     pub publisher: PublisherLink,
     pub publish_wait: Duration,
     pub rabbitmq: RabbitMqConfig,
@@ -90,7 +92,8 @@ fn internal(e: impl std::fmt::Display) -> Status {
 
 impl Api {
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
-        let caller = self.auth.authenticate(request.metadata()).await?;
+        let mut caller = self.auth.authenticate(request.metadata()).await?;
+        caller.address = crate::audit::address(request);
         Span::current().record("principal", caller.principal.display().as_str());
         Ok(caller)
     }
@@ -105,10 +108,24 @@ impl Api {
             Ok(())
         } else {
             warn!(action, resource = ?resource, "denied");
-            Err(Status::permission_denied(format!(
-                "not allowed to {action} {resource:?}"
-            )))
+            Err(self.refused(caller, action, format!("{resource:?}")))
         }
+    }
+
+    /// D37: a Cedar refusal, audited.
+    fn refused(&self, caller: &Caller, action: &str, target: String) -> Status {
+        let status = Status::permission_denied(format!("not allowed to {action} {target}"));
+        self.audit.record(Entry {
+            principal: caller.principal.display(),
+            via: caller.via.as_str(),
+            action,
+            target,
+            outcome: AuditOutcome::Denied,
+            detail: "refused by the policies".to_string(),
+            address: &caller.address,
+            command_id: "",
+        });
+        status
     }
 
     fn host_resource(&self, host_id: &str) -> Resource {
@@ -139,6 +156,16 @@ impl Api {
             .await
             .map_err(|e| Status::unavailable(format!("command not accepted, retry: {e}")))?;
         info!(command_id, kind = command.routing_key(), "command accepted");
+        self.audit.record(Entry {
+            principal: caller.principal.display(),
+            via: caller.via.as_str(),
+            action: command.routing_key(),
+            target: command.body.target(),
+            outcome: AuditOutcome::Ok,
+            detail: audit_detail(&command.body),
+            address: &caller.address,
+            command_id,
+        });
         let mut accepted = api::Accepted::new();
         accepted.set_command_id(command_id);
         Ok(Response::new(accepted))
@@ -338,6 +365,133 @@ impl Api {
         Ok(Response::new(response))
     }
 
+    /// D37: the caller's own local account, signed in with a password, able
+    /// to have a second factor.
+    fn mfa_user(&self, caller: &Caller) -> Result<UserDoc, Status> {
+        let user = self
+            .local_user(caller)
+            .filter(|u| u.password_hash.is_some())
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "only local users signed in with a password have a second factor here",
+                )
+            })?;
+        if !self.auth.password_login_allowed(&user.name) {
+            return Err(Status::failed_precondition(
+                "password login is disabled at security level 3",
+            ));
+        }
+        Ok(user)
+    }
+
+    /// D37: sensitive changes of one's own account ask for the password.
+    async fn confirm_password(
+        &self,
+        caller: &Caller,
+        action: &str,
+        password: &str,
+    ) -> Result<(), Status> {
+        if self
+            .auth
+            .check_password(&caller.principal.name, password)
+            .await
+        {
+            return Ok(());
+        }
+        self.audit.record(Entry {
+            principal: caller.principal.display(),
+            via: caller.via.as_str(),
+            action,
+            target: caller.principal.name.clone(),
+            outcome: AuditOutcome::Denied,
+            detail: "wrong current password".to_string(),
+            address: &caller.address,
+            command_id: "",
+        });
+        Err(Status::permission_denied("the current password is wrong"))
+    }
+
+    async fn new_recovery_codes(
+        &self,
+        caller: &Caller,
+        command_id: &str,
+        change: impl FnOnce(Vec<String>) -> MfaChange,
+    ) -> Result<Response<api::RecoveryCodes>, Status> {
+        let (codes, hashes) = crate::mfa::new_recovery_codes();
+        self.publish_command(
+            caller,
+            command_id,
+            CommandBody::UserMfa {
+                name: caller.principal.name.clone(),
+                change: change(hashes),
+            },
+        )
+        .await?;
+        let mut response = api::RecoveryCodes::new();
+        for code in codes {
+            response.codes_mut().push(code);
+        }
+        Ok(Response::new(response))
+    }
+
+    /// D37: up to `limit` matching entries older than `before`, newest
+    /// first, and where the next page starts.
+    async fn audit_page(
+        &self,
+        filter: &AuditFilter,
+        before: Option<String>,
+        limit: usize,
+    ) -> Result<(Vec<AuditEvent>, Option<String>), Status> {
+        let first_month = before.as_deref().and_then(audit_month);
+        let mut events = Vec::new();
+        let mut scanned = 0;
+        for month in self.retained_months(AUDIT_PREFIX).await? {
+            if first_month.as_ref().is_some_and(|first| month > *first) {
+                continue;
+            }
+            let db = audit_db(&month);
+            let mut exclusive = before
+                .as_ref()
+                .filter(|_| first_month.as_deref() == Some(month.as_str()))
+                .cloned();
+            loop {
+                let start = match &exclusive {
+                    Some(id) => regencylib::model::audit_doc_id(id),
+                    None => "audit:\u{fff0}".to_string(),
+                };
+                let docs = self
+                    .view
+                    .couch
+                    .all_docs_range::<AuditEvent>(&db, &start, "audit:", true, AUDIT_BATCH + 1)
+                    .await
+                    .map_err(internal)?;
+                let full = docs.len() > AUDIT_BATCH;
+                let mut last = None;
+                for stored in docs {
+                    if exclusive.as_deref() == Some(stored.doc.id.as_str()) {
+                        continue;
+                    }
+                    scanned += 1;
+                    last = Some(stored.doc.id.clone());
+                    if filter.matches(&stored.doc) {
+                        events.push(stored.doc);
+                        if events.len() == limit {
+                            return Ok((events, last));
+                        }
+                    }
+                    if scanned >= AUDIT_SCAN {
+                        return Ok((events, last));
+                    }
+                }
+                match last {
+                    Some(id) if full => exclusive = Some(id),
+                    _ => break,
+                }
+            }
+        }
+        Ok((events, None))
+    }
+
     async fn upsert_user(
         &self,
         caller: &Caller,
@@ -352,12 +506,92 @@ impl Api {
 /// D12 local passwords.
 const MIN_PASSWORD: usize = 12;
 
+/// D37: what the audit log adds to a command's kind and target.
+fn audit_detail(body: &CommandBody) -> String {
+    match body {
+        CommandBody::UserCredentials {
+            name: _,
+            password_hash,
+            sessions_after: _,
+        } => if password_hash.is_some() {
+            "password changed, other sessions ended"
+        } else {
+            "other sessions ended"
+        }
+        .to_string(),
+        CommandBody::UserMfa { name: _, change } => match change {
+            MfaChange::Enable(_) => "second factor enabled",
+            MfaChange::Disable => "second factor removed",
+            MfaChange::UseRecoveryCode { code_hash: _ } => "recovery code used",
+            MfaChange::NewRecoveryCodes { code_hashes: _ } => "new recovery codes",
+        }
+        .to_string(),
+        CommandBody::UserUpsert(user) => {
+            let mut parts = vec![format!(
+                "groups: {}",
+                user.groups.iter().cloned().collect::<Vec<_>>().join(", ")
+            )];
+            if user.disabled {
+                parts.push("disabled".to_string());
+            }
+            parts.join("; ")
+        }
+        _ => String::new(),
+    }
+}
+
 fn preferences_message(preferences: &Preferences) -> api::Preferences {
     let mut message = api::Preferences::new();
     message.set_theme(preferences.theme.as_str());
     message.set_timestamps(preferences.timestamps.as_str());
     message.set_timezone(preferences.timezone.as_str());
     message.set_start_page(preferences.start_page.as_str());
+    message
+}
+
+/// D37: ListAuditEvents' filters; empty = any.
+struct AuditFilter {
+    principal: String,
+    action: String,
+    outcome: String,
+    text: String,
+}
+
+impl AuditFilter {
+    fn matches(&self, event: &AuditEvent) -> bool {
+        (self.principal.is_empty() || event.principal.to_lowercase().contains(&self.principal))
+            && event.action.starts_with(&self.action)
+            && (self.outcome.is_empty() || event.outcome.as_str() == self.outcome)
+            && (self.text.is_empty()
+                || [&event.target, &event.detail, &event.address]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&self.text)))
+    }
+}
+
+/// Entries read per request at most: a page may come back short, with a
+/// `next_before` to go on.
+const AUDIT_SCAN: usize = 10_000;
+const AUDIT_BATCH: usize = 250;
+
+/// `YYYYMM` of an audit id (`{Unix ms}-…`).
+fn audit_month(id: &str) -> Option<String> {
+    let ms: i64 = id.split('-').next()?.parse().ok()?;
+    chrono::DateTime::from_timestamp_millis(ms).map(regencylib::model::month_of)
+}
+
+fn audit_message(event: AuditEvent) -> api::AuditEvent {
+    let mut message = api::AuditEvent::new();
+    message.set_at(event.at.timestamp_millis());
+    message.set_id(event.id);
+    message.set_principal(event.principal);
+    message.set_via(event.via);
+    message.set_action(event.action);
+    message.set_target(event.target);
+    message.set_outcome(event.outcome.as_str());
+    message.set_detail(event.detail);
+    message.set_address(event.address);
+    message.set_command_id(event.command_id);
     message
 }
 
@@ -555,16 +789,41 @@ impl Regency for Api {
         let started = Instant::now();
         async {
             let message = request.get_ref();
-            let (token, expires_at) = self
+            let username = message.username().to_string();
+            let address = crate::audit::address(&request);
+            let outcome = self
                 .auth
-                .login(
-                    &message.username().to_string(),
-                    &message.password().to_string(),
-                )
-                .await?;
+                .login(&username, &message.password().to_string())
+                .await;
+            let (result, detail) = match &outcome {
+                Ok(LoginOutcome::Session(_, _)) => (AuditOutcome::Ok, String::new()),
+                Ok(LoginOutcome::SecondFactor(_)) => (
+                    AuditOutcome::Ok,
+                    "password accepted, second factor required".to_string(),
+                ),
+                Err(status) => (AuditOutcome::Denied, status.message().to_string()),
+            };
+            self.audit.record(Entry {
+                principal: Principal::user(&username, &[]).display(),
+                via: "password",
+                action: "login",
+                target: String::new(),
+                outcome: result,
+                detail,
+                address: &address,
+                command_id: "",
+            });
             let mut response = api::LoginResponse::new();
-            response.set_token(token);
-            response.set_expires_at(expires_at);
+            match outcome? {
+                LoginOutcome::Session(token, expires_at) => {
+                    response.set_token(token);
+                    response.set_expires_at(expires_at);
+                }
+                LoginOutcome::SecondFactor(ticket) => {
+                    response.set_mfa_required(true);
+                    response.set_mfa_ticket(ticket);
+                }
+            }
             Ok(Response::new(response))
         }
         .instrument(rpc_span("Login"))
@@ -614,13 +873,13 @@ impl Regency for Api {
                 account.as_ref().is_some_and(|u| u.password_hash.is_some())
                     && self.auth.password_login_allowed(&caller.principal.name),
             );
-            profile.set_sessions_after(
-                account
-                    .as_ref()
-                    .and_then(|u| u.sessions_after)
-                    .unwrap_or(0),
-            );
+            profile
+                .set_sessions_after(account.as_ref().and_then(|u| u.sessions_after).unwrap_or(0));
             profile.set_preferences(preferences_message(&self.view.preferences(&principal)));
+            let factor = account.as_ref().and_then(|u| u.mfa.as_ref());
+            profile.set_mfa_available(self.mfa_user(&caller).is_ok() || factor.is_some());
+            profile.set_mfa_enabled(factor.is_some());
+            profile.set_recovery_codes_left(factor.map_or(0, |f| f.recovery_codes.len() as u32));
             Ok(Response::new(profile))
         }
         .instrument(rpc_span("GetProfile"))
@@ -691,10 +950,8 @@ impl Regency for Api {
                     "the new password is the current one",
                 ));
             }
-            if !self.auth.check_password(&name, &current).await {
-                warn!(user = %name, "password change refused: wrong current password");
-                return Err(Status::permission_denied("the current password is wrong"));
-            }
+            self.confirm_password(&caller, "user.credentials", &current)
+                .await?;
             let hash = tokio::task::spawn_blocking(move || hash_secret(&new))
                 .await
                 .map_err(internal)?
@@ -725,6 +982,269 @@ impl Regency for Api {
         .instrument(rpc_span("SignOutOtherSessions"))
         .await
         .pipe(|r| self.done("SignOutOtherSessions", started, r))
+    }
+
+    async fn login_mfa(
+        &self,
+        request: Request<api::LoginMfaRequest>,
+    ) -> Result<Response<api::LoginResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let message = request.get_ref();
+            let address = crate::audit::address(&request);
+            let name = self.auth.ticket_account(&message.ticket().to_string())?;
+            let caller = Caller {
+                principal: Principal::user(&name, &[]),
+                bootstrap: false,
+                via: Via::Session,
+                address: address.clone(),
+            };
+            let factor = match self
+                .auth
+                .check_second_factor(&name, &message.code().to_string())
+            {
+                Ok(factor) => factor,
+                Err(status) => {
+                    self.audit.record(Entry {
+                        principal: caller.principal.display(),
+                        via: "password",
+                        action: "login.mfa",
+                        target: String::new(),
+                        outcome: AuditOutcome::Denied,
+                        detail: status.message().to_string(),
+                        address: &address,
+                        command_id: "",
+                    });
+                    return Err(status);
+                }
+            };
+            // a recovery code is struck off before it opens a session
+            if let Some(hash) = &factor.recovery_code {
+                self.publish_command(
+                    &caller,
+                    &format!("mfa-recovery:{name}:{}", &hash[..16]),
+                    CommandBody::UserMfa {
+                        name: factor.name.clone(),
+                        change: MfaChange::UseRecoveryCode {
+                            code_hash: hash.clone(),
+                        },
+                    },
+                )
+                .await?;
+            }
+            let (token, expires_at) = self.auth.session(&name)?;
+            self.audit.record(Entry {
+                principal: caller.principal.display(),
+                via: "password",
+                action: "login.mfa",
+                target: String::new(),
+                outcome: AuditOutcome::Ok,
+                detail: if factor.recovery_code.is_some() {
+                    "recovery code".to_string()
+                } else {
+                    "authenticator code".to_string()
+                },
+                address: &address,
+                command_id: "",
+            });
+            info!(user = %name, "login");
+            let mut response = api::LoginResponse::new();
+            response.set_token(token);
+            response.set_expires_at(expires_at);
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("LoginMfa"))
+        .await
+        .pipe(|r| self.done("LoginMfa", started, r))
+    }
+
+    async fn begin_mfa_enrollment(
+        &self,
+        request: Request<api::BeginMfaEnrollmentRequest>,
+    ) -> Result<Response<api::BeginMfaEnrollmentResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let user = self.mfa_user(&caller)?;
+            if user.mfa.is_some() {
+                return Err(Status::failed_precondition(
+                    "a second factor is already set up: remove it first",
+                ));
+            }
+            let enrollment = self.auth.begin_enrollment(&user.name)?;
+            let mut response = api::BeginMfaEnrollmentResponse::new();
+            response.set_secret(crate::mfa::base32(&enrollment.secret));
+            response.set_otpauth_uri(crate::mfa::otpauth_uri(
+                "regency",
+                &user.name,
+                &enrollment.secret,
+            ));
+            response.set_enrollment(enrollment.token);
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("BeginMfaEnrollment"))
+        .await
+        .pipe(|r| self.done("BeginMfaEnrollment", started, r))
+    }
+
+    async fn confirm_mfa_enrollment(
+        &self,
+        request: Request<api::ConfirmMfaEnrollmentRequest>,
+    ) -> Result<Response<api::RecoveryCodes>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let user = self.mfa_user(&caller)?;
+            if user.mfa.is_some() {
+                return Err(Status::failed_precondition(
+                    "a second factor is already set up: remove it first",
+                ));
+            }
+            let message = request.get_ref();
+            self.confirm_password(&caller, "user.mfa", &message.current_password().to_string())
+                .await?;
+            let sealed = self.auth.confirm_enrollment(
+                &user.name,
+                &message.enrollment().to_string(),
+                &message.code().to_string(),
+            )?;
+            let enabled_at = chrono::Utc::now().timestamp();
+            self.new_recovery_codes(&caller, &message.command_id().to_string(), |hashes| {
+                MfaChange::Enable(MfaDoc {
+                    totp_secret: sealed,
+                    enabled_at,
+                    recovery_codes: hashes,
+                })
+            })
+            .await
+        }
+        .instrument(rpc_span("ConfirmMfaEnrollment"))
+        .await
+        .pipe(|r| self.done("ConfirmMfaEnrollment", started, r))
+    }
+
+    async fn regenerate_recovery_codes(
+        &self,
+        request: Request<api::RegenerateRecoveryCodesRequest>,
+    ) -> Result<Response<api::RecoveryCodes>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let user = self.mfa_user(&caller)?;
+            if user.mfa.is_none() {
+                return Err(Status::failed_precondition("no second factor is set up"));
+            }
+            let message = request.get_ref();
+            self.confirm_password(&caller, "user.mfa", &message.current_password().to_string())
+                .await?;
+            self.new_recovery_codes(&caller, &message.command_id().to_string(), |hashes| {
+                MfaChange::NewRecoveryCodes {
+                    code_hashes: hashes,
+                }
+            })
+            .await
+        }
+        .instrument(rpc_span("RegenerateRecoveryCodes"))
+        .await
+        .pipe(|r| self.done("RegenerateRecoveryCodes", started, r))
+    }
+
+    async fn disable_mfa(
+        &self,
+        request: Request<api::DisableMfaRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let user = self.mfa_user(&caller)?;
+            if user.mfa.is_none() {
+                return Err(Status::failed_precondition("no second factor is set up"));
+            }
+            let message = request.get_ref();
+            self.confirm_password(&caller, "user.mfa", &message.current_password().to_string())
+                .await?;
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::UserMfa {
+                    name: user.name,
+                    change: MfaChange::Disable,
+                },
+            )
+            .await
+        }
+        .instrument(rpc_span("DisableMfa"))
+        .await
+        .pipe(|r| self.done("DisableMfa", started, r))
+    }
+
+    async fn reset_user_mfa(
+        &self,
+        request: Request<api::ResetUserMfaRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            self.allow(&caller, "user.upsert", &Resource::Settings)?;
+            let message = request.get_ref();
+            let name = message.name().to_string();
+            let user = self
+                .view
+                .user(&name)
+                .ok_or_else(|| Status::not_found("no such account"))?;
+            if user.mfa.is_none() {
+                return Err(Status::failed_precondition(
+                    "this account has no second factor",
+                ));
+            }
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::UserMfa {
+                    name,
+                    change: MfaChange::Disable,
+                },
+            )
+            .await
+        }
+        .instrument(rpc_span("ResetUserMfa"))
+        .await
+        .pipe(|r| self.done("ResetUserMfa", started, r))
+    }
+
+    async fn list_audit_events(
+        &self,
+        request: Request<api::ListAuditEventsRequest>,
+    ) -> Result<Response<api::ListAuditEventsResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            self.allow(&caller, "audit.read", &Resource::Settings)?;
+            let message = request.get_ref();
+            let filter = AuditFilter {
+                principal: message.principal().to_string().to_lowercase(),
+                action: message.action().to_string(),
+                outcome: message.outcome().to_string(),
+                text: message.text().to_string().to_lowercase(),
+            };
+            let limit = match message.limit() {
+                0 => 100,
+                n => n.min(500) as usize,
+            };
+            let before = message.before().to_string();
+            let (events, next_before) = self
+                .audit_page(&filter, (!before.is_empty()).then_some(before), limit)
+                .await?;
+            let mut response = api::ListAuditEventsResponse::new();
+            for event in events {
+                response.events_mut().push(audit_message(event));
+            }
+            response.set_next_before(next_before.unwrap_or_default());
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("ListAuditEvents"))
+        .await
+        .pipe(|r| self.done("ListAuditEvents", started, r))
     }
 
     async fn watch_hosts(
@@ -1604,6 +2124,7 @@ impl Regency for Api {
                 }
                 message.set_disabled(user.disabled);
                 message.set_bootstrap(user.bootstrap);
+                message.set_mfa_enabled(user.mfa.is_some());
                 for token in user.tokens {
                     message.token_ids_mut().push(token.token_id);
                 }
@@ -1711,9 +2232,7 @@ impl Regency for Api {
                 .map(|t| t.host_id.as_str())
                 .collect();
             if !denied.is_empty() {
-                return Err(Status::permission_denied(format!(
-                    "not allowed to {action} {denied:?}"
-                )));
+                return Err(self.refused(&caller, action, format!("{denied:?}")));
             }
             let body = CommandBody::Run(RunCommand {
                 selector,
@@ -2248,8 +2767,9 @@ impl Regency for Api {
                     .unwrap_or_default(),
                 groups: message.groups().iter().map(|g| g.to_string()).collect(),
                 disabled: message.disabled(),
-                bootstrap: existing.is_some_and(|u| u.bootstrap),
+                bootstrap: existing.as_ref().is_some_and(|u| u.bootstrap),
                 sessions_after,
+                mfa: existing.and_then(|u| u.mfa),
             };
             self.upsert_user(&caller, &message.command_id().to_string(), user)
                 .await
@@ -2478,10 +2998,7 @@ impl Regency for Api {
                 .map(|t| t.host_id.as_str())
                 .collect();
             if !denied.is_empty() {
-                return Err(Status::permission_denied(format!(
-                    "not allowed to {} {denied:?}",
-                    actions.join(" + ")
-                )));
+                return Err(self.refused(&caller, &actions.join(" + "), format!("{denied:?}")));
             }
             info!(
                 session_id = %repl_request.info.session_id,

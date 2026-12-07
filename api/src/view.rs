@@ -13,7 +13,8 @@ use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
     AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_POLICIES, DB_STATE, DB_USERS, HostDef,
-    HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc, SourceHeadDoc, UserDoc, jobs_db, month_offset,
+    HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc, SourceHeadDoc, UserDoc, jobs_db,
+    month_offset,
 };
 use regencylib::policy::Authorizer;
 use regencylib::selector::{DefaultPools, HostSelector, conflicting_hosts, resolve};

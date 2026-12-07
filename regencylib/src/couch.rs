@@ -414,6 +414,43 @@ impl Couch {
         Ok(docs)
     }
 
+    /// Documents by id from `start` towards `end` (both included; with
+    /// `descending`, `start` is the higher id), at most `limit`.
+    pub async fn all_docs_range<T: DeserializeOwned>(
+        &self,
+        db: &str,
+        start: &str,
+        end: &str,
+        descending: bool,
+        limit: usize,
+    ) -> Result<Vec<Stored<T>>, CouchError> {
+        let response = self
+            .request(Method::GET, &format!("{}/_all_docs", enc(db)))
+            .query(&[
+                ("include_docs", "true".to_string()),
+                ("descending", descending.to_string()),
+                ("limit", limit.to_string()),
+                ("startkey", serde_json::to_string(start)?),
+                ("endkey", serde_json::to_string(end)?),
+            ])
+            .send()
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let result: ViewResult<Value, Value> = Self::check(response, db).await?.json().await?;
+        let mut docs = Vec::new();
+        for row in result.rows {
+            if let Some(doc) = row.doc {
+                match serde_json::from_value(doc) {
+                    Ok(doc) => docs.push(doc),
+                    Err(e) => warn!(db, id = ?row.id, error = %e, "skipping unreadable document"),
+                }
+            }
+        }
+        Ok(docs)
+    }
+
     /// Create or replace a design document (`_design/<name>`).
     pub async fn put_design(&self, db: &str, name: &str, design: Value) -> Result<(), CouchError> {
         let id = format!("_design/{name}");

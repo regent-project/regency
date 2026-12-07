@@ -21,7 +21,7 @@ use clap::Parser;
 use lapin::message::Delivery;
 use regencylib::amqp::{Handled, consume, first_death, retry_transient};
 use regencylib::couch::Couch;
-use regencylib::messages::{Command, Decoded, LifecycleEvent, TaskHeader, decode_any};
+use regencylib::messages::{Command, CommandBody, Decoded, LifecycleEvent, TaskHeader, decode_any};
 use regencylib::telemetry::{Health, counter, shutdown_signal};
 use regencylib::topology::{
     self, Q_COMMANDS_RECORDER, Q_DEAD, Q_LIFECYCLE_RECORDER, Q_OUTCOMES_RECORDER, Q_STATUS_RECORDER,
@@ -345,7 +345,16 @@ async fn on_command(context: &Context, delivery: Delivery) -> Handled {
             "command",
             &context.cancel,
             |e: &CommandError| matches!(e, CommandError::Couch(c) if is_transient(c)),
-            || commands::apply(&context.writer.couch, &command),
+            || async {
+                match &command.body {
+                    CommandBody::AuditRecord(event) => context
+                        .writer
+                        .audit(event)
+                        .await
+                        .map_err(CommandError::Couch),
+                    _ => commands::apply(&context.writer.couch, &command).await,
+                }
+            },
         )
         .await;
         match report {

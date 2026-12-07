@@ -18,6 +18,7 @@ use tonic::Status;
 use tracing::{info, warn};
 
 use crate::config::OidcProvider;
+use crate::mfa::{self, SecretBox};
 use crate::view::View;
 
 pub use regencylib::passwords::{hash as hash_secret, verify as verify_secret};
@@ -28,6 +29,8 @@ pub struct Caller {
     pub principal: Principal,
     pub bootstrap: bool,
     pub via: Via,
+    /// Client address, for the audit log (D37).
+    pub address: String,
 }
 
 /// How a caller proved who it is.
@@ -59,6 +62,47 @@ struct SessionClaims {
     iat: i64,
 }
 
+/// D37: a password checked, the second factor still to come.
+const MFA_AUDIENCE: &str = "regency-mfa";
+const MFA_TICKET_SEC: i64 = 300;
+/// D37: a TOTP secret shown to its user, not yet confirmed.
+const MFA_ENROLL_AUDIENCE: &str = "regency-mfa-enroll";
+const MFA_ENROLL_SEC: i64 = 600;
+/// D37: wrong second factors allowed per account and replica in
+/// [`MFA_WINDOW`].
+const MFA_ATTEMPTS: u32 = 5;
+const MFA_WINDOW: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EnrollClaims {
+    sub: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    /// The secret, sealed as it will be stored.
+    secret: String,
+}
+
+/// What a password login gives.
+pub enum LoginOutcome {
+    Session(String, i64),
+    /// D37: a ticket for `LoginMfa`.
+    SecondFactor(String),
+}
+
+/// A second factor accepted.
+pub struct SecondFactor {
+    pub name: String,
+    /// The recovery code used (its hash), to be struck off.
+    pub recovery_code: Option<String>,
+}
+
+/// D37: a TOTP enrollment in progress.
+pub struct Enrollment {
+    pub secret: Vec<u8>,
+    pub token: String,
+}
+
 struct OidcState {
     config: OidcProvider,
     keys: Mutex<Option<(JwkSet, Instant)>>,
@@ -75,6 +119,11 @@ pub struct Authenticator {
     verified_tokens: Mutex<HashMap<[u8; 32], (String, Instant)>>,
     /// D19 external level.
     level: Level,
+    secret_box: SecretBox,
+    /// D37: wrong second factors (count, first at) per account.
+    mfa_failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// D37: last TOTP step accepted per account (no replay on this replica).
+    totp_used: Mutex<HashMap<String, i64>>,
 }
 
 const TOKEN_CACHE: Duration = Duration::from_secs(300);
@@ -88,6 +137,7 @@ impl Authenticator {
         bootstrap_admin: String,
         oidc: Vec<OidcProvider>,
         level: Level,
+        secret_box: SecretBox,
     ) -> Self {
         Self {
             view,
@@ -104,6 +154,9 @@ impl Authenticator {
             http: reqwest::Client::new(),
             verified_tokens: Mutex::new(HashMap::new()),
             level,
+            secret_box,
+            mfa_failures: Mutex::new(HashMap::new()),
+            totp_used: Mutex::new(HashMap::new()),
         }
     }
 
@@ -121,6 +174,7 @@ impl Authenticator {
         };
         Ok(Caller {
             via,
+            address: String::new(),
             bootstrap: user.bootstrap
                 && kind == PrincipalKind::User
                 && name == self.bootstrap_admin,
@@ -137,8 +191,8 @@ impl Authenticator {
         self.level < Level::Hardened || username == self.bootstrap_admin
     }
 
-    /// Password login → session token.
-    pub async fn login(&self, username: &str, password: &str) -> Result<(String, i64), Status> {
+    /// Password login → session token, or a ticket for the second factor.
+    pub async fn login(&self, username: &str, password: &str) -> Result<LoginOutcome, Status> {
         if !self.password_login_allowed(username) {
             return Err(Status::permission_denied(
                 "password login is disabled at security level 3: use OIDC or an API token",
@@ -148,9 +202,139 @@ impl Authenticator {
             warn!(user = username, "login refused");
             return Err(Status::unauthenticated("invalid username or password"));
         }
-        let session = self.session(username)?;
+        if self.view.user(username).is_some_and(|u| u.mfa.is_some()) {
+            let now = chrono::Utc::now().timestamp();
+            let ticket = self
+                .sessions
+                .sign(&SessionClaims {
+                    sub: username.to_string(),
+                    aud: MFA_AUDIENCE.to_string(),
+                    exp: now + MFA_TICKET_SEC,
+                    iat: now,
+                })
+                .map_err(|e| Status::internal(e.to_string()))?;
+            info!(user = username, "password accepted, second factor required");
+            return Ok(LoginOutcome::SecondFactor(ticket));
+        }
+        let (token, expires_at) = self.session(username)?;
         info!(user = username, "login");
-        Ok(session)
+        Ok(LoginOutcome::Session(token, expires_at))
+    }
+
+    /// D37: the account a `Login` ticket was issued to.
+    pub fn ticket_account(&self, ticket: &str) -> Result<String, Status> {
+        self.sessions
+            .verify::<SessionClaims>(ticket, MFA_AUDIENCE)
+            .map(|claims| claims.sub)
+            .map_err(|_| Status::unauthenticated("sign-in expired, enter your password again"))
+    }
+
+    /// D37: check a TOTP code or a recovery code of `name` (an enabled local
+    /// user with a second factor), with a per-account attempt limit.
+    pub fn check_second_factor(&self, name: &str, code: &str) -> Result<SecondFactor, Status> {
+        {
+            let mut failures = self.mfa_failures.lock().expect("mfa failures");
+            if let Some((count, since)) = failures.get(name).copied() {
+                if since.elapsed() >= MFA_WINDOW {
+                    failures.remove(name);
+                } else if count >= MFA_ATTEMPTS {
+                    return Err(Status::resource_exhausted(
+                        "too many wrong codes: wait a few minutes",
+                    ));
+                }
+            }
+        }
+        let refused = |reason: &str| {
+            let mut failures = self.mfa_failures.lock().expect("mfa failures");
+            let entry = failures
+                .entry(name.to_string())
+                .or_insert((0, Instant::now()));
+            entry.0 += 1;
+            warn!(user = name, reason, "second factor refused");
+            Status::unauthenticated("wrong code")
+        };
+        let user = self
+            .view
+            .user(name)
+            .filter(|u| u.account == AccountKind::User && !u.disabled)
+            .ok_or_else(|| refused("no such account"))?;
+        let factor = user
+            .mfa
+            .as_ref()
+            .ok_or_else(|| refused("no second factor"))?;
+        let recovery_code = if mfa::looks_like_totp(code) {
+            let secret = self
+                .secret_box
+                .open(&factor.totp_secret)
+                .ok_or_else(|| refused("TOTP secret unreadable (api.session_key changed?)"))?;
+            let step = mfa::matching_step(&secret, code, chrono::Utc::now().timestamp())
+                .ok_or_else(|| refused("wrong TOTP code"))?;
+            let mut used = self.totp_used.lock().expect("totp used");
+            if used.get(name).is_some_and(|last| step <= *last) {
+                drop(used);
+                return Err(refused("TOTP code already used"));
+            }
+            used.insert(name.to_string(), step);
+            None
+        } else {
+            let hash = mfa::recovery_hash(code);
+            if !factor.recovery_codes.contains(&hash) {
+                return Err(refused("unknown recovery code"));
+            }
+            Some(hash)
+        };
+        self.mfa_failures.lock().expect("mfa failures").remove(name);
+        Ok(SecondFactor {
+            name: name.to_string(),
+            recovery_code,
+        })
+    }
+
+    /// D37: a new TOTP secret for `name`, carried sealed in a short-lived
+    /// token until a first code confirms it.
+    pub fn begin_enrollment(&self, name: &str) -> Result<Enrollment, Status> {
+        let secret = mfa::new_secret();
+        let now = chrono::Utc::now().timestamp();
+        let token = self
+            .sessions
+            .sign(&EnrollClaims {
+                sub: name.to_string(),
+                aud: MFA_ENROLL_AUDIENCE.to_string(),
+                exp: now + MFA_ENROLL_SEC,
+                iat: now,
+                secret: self.secret_box.seal(&secret),
+            })
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Enrollment { secret, token })
+    }
+
+    /// D37: the sealed secret of an enrollment of `name` once `code` matches
+    /// it.
+    pub fn confirm_enrollment(
+        &self,
+        name: &str,
+        token: &str,
+        code: &str,
+    ) -> Result<String, Status> {
+        let claims = self
+            .sessions
+            .verify::<EnrollClaims>(token, MFA_ENROLL_AUDIENCE)
+            .ok()
+            .filter(|claims| claims.sub == name)
+            .ok_or_else(|| Status::failed_precondition("enrollment expired: start again"))?;
+        let secret = self
+            .secret_box
+            .open(&claims.secret)
+            .ok_or_else(|| Status::failed_precondition("enrollment expired: start again"))?;
+        let step =
+            mfa::matching_step(&secret, code, chrono::Utc::now().timestamp()).ok_or_else(|| {
+                Status::invalid_argument("wrong code: check the clock of your device")
+            })?;
+        self.totp_used
+            .lock()
+            .expect("totp used")
+            .insert(name.to_string(), step);
+        Ok(claims.secret)
     }
 
     /// The password of an enabled local user, at the hashing cost whatever
@@ -208,6 +392,7 @@ impl Authenticator {
                     principal: Principal::user(&self.bootstrap_admin, &[]),
                     bootstrap: true,
                     via: Via::Anonymous,
+                    address: String::new(),
                 });
             }
             return Err(Status::unauthenticated("missing authorization metadata"));
@@ -373,6 +558,7 @@ impl Authenticator {
             },
             bootstrap: false,
             via: Via::Oidc,
+            address: String::new(),
         })
     }
 }

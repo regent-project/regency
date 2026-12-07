@@ -228,6 +228,20 @@ pub fn UsersConfig() -> impl IntoView {
             set_timeout(reload, RELOAD_AFTER);
         });
     };
+    let reset_mfa = move |name: String| {
+        spawn_local(async move {
+            let request = api::ResetUserMfaRequest {
+                command_id: command_id("mfa-reset"),
+                name: name.clone(),
+            };
+            let result = client()
+                .reset_user_mfa(authed(request, &session.token()))
+                .await
+                .map(|_| format!("{name}: two-factor authentication removed"));
+            report(message, session, result);
+            set_timeout(reload, RELOAD_AFTER);
+        });
+    };
     let delete_user = move |name: String| {
         spawn_local(async move {
             let request = api::DeleteUserRequest {
@@ -331,7 +345,7 @@ pub fn UsersConfig() -> impl IntoView {
         </Show>
         <table>
             <thead><tr>
-                <th>"Name"</th><th>"Kind"</th><th>"Groups"</th><th>"State"</th><th>"API tokens"</th><th></th>
+                <th>"Name"</th><th>"Kind"</th><th>"Groups"</th><th>"State"</th><th>"2FA"</th><th>"API tokens"</th><th></th>
             </tr></thead>
             <tbody>
                 <For each=move || users.get() key=|u| format!("{u:?}") let:user>
@@ -340,7 +354,8 @@ pub fn UsersConfig() -> impl IntoView {
                         let disabled = user.disabled;
                         let bootstrap = user.bootstrap;
                         let (to_edit, to_toggle) = (user.clone(), user.clone());
-                        let (token_for, delete_name) = (name.clone(), name.clone());
+                        let (token_for, delete_name, mfa_name) = (name.clone(), name.clone(), name.clone());
+                        let mfa = user.mfa_enabled;
                         let tokens = user.token_ids.iter().map(|token_id| {
                             let (account, token_id) = (name.clone(), token_id.clone());
                             let label = token_id.clone();
@@ -373,6 +388,13 @@ pub fn UsersConfig() -> impl IntoView {
                                 } else {
                                     view! { <span class="badge compliant">"Enabled"</span> }.into_any()
                                 }}</td>
+                                <td>{if mfa {
+                                    view! { <span class="badge compliant" title="Signs in with a code from an authenticator app">"On"</span> }.into_any()
+                                } else if user.service_account {
+                                    view! { <span class="muted">"—"</span> }.into_any()
+                                } else {
+                                    view! { <span class="muted">"Off"</span> }.into_any()
+                                }}</td>
                                 <td><div class="chip-line">
                                     {tokens}
                                     {no_token.then(|| view! { <span class="muted">"none"</span> })}
@@ -387,6 +409,15 @@ pub fn UsersConfig() -> impl IntoView {
                                         crate::ux::confirm_then(ask, move || upsert_user(session, message, toggle_request(&user, !disabled), || {}, reload));
                                     }>{if disabled { "Enable" } else { "Disable" }}</button>
                                     <button title="Create an API token for this account" on:click=move |_| create_token(token_for.clone())>"New API token"</button>
+                                    {mfa.then(|| view! {
+                                        <button title="For a user who lost their authenticator app and recovery codes" on:click=move |_| {
+                                            let name = mfa_name.clone();
+                                            crate::ux::confirm_then(
+                                                Ask::danger("Reset two-factor authentication?", format!("Remove the second factor of {name}? They sign in with their password only, until they set it up again. Make sure the request really comes from them."), "Reset"),
+                                                move || reset_mfa(name),
+                                            );
+                                        }>"Reset 2FA"</button>
+                                    })}
                                     {(!bootstrap).then(|| view! {
                                         <button on:click=move |_| {
                                             let name = delete_name.clone();

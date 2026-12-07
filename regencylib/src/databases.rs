@@ -6,7 +6,7 @@
 //! | Role | Gets |
 //! |---|---|
 //! | `regency_recorder` | admin of every regency database (only writer, D8); creating and dropping monthly databases needs CouchDB **server admin** (a CouchDB limitation) |
-//! | `regency_api` | reads settings, users, policies, catalog, state, jobs, reports |
+//! | `regency_api` | reads settings, users, policies, catalog, state, jobs, reports, audit (D37) |
 //! | `regency_scheduler` | reads schedules, policies, catalog |
 //! | `regency_agent_gateway` | reads settings (deny list), state (pins) |
 //! | `regency_sourcesync` | reads catalog |
@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use crate::couch::{Couch, CouchError};
 use crate::model::{
-    DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS, JOBS_PREFIX,
-    OUTCOMES_PREFIX,
+    AUDIT_PREFIX, DB_CATALOG, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS,
+    JOBS_PREFIX, OUTCOMES_PREFIX,
 };
 
 pub const ROLE_RECORDER: &str = "regency_recorder";
@@ -45,7 +45,12 @@ pub fn reader_roles(db: &str) -> Vec<&'static str> {
             ROLE_SOURCESYNC,
             ROLE_RUNNER,
         ],
-        db if db.starts_with(JOBS_PREFIX) || db.starts_with(OUTCOMES_PREFIX) => vec![ROLE_API],
+        db if db.starts_with(JOBS_PREFIX)
+            || db.starts_with(OUTCOMES_PREFIX)
+            || db.starts_with(AUDIT_PREFIX) =>
+        {
+            vec![ROLE_API]
+        }
         _ => vec![],
     }
 }

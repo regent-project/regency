@@ -263,6 +263,7 @@ impl Init<'_> {
                 disabled: false,
                 bootstrap: true,
                 sessions_after: None,
+                mfa: None,
             };
             match couch
                 .put(DB_USERS, &Stored::new(user_doc_id(&bootstrap.name), user))

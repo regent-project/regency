@@ -30,6 +30,17 @@ service Regency {
   // answers a new session token for this one.
   rpc ChangePassword(ChangePasswordRequest) returns (LoginResponse);
   rpc SignOutOtherSessions(SignOutOtherSessionsRequest) returns (LoginResponse);
+  // D37: second factor (TOTP + recovery codes) of local users. A Login of an
+  // account with one answers `mfa_required` and a ticket for LoginMfa.
+  rpc LoginMfa(LoginMfaRequest) returns (LoginResponse);
+  rpc BeginMfaEnrollment(BeginMfaEnrollmentRequest) returns (BeginMfaEnrollmentResponse);
+  rpc ConfirmMfaEnrollment(ConfirmMfaEnrollmentRequest) returns (RecoveryCodes);
+  rpc RegenerateRecoveryCodes(RegenerateRecoveryCodesRequest) returns (RecoveryCodes);
+  rpc DisableMfa(DisableMfaRequest) returns (Accepted);
+  // An admin removes a user's second factor (action user.upsert).
+  rpc ResetUserMfa(ResetUserMfaRequest) returns (Accepted);
+  // D37: the audit log, newest first (action audit.read).
+  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
 
   // --- live view: snapshot, then updates (server streaming)
   rpc WatchHosts(WatchHostsRequest) returns (stream HostEvent);
@@ -125,6 +136,79 @@ message LoginRequest {
 message LoginResponse {
   string token = 1;
   int64 expires_at = 2;  // Unix seconds
+  // D37: no token yet; send a code with the ticket to LoginMfa
+  bool mfa_required = 3;
+  string mfa_ticket = 4;
+}
+
+message LoginMfaRequest {
+  string ticket = 1;
+  // a TOTP code (6 digits) or a recovery code
+  string code = 2;
+}
+
+message BeginMfaEnrollmentRequest {}
+
+message BeginMfaEnrollmentResponse {
+  string secret = 1;       // base32, for typing into an app
+  string otpauth_uri = 2;  // for a QR code
+  string enrollment = 3;   // to send back with the first code (10 min)
+}
+
+message ConfirmMfaEnrollmentRequest {
+  string command_id = 1;
+  string enrollment = 2;
+  string code = 3;
+  string current_password = 4;
+}
+
+// Shown once; only their hashes are kept.
+message RecoveryCodes {
+  repeated string codes = 1;
+}
+
+message RegenerateRecoveryCodesRequest {
+  string command_id = 1;
+  string current_password = 2;
+}
+
+message DisableMfaRequest {
+  string command_id = 1;
+  string current_password = 2;
+}
+
+message ResetUserMfaRequest {
+  string command_id = 1;
+  string name = 2;
+}
+
+message ListAuditEventsRequest {
+  // an event id from a previous page: events before it; empty = newest
+  string before = 1;
+  uint32 limit = 2;  // default 100, at most 500
+  string principal = 3;  // part of the principal
+  string action = 4;     // start of the action
+  string outcome = 5;    // ok | denied | failed, empty = any
+  string text = 6;       // part of the target, detail or address
+}
+
+message AuditEvent {
+  string id = 1;
+  int64 at = 2;  // Unix ms
+  string principal = 3;
+  string via = 4;
+  string action = 5;
+  string target = 6;
+  string outcome = 7;
+  string detail = 8;
+  string address = 9;
+  string command_id = 10;
+}
+
+message ListAuditEventsResponse {
+  repeated AuditEvent events = 1;
+  // `before` of the next page; empty when the retained log is exhausted
+  string next_before = 2;
 }
 
 message WhoAmIRequest {}
@@ -161,6 +245,10 @@ message Profile {
   bool password_change = 7;
   Preferences preferences = 8;
   int64 sessions_after = 9;  // Unix seconds, 0 = never reset
+  // D37: a second factor can be set up (local user signed in with a password)
+  bool mfa_available = 10;
+  bool mfa_enabled = 11;
+  uint32 recovery_codes_left = 12;
 }
 
 message SetPreferencesRequest {
@@ -573,6 +661,7 @@ message User {
   bool disabled = 4;
   bool bootstrap = 5;
   repeated string token_ids = 6;
+  bool mfa_enabled = 7;  // D37
 }
 
 message ListUsersResponse {
