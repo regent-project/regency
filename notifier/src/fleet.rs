@@ -370,15 +370,11 @@ impl Fleet {
             return false;
         }
         let assignments = assignments_of(&labels, &self.assignment_defs);
-        if !subscription.assignments.is_empty()
-            && !subscription
+        subscription.assignments.is_empty()
+            || subscription
                 .assignments
                 .iter()
                 .any(|a| assignments.contains(a))
-        {
-            return false;
-        }
-        true
     }
 
     /// The subscriptions told of `event` (Apply started: once per origin

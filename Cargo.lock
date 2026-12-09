@@ -6531,7 +6531,6 @@ dependencies = [
 name = "regency-aio"
 version = "0.12.0"
 dependencies = [
- "anyhow",
  "chrono",
  "clap",
  "libc",
