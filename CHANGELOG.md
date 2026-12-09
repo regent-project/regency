@@ -261,6 +261,8 @@ Test messages of a rule (*Test* button) are sent at once.
 - *Administration → Secrets*: every secret reference in use and where.
 - Jobs page: *Views*, and its filters in the URL.
 - Notifications: *Test* button per rule.
+- Masthead: with a run in progress or many states shown, the run's text
+  is shortened instead of covering the jobs chart and the user menu.
 
 ## all-in-one
 

@@ -5,3 +5,5 @@
 /dev/secrets
 # Local `[patch]` against an unpublished regent-sdk: never committed
 .cargo/config.toml
+/dev/rec/node_modules/
+/dev/rec/package-lock.json

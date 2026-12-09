@@ -1,0 +1,20 @@
+// A screenshot of a page of the lab, signed in: node shot.mjs <path> <file>
+import { chromium } from 'playwright-core';
+import { readFileSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+const [path = '/', file = '../../target/rec/shot.png', url = 'http://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin'] = process.argv.slice(2);
+const root = `${homedir()}/.cache/ms-playwright`;
+const dir = readdirSync(root).filter((d) => d.startsWith('chromium-')).sort().pop();
+const browser = await chromium.launch({ executablePath: join(root, dir, 'chrome-linux64', 'chrome') });
+const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, colorScheme: 'dark' });
+await page.goto(url);
+await page.getByPlaceholder('Username').fill('admin');
+await page.getByPlaceholder('Password').fill(readFileSync(passwordFile, 'utf8').trim());
+await page.getByRole('button', { name: 'Sign in' }).click();
+await page.waitForTimeout(4000);
+if (path !== '/') await page.goto(url + path);
+await page.waitForTimeout(8000);
+await page.screenshot({ path: file });
+console.log(await page.evaluate(() => document.querySelector('header.topbar')?.innerText.replace(/\s+/g, ' ')));
+await browser.close();

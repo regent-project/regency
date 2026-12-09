@@ -345,13 +345,15 @@ pub fn Presence() -> impl IntoView {
         <Show when=move || !running.with(Vec::is_empty)>
             <a href="/activity" class="presence running">
                 <span class="presence-dot"></span>
-                {move || {
-                    let list = running.get();
-                    match list.as_slice() {
-                        [one] => format!("{}: {}", who(&one.principal), what(one)),
-                        many => format!("{} runs in progress", many.len()),
-                    }
-                }}
+                <span class="presence-text">
+                    {move || {
+                        let list = running.get();
+                        match list.as_slice() {
+                            [one] => format!("{}: {}", who(&one.principal), what(one)),
+                            many => format!("{} runs in progress", many.len()),
+                        }
+                    }}
+                </span>
                 <span class="presence-tip" role="tooltip">
                     {move || running.get().into_iter().take(8).map(|e| view! {
                         <span class="presence-line"><b>{who(&e.principal)}</b>" "{what(&e)}<span class="muted">" · "{progress(&e)}</span></span>

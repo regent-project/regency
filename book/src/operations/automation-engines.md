@@ -10,7 +10,7 @@ Every host is checked by one **automation engine**:
 The map, the hover tip and the host panel show each host's engine as a
 badge: **R** (Regent) or **A** (Ansible).
 
-![regency with the Ansible engine: the Git source's desired states are two Ansible roles (hardening, webapp) with their vars; a new assignment selects role="frontend": 70 matching hosts bound to Ansible, 512 of another engine greyed out; its stack runs hardening then webapp, with the merged vars and where each comes from. On the map its hosts, marked A, are never checked; an Assess runs ansible-playbook in check mode, one host's tasks streaming live, and ends with compliant, not compliant and partially assessed hosts; an Apply makes them all green (both sped up); the fixed host's panel lists each Ansible task of its run](../images/demo-ansible.gif)
+![regency with the Ansible engine: the Git source's desired states are two Ansible roles (hardening, webapp) with their vars; a new assignment selects role=frontend: 71 matching hosts bound to Ansible, 514 of another engine greyed out; its stack runs hardening then webapp, with the merged vars and where each comes from. On the map its hosts are never checked; an Assess runs ansible-playbook in check mode, a running host picked in the run panel streams its tasks live, and it ends with compliant, not compliant and partially assessed hosts; an Apply makes them green (both sped up); zoomed in, every host carries its A engine badge, and the commented host's panel lists each Ansible task of its run](../images/demo-ansible.gif)
 
 ## Binding hosts and assignments
 

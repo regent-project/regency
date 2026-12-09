@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "Recording of the documentation's GIFs (see README.md)",
+  "dependencies": {
+    "playwright-core": "^1.65.2"
+  }
+}

@@ -155,7 +155,7 @@ a:hover { color: var(--accent-strong); text-decoration: underline; }
    narrower screens (1280 px laptops) the jobs label, the chart's window
    choice and the user name give way */
 .topbar .stats:not(.jobs-stats) { flex: none; }
-.topbar .jobs-stats { flex: 0 1 auto; min-width: 0; }
+.topbar .jobs-stats { flex: 0 1 auto; min-width: 0; overflow-x: clip; overflow-y: visible; }
 .job-chart.compact { min-width: 0; }
 .job-chart.compact .job-chart-box { flex: 0 1 220px; min-width: 60px; width: auto; }
 @media (max-width: 1440px) {
@@ -1006,6 +1006,9 @@ time.ts { white-space: nowrap; cursor: help; }
 .presence svg { width: 15px; height: 15px; }
 .presence.freeze { border-color: color-mix(in srgb, var(--warn) 60%, var(--panel)); color: var(--warn); font-weight: 600; }
 .presence.approvals { border-color: color-mix(in srgb, var(--apply) 50%, var(--panel)); color: var(--apply); font-weight: 600; }
+/* the presence gives way first in a full masthead: its text is cut, never the jobs chart */
+.topbar .presence.running { flex: 0 10 auto; min-width: 3rem; }
+.presence-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .presence-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--job); flex: none; }
 .presence-tip { display: none; position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; flex-direction: column; gap: .3rem; min-width: 18rem; padding: .6rem .75rem; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: var(--shadow-lg); white-space: normal; }
 .presence:hover .presence-tip, .presence:focus-visible .presence-tip { display: flex; }
