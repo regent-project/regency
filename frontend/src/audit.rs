@@ -163,7 +163,13 @@ pub fn AuditLog() -> impl IntoView {
                         <td><code>{event.action.clone()}</code></td>
                         <td>{event.target.clone()}</td>
                         <td><span class=outcome_class(&event.outcome)>{humanize(&event.outcome)}</span></td>
-                        <td class="muted">{event.detail.clone()}</td>
+                        <td class="muted">{event.detail.clone()}
+                            {(!event.before.is_empty() || !event.after.is_empty()).then(|| crate::ux::labelled_diff(
+                                &event.before,
+                                &event.after,
+                                "Change",
+                                false,
+                            ))}</td>
                         <td class="nowrap muted">{event.address.clone()}</td>
                     </tr>
                 </For>

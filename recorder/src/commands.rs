@@ -320,7 +320,40 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 None => user.bootstrap && issuer.starts_with("service:"),
             };
             // D37: the second factor changes through user.mfa only
-            user.mfa = existing.and_then(|stored| stored.doc.mfa);
+            user.mfa = existing.as_ref().and_then(|stored| stored.doc.mfa.clone());
+            // D39: password age and history follow the stored hash; last uses
+            // of tokens only move forward
+            match existing.map(|stored| stored.doc) {
+                Some(stored) => {
+                    if stored.password_hash != user.password_hash {
+                        user.password_history = regencylib::identity::push_history(
+                            &stored.password_history,
+                            stored.password_hash.as_deref(),
+                        );
+                        user.password_changed_at = user
+                            .password_hash
+                            .as_ref()
+                            .map(|_| command.issued_at.timestamp());
+                    } else {
+                        user.password_history = stored.password_history;
+                        user.password_changed_at = stored.password_changed_at;
+                    }
+                    for token in &mut user.tokens {
+                        if let Some(before) =
+                            stored.tokens.iter().find(|t| t.token_id == token.token_id)
+                        {
+                            token.last_used = token.last_used.max(before.last_used);
+                        }
+                    }
+                }
+                None => {
+                    user.password_history = Vec::new();
+                    user.password_changed_at = user
+                        .password_hash
+                        .as_ref()
+                        .map(|_| command.issued_at.timestamp());
+                }
+            }
             if put_if_changed(couch, DB_USERS, &id, &user).await? {
                 info!(user = %user.name, disabled = user.disabled, "account written");
             }
@@ -354,8 +387,17 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             if user.account != AccountKind::User {
                 return refuse("service accounts have no password");
             }
-            if let Some(hash) = password_hash {
+            if let Some(hash) = password_hash
+                && user.password_hash.as_ref() != Some(hash)
+            {
+                // D39
+                user.password_history = regencylib::identity::push_history(
+                    &user.password_history,
+                    user.password_hash.as_deref(),
+                );
                 user.password_hash = Some(hash.clone());
+                user.password_changed_at = Some(command.issued_at.timestamp());
+                user.must_change_password = false;
             }
             user.sessions_after = Some(user.sessions_after.unwrap_or(0).max(*sessions_after));
             if put_if_changed(couch, DB_USERS, &user_doc_id(name), &user).await? {
@@ -386,6 +428,24 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             if put_if_changed(couch, DB_USERS, &user_doc_id(name), &user).await? {
                 info!(user = %name, enabled = user.mfa.is_some(), "second factor written");
             }
+        }
+        CommandBody::UserTokenUsed { name, token_id, at } => {
+            // D39: recorded by api with the token's own account as issuer
+            if Principal::parse(issuer).is_none_or(|p| p.name != *name) {
+                return refuse("a token's use is recorded under its own account");
+            }
+            let Some(stored) = couch.get::<UserDoc>(DB_USERS, &user_doc_id(name)).await? else {
+                return Ok(());
+            };
+            let mut user = stored.doc;
+            let Some(token) = user.tokens.iter_mut().find(|t| t.token_id == *token_id) else {
+                return Ok(());
+            };
+            if token.last_used.is_some_and(|last| last >= *at) {
+                return Ok(());
+            }
+            token.last_used = Some(*at);
+            put_if_changed(couch, DB_USERS, &user_doc_id(name), &user).await?;
         }
         CommandBody::AuditRecord(_) => {
             return refuse("audit events are written by the writer");
@@ -462,6 +522,20 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
         CommandBody::SubscriptionDelete { subscription_id } => {
             if delete_doc(couch, DB_COLLAB, &subscription_doc_id(subscription_id)).await? {
                 info!(subscription_id = %subscription_id, "subscription deleted");
+            }
+        }
+        CommandBody::SubscriptionTest { subscription_id } => {
+            // D39: api checked notification.manage
+            let test = regencylib::collab::SubscriptionTest {
+                kind: "subscription_test".to_string(),
+                subscription_id: subscription_id.clone(),
+                requested_by: issuer.to_string(),
+                at: command.issued_at,
+                command_id: command.command_id.clone(),
+            };
+            let id = regencylib::collab::subscription_test_doc_id(subscription_id);
+            if put_if_changed(couch, DB_COLLAB, &id, &test).await? {
+                info!(subscription_id = %subscription_id, "test message requested");
             }
         }
         CommandBody::ApprovalRequest(approval) => {

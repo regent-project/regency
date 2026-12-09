@@ -78,6 +78,9 @@ async fn backend_authenticates_authorizes_and_streams() {
                     bootstrap: false,
                     sessions_after: None,
                     mfa: None,
+                    password_changed_at: None,
+                    password_history: Vec::new(),
+                    must_change_password: false,
                 },
             ),
         )
@@ -1037,6 +1040,130 @@ external = 1
             .unwrap_err()
             .code(),
         tonic::Code::PermissionDenied
+    );
+
+    // D39: a password set by an admin is changed first; lockout; token scopes
+    let bob = unique("bob");
+    let now = chrono::Utc::now().timestamp();
+    let token_hash = |token_id: &str, secret: &str, expires_at, scope| TokenHash {
+        token_id: token_id.to_string(),
+        hash: regencylib::passwords::hash(secret).unwrap(),
+        name: "ci".to_string(),
+        created_at: Some(now - 100),
+        expires_at,
+        scope,
+        last_used: None,
+    };
+    couch
+        .put(
+            DB_USERS,
+            &Stored::new(
+                user_doc_id(&bob),
+                UserDoc {
+                    name: bob.clone(),
+                    account: AccountKind::User,
+                    password_hash: Some(regencylib::passwords::hash("bob-password-123").unwrap()),
+                    tokens: vec![
+                        token_hash(
+                            "ro",
+                            "read-only-secret",
+                            None,
+                            regencylib::identity::TokenScope::Read,
+                        ),
+                        token_hash(
+                            "old",
+                            "expired-secret",
+                            Some(now - 10),
+                            regencylib::identity::TokenScope::Full,
+                        ),
+                    ],
+                    groups: BTreeSet::from(["operators".to_string()]),
+                    disabled: false,
+                    bootstrap: false,
+                    sessions_after: None,
+                    mfa: None,
+                    password_changed_at: Some(now),
+                    password_history: Vec::new(),
+                    must_change_password: true,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut login = api::LoginRequest::new();
+    login.set_username(bob.as_str());
+    login.set_password("bob-password-123");
+    let mut signed_in = None;
+    for _ in 0..50 {
+        if let Ok(response) = client.login(login.clone()).await {
+            signed_in = Some(response.into_inner());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let signed_in = signed_in.expect("bob signs in");
+    assert_eq!(signed_in.pending_step().to_string(), "change_password");
+    let bob_session = signed_in.token().to_string();
+    let refused = client
+        .get_settings(authed(api::GetSettingsRequest::new(), &bob_session))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    assert!(refused.message().contains("pending step"), "{refused:?}");
+    let profile = client
+        .get_profile(authed(api::GetProfileRequest::new(), &bob_session))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(profile.pending_step().to_string(), "change_password");
+    let me = client
+        .who_am_i(authed(api::WhoAmIRequest::new(), &bob_session))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(me.pending_step().to_string(), "change_password");
+
+    let read_only = format!("rgt_{bob}.ro.read-only-secret");
+    client
+        .who_am_i(authed(api::WhoAmIRequest::new(), &read_only))
+        .await
+        .unwrap();
+    let mut request = api::SetPreferencesRequest::new();
+    request.set_command_id(unique("c"));
+    request.set_preferences(api::Preferences::new());
+    assert_eq!(
+        client
+            .set_preferences(authed(request, &read_only))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .who_am_i(authed(
+                api::WhoAmIRequest::new(),
+                &format!("rgt_{bob}.old.expired-secret")
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+
+    let mut wrong = api::LoginRequest::new();
+    wrong.set_username(bob.as_str());
+    wrong.set_password("not-bob-password");
+    for _ in 0..regencylib::identity::DEFAULT_LOCKOUT_FAILURES {
+        assert_eq!(
+            client.login(wrong.clone()).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+    }
+    assert_eq!(
+        client.login(login.clone()).await.unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "locked even with the right password"
     );
 
     // gRPC-Web over HTTP/1.1 (browsers, D14)

@@ -117,6 +117,8 @@ service Regency {
   rpc ListSubscriptions(ListSubscriptionsRequest) returns (ListSubscriptionsResponse);
   rpc UpsertSubscription(UpsertSubscriptionRequest) returns (Accepted);
   rpc DeleteSubscription(DeleteSubscriptionRequest) returns (Accepted);
+  // D39: send a test message through a rule (the notifier sends it)
+  rpc TestSubscription(TestSubscriptionRequest) returns (Accepted);
   // Applies asked during a change freeze (apply.approve on every host)
   rpc ListApprovals(ListApprovalsRequest) returns (ListApprovalsResponse);
   rpc DecideApproval(DecideApprovalRequest) returns (Accepted);
@@ -161,6 +163,9 @@ message LoginResponse {
   // D37: no token yet; send a code with the ticket to LoginMfa
   bool mfa_required = 3;
   string mfa_ticket = 4;
+  // D39: the session may only finish setting the account up:
+  // change_password or set_up_second_factor (empty = none)
+  string pending_step = 5;
 }
 
 message LoginMfaRequest {
@@ -225,6 +230,10 @@ message AuditEvent {
   string detail = 8;
   string address = 9;
   string command_id = 10;
+  // D39: the item as it was and as it became (JSON, cropped); empty when
+  // not kept
+  string before = 11;
+  string after = 12;
 }
 
 message ListAuditEventsResponse {
@@ -239,6 +248,7 @@ message WhoAmIResponse {
   string principal = 1;  // e.g. User::"alice"
   repeated string groups = 2;
   bool bootstrap_admin = 3;
+  string pending_step = 4;  // D39, as LoginResponse
 }
 
 message GetProfileRequest {}
@@ -271,6 +281,11 @@ message Profile {
   bool mfa_available = 10;
   bool mfa_enabled = 11;
   uint32 recovery_codes_left = 12;
+  // D39
+  string pending_step = 13;
+  int64 password_changed_at = 14;  // Unix seconds, 0 = unknown
+  int64 password_expires_at = 15;  // Unix seconds, 0 = never
+  bool mfa_required = 16;
 }
 
 message SetPreferencesRequest {
@@ -684,6 +699,20 @@ message User {
   bool bootstrap = 5;
   repeated string token_ids = 6;
   bool mfa_enabled = 7;  // D37
+  // D39
+  repeated ApiToken tokens = 8;
+  bool must_change_password = 9;
+  int64 password_changed_at = 10;  // Unix seconds, 0 = unknown
+  string pending_step = 11;  // as LoginResponse
+}
+
+message ApiToken {
+  string token_id = 1;
+  string name = 2;
+  int64 created_at = 3;   // Unix seconds, 0 = unknown
+  int64 expires_at = 4;   // 0 = never
+  bool read_only = 5;
+  int64 last_used = 6;    // Unix seconds (to the hour), 0 = never
 }
 
 message ListUsersResponse {
@@ -768,6 +797,9 @@ message UpsertUserRequest {
   string password = 4;
   repeated string groups = 5;
   bool disabled = 6;
+  // D39: with a new password, the user must choose their own at next
+  // sign-in
+  bool must_change_password = 7;
 }
 
 message DeleteUserRequest {
@@ -778,6 +810,10 @@ message DeleteUserRequest {
 message CreateApiTokenRequest {
   string command_id = 1;
   string account = 2;
+  // D39
+  string name = 3;
+  uint32 expires_in_days = 4;  // 0 = never
+  bool read_only = 5;
 }
 
 message CreateApiTokenResponse {
@@ -1076,6 +1112,11 @@ message ListSubscriptionsResponse {
 message UpsertSubscriptionRequest {
   string command_id = 1;
   Subscription subscription = 2;
+}
+
+message TestSubscriptionRequest {
+  string command_id = 1;
+  string subscription_id = 2;
 }
 
 message DeleteSubscriptionRequest {

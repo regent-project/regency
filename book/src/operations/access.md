@@ -7,6 +7,7 @@
 | local accounts (password) | people, small installations |
 | API tokens | programs (CI, scripts); belong to a service account |
 | OIDC (one or more providers) | people through your SSO (Keycloak, Entra ID, Google, Authentik…), programs with client credentials |
+| LDAP / Active Directory | people in your directory, without a local account |
 | bootstrap admin | the first login and break-glass access |
 
 The **bootstrap admin** (`admin`) is created at first start with the
@@ -25,6 +26,69 @@ audience = "regency"
 username_claim = "preferred_username"
 groups_claim = "groups"
 ```
+
+LDAP directories are configured in api too. A user name without a local
+account is looked up in each directory in turn (with the service account
+of `bind_dn`, or anonymously), then the directory checks the password by
+signing in as that user. Their groups come from `memberOf` (Active
+Directory, OpenLDAP's `memberof` overlay) or, without `group_attribute`,
+from a search under `group_base`:
+
+```toml
+[[ldap]]
+name = "corp"
+url = "ldaps://ldap.example.com"         # or ldap:// with starttls = true
+ca_file = "/etc/regency/tls/ldap-ca.pem" # else the system's CAs
+bind_dn = "cn=regency,ou=services,dc=example,dc=com"
+bind_password = { SecRef = "/etc/regency/secrets/ldap-bind" }
+user_base = "ou=people,dc=example,dc=com"
+user_filter = "(uid={username})"         # Active Directory: (sAMAccountName={username})
+group_attribute = "memberOf"
+```
+
+From security level 2 a directory must use `ldaps://` or `starttls`; at
+level 3, where only certificates and keys sign people in, LDAP is refused.
+A directory session lasts `session_ttl_sec` (8 hours by default): a user
+removed from the directory, or from a group, keeps that session until it
+ends. A local account with the same name always wins over the directory.
+
+### Group mappings
+
+Groups from OIDC providers and LDAP directories are turned into regency
+groups (those your policies name) by **Settings → Sign-in and accounts →
+Group mappings**, one line each: `external group = regency group, …`, for
+example `cn=sre,ou=groups,dc=example,dc=com = admins`. Unmapped external
+groups are kept under their own name unless you untick *Keep external
+groups that no mapping names*.
+
+### Sign-in rules
+
+Also in **Settings → Sign-in and accounts**, for local accounts:
+
+| Setting | Default | Effect |
+|---|---|---|
+| Failed sign-ins before lockout | 10 (0 = never) | a name with that many failed sign-ins is refused for the lockout duration, even with the right password (counted by each api replica) |
+| Lockout duration | 15 min | |
+| Password maximum age | 0 (never) | older passwords must be changed at the next sign-in |
+| Previous passwords that cannot be reused | 0 | up to 24 |
+| Require two-factor authentication | off | users without a second factor set one up at their next sign-in |
+
+When an administrator sets a password with *Must change this password at
+next sign-in*, when a password is too old, or when two-factor
+authentication is required and missing, signing in leads to the Profile
+page only: nothing else works until the password is changed or the
+second factor set up. The bootstrap admin's password set at installation
+never expires.
+
+## API tokens
+
+Create them on the **Users** page (*New API token*): a name (what uses
+it), a lifetime in days (empty: never expires) and, optionally, **read
+only**: such a token may read (hosts, jobs, activity, audit log, if the
+account's policies allow it) but never sends a command. The token is shown
+once. The Users page lists each account's tokens with their creation,
+expiry and last use (to the hour; hover a token); expired ones stay listed
+until revoked. Programs send it as `authorization: Bearer <token>`.
 
 ## Your profile
 
@@ -85,6 +149,11 @@ first).
   preferences and password), with who made it and what it targets;
 - every request refused by the policies, and every wrong current
   password given to confirm a change.
+
+Changes to the catalog, policies, settings, schedules, service
+configuration and notification rules keep what the item was before and
+after (up to 32 KiB each): unfold *Change* on the entry to see the
+difference.
 
 Filter by who, action (`login`, `user.`, `policy.`…), outcome and text,
 and export what is loaded as CSV. Reading it needs the Cedar action

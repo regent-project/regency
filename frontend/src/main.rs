@@ -34,6 +34,7 @@ mod pages;
 mod prefs;
 mod repl;
 mod runs;
+mod secrets;
 
 use leptos::prelude::*;
 use leptos_router::components::{A, Redirect, Route, Router, Routes};
@@ -46,6 +47,9 @@ use crate::client::{save_token, saved_token, storage};
 #[derive(Clone, Copy)]
 pub struct Session {
     pub token: RwSignal<Option<String>>,
+    /// D39: what the account must do before anything else
+    /// (`change_password`, `set_up_second_factor`).
+    pub pending: RwSignal<Option<String>>,
 }
 
 impl Session {
@@ -58,6 +62,13 @@ impl Session {
         if status.code() == tonic::Code::Unauthenticated {
             save_token(None);
             self.token.set(None);
+        }
+    }
+
+    pub fn set_pending(&self, step: &str) {
+        let step = (!step.is_empty()).then(|| step.to_string());
+        if self.pending.get_untracked() != step {
+            self.pending.set(step);
         }
     }
 }
@@ -240,8 +251,12 @@ fn ApprovalsNav() -> impl IntoView {
 fn App() -> impl IntoView {
     let session = Session {
         token: RwSignal::new(saved_token()),
+        pending: RwSignal::new(None),
     };
     provide_context(session);
+    if session.token.get_untracked().is_some() {
+        prefs::refresh_pending(session, 0);
+    }
     let theme = Theme::load();
     provide_context(theme);
     // live feeds of every host and of the last hour's jobs, for the
@@ -265,6 +280,7 @@ fn App() -> impl IntoView {
     view! {
         <Show when=move || session.token.get().is_some() fallback=pages::Login>
             <Router>
+                <Show when=move || session.pending.get().is_none() fallback=prefs::PendingStepPage>
                 <div class="app" class:nav-folded=move || nav_folded.get()>
                 <aside class="sidebar">
                     <A href="/" attr:class="sidebar-brand" attr:title="regency">
@@ -288,6 +304,7 @@ fn App() -> impl IntoView {
                         <NavItem href="/config/services" icon="box" label="Services" />
                         <NavItem href="/config/users" icon="users" label="Users" />
                         <NavItem href="/config/policies" icon="key" label="Policies" />
+                        <NavItem href="/config/secrets" icon="lock" label="Secrets" />
                         <NavItem href="/config/notifications" icon="bell" label="Notifications" />
                         <NavItem href="/config/audit" icon="audit" label="Audit log" />
                         <NavItem href="/config/security" icon="shield" label="Security" />
@@ -355,12 +372,14 @@ fn App() -> impl IntoView {
                         <Route path=path!("/config/policies") view=admin::PoliciesConfig />
                         <Route path=path!("/config/notifications") view=team::Notifications />
                         <Route path=path!("/config/audit") view=audit::AuditLog />
+                        <Route path=path!("/config/secrets") view=secrets::SecretsPage />
                         <Route path=path!("/config/security") view=config::SecurityConfig />
                         <Route path=path!("/config/settings") view=config::SettingsConfig />
                     </Routes>
                 </main>
                 </div>
                 </div>
+                </Show>
             </Router>
         </Show>
     }

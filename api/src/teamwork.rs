@@ -708,6 +708,31 @@ impl Api {
         .pipe(|r| self.done("DeleteSubscription", started, r))
     }
 
+    pub(crate) async fn tw_test_subscription(
+        &self,
+        request: Request<api::TestSubscriptionRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            self.allow(&caller, "notification.manage", &Resource::Settings)?;
+            let message = request.get_ref();
+            let subscription_id = message.subscription_id().to_string();
+            if self.view.collab.subscription(&subscription_id).is_none() {
+                return Err(Status::not_found("no such notification rule"));
+            }
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::SubscriptionTest { subscription_id },
+            )
+            .await
+        }
+        .instrument(rpc_span("TestSubscription"))
+        .await
+        .pipe(|r| self.done("TestSubscription", started, r))
+    }
+
     /// Hosts a run selects now, and whether `caller` may approve it on all
     /// of them.
     fn may_approve(&self, caller: &Caller, run: &RunCommand) -> (Vec<String>, bool) {

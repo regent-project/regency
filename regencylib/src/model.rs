@@ -1734,6 +1734,30 @@ pub struct TokenHash {
     pub token_id: String,
     /// argon2id PHC string.
     pub hash: String,
+    /// D39: what it is for, given at creation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// D39, Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    /// D39: refused from then on (Unix seconds); `None` = never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_full_scope")]
+    pub scope: crate::identity::TokenScope,
+    /// D39: last authentication with it, to the hour (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<i64>,
+}
+
+fn is_full_scope(scope: &crate::identity::TokenScope) -> bool {
+    *scope == crate::identity::TokenScope::Full
+}
+
+impl TokenHash {
+    pub fn expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|at| now >= at)
+    }
 }
 
 /// A local account in `regency_users` (`user:{name}`); hashes only.
@@ -1758,6 +1782,53 @@ pub struct UserDoc {
     /// D37: second factor of a local user; set only by `user.mfa`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mfa: Option<MfaDoc>,
+    /// D39: when the password was last set (Unix seconds); `None` = before
+    /// D39 (never expires until changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_changed_at: Option<i64>,
+    /// D39: hashes of the previous passwords, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_history: Vec<String>,
+    /// D39: set by an admin's password reset; sign-ins can then only
+    /// change the password.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub must_change_password: bool,
+}
+
+impl UserDoc {
+    /// D39: what the account is still to do before using regency.
+    pub fn pending_step(
+        &self,
+        settings: &crate::identity::IdentitySettings,
+        now: i64,
+    ) -> Option<PendingStep> {
+        if self.account != AccountKind::User || self.password_hash.is_none() {
+            return None;
+        }
+        if self.must_change_password || settings.password_expired(self.password_changed_at, now) {
+            return Some(PendingStep::ChangePassword);
+        }
+        if settings.mfa_required && self.mfa.is_none() {
+            return Some(PendingStep::SetUpSecondFactor);
+        }
+        None
+    }
+}
+
+/// D39: a sign-in that may only finish setting its account up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingStep {
+    ChangePassword,
+    SetUpSecondFactor,
+}
+
+impl PendingStep {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PendingStep::ChangePassword => "change_password",
+            PendingStep::SetUpSecondFactor => "set_up_second_factor",
+        }
+    }
 }
 
 /// D37: a local user's TOTP factor (RFC 6238) and recovery codes.
@@ -1838,6 +1909,11 @@ pub struct AuditEvent {
     pub address: String,
     #[serde(default)]
     pub command_id: String,
+    /// D39: the changed item as it was and as it became (JSON, cropped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,9 @@
 //! Authentication (D12): session tokens (issued by Login, signed with the
 //! shared key), API tokens of local accounts (`rgt_…`, argon2id hashes in
-//! CouchDB), and OIDC tokens of configured providers (JWKS).
+//! CouchDB), and OIDC tokens of configured providers (JWKS). D39: LDAP
+//! directories for users without a local account, sign-in lockout, sign-ins
+//! that may only finish setting their account up, token expiry and scope,
+//! external groups mapped to regency groups.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -8,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
-use regencylib::model::AccountKind;
+use regencylib::identity::TokenScope;
+use regencylib::model::{AccountKind, PendingStep};
 use regencylib::policy::{Principal, PrincipalKind};
 use regencylib::security::Level;
 use regencylib::tokens::{KeyRing, SESSION_AUDIENCE};
@@ -18,6 +22,7 @@ use tonic::Status;
 use tracing::{info, warn};
 
 use crate::config::OidcProvider;
+use crate::ldap::{self, Directory};
 use crate::mfa::{self, SecretBox};
 use crate::view::View;
 
@@ -31,6 +36,27 @@ pub struct Caller {
     pub via: Via,
     /// Client address, for the audit log (D37).
     pub address: String,
+    /// D39: what an API token may do (`Full` for every other caller).
+    pub scope: TokenScope,
+    /// D39: a password sign-in that may only finish setting the account up.
+    pub pending: Option<PendingStep>,
+    /// D39: an API token (account, token id, hour) whose use is to be
+    /// recorded (once an hour per replica).
+    pub token_use: Option<(String, String, i64)>,
+}
+
+impl Caller {
+    pub fn new(principal: Principal, via: Via) -> Self {
+        Self {
+            principal,
+            bootstrap: false,
+            via,
+            address: String::new(),
+            scope: TokenScope::Full,
+            pending: None,
+            token_use: None,
+        }
+    }
 }
 
 /// How a caller proved who it is.
@@ -60,6 +86,12 @@ struct SessionClaims {
     aud: String,
     exp: i64,
     iat: i64,
+    /// D39: the LDAP directory that checked the password (no local account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dir: Option<String>,
+    /// D39: its groups in that directory (mapped at each call).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<String>,
 }
 
 /// D37: a password checked, the second factor still to come.
@@ -85,7 +117,8 @@ struct EnrollClaims {
 
 /// What a password login gives.
 pub enum LoginOutcome {
-    Session(String, i64),
+    /// Token, expiry, what the account must still do (D39).
+    Session(String, i64, Option<PendingStep>),
     /// D37: a ticket for `LoginMfa`.
     SecondFactor(String),
 }
@@ -124,12 +157,19 @@ pub struct Authenticator {
     mfa_failures: Mutex<HashMap<String, (u32, Instant)>>,
     /// D37: last TOTP step accepted per account (no replay on this replica).
     totp_used: Mutex<HashMap<String, i64>>,
+    /// D39
+    directories: Vec<Directory>,
+    /// D39: wrong passwords (count, first at) per account name.
+    login_failures: Mutex<HashMap<String, (u64, Instant)>>,
+    /// D39: hour of the last recorded use per (account, token id).
+    token_uses: Mutex<HashMap<(String, String), i64>>,
 }
 
 const TOKEN_CACHE: Duration = Duration::from_secs(300);
 const JWKS_TTL: Duration = Duration::from_secs(3600);
 
 impl Authenticator {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         view: Arc<View>,
         sessions: KeyRing,
@@ -138,6 +178,7 @@ impl Authenticator {
         oidc: Vec<OidcProvider>,
         level: Level,
         secret_box: SecretBox,
+        directories: Vec<Directory>,
     ) -> Self {
         Self {
             view,
@@ -157,7 +198,51 @@ impl Authenticator {
             secret_box,
             mfa_failures: Mutex::new(HashMap::new()),
             totp_used: Mutex::new(HashMap::new()),
+            directories,
+            login_failures: Mutex::new(HashMap::new()),
+            token_uses: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// D39: external groups → regency groups (settings `group_mappings`).
+    fn mapped(&self, external: &[String]) -> Vec<String> {
+        self.view.identity().map_groups(external)
+    }
+
+    /// D39: the account name is locked after too many wrong passwords on
+    /// this replica.
+    fn locked(&self, username: &str) -> Result<(), Status> {
+        let settings = self.view.identity();
+        if settings.lockout_failures == 0 {
+            return Ok(());
+        }
+        let window = Duration::from_secs(settings.lockout_minutes * 60);
+        let mut failures = self.login_failures.lock().expect("login failures");
+        let key = username.to_lowercase();
+        match failures.get(&key).copied() {
+            Some((_, since)) if since.elapsed() >= window => {
+                failures.remove(&key);
+                Ok(())
+            }
+            Some((count, since)) if count >= settings.lockout_failures => {
+                let left = window
+                    .saturating_sub(since.elapsed())
+                    .as_secs()
+                    .div_ceil(60);
+                Err(Status::resource_exhausted(format!(
+                    "too many failed sign-ins: try again in {left} min"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn failed(&self, username: &str) {
+        let mut failures = self.login_failures.lock().expect("login failures");
+        let entry = failures
+            .entry(username.to_lowercase())
+            .or_insert((0, Instant::now()));
+        entry.0 += 1;
     }
 
     fn local_caller(&self, name: &str, via: Via) -> Result<Caller, Status> {
@@ -172,18 +257,23 @@ impl Authenticator {
             AccountKind::User => PrincipalKind::User,
             AccountKind::ServiceAccount => PrincipalKind::ServiceAccount,
         };
-        Ok(Caller {
-            via,
-            address: String::new(),
-            bootstrap: user.bootstrap
-                && kind == PrincipalKind::User
-                && name == self.bootstrap_admin,
-            principal: Principal {
+        let pending = if via == Via::Session {
+            user.pending_step(&self.view.identity(), chrono::Utc::now().timestamp())
+        } else {
+            None
+        };
+        let mut caller = Caller::new(
+            Principal {
                 kind,
                 name: name.to_string(),
                 groups: user.groups.into_iter().collect(),
             },
-        })
+            via,
+        );
+        caller.bootstrap =
+            user.bootstrap && kind == PrincipalKind::User && name == self.bootstrap_admin;
+        caller.pending = pending;
+        Ok(caller)
     }
 
     /// D19 level 3: passwords only as break-glass for the bootstrap admin.
@@ -198,10 +288,37 @@ impl Authenticator {
                 "password login is disabled at security level 3: use OIDC or an API token",
             ));
         }
+        self.locked(username)?;
+        // D39: users without a local account may be in a directory
+        if self.view.user(username).is_none() && !self.directories.is_empty() {
+            return match ldap::sign_in(&self.directories, username, password).await {
+                ldap::Outcome::Accepted(user) => {
+                    self.login_failures
+                        .lock()
+                        .expect("login failures")
+                        .remove(&username.to_lowercase());
+                    let (token, expires_at) = self.directory_session(&user)?;
+                    Ok(LoginOutcome::Session(token, expires_at, None))
+                }
+                ldap::Outcome::Refused => {
+                    self.failed(username);
+                    warn!(user = username, "login refused");
+                    Err(Status::unauthenticated("invalid username or password"))
+                }
+                ldap::Outcome::Unavailable => Err(Status::unavailable(
+                    "the directory cannot be reached: try again later",
+                )),
+            };
+        }
         if !self.check_password(username, password).await {
+            self.failed(username);
             warn!(user = username, "login refused");
             return Err(Status::unauthenticated("invalid username or password"));
         }
+        self.login_failures
+            .lock()
+            .expect("login failures")
+            .remove(&username.to_lowercase());
         if self.view.user(username).is_some_and(|u| u.mfa.is_some()) {
             let now = chrono::Utc::now().timestamp();
             let ticket = self
@@ -211,6 +328,8 @@ impl Authenticator {
                     aud: MFA_AUDIENCE.to_string(),
                     exp: now + MFA_TICKET_SEC,
                     iat: now,
+                    dir: None,
+                    groups: Vec::new(),
                 })
                 .map_err(|e| Status::internal(e.to_string()))?;
             info!(user = username, "password accepted, second factor required");
@@ -218,7 +337,37 @@ impl Authenticator {
         }
         let (token, expires_at) = self.session(username)?;
         info!(user = username, "login");
-        Ok(LoginOutcome::Session(token, expires_at))
+        Ok(LoginOutcome::Session(
+            token,
+            expires_at,
+            self.pending_step(username),
+        ))
+    }
+
+    /// D39: what a local user signed in with a password must still do.
+    pub fn pending_step(&self, username: &str) -> Option<PendingStep> {
+        self.view
+            .user(username)
+            .and_then(|u| u.pending_step(&self.view.identity(), chrono::Utc::now().timestamp()))
+    }
+
+    /// D39: a session of a directory user (no local account): its groups
+    /// travel in the token.
+    fn directory_session(&self, user: &ldap::DirectoryUser) -> Result<(String, i64), Status> {
+        let now = chrono::Utc::now().timestamp();
+        let exp = now + self.session_ttl;
+        let token = self
+            .sessions
+            .sign(&SessionClaims {
+                sub: user.name.clone(),
+                aud: SESSION_AUDIENCE.to_string(),
+                exp,
+                iat: now,
+                dir: Some(user.directory.clone()),
+                groups: user.groups.clone(),
+            })
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok((token, exp))
     }
 
     /// D37: the account a `Login` ticket was issued to.
@@ -374,6 +523,8 @@ impl Authenticator {
                 aud: SESSION_AUDIENCE.to_string(),
                 exp,
                 iat: now,
+                dir: None,
+                groups: Vec::new(),
             })
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok((token, exp))
@@ -388,12 +539,10 @@ impl Authenticator {
         // D19 level 0: callers without credentials act as the bootstrap admin
         let Some(header) = header else {
             if self.level == Level::Open {
-                return Ok(Caller {
-                    principal: Principal::user(&self.bootstrap_admin, &[]),
-                    bootstrap: true,
-                    via: Via::Anonymous,
-                    address: String::new(),
-                });
+                let mut caller =
+                    Caller::new(Principal::user(&self.bootstrap_admin, &[]), Via::Anonymous);
+                caller.bootstrap = true;
+                return Ok(caller);
             }
             return Err(Status::unauthenticated("missing authorization metadata"));
         };
@@ -409,6 +558,20 @@ impl Authenticator {
             .sessions
             .verify::<SessionClaims>(token, SESSION_AUDIENCE)
         {
+            // D39: a directory user; a local account created since wins
+            if claims.dir.is_some() {
+                if self.view.user(&claims.sub).is_some() {
+                    return Err(Status::unauthenticated("session ended, log in again"));
+                }
+                return Ok(Caller::new(
+                    Principal {
+                        kind: PrincipalKind::User,
+                        name: claims.sub.clone(),
+                        groups: self.mapped(&claims.groups),
+                    },
+                    Via::Session,
+                ));
+            }
             // D36: sessions issued before a password change or a sign-out
             if self
                 .view
@@ -436,12 +599,33 @@ impl Authenticator {
             .user(account)
             .ok_or_else(|| Status::unauthenticated("invalid API token"))?;
         // a revoked token (removed from its account) fails at once, cached or not
-        let hash = user
+        let stored = user
             .tokens
             .iter()
             .find(|t| t.token_id == token_id)
-            .map(|t| t.hash.clone())
+            .cloned()
             .ok_or_else(|| Status::unauthenticated("invalid API token"))?;
+        let now = chrono::Utc::now().timestamp();
+        // D39
+        if stored.expired(now) {
+            return Err(Status::unauthenticated("API token expired"));
+        }
+        let hash = stored.hash.clone();
+        let accepted = |caller: Result<Caller, Status>| {
+            caller.map(|mut caller| {
+                caller.scope = stored.scope;
+                let hour = now - now % 3600;
+                let mut uses = self.token_uses.lock().expect("token uses");
+                let key = (account.to_string(), token_id.to_string());
+                if stored.last_used.is_none_or(|last| last < hour)
+                    && uses.get(&key).is_none_or(|last| *last < hour)
+                {
+                    uses.insert(key, hour);
+                    caller.token_use = Some((account.to_string(), token_id.to_string(), hour));
+                }
+                caller
+            })
+        };
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some((cached, at)) = self
             .verified_tokens
@@ -452,7 +636,7 @@ impl Authenticator {
             && at.elapsed() < TOKEN_CACHE
             && cached == account
         {
-            return self.local_caller(account, Via::ApiToken);
+            return accepted(self.local_caller(account, Via::ApiToken));
         }
         let secret = secret.to_string();
         let ok = tokio::task::spawn_blocking(move || verify_secret(&secret, &hash))
@@ -465,7 +649,7 @@ impl Authenticator {
             .lock()
             .expect("tokens")
             .insert(digest, (account.to_string(), Instant::now()));
-        self.local_caller(account, Via::ApiToken)
+        accepted(self.local_caller(account, Via::ApiToken))
     }
 
     async fn jwks(&self, provider: &OidcState, refresh: bool) -> Result<JwkSet, Status> {
@@ -542,7 +726,7 @@ impl Authenticator {
             .or_else(|| data.claims["sub"].as_str())
             .ok_or_else(invalid)?
             .to_string();
-        let groups = data.claims[&provider.config.groups_claim]
+        let groups: Vec<String> = data.claims[&provider.config.groups_claim]
             .as_array()
             .map(|g| {
                 g.iter()
@@ -550,15 +734,13 @@ impl Authenticator {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Caller {
-            principal: Principal {
+        Ok(Caller::new(
+            Principal {
                 kind: PrincipalKind::User,
                 name,
-                groups,
+                groups: self.mapped(&groups),
             },
-            bootstrap: false,
-            via: Via::Oidc,
-            address: String::new(),
-        })
+            Via::Oidc,
+        ))
     }
 }

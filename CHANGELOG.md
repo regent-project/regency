@@ -8,111 +8,261 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.11.1
+# Release v0.12.0
 
-v0.11.0 was tagged but never released: its build pointed at an unpublished
-regent-sdk and failed. v0.11.1 is the same release, built on the published
-regent-sdk 0.30.0; the notes below are v0.11.0's.
+**Sign-in and accounts.** Users of an **LDAP directory or Active
+Directory** sign in with their directory password, no local account
+needed; their groups, like those of OIDC providers, become regency groups
+through **group mappings** (*Settings → Sign-in and accounts*). The same
+card sets the rules for local accounts: **lockout** after failed sign-ins,
+password **maximum age** and **history**, and **two-factor authentication
+required** for everyone. An admin setting a password can ask for it to be
+**changed at the next sign-in**; until a required step is done, the user
+only sees their Profile page. **API tokens** get a name, a lifetime, an
+optional **read-only** scope, and show when they were created and last
+used. Sessions last 8 hours by default (was 12).
 
-**REPL mode.** A *REPL mode* button on the live view freezes the map
-(every host in one grey, nothing moves) and opens a console in the right
-panel, like ansible-console: pick hosts with a label selector or by
-clicking them on the map, then run, on every selected host independently,
-one **Regent** attribute (Builder or YAML, Assess / Apply), one **Ansible**
-module call (`apt name=htop state=present`, Check / Run), or **raw** shell
-commands typed in a terminal. A raw command runs as typed in an SSH
-session: in a pseudo-terminal, with no automation engine and no host lock;
-its output is kept as received (colours included) and shown as a terminal
-would (when a host refuses the terminal, e.g. an SSH key with `no-pty`,
-the command still runs without one, as `ssh -t` does, and the result says
-*no terminal*). Results appear in a panel over the bottom of the map: on
-the left the live progress bar, label filters, label statistics per
-outcome and the matching hosts, grouped by identical answers (like
-`clush -b`); on the right the output of the group or host looked at. Each
-host is marked on the map. REPL commands run in the background of regular
-jobs (their own queue and runner slots; a command not picked up within 60 s
-expires) and are kept apart: never on the Jobs page, never a host's colour,
-with their own history per host and an *Activity → REPL sessions* page.
-The live view gains a second display, **By labels**: hosts in nested boxes
-by the values of the label keys you choose.
+**User profiles.** Everyone signed in has a *Profile* page (user menu):
+preferences kept by regency, so they follow you to every browser (theme,
+relative or absolute timestamps, browser time zone or UTC, start page), a
+password change for local accounts, and *Sign out other sessions*.
+Changing a password, yours or (as an admin) someone else's, signs out the
+account's other sessions.
+
+**Two-factor authentication and audit log.** Local users can add a second
+factor from their Profile page: an authenticator app (TOTP) plus ten
+single-use recovery codes. Signing in then asks for a code after the
+password. Admins can reset a user's second factor. *Administration → Audit
+log* lists sign-ins (refused ones too), second-factor checks, every change
+accepted and every request refused by the policies: who, what, when, from
+where, and for changes to the catalog, policies, settings, schedules,
+configuration and notification rules, what changed. It is kept as long as
+jobs, and exportable as CSV. *Administration → Secrets* lists every secret
+reference in use and where (never the values).
+
+**Teamwork.** See who does what to the fleet: *Activity* lists the last
+day's runs, cancellations, schedule and catalog changes and comments, with
+each run's progress; the masthead shows the runs in progress ("alice:
+Apply on assignments web"). Leave **comments** on hosts, jobs and
+assignments for the next shift. **Save views** of the Hosts and Jobs
+pages' filters for yourself, your team or everyone. Get **notifications**
+by e-mail, Slack, PagerDuty or webhook when a job fails, a host turns
+non-compliant, fails or stops reporting, a certificate waits for approval,
+an Apply starts or waits for approval: admins write fleet-wide
+notification rules in *Administration → Notifications* (with a *Test*
+button). They are sent by the new **notifier** service. An Apply on hosts
+where someone else's Apply is running asks for confirmation first, and
+during a **change freeze** (*Activity → Approvals*) every Apply asked from
+regency waits for someone else's approval (four eyes).
+
+**Daily use.** A *Needs attention* page lists the hosts to act on; the
+live view finds a host by name and draws defined hosts that never ran;
+tables sort, page and export; the Hosts page acts on a selection of hosts;
+schedules can *Run now*; confirmations, toasts, relative times, keyboard
+shortcuts and links to the documentation throughout. Agent-based hosts
+whose id matches an **autosign** pattern get their self-signed certificate
+approved at first contact (security levels 0 and 1, like Puppet's
+autosign).
 
 Built on regent-sdk 0.30.0.
 
-**Upgrading:** additive, no migration. Raw commands need the new Cedar
-action `repl.raw` (admins only in the shipped roles); Regent / Ansible
-commands need `repl.run` (operators and enforcers, with their own Assess /
-Apply rights). Restart the recorder once so the new CouchDB views exist.
+**Upgrading:** additive, no migration. Run `regencyctl init` again (it
+creates the notifier's accounts; the recorder creates the new
+`regency_collab` database by itself), then restart the recorder (new
+CouchDB views, `_security` of every database for the notifier). Upgrade
+recorder with api: an older recorder parks the new `user.*`, `audit.*`,
+`comment.*`, `view.*`, `subscription.*` and `approval.*` commands instead
+of applying them (audit entries are then only api's log lines).
+Second-factor secrets are encrypted with a key derived from api's
+`session_key`: changing that key means setting them up again. New Cedar
+actions: `audit.read`, `comment.moderate`, `apply.approve` and
+`notification.manage` (admins), `activity.read` (every shipped role),
+`comment.write` and `view.share` (operators, enforcers); custom policies
+may need them. Sessions now last 8 hours unless `session_ttl_sec` says
+otherwise. The notifier is a new package (`regency-notifier`) and image
+target (`notifier`); the all-in-one runs it.
 
 ## scheduler
 
-- Expands REPL commands into one task per selected host on the pool's new
-  REPL queue (`regency.tasks.<pool>.repl`, 60 s TTL): raw commands as raw
-  tasks, Regent / Ansible ones as ad hoc tasks whose host lock waits at most
-  10 s (they report the host busy instead of waiting for a regular job).
+No change.
 
 ## runner
 
-- Consumes its pool's REPL queue apart from regular tasks, with its own
-  slots: `[runner] repl_concurrency` (default 16).
-- Runs raw commands through regent-sdk's `run_raw` (pseudo-terminal, no
-  engine, no host lock); their output goes to the live view as it comes and
-  with the report, cut at the `repl_output_max_bytes` setting. A host
-  refusing the pseudo-terminal still runs the command, without one; the
-  report says so. A raw command
-  handed back by a runner is never run again (it may have run already).
-- Regent / Ansible REPL commands stop at their time limit (`timeout`
-  built-in, default 60 s).
+No change.
 
 ## recorder
 
-- Records REPL commands (job and report documents with their REPL block;
-  raw output as the report's `output.bin` attachment) without touching the
-  host's document; new views `repl_by_host`, `repl_by_session`,
-  `repl_sessions`.
+- Teamwork: commands `comment.upsert` / `comment.delete`, `view.upsert` /
+  `view.delete`, `subscription.upsert` / `subscription.delete`,
+  `approval.request` / `approval.decide` (new bindings) written to the new
+  `regency_collab` database, which it creates at start. Comments are
+  edited by their author only; an approval is decided once, never by its
+  requester.
+- Commands `user.profile` (a principal's preferences, `profile:` documents
+  in `regency_users`) and `user.credentials` (a user's own new password
+  and sessions cut-off); deleting a user deletes its profile.
+- Command `user.mfa` (a local user's second factor: enable, use a recovery
+  code, new recovery codes, remove); `user.upsert` keeps the stored factor.
+- Audit log: `audit.record` commands (new binding `audit.*` on its command
+  queue) written to monthly `regency_audit_YYYYMM` databases, created and
+  dropped with the jobs and reports ones.
+- Sign-in rules: keeps each local account's password change time and
+  previous password hashes (`password_history`), clears
+  `must_change_password` when the user sets a new password; command
+  `user.token_used` (an API token's last use, to the hour).
+- Command `subscription.test`: a test message request for the notifier.
 
 ## api
 
-- New RPCs `ReplRun`, `ListReplSessions`, `ListReplHistory`,
-  `GetReplOutput`; `WatchLive` follows a REPL session (`session_id`) and
-  carries raw output (`raw_output` entries).
-- REPL jobs only appear in streams that name them (their job or session):
-  not on the map, the Jobs page, host histories or host live views.
-- Cedar actions `repl.run` and `repl.raw`; setting `repl_output_max_bytes`.
-- `JobSummary.terminal_refused` and `ReplEntry.terminal_refused`: a raw
-  command that ran without a terminal.
+- Teamwork: `WatchActivity` (the last day's runs, cancellations, schedule,
+  catalog, comment and approval commands from the audit log, with each
+  run's job counts; action `activity.read`); `ListComments`,
+  `UpsertComment`, `DeleteComment` (actions `comment.write`,
+  `comment.moderate`); `ListViews`, `UpsertView`, `DeleteView` (shared ones:
+  `view.share`); `ListSubscriptions`, `UpsertSubscription`,
+  `DeleteSubscription` (fleet-wide rules, `notification.manage`; channels
+  and e-mail from the notifiers' status); `ListApprovals`, `DecideApproval`
+  (`apply.approve` on every host, never the requester).
+- `RunNow` with mode Apply: refused with `concurrent apply: …` while
+  another principal's Apply (or a schedule's) runs on one of its hosts,
+  unless `confirm_concurrent`; during a change freeze (setting
+  `change_freeze`, checked by `SetSettings`) it becomes an approval request
+  (`Accepted.pending_approval`); approving it publishes the run under the
+  requester with the same command id. REPL Applies are refused during a
+  freeze.
+- Two-factor authentication: RPCs `LoginMfa` (`Login` answers
+  `mfa_required` and a ticket for accounts with a second factor),
+  `BeginMfaEnrollment`, `ConfirmMfaEnrollment`, `RegenerateRecoveryCodes`,
+  `DisableMfa` (these three ask for the current password), `ResetUserMfa`
+  (action `user.upsert`); TOTP RFC 6238, 5 wrong codes per 5 minutes,
+  codes not reusable; `Profile` and `User` say whether a factor is set up.
+- Audit log: sign-ins, second-factor checks, accepted commands, Cedar
+  refusals and wrong confirmation passwords are recorded (and logged with
+  target `regency::audit`); `ListAuditEvents` (Cedar action `audit.read`).
+- Profiles: new RPCs `GetProfile`, `SetPreferences`, `ChangePassword`
+  (checks the current password) and `SignOutOtherSessions`, open to every
+  signed-in principal for itself (no Cedar action). Session tokens issued
+  before an account's password change or sign-out are refused; `UpsertUser`
+  with a new password ends the account's sessions too.
+- LDAP / Active Directory sign-in (`[[ldap]]`: service or anonymous
+  search, user bind, groups from `memberOf` or a group search; `ldaps://`
+  or `starttls` from security level 2, refused at level 3), for names
+  without a local account.
+- Settings `login_lockout_failures`, `login_lockout_minutes`,
+  `password_max_age_days`, `password_history`, `mfa_required`,
+  `group_mappings` (OIDC and LDAP groups), `keep_unmapped_groups`,
+  `autosign_hosts`, checked by `SetSettings`.
+- Pending steps: a session that must change its password or set up a
+  second factor may only use `WhoAmI`, `GetProfile`, `ChangePassword` and
+  the enrolment RPCs (`pending_step` in `LoginResponse`, `WhoAmIResponse`,
+  `Profile`, `User`); `UpsertUser.must_change_password`.
+- API tokens: `CreateApiToken` takes a name, a lifetime in days and
+  `read_only` (reads only, never a command); `User.tokens` lists them with
+  creation, expiry and last use; expired tokens are refused.
+- Audit entries of changes carry `before` / `after`.
+- `TestSubscription` (`notification.manage`).
+- Default `session_ttl_sec`: 8 hours (was 12).
 
 ## agent-gateway
 
-No change.
+- Autosign: a self-signed certificate whose host id matches the
+  `autosign_hosts` setting is pinned at first contact, at external level 0
+  or 1 only.
 
 ## sourcesync
 
 No change.
 
+## notifier
+
+New service (`regency-notifier`, deb / rpm / MSI, image target `notifier`):
+follows the CouchDB feeds like api and sends each event once (shard
+ownership, `notifier.lock.<count>.shard-N`), grouped per subscription over
+`batch_sec` (30 s). Events: job failed, host non-compliant, host failed,
+agent offline (`offline_after_sec`, 1 h), certificate pending, Apply started
+(once per run or schedule slot), Apply awaiting approval. Delivery:
+`[notifier.smtp]` (STARTTLS / TLS; credentials from level 1, encryption
+from level 2) and `[[notifier.channels]]` of kind `slack`, `pagerduty`
+(Events API v2) or `webhook` (JSON), their URLs or keys as secret
+references (`https://` from level 2). A rule receives events about every
+host its selector and assignments select. Health port 9097.
+Test messages of a rule (*Test* button) are sent at once.
+
 ## regencyctl
 
-No change (the runner's existing queue rights cover the REPL queue).
+- `[accounts.notifier]`: its RabbitMQ user (shard locks only) and CouchDB
+  role `regency_notifier` (reads collab, state, catalog, config,
+  settings, jobs).
 
 ## frontend
 
-- *REPL mode* on the live view: frozen map, targets by selector or click,
-  Regent / Ansible / Raw details, a terminal (history, `cd`, `timeout`,
-  `clear`, `hosts`, `history`, `help`, Ctrl+C, Ctrl+L) and a result dot per
-  host; results in a panel over the bottom of the map, in two columns:
-  live outcome bar (a click on a part filters on it), label filters
-  (suggesting only the session's hosts), label statistics per outcome
-  (click a label to filter on it) and matching hosts grouped by identical
-  answers on the left, the output of the group or host looked at on the
-  right; explanations as tooltips.
-- Live view *By labels*: hosts in nested boxes by the values of chosen
-  label keys (drag to reorder), assignments' cards on request, their links
-  drawn for the cards clicked.
-- Label filters (REPL, assignments, Hosts page): key-value pairs as chips,
-  with autocompletion of keys, operators and values (no braces, no
-  Builder / Code switch).
-- Host page: *REPL history*. *Activity → REPL sessions*.
-- Settings: REPL output kept per host.
+- *Activity* page (the last day, live, filter by person or in progress)
+  and, in the masthead, the runs in progress with who started them, the
+  change freeze and the approvals waiting for you.
+- *Approvals* page: start or lift a change freeze, approve, reject or
+  withdraw Applies.
+- Comments on the host page, on jobs (Jobs page) and in the assignment
+  editor.
+- Hosts page: *Views* — save the current filters, for you, a team or
+  everyone, and open saved ones.
+- *Administration → Notifications*: fleet-wide notification rules (events,
+  hosts by labels or assignments, e-mail, channels).
+- Every Assess / Apply asks before running beside someone else's Apply, and
+  says when it waits for approval.
+- Two-factor authentication: a second sign-in step for the code, a card on
+  the Profile page (QR code, recovery codes to copy or download, new codes,
+  turn off), a 2FA column and *Reset 2FA* on the Users page.
+- *Administration → Audit log* (`/config/audit`): filters (who, action,
+  outcome, text), older entries on demand, CSV export.
+- *Profile* page (`/profile`, user menu): account, preferences, password,
+  sessions. Times follow the timestamps and time zone preferences; the
+  theme button keeps its choice in the profile; regency opens on the
+  chosen start page.
+- Live view: defined hosts that never ran are drawn (grey, *never run*)
+  instead of missing until their first report; the map reloads the
+  catalog every 30 s.
+- *Needs attention* page (menu, with a count): hosts to act on, worst
+  first, every reason on one row (failed, not compliant, assignments in
+  conflict, conflicting definitions, certificate pending, drift, repository
+  behind, cancelled, outdated, partially assessed, never run), with links to
+  the host, the map and its assignments' hosts. The masthead's counts of
+  those states open it.
+- Live view: *Find a host* box (centres and selects it); the legend is open
+  on a first visit and remembers its state, and starts with what the cards'
+  Assess / Apply / Run do; the right panel opens below the toolbar, which no
+  longer moves; REPL mode says it is a temporary overlay on a paused map.
+- Hosts page: sortable columns, 200 rows at a time with "Showing N of M",
+  row selection with bulk Assess / Apply, CSV / JSON export of the filtered
+  list, and every filter (search, state, assignment, labels) in the URL
+  (*Copy link*).
+- Jobs page: search and state filters, sortable columns, "Showing N of M"
+  instead of a silent cut at 500 rows, CSV / JSON export.
+- Schedules: *Run now* (one extra run; its jobs' origin says "run now").
+- Apply buttons are red; *cancelled* is grey with an amber outline.
+- Every confirmation (deletes, Apply, revocations…) is a styled dialog;
+  results of actions show as toasts; Copy buttons say "Copied".
+- Times read "5 min ago" (exact time on hover).
+- Host page: *Delete host data* moved to a *Danger zone* section.
+- Editing a desired state shows what the edit changes (diff).
+- Help in the sidebar and user menu (the book), *About* (web client and api
+  versions), keyboard shortcuts (`/` search, `?` list, `g` then `h` / `a` /
+  `j` / `l` to go to a page).
+- The masthead keeps the states' names on 1280 px screens.
+- *Activity → REPL*: how to start REPL mode, then its past sessions.
+- Settings: *Sign-in and accounts* (lockout, password age and history,
+  required second factor, group mappings, autosign patterns).
+- Users page: API tokens with name, lifetime and read-only scope, their
+  creation, expiry and last use; *Must change this password at next
+  sign-in* when setting a password.
+- A sign-in that must change its password or set up a second factor
+  shows only the Profile page until it is done; the Profile page shows
+  when the password was changed and when it expires.
+- Audit log: unfold *Change* to see what a change did.
+- *Administration → Secrets*: every secret reference in use and where.
+- Jobs page: *Views*, and its filters in the URL.
+- Notifications: *Test* button per rule.
 
 ## all-in-one
 
-- Every change above.
+- Every change above; runs the notifier too (configure e-mail and channels
+  in `/etc/regency/notifier.toml`).

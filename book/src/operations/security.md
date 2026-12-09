@@ -78,9 +78,9 @@ itself: the broker enforces TLS 1.3.)
 | Level | Behaviour / requires |
 |---|---|
 | 0 | callers without credentials act as the bootstrap admin; plain HTTP/2 |
-| 1 | authentication required (login sessions, API tokens, OIDC); Cedar authorization |
-| 2 | + TLS: `[api] tls_cert` + `tls_key`, or `tls_offloaded = true` behind a TLS-terminating proxy; OIDC issuers `https://` |
-| 3 | + TLS 1.3 only (when api terminates TLS); password login only for the bootstrap admin (break-glass), everyone else uses OIDC or API tokens; `session_ttl_sec <= 3600` |
+| 1 | authentication required (login sessions, API tokens, OIDC, LDAP); Cedar authorization |
+| 2 | + TLS: `[api] tls_cert` + `tls_key`, or `tls_offloaded = true` behind a TLS-terminating proxy; OIDC issuers `https://`; LDAP over `ldaps://` or `starttls` |
+| 3 | + TLS 1.3 only (when api terminates TLS); password login only for the bootstrap admin (break-glass), everyone else uses OIDC or API tokens (no LDAP); `session_ttl_sec <= 3600` |
 
 ### agent-gateway (agent-based hosts running regops)
 
@@ -89,8 +89,8 @@ TLS is always on (regops requires it).
 | Level | Behaviour / requires |
 |---|---|
 | 0 | any client certificate, unverified, no pinning (identity = certificate name) |
-| 1 | a trust mode: external CA bundle, built-in CA, or pinned self-signed certificates; trust on first use allowed |
-| 2 | + `pinning.trust_on_first_use = false`: an admin approves each self-signed fingerprint |
+| 1 | a trust mode: external CA bundle, built-in CA, or pinned self-signed certificates; trust on first use and the autosign setting allowed |
+| 2 | + `pinning.trust_on_first_use = false`: an admin approves each self-signed fingerprint (autosign ignored) |
 | 3 | CA-issued certificates only (external CA or built-in CA with `cert_lifetime_days <= 30`), self-signed pinning disabled; TLS 1.3 only |
 
 ### runner (agentless hosts, checked for every task)

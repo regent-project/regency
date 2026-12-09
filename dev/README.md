@@ -231,6 +231,7 @@ cargo run -p runner     -- --config dev/runner.toml
 cargo run -p scheduler  -- --config dev/scheduler.toml
 cargo run -p api    -- --config dev/api.toml      # gRPC + gRPC-Web + web UI on 127.0.0.1:8080
 cargo run -p sourcesync -- --config dev/sourcesync.toml
+cargo run -p notifier -- --config dev/notifier.toml
 # agent gateway: needs TLS material in dev/tls/ (see dev/agent-gateway.toml)
 
 cargo run -p api --example smoke   # logs in as admin, runs an Assess on this machine
@@ -244,7 +245,7 @@ cargo run -p api --example smoke   # logs in as admin, runs an Assess on this ma
   (admin / admin).
 - `dev/secrets/` holds development-only credentials; never reuse them.
 - Health/metrics ports: agent gateway 9091, recorder 9092, runner 9093, scheduler
-  9094, api 9095, sourcesync 9096 (`/healthz`, `/readyz`, `/metrics`).
+  9094, api 9095, sourcesync 9096, notifier 9097 (`/healthz`, `/readyz`, `/metrics`).
 - Security levels (D19, `SECURITY-LEVELS.md`): the dev configs and tests run
   at `internal = 1`, `external = 1` (credentials, no TLS). Without a
   `[security]` section a service defaults to level 3 and refuses this plain

@@ -617,7 +617,7 @@ package=target/debian/regency-all-in-one-dev.deb
 if [[ $build == 1 ]]; then
   say "building the services, regencyctl and regency-aio (release, $jobs jobs)"
   cargo build --release -j "$jobs" -p regency-aio -p regencyctl -p scheduler -p runner \
-    -p recorder -p api -p agent-gateway -p sourcesync
+    -p recorder -p api -p agent-gateway -p sourcesync -p notifier
   say "building the web client (trunk)"
   # trunk needs a toolchain with the wasm32 std (rustup's stable here)
   wasm_path="$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"

@@ -282,6 +282,7 @@ pub fn ProfilePage() -> impl IntoView {
     };
     let use_token = move |response: api::LoginResponse| {
         save_token(Some(&response.token));
+        session.set_pending(&response.pending_step);
         session.token.set(Some(response.token));
     };
     let change_password = move |_| {
@@ -360,6 +361,15 @@ pub fn ProfilePage() -> impl IntoView {
                         <dt>"Groups"</dt><dd>{groups}</dd>
                         <dt>"Signed in with"</dt><dd>{via_text(&p.authenticated_by)}</dd>
                         <dt>"Account"</dt><dd>{if local { "local account of regency" } else { "managed by your identity provider" }}</dd>
+                        {(p.password_changed_at > 0).then(|| view! {
+                            <dt>"Password changed"</dt><dd>{ux::when(p.password_changed_at * 1000)}</dd>
+                        })}
+                        {(p.password_expires_at > 0).then(|| view! {
+                            <dt>"Password expires"</dt><dd>{crate::client::format_ms(p.password_expires_at * 1000)}</dd>
+                        })}
+                        {p.mfa_required.then(|| view! {
+                            <dt>"Second factor"</dt><dd>"required for every local user"</dd>
+                        })}
                     </dl>
                 </section>
                 <section class="card form">
@@ -395,7 +405,7 @@ pub fn ProfilePage() -> impl IntoView {
                 })}
                 {p.mfa_available.then(|| view! {
                     <crate::mfa::TwoFactorCard enabled=p.mfa_enabled codes_left=p.recovery_codes_left
-                        reload=Callback::new(move |()| load()) />
+                        reload=Callback::new(move |()| { load(); refresh_pending(session, 1500); }) />
                 })}
                 {(local && !password).then(|| view! {
                     <section class="card">
@@ -418,6 +428,59 @@ pub fn ProfilePage() -> impl IntoView {
                 })}
             }
         })}
+        </div>
+    }
+}
+
+/// D39: asks api again what the account must do first, after `delay_ms`
+/// (a change goes through recorder before api sees it).
+pub fn refresh_pending(session: Session, delay_ms: i32) {
+    spawn_local(async move {
+        if delay_ms > 0 {
+            crate::pages::sleep_ms(delay_ms).await;
+        }
+        match client()
+            .who_am_i(authed(api::WhoAmIRequest {}, &session.token()))
+            .await
+        {
+            Ok(me) => session.set_pending(&me.into_inner().pending_step),
+            Err(status) => session.check(&status),
+        }
+    });
+}
+
+fn pending_text(step: &str) -> &'static str {
+    match step {
+        "change_password" => {
+            "Your password must be changed before you go on: it was set by an administrator, or it is too old."
+        }
+        "set_up_second_factor" => {
+            "Two-factor authentication is required: set it up with an authenticator app before you go on."
+        }
+        _ => "Your account needs an action before you go on.",
+    }
+}
+
+/// D39: what a signed-in account sees while a step is pending: only its
+/// profile (password, second factor), nothing of the fleet.
+#[component]
+pub fn PendingStepPage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <div class="pending-step">
+            <header class="topbar">
+                <span class="sidebar-brand"><img src="/regent-logo.png" alt="" /><span>"regency"</span></span>
+                <span class="spacer"></span>
+                <button on:click=move |_| {
+                    save_token(None);
+                    session.pending.set(None);
+                    session.token.set(None);
+                }><icons::Icon name="logout" />"Log out"</button>
+            </header>
+            <main>
+                <p class="warning">{move || pending_text(&session.pending.get().unwrap_or_default())}</p>
+                <ProfilePage />
+            </main>
         </div>
     }
 }

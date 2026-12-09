@@ -72,4 +72,10 @@ key = { SecRef = "RUNNER_TLS_KEY", Provider = "env" }                  # an envi
 
 The default providers are `files` (the default) and `env`.
 
+*Administration → Secrets* lists every secret reference regency knows,
+each with where it is used: host definitions and sources of the catalog,
+and the configuration of every running service. Use it to see what a
+credential rotation touches. Values are never shown: they stay with their
+providers.
+
 See [Service configuration keys](../reference/configuration.md) for every key.

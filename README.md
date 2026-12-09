@@ -1,7 +1,7 @@
 <div align="center">
   <img src="frontend/regent-logo.png" alt="regency" width="140" />
   <h1>regency</h1>
-  <p><em>Configuration management for thousands of hosts, live.</em></p>
+  <p><em>Stop SSH-ing into servers one by one. regency watches your whole fleet live — checks every host, fixes drift automatically, records every change, and lets your team work together safely.</em></p>
 
   [![Release](https://img.shields.io/github/v/release/regent-project/regency?include_prereleases)](https://github.com/regent-project/regency/releases)
   [![CI](https://github.com/regent-project/regency/actions/workflows/ci.yml/badge.svg)](https://github.com/regent-project/regency/actions/workflows/ci.yml)
@@ -13,7 +13,24 @@
 regency is the fleet-scale control plane of
 [regent-sdk](https://github.com/regent-project/regent-sdk): describe what your
 hosts should look like, and regency checks them (**Assess**), fixes them
-(**Apply**), records every report and shows the whole fleet live.
+(**Apply**), records every report and shows the whole fleet live. Whether you
+run bare-metal fleets, cloud VMs, or a mix — agentless over SSH or with a
+lightweight agent — regency gives you one control plane with a live fleet map,
+a built-in terminal, and full audit history. Built for sysadmins, DevOps and
+SRE teams managing hundreds to thousands of machines.
+
+## Why teams switch to regency
+
+| Your daily pain | How regency addresses it |
+|---|---|
+| "I maintain host lists in spreadsheets" | Label selectors — add/remove a label and the host joins/leaves instantly |
+| "Ansible runs take 20 minutes at scale" | Embedded engine: ~0.5s/host vs ~12s with Ansible (same parallelism). Ansible roles still work natively |
+| "I SSH into boxes to check things manually" | **REPL mode**: a terminal on any set of hosts, right from the fleet map. Run shell commands, Ansible modules, or Regent attributes across hundreds of hosts at once |
+| "I don't know what changed on prod" | Every Assess/Apply is recorded with full diffs; **audit trail** shows who changed what, when, before/after |
+| "A bad push took down 50 servers" | Conflict detection refuses to act on ambiguous hosts; host-level locking prevents concurrent runs; **apply approval workflow** for change freezes |
+| "My team doesn't know what others are doing" | **Activity stream** ("alice is applying web-prod right now"), **notifications** (Slack/PagerDuty/email on failures), **comments** on hosts and assignments |
+| "I can't prove compliance to auditors" | Full report history, **auth-event audit log** (logins, token ops, policy changes), Cedar policy-as-code RBAC with OIDC/SSO and **MFA** |
+| "We're outgrowing single-node tools" | Stateless, replicated services — no single point of failure. Deploy via Helm, Docker Compose, deb/rpm, or Windows MSI |
 
 ## Hosts selected by labels, the Kubernetes way
 
@@ -43,9 +60,27 @@ the matching hosts as you type, and the stack of desired states shows its
 final state, each attribute with the state it comes from and the ones it
 overrides.
 
+## REPL: a terminal on your fleet
+
+Open **REPL mode** from the fleet map, select hosts with a label selector
+(or click them on the map), and get a live terminal across all of them at
+once — like `ansible-console` or `clush`, but built in:
+
+- **Raw** mode: type shell commands, output streams back grouped by
+  identical results (like `clush -b`), rendered in a real terminal emulator.
+- **Ansible** mode: run one-off module calls (`apt name=htop state=present`)
+  with check/run and `become`.
+- **Regent** mode: assess or apply a one-off attribute.
+
+REPL runs on a **separate queue** — it never interferes with scheduled jobs.
+Every command is recorded with full per-host history, searchable by session
+or host.
+
 Hosts can also be checked by **Ansible**: desired states are roles from a
 Git source, and assignments, runs, live views and reports work the same
 way ([Automation engines](book/src/operations/automation-engines.md)).
+Already using Ansible? Bring your roles — regency runs them natively
+alongside its faster embedded engine.
 
 <p align="center"><img src="book/src/images/demo-ansible.gif" alt="regency with the Ansible engine: the Git source's desired states are two Ansible roles (hardening, webapp) with their vars; a new assignment selects role="frontend": 70 matching hosts bound to Ansible, 512 of another engine greyed out; its stack runs hardening then webapp, with the merged vars and where each comes from. On the map its hosts, marked A, are never checked; an Assess runs ansible-playbook in check mode, one host's tasks streaming live, and ends with compliant, not compliant and partially assessed hosts; an Apply makes them all green (both sped up); the fixed host's panel lists each Ansible task of its run" width="900" /></p>
 
@@ -79,6 +114,43 @@ distributed control plane better:
   types at one pinned version, mirrored in protobuf. With Ansible, results
   also depend on the ansible-core version and collections each runner has.
 
+## Built for teams, not just individuals
+
+- **Activity stream**: see who is running what, right now — like Ansible
+  Tower's activity view.
+- **Notifications**: push to Slack, PagerDuty, email, or any webhook on job
+  failures, hosts going non-compliant, or applies starting on watched
+  assignments, with fleet-wide rules managed by admins.
+- **Comments** on hosts, jobs, and assignments — the ops handover mechanism.
+- **Apply approval workflow**: require a second person's approval during
+  change freezes or when another apply is in progress. Authorization goes
+  through Cedar policies.
+- **Shareable links**: the full filter state lives in the URL — send a
+  teammate exactly the view you're looking at.
+- **Enterprise auth**: OIDC/SSO (Keycloak, Entra ID, Google, Authentik…),
+  LDAP/AD with group mappings, **MFA** (TOTP), password lifecycle (lockout,
+  expiry, history, forced change, self-service change), API tokens with
+  expiry and read-only scope, **auth-event audit log** with before/after
+  of every change, and an inventory of the secret references in use.
+
+## Security
+
+regency has **four security levels**, from *open* (local trial) to
+*hardened* (production), set per service for internal and external links.
+Both default to hardened — a service that can't meet its configured level
+refuses to start.
+
+- **Hardened mode**: mutual TLS everywhere, TLS 1.3 only, short-lived
+  credentials, SSH host key verification, no plaintext secrets, Galaxy
+  signature verification for Ansible content.
+- **Authentication**: local accounts, API tokens with expiry/scopes,
+  OIDC/SSO, LDAP/AD, **MFA** (TOTP).
+- **Authorization**: Cedar policy-as-code with resource hierarchy
+  (Source ⊃ Assignment ⊃ Host), per-resource scoping, four built-in roles
+  (viewer → operator → enforcer → admin).
+- **Agent identity**: mTLS certificates with pending-fingerprint approval,
+  revocation lists, and autosign policies.
+
 ## Quick start
 
 The one-liner to install a full regency system, including RabbitMQ, CouchDB and every regency component.
@@ -97,8 +169,9 @@ curl -fsSL https://github.com/regent-project/regency/releases/latest/download/in
 ```
 
 Running it again is safe (it upgrades regency). This is a single-node setup
-for trying regency, without TLS: keep it on a trusted network. Prefer Docker?
-See the [quick start](https://regent-project.github.io/regency/getting-started/quick-start.html).
+for trying regency, without TLS: keep it on a trusted network. Prefer Docker
+or Kubernetes? See [deployment options](#deploy-it-your-way) below, or the
+[quick start](https://regent-project.github.io/regency/getting-started/quick-start.html).
 
 ### Where to connect
 
@@ -133,7 +206,39 @@ services use their own least-privilege accounts. Logs:
 <p align="center"><img src="book/src/images/architecture.svg" alt="regency architecture" width="900" /></p>
 
 Every service is stateless and runs as many replicas as needed: no single
-point of failure.
+point of failure. Work is **queued** through RabbitMQ, delivery is
+at-least-once with **idempotency keys**, and **host-level locks** prevent
+concurrent runs — even if a runner crashes mid-task.
+
+## Observability and day-2 operations
+
+- **Triage view**: the "needs attention" dashboard — non-compliant, error,
+  never-run, cert-pending hosts at a glance.
+- **Structured JSON logs** on every service, ready for Loki, Elasticsearch,
+  or any log platform; shared IDs trace a job end-to-end from scheduler
+  through runner to recorder.
+- **Prometheus metrics** (`/metrics`) plus `/healthz` and `/readyz` on
+  every service.
+- **Live fleet map** with host search (Ctrl+K), sortable/paginated tables,
+  and **bulk Assess/Apply** across filtered host sets.
+- **Schedules**: cron or interval-based runs with missed-firing protection,
+  "run now" trigger, and author re-authorization at each firing.
+- **Export**: CSV/JSON export of hosts and jobs, respecting active filters.
+- **Audit trail**: who changed what, when, with before/after diffs on every
+  catalog item (states, assignments, sources, users, policies).
+
+## Deploy it your way
+
+| Form | Best for |
+|---|---|
+| [One-liner all-in-one](#quick-start) | Trying it in minutes |
+| [Docker Compose](book/src/deployment/compose.md) | Small installs, labs |
+| [Helm chart on Kubernetes](book/src/deployment/helm.md) | Production |
+| [deb / rpm packages](book/src/deployment/packages.md) | Bare metal, VMs |
+| [Windows MSI](book/src/deployment/windows.md) | Windows servers |
+
+Every form runs the same binaries with the same configuration — mix and
+match (e.g., runners on bare metal in a DMZ, control plane on Kubernetes).
 
 ## Documentation
 

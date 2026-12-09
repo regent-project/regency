@@ -451,6 +451,8 @@ mod tests {
             detail: String::new(),
             address: String::new(),
             command_id: command.to_string(),
+            before: None,
+            after: None,
         }
     }
 

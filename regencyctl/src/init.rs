@@ -264,6 +264,9 @@ impl Init<'_> {
                 bootstrap: true,
                 sessions_after: None,
                 mfa: None,
+                password_changed_at: None,
+                password_history: Vec::new(),
+                must_change_password: false,
             };
             match couch
                 .put(DB_USERS, &Stored::new(user_doc_id(&bootstrap.name), user))

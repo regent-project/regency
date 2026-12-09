@@ -20,6 +20,7 @@ pub mod control;
 pub mod couch;
 pub mod databases;
 pub mod hashing;
+pub mod identity;
 pub mod labels;
 pub mod live;
 pub mod logging;

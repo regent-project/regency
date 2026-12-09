@@ -10,6 +10,7 @@ mod auth;
 mod collab;
 mod config;
 mod convert;
+mod ldap;
 mod live;
 mod mfa;
 mod repl;
@@ -119,6 +120,9 @@ async fn bootstrap_admin(
             bootstrap: true,
             sessions_after: None,
             mfa: None,
+            password_changed_at: None,
+            password_history: Vec::new(),
+            must_change_password: false,
         }),
     );
     let Some(publisher) = publisher.wait(Duration::from_secs(60)).await else {
@@ -192,6 +196,11 @@ async fn run(
             password,
         ));
     }
+    // D39
+    let mut directories = Vec::new();
+    for directory in &config.ldap {
+        directories.push(ldap::Directory::new(directory.clone(), &secrets).await?);
+    }
     let authenticator = Arc::new(auth::Authenticator::new(
         view.clone(),
         KeyRing::single(session_key.as_bytes()),
@@ -200,6 +209,7 @@ async fn run(
         config.oidc.clone(),
         config.common.security.external,
         mfa::SecretBox::from_session_key(session_key.as_bytes()),
+        directories,
     ));
     // D24: every replica follows regency.live (best effort: no readiness)
     let live = live::LiveHub::new(section.live_job_entries);

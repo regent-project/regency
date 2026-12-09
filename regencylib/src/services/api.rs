@@ -14,6 +14,67 @@ pub struct Config {
     /// OIDC providers (D12).
     #[serde(default)]
     pub oidc: Vec<OidcProvider>,
+    /// D39: LDAP / Active Directory directories checking the passwords of
+    /// users without a local account, in order.
+    #[serde(default)]
+    pub ldap: Vec<LdapDirectory>,
+}
+
+/// D39: sign-in against an LDAP directory: search the user with the
+/// service account, bind as the user with its password, read its groups.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LdapDirectory {
+    /// Shown in logs and the audit log.
+    pub name: String,
+    /// `ldaps://host:636` or `ldap://host:389` (with `starttls` from
+    /// security level 2).
+    pub url: String,
+    #[serde(default)]
+    pub starttls: bool,
+    /// CA of the directory's certificate (PEM); absent = the system's.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Account searching the users; absent = anonymous search.
+    #[serde(default)]
+    pub bind_dn: Option<String>,
+    #[serde(default)]
+    pub bind_password: Option<SecretReference>,
+    pub user_base: String,
+    /// `{username}` is replaced (escaped); Active Directory:
+    /// `(sAMAccountName={username})`.
+    #[serde(default = "default_user_filter")]
+    pub user_filter: String,
+    /// Attribute of the user listing its groups' DNs (`memberOf`); a group
+    /// is named by the first value of its DN (`cn=ops,…` → `ops`).
+    #[serde(default = "default_group_attribute")]
+    pub group_attribute: String,
+    /// Or search groups under this base with `group_filter` (`{dn}` = the
+    /// user's DN, `{username}`), named by `group_name_attribute`.
+    #[serde(default)]
+    pub group_base: Option<String>,
+    #[serde(default = "default_group_filter")]
+    pub group_filter: String,
+    #[serde(default = "default_group_name_attribute")]
+    pub group_name_attribute: String,
+    #[serde(default = "default_ldap_timeout")]
+    pub timeout_sec: u64,
+}
+
+fn default_user_filter() -> String {
+    "(uid={username})".to_string()
+}
+fn default_group_attribute() -> String {
+    "memberOf".to_string()
+}
+fn default_group_filter() -> String {
+    "(member={dn})".to_string()
+}
+fn default_group_name_attribute() -> String {
+    "cn".to_string()
+}
+fn default_ldap_timeout() -> u64 {
+    10
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -77,8 +138,9 @@ pub struct OidcProvider {
 fn default_listen() -> String {
     "0.0.0.0:8080".to_string()
 }
+/// D39: a working day (was 12 h).
 fn default_session_ttl() -> i64 {
-    12 * 3600
+    8 * 3600
 }
 fn default_admin() -> String {
     "admin".to_string()
@@ -122,8 +184,32 @@ fn check_external(config: &Config) -> Result<(), String> {
                 format!("OIDC issuer {} must be https://", provider.issuer),
             );
         }
+        for directory in &config.ldap {
+            v.require(
+                directory.url.starts_with("ldaps://") || directory.starttls,
+                format!(
+                    "LDAP directory {} must use ldaps:// or starttls = true",
+                    directory.name
+                ),
+            );
+        }
+    }
+    if level >= Level::Authenticated {
+        for directory in &config.ldap {
+            v.require(
+                directory.bind_dn.is_none() || directory.bind_password.is_some(),
+                format!(
+                    "LDAP directory {}: bind_dn needs bind_password",
+                    directory.name
+                ),
+            );
+        }
     }
     if level >= Level::Hardened {
+        v.require(
+            config.ldap.is_empty(),
+            "LDAP sign-in is a password sign-in, refused at level 3: use OIDC",
+        );
         v.require(
             section.session_ttl_sec <= 3600,
             "api.session_ttl_sec must be <= 3600",

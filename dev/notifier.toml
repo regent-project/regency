@@ -1,0 +1,36 @@
+# notifier against dev/compose.yaml, with its own least-privilege accounts:
+#   cargo run -p notifier -- --config dev/notifier.toml      (from regency/)
+instance = "dev-notifier"
+
+# D19: the dev stack is plain (no TLS) with credentials
+[security]
+internal = 1
+external = 1
+
+[rabbitmq]
+url = "amqp://localhost:5672"
+username = "regency-notifier"
+password = { SecRef = "dev/secrets/notifier.rabbitmq" }
+
+[couchdb]
+url = "http://localhost:5984"
+username = "regency-notifier"
+password = { SecRef = "dev/secrets/notifier.couchdb" }
+
+[health]
+listen = "127.0.0.1:9097"
+
+[log]
+format = "text"
+
+[notifier]
+link = "http://localhost:8080"
+shards = 4
+lock_retry_sec = 1
+batch_sec = 5
+# A local webhook receiver, e.g.: python3 -m http.server 9999 (it answers 501:
+# use any small receiver that answers 200)
+#[[notifier.channels]]
+#name = "dev-webhook"
+#kind = "webhook"
+#url = { SecRef = "DEV_WEBHOOK_URL", Provider = "env" }

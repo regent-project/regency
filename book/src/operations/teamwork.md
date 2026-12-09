@@ -22,8 +22,10 @@ may read the host or assignment reads its comments; writing needs
 
 ## Saved views
 
-The Hosts page's *Views* saves the current filters under a name, for you,
-for a group (a team) or for everyone; sharing needs `view.share`.
+The Hosts and Jobs pages' *Views* save the current filters under a name,
+for you, for a group (a team) or for everyone; sharing needs `view.share`.
+The filters are in the page's address too, so a filtered page can also be
+sent as a link.
 
 ## Notifications
 
@@ -57,6 +59,9 @@ addresses and channels. Rules belong to the fleet, not to anyone's
 account: they keep working whoever wrote them. Events of a rule are
 grouped over `batch_sec` (30 s): a failed Apply on 500 hosts is one
 message.
+
+A rule's **Test** button sends a test message to its addresses and
+channels at once, to check the notifier's settings.
 
 Several notifier replicas send each event once (shard locks on RabbitMQ);
 delivery is best effort (three tries, then logged and counted in

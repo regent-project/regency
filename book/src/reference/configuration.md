@@ -70,13 +70,19 @@ Templates with every key: `packaging/config/<service>.toml` in the repository.
 | `[api] tls_cert`, `tls_key` | — | terminate TLS (TLS 1.3 only at level 3) |
 | `[api] tls_offloaded` | false | TLS terminated by a proxy in front |
 | `[api] session_key` | required | signing key of sessions (≥ 32 bytes), shared by replicas |
-| `[api] session_ttl_sec` | 43200 | session lifetime (≤ 3600 at level 3) |
+| `[api] session_ttl_sec` | 28800 | session lifetime (≤ 3600 at level 3) |
 | `[api] bootstrap_admin`, `bootstrap_password` | `admin`, — | bootstrap admin and its initial password |
 | `[api] enrollment_key` | — | key of enrollment tokens (shared with the agent gateway) |
 | `[api] cors_origins` | `["*"]` | browsers allowed when the web client is served elsewhere |
 | `[api] frontend_dir` | — | serve the web client's files from this directory |
 | `[api] publish_wait_sec` | 5 | wait for RabbitMQ before answering UNAVAILABLE |
 | `[[oidc]] issuer`, `audience`, `username_claim`, `groups_claim` | | OIDC providers |
+| `[[ldap]] name`, `url`, `starttls`, `ca_file` | —, required, false, — | LDAP directories, tried in order; `ldaps://` or `starttls` from level 2, refused at level 3 |
+| `[[ldap]] bind_dn`, `bind_password` | — | service account searching for users (anonymous search without it) |
+| `[[ldap]] user_base`, `user_filter` | required, `(uid={username})` | where and how users are found |
+| `[[ldap]] group_attribute` | `memberOf` | groups read from the user's entry (their `cn`); empty = search them |
+| `[[ldap]] group_base`, `group_filter`, `group_name_attribute` | —, `(member={dn})`, `cn` | group search when `group_attribute` is empty |
+| `[[ldap]] timeout_sec` | 10 | per directory operation |
 
 ## agent-gateway
 

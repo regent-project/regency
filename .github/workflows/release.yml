@@ -5,7 +5,7 @@
 # notes are that CHANGELOG.md section, with the assets:
 #   - one .deb and one .rpm per component (amd64): regency-scheduler,
 #     regency-runner, regency-recorder, regency-api, regency-agent-gateway,
-#     regency-sourcesync, regencyctl, regency-frontend;
+#     regency-sourcesync, regency-notifier, regencyctl, regency-frontend;
 #   - regency-all-in-one (.deb and .rpm): everything on one host;
 #   - install.sh (the one-line installer of the all-in-one) and SHA256SUMS.
 # OCI images and the Helm chart are not released yet.
@@ -47,7 +47,7 @@ jobs:
         run: cargo build --release --locked
       - name: glibc needed by the binaries
         run: |
-          for b in regency-aio regency-scheduler regency-runner regency-recorder regency-api regency-agent-gateway regency-sourcesync regencyctl; do
+          for b in regency-aio regency-scheduler regency-runner regency-recorder regency-api regency-agent-gateway regency-sourcesync regency-notifier regencyctl; do
             echo "$b: $(objdump -T "target/release/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
           done
       - name: build the web client
@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for crate in scheduler runner recorder api agent-gateway sourcesync regencyctl frontend regency-aio; do
+          for crate in scheduler runner recorder api agent-gateway sourcesync notifier regencyctl frontend regency-aio; do
             cargo deb --no-build -p "$crate" -o dist/
             cargo generate-rpm -p "$crate" -o dist/
           done

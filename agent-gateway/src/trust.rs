@@ -110,6 +110,14 @@ impl TrustState {
             .run_log_max_bytes()
     }
 
+    /// D39: the host id matches the `autosign_hosts` setting.
+    pub fn autosigned(&self, host_id: &str) -> bool {
+        regencylib::identity::IdentitySettings::from_doc(
+            &self.settings.read().expect("settings lock"),
+        )
+        .autosigned(host_id)
+    }
+
     /// Why `identity` is revoked, if it is.
     pub fn revoked(&self, identity: &Identity) -> Option<&'static str> {
         let settings = self.settings.read().expect("settings lock");

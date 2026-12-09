@@ -38,6 +38,7 @@ pub fn stubs() {
         .method(method("list_subscriptions", "ListSubscriptions", "ListSubscriptionsRequest", "ListSubscriptionsResponse", false))
         .method(method("upsert_subscription", "UpsertSubscription", "UpsertSubscriptionRequest", "Accepted", false))
         .method(method("delete_subscription", "DeleteSubscription", "DeleteSubscriptionRequest", "Accepted", false))
+        .method(method("test_subscription", "TestSubscription", "TestSubscriptionRequest", "Accepted", false))
         .method(method("list_approvals", "ListApprovals", "ListApprovalsRequest", "ListApprovalsResponse", false))
         .method(method("decide_approval", "DecideApproval", "DecideApprovalRequest", "Accepted", false))
         .method(method("watch_hosts", "WatchHosts", "WatchHostsRequest", "HostEvent", true))

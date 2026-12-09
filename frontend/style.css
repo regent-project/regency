@@ -257,6 +257,10 @@ button.primary.apply:hover { filter: brightness(1.1); }
 code { color: var(--fg-strong); background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px; padding: 0 .25rem; font-size: .9em; }
 pre code { background: none; border: none; padding: 0; }
 /* sign-in page: the form on the left, a brand panel on the right */
+.pending-step main { max-width: 960px; margin: 0 auto; padding: 24px; }
+.pending-step .sidebar-brand { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.pending-step .sidebar-brand img { height: 28px; }
+.chip.expired { opacity: 0.6; }
 .login-page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-height: 100vh; background: var(--panel); }
 .login-aside { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .75rem; background: #1f2d3d; color: rgba(255, 255, 255, .6); text-align: center; padding: 2rem; }
 .login-logo { padding: 14px; border-radius: 6px; background: #f4f4f4; } /* the logo's own background */

@@ -17,9 +17,9 @@ use regencylib::messages::{
 use regencylib::model::{
     AUDIT_PREFIX, AccountKind, AuditEvent, AuditOutcome, CatalogBody, CatalogItem, CatalogState,
     DB_ORDERS, DB_SETTINGS, JOBS_PREFIX, JobDoc, MfaChange, MfaDoc, OUTCOME_ATTACHMENT,
-    OUTCOMES_PREFIX, PolicyDoc, Preferences, ProfileDoc, RUN_LOG_ATTACHMENT, ReportDoc,
-    SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceKind, TokenHash, UserDoc, assignment_doc_id,
-    audit_db, job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
+    OUTCOMES_PREFIX, PendingStep, PolicyDoc, Preferences, ProfileDoc, RUN_LOG_ATTACHMENT,
+    ReportDoc, SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceKind, TokenHash, UserDoc,
+    assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
     Authorizer, DecisionCache, Principal, PrincipalKind, Resource, TEMPLATES, job_action,
@@ -93,11 +93,68 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
 }
 
 impl Api {
+    /// The authenticated caller of an RPC; refused while its sign-in must
+    /// first change its password or set up a second factor (D39).
     pub(crate) async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
+        let caller = self.caller_setting_up(request).await?;
+        if let Some(step) = caller.pending {
+            return Err(Status::permission_denied(match step {
+                PendingStep::ChangePassword => {
+                    "pending step change_password: choose a new password on your Profile first"
+                }
+                PendingStep::SetUpSecondFactor => {
+                    "pending step set_up_second_factor: set up a second factor on your Profile first"
+                }
+            }));
+        }
+        Ok(caller)
+    }
+
+    /// D39: the caller of the RPCs a sign-in with a pending step may use
+    /// (who am I, profile, password change, second factor set-up).
+    pub(crate) async fn caller_setting_up<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<Caller, Status> {
         let mut caller = self.auth.authenticate(request.metadata()).await?;
         caller.address = crate::audit::address(request);
         Span::current().record("principal", caller.principal.display().as_str());
+        if let Some((account, token_id, hour)) = caller.token_use.clone() {
+            self.record_token_use(&caller, account, token_id, hour)
+                .await;
+        }
         Ok(caller)
+    }
+
+    /// D39: an API token's last use, best effort and unaudited.
+    async fn record_token_use(
+        &self,
+        caller: &Caller,
+        account: String,
+        token_id: String,
+        hour: i64,
+    ) {
+        let command = Command::new(
+            format!("token-used:{account}:{token_id}:{hour}"),
+            caller.principal.display(),
+            CommandBody::UserTokenUsed {
+                name: account,
+                token_id,
+                at: hour,
+            },
+        );
+        let Some(publisher) = self.publisher.wait(Duration::from_millis(200)).await else {
+            return;
+        };
+        let Ok(bytes) = command.to_bytes() else {
+            return;
+        };
+        if let Err(e) = publisher
+            .publish_json(EX_COMMANDS, command.routing_key(), &bytes)
+            .await
+        {
+            warn!(error = %e, "API token use not recorded");
+        }
     }
 
     pub(crate) fn allow(
@@ -106,6 +163,10 @@ impl Api {
         action: &str,
         resource: &Resource,
     ) -> Result<(), Status> {
+        // D39: a read-only API token reads, whatever its account may do
+        if !caller.scope.allows(action) {
+            return Err(self.refused(caller, action, "(read-only API token)".to_string()));
+        }
         if caller.bootstrap
             || self
                 .view
@@ -146,6 +207,11 @@ impl Api {
         body: CommandBody,
     ) -> Result<Response<api::Accepted>, Status> {
         require(command_id, "command_id")?;
+        if caller.scope != regencylib::identity::TokenScope::Full {
+            return Err(Status::permission_denied(
+                "a read-only API token cannot change anything",
+            ));
+        }
         let command = Command::new(command_id, caller.principal.display(), body);
         let publisher = self
             .publisher
@@ -163,19 +229,115 @@ impl Api {
             .await
             .map_err(|e| Status::unavailable(format!("command not accepted, retry: {e}")))?;
         info!(command_id, kind = command.routing_key(), "command accepted");
-        self.audit.record(Entry {
-            principal: caller.principal.display(),
-            via: caller.via.as_str(),
-            action: command.routing_key(),
-            target: command.body.target(),
-            outcome: AuditOutcome::Ok,
-            detail: audit_detail(&command.body),
-            address: &caller.address,
-            command_id,
-        });
+        let (before, after) = self.change_of(&command.body).await;
+        self.audit.record_change(
+            Entry {
+                principal: caller.principal.display(),
+                via: caller.via.as_str(),
+                action: command.routing_key(),
+                target: command.body.target(),
+                outcome: AuditOutcome::Ok,
+                detail: audit_detail(&command.body),
+                address: &caller.address,
+                command_id,
+            },
+            before,
+            after,
+        );
         let mut accepted = api::Accepted::new();
         accepted.set_command_id(command_id);
         Ok(Response::new(accepted))
+    }
+
+    /// D39: what a command changes, for the audit log (items without
+    /// secrets only: catalog, schedules, policies, settings, service
+    /// configuration, notification rules).
+    async fn change_of(&self, body: &CommandBody) -> (Option<String>, Option<String>) {
+        use crate::audit::snapshot;
+        let stored = |db: &'static str, id: String| async move {
+            self.view
+                .couch
+                .get::<Value>(db, &id)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.doc)
+                .and_then(|d| snapshot(&d))
+        };
+        match body {
+            CommandBody::CatalogUpsert(item) => (
+                self.view
+                    .catalog_item(&item.doc_id())
+                    .and_then(|i| snapshot(&i)),
+                snapshot(item),
+            ),
+            CommandBody::CatalogDelete {
+                doc_id,
+                source_id: _,
+            } => (
+                self.view.catalog_item(doc_id).and_then(|i| snapshot(&i)),
+                None,
+            ),
+            CommandBody::PolicyUpsert(policy) => (
+                self.view
+                    .policies()
+                    .into_iter()
+                    .find(|p| p.policy_id == policy.policy_id)
+                    .and_then(|p| snapshot(&p)),
+                snapshot(policy),
+            ),
+            CommandBody::PolicyDelete { policy_id } => (
+                self.view
+                    .policies()
+                    .into_iter()
+                    .find(|p| p.policy_id == *policy_id)
+                    .and_then(|p| snapshot(&p)),
+                None,
+            ),
+            CommandBody::SettingsSet { key, value } => (
+                self.view.setting(key).and_then(|v| snapshot(&v)),
+                snapshot(value),
+            ),
+            CommandBody::ScheduleUpsert(schedule) => (
+                stored(
+                    DB_ORDERS,
+                    regencylib::model::schedule_doc_id(&schedule.schedule_id),
+                )
+                .await,
+                snapshot(schedule),
+            ),
+            CommandBody::ScheduleDelete { schedule_id } => (
+                stored(DB_ORDERS, regencylib::model::schedule_doc_id(schedule_id)).await,
+                None,
+            ),
+            CommandBody::ConfigSet {
+                service,
+                pool,
+                settings,
+            } => (
+                stored(
+                    regencylib::model::DB_CONFIG,
+                    regencylib::central::config_doc_id(service, pool.as_deref()),
+                )
+                .await,
+                (!settings.is_empty()).then(|| snapshot(settings)).flatten(),
+            ),
+            CommandBody::SubscriptionUpsert(subscription) => (
+                self.view
+                    .collab
+                    .subscription(&subscription.subscription_id)
+                    .and_then(|s| snapshot(&s)),
+                snapshot(subscription),
+            ),
+            CommandBody::SubscriptionDelete { subscription_id } => (
+                self.view
+                    .collab
+                    .subscription(subscription_id)
+                    .and_then(|s| snapshot(&s)),
+                None,
+            ),
+            _ => (None, None),
+        }
     }
 
     pub(crate) fn done<T>(
@@ -604,6 +766,8 @@ fn audit_message(event: AuditEvent) -> api::AuditEvent {
     message.set_detail(event.detail);
     message.set_address(event.address);
     message.set_command_id(event.command_id);
+    message.set_before(event.before.unwrap_or_default());
+    message.set_after(event.after.unwrap_or_default());
     message
 }
 
@@ -856,6 +1020,12 @@ impl Regency for Api {
     ) -> Result<Response<api::Accepted>, Status> {
         self.tw_delete_subscription(request).await
     }
+    async fn test_subscription(
+        &self,
+        request: Request<api::TestSubscriptionRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.tw_test_subscription(request).await
+    }
     async fn list_approvals(
         &self,
         request: Request<api::ListApprovalsRequest>,
@@ -883,7 +1053,12 @@ impl Regency for Api {
                 .login(&username, &message.password().to_string())
                 .await;
             let (result, detail) = match &outcome {
-                Ok(LoginOutcome::Session(_, _)) => (AuditOutcome::Ok, String::new()),
+                Ok(LoginOutcome::Session(_, _, pending)) => (
+                    AuditOutcome::Ok,
+                    pending
+                        .map(|p| format!("pending step {}", p.as_str()))
+                        .unwrap_or_default(),
+                ),
                 Ok(LoginOutcome::SecondFactor(_)) => (
                     AuditOutcome::Ok,
                     "password accepted, second factor required".to_string(),
@@ -902,9 +1077,10 @@ impl Regency for Api {
             });
             let mut response = api::LoginResponse::new();
             match outcome? {
-                LoginOutcome::Session(token, expires_at) => {
+                LoginOutcome::Session(token, expires_at, pending) => {
                     response.set_token(token);
                     response.set_expires_at(expires_at);
+                    response.set_pending_step(pending.map(PendingStep::as_str).unwrap_or_default());
                 }
                 LoginOutcome::SecondFactor(ticket) => {
                     response.set_mfa_required(true);
@@ -924,9 +1100,10 @@ impl Regency for Api {
     ) -> Result<Response<api::WhoAmIResponse>, Status> {
         let started = Instant::now();
         async {
-            let caller = self.caller(&request).await?;
+            let caller = self.caller_setting_up(&request).await?;
             let mut response = api::WhoAmIResponse::new();
             response.set_principal(caller.principal.display());
+            response.set_pending_step(caller.pending.map(PendingStep::as_str).unwrap_or_default());
             for group in &caller.principal.groups {
                 response.groups_mut().push(group.as_str());
             }
@@ -944,7 +1121,7 @@ impl Regency for Api {
     ) -> Result<Response<api::Profile>, Status> {
         let started = Instant::now();
         async {
-            let caller = self.caller(&request).await?;
+            let caller = self.caller_setting_up(&request).await?;
             let principal = caller.principal.display();
             let account = self.local_user(&caller);
             let mut profile = api::Profile::new();
@@ -967,6 +1144,19 @@ impl Regency for Api {
             profile.set_mfa_available(self.mfa_user(&caller).is_ok() || factor.is_some());
             profile.set_mfa_enabled(factor.is_some());
             profile.set_recovery_codes_left(factor.map_or(0, |f| f.recovery_codes.len() as u32));
+            // D39
+            let identity = self.view.identity();
+            profile.set_pending_step(caller.pending.map(PendingStep::as_str).unwrap_or_default());
+            if let Some(user) = &account {
+                let changed = user.password_changed_at.unwrap_or(0);
+                profile.set_password_changed_at(changed);
+                if identity.password_max_age_days > 0 && changed > 0 {
+                    profile.set_password_expires_at(
+                        changed + identity.password_max_age_days as i64 * 86_400,
+                    );
+                }
+            }
+            profile.set_mfa_required(identity.mfa_required);
             Ok(Response::new(profile))
         }
         .instrument(rpc_span("GetProfile"))
@@ -1012,13 +1202,13 @@ impl Regency for Api {
     ) -> Result<Response<api::LoginResponse>, Status> {
         let started = Instant::now();
         async {
-            let caller = self.caller(&request).await?;
+            let caller = self.caller_setting_up(&request).await?;
             let name = caller.principal.name.clone();
-            if self.local_user(&caller).is_none() {
+            let Some(account) = self.local_user(&caller) else {
                 return Err(Status::failed_precondition(
                     "only local user accounts have a password here",
                 ));
-            }
+            };
             if !self.auth.password_login_allowed(&name) {
                 return Err(Status::failed_precondition(
                     "password login is disabled at security level 3",
@@ -1039,6 +1229,29 @@ impl Regency for Api {
             }
             self.confirm_password(&caller, "user.credentials", &current)
                 .await?;
+            // D39: not one of the last `password_history` passwords
+            let keep = self.view.identity().password_history;
+            let previous: Vec<String> = account
+                .password_history
+                .iter()
+                .take(keep.saturating_sub(1))
+                .cloned()
+                .collect();
+            if keep > 0 {
+                let candidate = new.clone();
+                let reused = tokio::task::spawn_blocking(move || {
+                    previous
+                        .iter()
+                        .any(|hash| crate::auth::verify_secret(&candidate, hash))
+                })
+                .await
+                .map_err(internal)?;
+                if reused {
+                    return Err(Status::invalid_argument(format!(
+                        "choose a password different from your last {keep}"
+                    )));
+                }
+            }
             let hash = tokio::task::spawn_blocking(move || hash_secret(&new))
                 .await
                 .map_err(internal)?
@@ -1080,12 +1293,8 @@ impl Regency for Api {
             let message = request.get_ref();
             let address = crate::audit::address(&request);
             let name = self.auth.ticket_account(&message.ticket().to_string())?;
-            let caller = Caller {
-                principal: Principal::user(&name, &[]),
-                bootstrap: false,
-                via: Via::Session,
-                address: address.clone(),
-            };
+            let mut caller = Caller::new(Principal::user(&name, &[]), Via::Session);
+            caller.address = address.clone();
             let factor = match self
                 .auth
                 .check_second_factor(&name, &message.code().to_string())
@@ -1138,6 +1347,12 @@ impl Regency for Api {
             let mut response = api::LoginResponse::new();
             response.set_token(token);
             response.set_expires_at(expires_at);
+            response.set_pending_step(
+                self.auth
+                    .pending_step(&name)
+                    .map(PendingStep::as_str)
+                    .unwrap_or_default(),
+            );
             Ok(Response::new(response))
         }
         .instrument(rpc_span("LoginMfa"))
@@ -1151,7 +1366,7 @@ impl Regency for Api {
     ) -> Result<Response<api::BeginMfaEnrollmentResponse>, Status> {
         let started = Instant::now();
         async {
-            let caller = self.caller(&request).await?;
+            let caller = self.caller_setting_up(&request).await?;
             let user = self.mfa_user(&caller)?;
             if user.mfa.is_some() {
                 return Err(Status::failed_precondition(
@@ -1180,7 +1395,7 @@ impl Regency for Api {
     ) -> Result<Response<api::RecoveryCodes>, Status> {
         let started = Instant::now();
         async {
-            let caller = self.caller(&request).await?;
+            let caller = self.caller_setting_up(&request).await?;
             let user = self.mfa_user(&caller)?;
             if user.mfa.is_some() {
                 return Err(Status::failed_precondition(
@@ -2201,8 +2416,14 @@ impl Regency for Api {
             self.allow(&caller, "read", &Resource::Settings)?;
             let mut users = self.view.users();
             users.sort_by(|a, b| a.name.cmp(&b.name));
+            let identity = self.view.identity();
+            let now = chrono::Utc::now().timestamp();
             let mut response = api::ListUsersResponse::new();
             for user in users {
+                let pending = user
+                    .pending_step(&identity, now)
+                    .map(PendingStep::as_str)
+                    .unwrap_or_default();
                 let mut message = api::User::new();
                 message.set_name(user.name);
                 message.set_service_account(user.account == AccountKind::ServiceAccount);
@@ -2212,8 +2433,20 @@ impl Regency for Api {
                 message.set_disabled(user.disabled);
                 message.set_bootstrap(user.bootstrap);
                 message.set_mfa_enabled(user.mfa.is_some());
+                // D39
+                message.set_must_change_password(user.must_change_password);
+                message.set_password_changed_at(user.password_changed_at.unwrap_or(0));
+                message.set_pending_step(pending);
                 for token in user.tokens {
-                    message.token_ids_mut().push(token.token_id);
+                    message.token_ids_mut().push(token.token_id.as_str());
+                    let mut entry = api::ApiToken::new();
+                    entry.set_token_id(token.token_id);
+                    entry.set_name(token.name);
+                    entry.set_created_at(token.created_at.unwrap_or(0));
+                    entry.set_expires_at(token.expires_at.unwrap_or(0));
+                    entry.set_read_only(token.scope == regencylib::identity::TokenScope::Read);
+                    entry.set_last_used(token.last_used.unwrap_or(0));
+                    message.tokens_mut().push(entry);
                 }
                 response.users_mut().push(message);
             }
@@ -2503,6 +2736,10 @@ impl Regency for Api {
             // D13 deny lists: checked and written as the agent gateway compares them
             if let Some(normalized) = regencylib::model::normalize_revocation(&key, &value) {
                 value = normalized.map_err(Status::invalid_argument)?;
+            }
+            // D39
+            if let Some(checked) = regencylib::identity::validate(&key, &value) {
+                value = checked.map_err(Status::invalid_argument)?;
             }
             if key == "retention_months" && value.as_i64().is_none_or(|m| m < 1) {
                 return Err(Status::invalid_argument(
@@ -2851,6 +3088,7 @@ impl Regency for Api {
             }
             let existing = self.view.user(&name);
             let password = message.password().to_string();
+            let password_set = !password.is_empty();
             // D36: a password set by an admin ends the account's sessions
             let sessions_after = if password.is_empty() {
                 existing.as_ref().and_then(|u| u.sessions_after)
@@ -2889,6 +3127,14 @@ impl Regency for Api {
                 disabled: message.disabled(),
                 bootstrap: existing.as_ref().is_some_and(|u| u.bootstrap),
                 sessions_after,
+                // D39: kept by recorder from the stored account
+                password_changed_at: None,
+                password_history: Vec::new(),
+                must_change_password: if !password_set {
+                    existing.as_ref().is_some_and(|u| u.must_change_password)
+                } else {
+                    message.must_change_password()
+                },
                 mfa: existing.and_then(|u| u.mfa),
             };
             self.upsert_user(&caller, &message.command_id().to_string(), user)
@@ -2933,11 +3179,28 @@ impl Regency for Api {
         async {
             let caller = self.caller(&request).await?;
             self.allow(&caller, "user.upsert", &Resource::Settings)?;
-            let account = request.get_ref().account().to_string();
+            let message = request.get_ref();
+            let account = message.account().to_string();
+            let name = message.name().to_string().trim().to_string();
+            if name.chars().count() > 100 {
+                return Err(Status::invalid_argument(
+                    "token names have at most 100 characters",
+                ));
+            }
             let mut user = self
                 .view
                 .user(&account)
                 .ok_or_else(|| Status::not_found("no such account"))?;
+            let now = chrono::Utc::now().timestamp();
+            let expires_at = match message.expires_in_days() {
+                0 => None,
+                days => Some(now + i64::from(days) * 86_400),
+            };
+            let scope = if message.read_only() {
+                regencylib::identity::TokenScope::Read
+            } else {
+                regencylib::identity::TokenScope::Full
+            };
             let token_id = hex::encode(rand::random::<[u8; 4]>());
             let secret = base64::Engine::encode(
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -2953,6 +3216,11 @@ impl Regency for Api {
             user.tokens.push(TokenHash {
                 token_id: token_id.clone(),
                 hash: hashed,
+                name,
+                created_at: Some(now),
+                expires_at,
+                scope,
+                last_used: None,
             });
             self.upsert_user(&caller, &request.get_ref().command_id().to_string(), user)
                 .await?;

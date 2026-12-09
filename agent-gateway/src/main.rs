@@ -158,6 +158,9 @@ async fn run(
         ca: ca.as_ref().map(|(ca, _)| ca.clone()),
         enrollment_keys: ca.map(|(_, keys)| keys),
         trust_on_first_use: config.pinning.trust_on_first_use,
+        // D39: autosign is a trust on first use limited to host id
+        // patterns, refused like it from level 2
+        autosign_allowed: config.common.security.external < Level::Encrypted,
         publisher,
         publish_wait: Duration::from_secs(config.agent_gateway.publish_wait_sec),
         // D24: live views of agent-based hosts, forwarded to regency.live

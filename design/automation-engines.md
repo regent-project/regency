@@ -184,7 +184,7 @@ embedded-only.
 
 ## frontend
 
-- **Badge:** **R** (copper `#b76d50` on dark teal `#1f4558`) / **A** (white on
+- **Badge:** **R** (black on light grey `#d9d9d9`, user 2026-12-07) / **A** (white on
   black) at each host's lower-right corner from the host-name zoom; larger in
   the hover tip and the host panel.
 - **Greyed hosts:** incompatible hosts in an assignment's matching-hosts

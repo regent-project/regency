@@ -919,5 +919,219 @@ pub fn SettingsConfig() -> impl IntoView {
             </label>
             <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
         </div>
+        <IdentitySettings />
+    }
+}
+
+/// D39: `from = a, b` per line → `[{"from": …, "to": [a, b]}]`.
+fn parse_group_mappings(text: &str) -> Result<Value, String> {
+    let mut mappings = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((from, to)) = line.rsplit_once('=') else {
+            return Err(format!(
+                "group mappings, line {}: write `external group = regency group, …`",
+                n + 1
+            ));
+        };
+        let to: Vec<&str> = to
+            .split(',')
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .collect();
+        if from.trim().is_empty() || to.is_empty() {
+            return Err(format!(
+                "group mappings, line {}: a group on each side of `=`",
+                n + 1
+            ));
+        }
+        mappings.push(serde_json::json!({ "from": from.trim(), "to": to }));
+    }
+    Ok(Value::Array(mappings))
+}
+
+fn group_mappings_text(value: &Value) -> String {
+    value
+        .as_array()
+        .map(|mappings| {
+            mappings
+                .iter()
+                .map(|m| {
+                    let to: Vec<&str> = m["to"]
+                        .as_array()
+                        .map(|t| t.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    format!(
+                        "{} = {}",
+                        m["from"].as_str().unwrap_or_default(),
+                        to.join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn lines_value(text: &str) -> Value {
+    Value::Array(
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| Value::String(l.to_string()))
+            .collect(),
+    )
+}
+
+/// D39: sign-in rules, external groups and host certificate autosigning.
+#[component]
+fn IdentitySettings() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let lockout_failures = RwSignal::new("10".to_string());
+    let lockout_minutes = RwSignal::new("15".to_string());
+    let max_age = RwSignal::new("0".to_string());
+    let history = RwSignal::new("0".to_string());
+    let mfa_required = RwSignal::new(false);
+    let mappings = RwSignal::new(String::new());
+    let keep_unmapped = RwSignal::new(true);
+    let autosign = RwSignal::new(String::new());
+    let message = RwSignal::new(None::<(bool, String)>);
+    spawn_scoped(async move {
+        if let Ok(response) = client()
+            .get_settings(authed(api::GetSettingsRequest {}, &session.token()))
+            .await
+        {
+            let values: Value =
+                serde_json::from_str(&response.into_inner().settings_json).unwrap_or_default();
+            let number = |key: &str, signal: RwSignal<String>| {
+                if let Some(n) = values[key].as_u64() {
+                    let _ = signal.try_set(n.to_string());
+                }
+            };
+            number("login_lockout_failures", lockout_failures);
+            number("login_lockout_minutes", lockout_minutes);
+            number("password_max_age_days", max_age);
+            number("password_history", history);
+            let _ = mfa_required.try_set(values["mfa_required"].as_bool().unwrap_or(false));
+            let _ = keep_unmapped.try_set(values["keep_unmapped_groups"].as_bool().unwrap_or(true));
+            let _ = mappings.try_set(group_mappings_text(&values["group_mappings"]));
+            let _ = autosign.try_set(
+                values["autosign_hosts"]
+                    .as_array()
+                    .map(|p| {
+                        p.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default(),
+            );
+        }
+    });
+    let save = move || {
+        let mut values: Vec<(&'static str, Value)> = Vec::new();
+        for (key, signal, what) in [
+            (
+                "login_lockout_failures",
+                lockout_failures,
+                "failed sign-ins before lockout",
+            ),
+            ("login_lockout_minutes", lockout_minutes, "lockout duration"),
+            ("password_max_age_days", max_age, "password maximum age"),
+            ("password_history", history, "password history"),
+        ] {
+            match signal.get_untracked().trim().parse::<u64>() {
+                Ok(n) => values.push((key, Value::from(n))),
+                Err(_) => {
+                    message.set(Some((false, format!("{what}: a whole number"))));
+                    return;
+                }
+            }
+        }
+        match parse_group_mappings(&mappings.get_untracked()) {
+            Ok(v) => values.push(("group_mappings", v)),
+            Err(e) => {
+                message.set(Some((false, e)));
+                return;
+            }
+        }
+        values.push(("mfa_required", Value::Bool(mfa_required.get_untracked())));
+        values.push((
+            "keep_unmapped_groups",
+            Value::Bool(keep_unmapped.get_untracked()),
+        ));
+        values.push(("autosign_hosts", lines_value(&autosign.get_untracked())));
+        spawn_local(async move {
+            for (key, value) in values {
+                let request = api::SetSettingsRequest {
+                    command_id: command_id("settings"),
+                    key: key.into(),
+                    value_json: value.to_string(),
+                };
+                let result = client()
+                    .set_settings(authed(request, &session.token()))
+                    .await
+                    .map(|_| "settings accepted".to_string());
+                let failed = result.is_err();
+                report(message, session, result);
+                if failed {
+                    return;
+                }
+            }
+        });
+    };
+    view! {
+        <h2>"Sign-in and accounts"</h2>
+        {message_view(message)}
+        <div class="card form">
+            <label>"Failed sign-ins before an account is locked (per api replica; 0 = never locked)"
+                <input type="number" min="0" prop:value=move || lockout_failures.get() on:input=move |ev| lockout_failures.set(event_target_value(&ev)) />
+            </label>
+            <label>"Lockout duration, minutes"
+                <input type="number" min="1" prop:value=move || lockout_minutes.get() on:input=move |ev| lockout_minutes.set(event_target_value(&ev)) />
+            </label>
+            <label>"Password maximum age, days (local users change it at their next sign-in; 0 = never expires)"
+                <input type="number" min="0" prop:value=move || max_age.get() on:input=move |ev| max_age.set(event_target_value(&ev)) />
+            </label>
+            <label>"Previous passwords that cannot be reused (0 to 24)"
+                <input type="number" min="0" max="24" prop:value=move || history.get() on:input=move |ev| history.set(event_target_value(&ev)) />
+            </label>
+            <label title="Local users without a second factor set it up at their next sign-in; OIDC and directory users follow their provider">"Require two-factor authentication for local users "
+                <input type="checkbox" prop:checked=move || mfa_required.get() on:change=move |ev| mfa_required.set(event_target_checked(&ev)) />
+            </label>
+            <label>"Group mappings: groups of OIDC providers and LDAP directories → regency groups, one per line"
+                <textarea rows="4" placeholder="cn=sre,ou=groups,dc=example,dc=com = admins\nplatform-team = operators, viewers"
+                    prop:value=move || mappings.get() on:input=move |ev| mappings.set(event_target_value(&ev))></textarea>
+            </label>
+            <label title="Off: only mapped groups count, so an external group never matches a policy by its name alone">"Keep external groups that no mapping names "
+                <input type="checkbox" prop:checked=move || keep_unmapped.get() on:change=move |ev| keep_unmapped.set(event_target_checked(&ev)) />
+            </label>
+            <label>"Autosign: host ids whose self-signed certificate is approved at first contact, one pattern per line (* and ?; honoured at external security level 0 or 1 only)"
+                <textarea rows="3" placeholder="lab-*" prop:value=move || autosign.get() on:input=move |ev| autosign.set(event_target_value(&ev))></textarea>
+            </label>
+            <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_mappings_round_trip() {
+        let value =
+            parse_group_mappings("# comment\nsre = admins, viewers\n\ncn=x,dc=y = operators")
+                .unwrap();
+        assert_eq!(value[1]["from"], "cn=x,dc=y");
+        assert_eq!(
+            group_mappings_text(&value),
+            "sre = admins, viewers\ncn=x,dc=y = operators"
+        );
+        assert!(parse_group_mappings("sre =").is_err());
+        assert!(parse_group_mappings("just a group").is_err());
     }
 }

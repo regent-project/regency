@@ -80,6 +80,12 @@ regops as `ca_cert_path`. The all-in-one's agent gateway certificate names
 the agents' agent gateway URL is the web UI's host unless **Settings → Agent gateway
 URL** says otherwise.
 
+**Autosign** (like Puppet's `autosign.conf`): **Settings → Sign-in and
+accounts → Autosign** lists host id patterns (`lab-*`, `ci-??`); a
+self-signed certificate whose host id matches one is approved at first
+contact instead of waiting for an admin. It is a trust on first use, so it
+works only while the agent gateway's external security level is 0 or 1.
+
 The agent gateway refuses a report whose host id differs from the certificate.
 Deleting a host's data also drops its pinned fingerprint.
 

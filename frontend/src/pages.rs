@@ -238,6 +238,7 @@ pub fn Login() -> impl IntoView {
             return;
         }
         save_token(Some(&response.token));
+        session.set_pending(&response.pending_step);
         session.token.set(Some(response.token));
     };
     let submit = move || {
@@ -339,7 +340,9 @@ pub fn WhoAmI() -> impl IntoView {
             .await
         {
             Ok(me) => {
-                let _ = principal.try_set(me.into_inner().principal);
+                let me = me.into_inner();
+                session.set_pending(&me.pending_step);
+                let _ = principal.try_set(me.principal);
             }
             Err(status) => session.check(&status),
         }
@@ -969,16 +972,55 @@ const PAGE: usize = 200;
 
 /// `/hosts?…` with the filters that are set.
 fn hosts_url(params: &[(&str, String)]) -> String {
+    page_url("/hosts", params)
+}
+
+fn page_url(path: &str, params: &[(&str, String)]) -> String {
     let query: Vec<String> = params
         .iter()
         .filter(|(_, v)| !v.trim().is_empty())
         .map(|(k, v)| format!("{k}={}", js_sys::encode_uri_component(v)))
         .collect();
     if query.is_empty() {
-        "/hosts".to_string()
+        path.to_string()
     } else {
-        format!("/hosts?{}", query.join("&"))
+        format!("{path}?{}", query.join("&"))
     }
+}
+
+/// Two filters kept in the URL of `path` both ways (B8, saved views of D38):
+/// the URL changing (link, back / forward, a saved view) sets them, they
+/// changing replace the URL.
+fn sync_query(path: &'static str, filters: [(&'static str, RwSignal<String>); 2]) {
+    let query = use_query_map();
+    Effect::new(move |_| {
+        for (key, signal) in filters {
+            let value = query.with(|q| q.get(key)).unwrap_or_default();
+            if signal.with_untracked(|v| *v != value) {
+                signal.set(value);
+            }
+        }
+    });
+    let navigate = leptos_router::hooks::use_navigate();
+    let location = leptos_router::hooks::use_location();
+    Effect::new(move |_| {
+        let params: Vec<(&str, String)> = filters.iter().map(|(k, s)| (*k, s.get())).collect();
+        let url = page_url(path, &params);
+        let current = match location.search.get_untracked() {
+            search if search.is_empty() => path.to_string(),
+            search => format!("{path}?{search}"),
+        };
+        if url != current && location.pathname.get_untracked() == path {
+            navigate(
+                &url,
+                leptos_router::NavigateOptions {
+                    replace: true,
+                    scroll: false,
+                    ..Default::default()
+                },
+            );
+        }
+    });
 }
 
 /// The Hosts table's order for a column (`ux::Sort` keys); ties by host id.
@@ -1532,6 +1574,7 @@ pub fn Jobs() -> impl IntoView {
     // filters (B7: a way to narrow the list instead of a silent cut)
     let search = RwSignal::new(String::new());
     let state_filter = RwSignal::new(String::new());
+    sync_query("/jobs", [("q", search), ("state", state_filter)]);
     let sort = RwSignal::new(crate::ux::Sort::new("created", false));
     let states = Memo::new(move |_| {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -1665,6 +1708,7 @@ pub fn Jobs() -> impl IntoView {
                 if shown == total { format!("{total} jobs") } else { format!("{shown} of {total} jobs") }
             }}</span>
             <span class="spacer"></span>
+            <crate::team::SavedViews page="jobs" path="/jobs" />
             <button class="small" title="The jobs shown (filters applied, every page), as CSV" on:click=move |_| export(false)>
                 <crate::icons::Icon name="download" />" CSV"</button>
             <button class="small" title="The jobs shown (filters applied, every page), as JSON" on:click=move |_| export(true)>

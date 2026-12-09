@@ -52,3 +52,16 @@ frontend_dir = 'C:\Program Files\regency\web'
 # [[oidc]]
 # issuer = "https://sso.example.com/realms/ops"
 # audience = "regency"
+
+# LDAP / Active Directory sign-in for users without a local account. The
+# directory's groups go through the `group_mappings` setting (Settings page).
+# Level 2+: ldaps:// or starttls; not available at level 3.
+# [[ldap]]
+# name = "corp"
+# url = "ldaps://dc01.example.com"
+# ca_file = 'C:\ProgramData\regency\tls\ldap-ca.pem'
+# bind_dn = "CN=regency,OU=Services,DC=example,DC=com"
+# bind_password = { SecRef = 'C:\ProgramData\regency\secrets\ldap-bind' }
+# user_base = "OU=People,DC=example,DC=com"
+# user_filter = "(sAMAccountName={username})"
+# group_attribute = "memberOf"

@@ -43,3 +43,6 @@ couchdb_password = { SecRef = "dev/secrets/api.couchdb" }
 [accounts.sourcesync]
 rabbitmq_password = { SecRef = "dev/secrets/sourcesync.rabbitmq" }
 couchdb_password = { SecRef = "dev/secrets/sourcesync.couchdb" }
+[accounts.notifier]
+rabbitmq_password = { SecRef = "dev/secrets/notifier.rabbitmq" }
+couchdb_password = { SecRef = "dev/secrets/notifier.couchdb" }

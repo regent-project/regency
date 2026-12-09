@@ -28,6 +28,10 @@ pub fn view_doc_id(id: &str) -> String {
 pub fn subscription_doc_id(id: &str) -> String {
     format!("subscription:{id}")
 }
+/// D39: the latest test message asked for a notification rule.
+pub fn subscription_test_doc_id(id: &str) -> String {
+    format!("subscription_test:{id}")
+}
 pub fn approval_doc_id(id: &str) -> String {
     format!("approval:{id}")
 }
@@ -241,6 +245,8 @@ pub enum EventKind {
     ApplyStarted,
     /// An Apply waits for approval (change freeze).
     ApprovalRequested,
+    /// D39: a test message asked by an admin (never subscribed to).
+    Test,
 }
 
 impl EventKind {
@@ -263,6 +269,7 @@ impl EventKind {
             EventKind::CertPending => "cert_pending",
             EventKind::ApplyStarted => "apply_started",
             EventKind::ApprovalRequested => "approval_requested",
+            EventKind::Test => "test",
         }
     }
 
@@ -280,6 +287,7 @@ impl EventKind {
             EventKind::CertPending => "Certificate pending approval",
             EventKind::ApplyStarted => "Apply started",
             EventKind::ApprovalRequested => "Apply awaiting approval",
+            EventKind::Test => "Test message",
         }
     }
 
@@ -288,7 +296,7 @@ impl EventKind {
         match self {
             EventKind::JobFailed | EventKind::HostFailed | EventKind::HostOffline => "error",
             EventKind::HostNonCompliant | EventKind::CertPending => "warning",
-            EventKind::ApplyStarted | EventKind::ApprovalRequested => "info",
+            EventKind::ApplyStarted | EventKind::ApprovalRequested | EventKind::Test => "info",
         }
     }
 }
@@ -366,6 +374,22 @@ impl SubscriptionDoc {
         }
         Ok(())
     }
+}
+
+/// `subscription_test:{id}`: D39, a test message to send through a rule
+/// (rewritten at each request; the notifier sends it when it sees it live).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionTest {
+    #[serde(rename = "type", default = "subscription_test_kind")]
+    pub kind: String,
+    pub subscription_id: String,
+    pub requested_by: String,
+    pub at: DateTime<Utc>,
+    pub command_id: String,
+}
+
+fn subscription_test_kind() -> String {
+    "subscription_test".to_string()
 }
 
 // ---------------------------------------------------------------- approvals

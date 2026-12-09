@@ -1055,6 +1055,21 @@ pub fn Notifications() -> impl IntoView {
             },
         );
     };
+    let test = move |s: api::Subscription| {
+        let request = api::TestSubscriptionRequest {
+            command_id: command_id("subscription-test"),
+            subscription_id: s.subscription_id.clone(),
+        };
+        spawn_local(async move {
+            match client()
+                .test_subscription(authed(request, &session.token()))
+                .await
+            {
+                Ok(_) => ux::toast(format!("Test message of \"{}\" on its way", s.name)),
+                Err(status) => ux::toast_error(format!("Not sent: {}", status.message())),
+            }
+        });
+    };
     view! {
         <h1>"Notifications"</h1>
         <p class="muted">"Fleet-wide rules: which events are sent to which e-mail addresses and channels. E-mail and channels are set up in the notifier's configuration ("<a href="/config/services">"Services"</a>")."</p>
@@ -1091,7 +1106,7 @@ pub fn Notifications() -> impl IntoView {
                                 <thead><tr><th>"Name"</th><th>"Events"</th><th>"Hosts"</th><th>"To"</th><th>"Changed"</th><th></th></tr></thead>
                                 <tbody>
                                     {d.subscriptions.clone().into_iter().map(|s| {
-                                        let (edit, remove) = (s.clone(), s.clone());
+                                        let (edit, remove, tried) = (s.clone(), s.clone(), s.clone());
                                         let to: Vec<String> = s.email.iter().chain(s.channels.iter()).cloned().collect();
                                         let mut hosts: Vec<String> = Vec::new();
                                         if !s.selector.is_empty() {
@@ -1110,6 +1125,7 @@ pub fn Notifications() -> impl IntoView {
                                                 <td class="small muted">{ux::when(s.updated_at)}" · "{who(&s.updated_by)}</td>
                                                 <td class="actions">
                                                     <button class="small" on:click=move |_| editing.set(Some(edit.clone()))>"Edit"</button>
+                                                    <button class="small" title="Send a test message to this rule's recipients now" on:click=move |_| test(tried.clone())>"Test"</button>
                                                     <button class="small" on:click=move |_| delete(remove.clone())>"Delete"</button>
                                                 </td>
                                             </tr>

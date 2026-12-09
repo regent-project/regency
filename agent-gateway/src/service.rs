@@ -29,6 +29,9 @@ pub struct ReportingService {
     pub ca: Option<Arc<BuiltInCa>>,
     pub enrollment_keys: Option<KeyRing>,
     pub trust_on_first_use: bool,
+    /// D39: the `autosign_hosts` setting is honoured (security level 1 at
+    /// most).
+    pub autosign_allowed: bool,
     pub publisher: PublisherLink,
     pub publish_wait: Duration,
     pub live: regencylib::live::LiveLink,
@@ -37,6 +40,13 @@ pub struct ReportingService {
 }
 
 impl ReportingService {
+    /// Pin `identity` at first sight: trust on first use, or (D39) its
+    /// host id matches the `autosign_hosts` setting.
+    fn auto_approve(&self, identity: &Identity) -> bool {
+        self.trust_on_first_use
+            || (self.autosign_allowed && self.trust.autosigned(&identity.host_id))
+    }
+
     async fn authenticate<T>(&self, request: &Request<T>) -> Result<Identity, Status> {
         let chain = request
             .peer_certs()
@@ -61,7 +71,7 @@ impl ReportingService {
                     if announce {
                         self.announce_pending(&identity).await?;
                     }
-                    if self.trust_on_first_use {
+                    if self.auto_approve(&identity) {
                         self.trust.pin_locally(&identity);
                     } else {
                         return Err(Status::permission_denied(
@@ -82,7 +92,7 @@ impl ReportingService {
             CommandBody::HostCertPending {
                 host_id: identity.host_id.clone(),
                 fingerprint: identity.fingerprint.clone(),
-                auto_approve: self.trust_on_first_use,
+                auto_approve: self.auto_approve(identity),
             },
         );
         let result = async {
@@ -100,7 +110,7 @@ impl ReportingService {
         .await;
         match result {
             Ok(()) => {
-                info!(host_id = %identity.host_id, fingerprint = %identity.fingerprint, auto_approve = self.trust_on_first_use, "new self-signed certificate announced");
+                info!(host_id = %identity.host_id, fingerprint = %identity.fingerprint, auto_approve = self.auto_approve(identity), "new self-signed certificate announced");
                 Ok(())
             }
             Err(e) => {

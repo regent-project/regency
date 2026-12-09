@@ -45,6 +45,72 @@ struct UserForm {
     password: String,
     confirm: String,
     disabled: bool,
+    must_change: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TokenForm {
+    account: String,
+    name: String,
+    expires_in_days: String,
+    read_only: bool,
+}
+
+impl TokenForm {
+    fn new(account: String) -> Self {
+        Self {
+            account,
+            name: String::new(),
+            expires_in_days: "90".into(),
+            read_only: false,
+        }
+    }
+
+    fn to_request(&self) -> Result<api::CreateApiTokenRequest, String> {
+        let name = self.name.trim();
+        if name.chars().count() > 100 {
+            return Err("token names have 100 characters at most".into());
+        }
+        let days = self.expires_in_days.trim();
+        let expires_in_days = if days.is_empty() {
+            0
+        } else {
+            days.parse::<u32>().map_err(|_| {
+                "the lifetime is a number of days (empty or 0: never expires)".to_string()
+            })?
+        };
+        Ok(api::CreateApiTokenRequest {
+            command_id: command_id("token"),
+            account: self.account.clone(),
+            name: name.to_string(),
+            expires_in_days,
+            read_only: self.read_only,
+        })
+    }
+}
+
+/// Unix seconds → `format_ms`, `never` for 0.
+fn seconds(at: i64, never: &str) -> String {
+    if at == 0 {
+        never.to_string()
+    } else {
+        crate::client::format_ms(at * 1000)
+    }
+}
+
+fn token_title(token: &api::ApiToken) -> String {
+    format!(
+        "id {}\ncreated {}\nexpires {}\nlast used {}\n{}",
+        token.token_id,
+        seconds(token.created_at, "unknown"),
+        seconds(token.expires_at, "never"),
+        seconds(token.last_used, "never"),
+        if token.read_only {
+            "read only"
+        } else {
+            "full access"
+        },
+    )
 }
 
 /// `"a, b  c"` → `["a", "b", "c"]`, deduplicated, in order.
@@ -105,6 +171,7 @@ impl UserForm {
             password: self.password.clone(),
             groups: parse_groups(&self.groups),
             disabled: self.disabled,
+            must_change_password: self.must_change && !self.password.is_empty(),
         })
     }
 }
@@ -118,6 +185,7 @@ fn toggle_request(user: &api::User, disabled: bool) -> api::UpsertUserRequest {
         password: String::new(),
         groups: user.groups.clone(),
         disabled,
+        must_change_password: false,
     }
 }
 
@@ -193,12 +261,20 @@ pub fn UsersConfig() -> impl IntoView {
             ),
         }
     };
-    let create_token = move |account: String| {
+    let token_form = RwSignal::new(None::<TokenForm>);
+    let create_token = move || {
+        let Some(current) = token_form.get_untracked() else {
+            return;
+        };
+        let request = match current.to_request() {
+            Ok(request) => request,
+            Err(e) => {
+                message.set(Some((false, e)));
+                return;
+            }
+        };
+        let account = current.account;
         spawn_local(async move {
-            let request = api::CreateApiTokenRequest {
-                command_id: command_id("token"),
-                account: account.clone(),
-            };
             match client()
                 .create_api_token(authed(request, &session.token()))
                 .await
@@ -206,6 +282,7 @@ pub fn UsersConfig() -> impl IntoView {
                 Ok(response) => {
                     let token = response.into_inner().token;
                     let _ = message.try_set(None);
+                    let _ = token_form.try_set(None);
                     let _ = fresh_token.try_set(Some((account, token)));
                     set_timeout(reload, RELOAD_AFTER);
                 }
@@ -331,6 +408,10 @@ pub fn UsersConfig() -> impl IntoView {
                         <input type="password" autocomplete="new-password" prop:value=read(|f| f.confirm.clone())
                             on:input=edit(|f, v| f.confirm = v) />
                     </label>
+                    <label title="They choose their own password before doing anything else">"Must change this password at next sign-in "
+                        <input type="checkbox" prop:checked=flag(|f| f.must_change)
+                            on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.must_change = on }); } />
+                    </label>
                 </Show>
                 <label>"Disabled "
                     <input type="checkbox" prop:checked=flag(|f| f.disabled)
@@ -343,6 +424,31 @@ pub fn UsersConfig() -> impl IntoView {
                 </div>
             </div>
         </Show>
+        {move || token_form.get().map(|current| {
+            let edit_token = move |f: fn(&mut TokenForm, String)| move |ev: leptos::ev::Event| {
+                let value = event_target_value(&ev);
+                token_form.update(|t| if let Some(t) = t { f(t, value) });
+            };
+            view! {
+                <div class="card form">
+                    <h2>{format!("New API token of {}", current.account)}</h2>
+                    <label>"Name (what uses it)"
+                        <input prop:value=current.name.clone() placeholder="ci-pipeline" on:input=edit_token(|t, v| t.name = v) />
+                    </label>
+                    <label>"Expires after (days; empty or 0: never)"
+                        <input inputmode="numeric" prop:value=current.expires_in_days.clone() on:input=edit_token(|t, v| t.expires_in_days = v) />
+                    </label>
+                    <label title="Reads only: no command, whatever the account's policies allow">"Read only "
+                        <input type="checkbox" prop:checked=current.read_only
+                            on:change=move |ev| { let on = event_target_checked(&ev); token_form.update(|t| if let Some(t) = t { t.read_only = on }); } />
+                    </label>
+                    <div class="toolbar">
+                        <button class="primary" on:click=move |_| create_token()>"Create"</button>
+                        <button on:click=move |_| token_form.set(None)>"Cancel"</button>
+                    </div>
+                </div>
+            }
+        })}
         <table>
             <thead><tr>
                 <th>"Name"</th><th>"Kind"</th><th>"Groups"</th><th>"State"</th><th>"2FA"</th><th>"API tokens"</th><th></th>
@@ -356,12 +462,18 @@ pub fn UsersConfig() -> impl IntoView {
                         let (to_edit, to_toggle) = (user.clone(), user.clone());
                         let (token_for, delete_name, mfa_name) = (name.clone(), name.clone(), name.clone());
                         let mfa = user.mfa_enabled;
-                        let tokens = user.token_ids.iter().map(|token_id| {
-                            let (account, token_id) = (name.clone(), token_id.clone());
-                            let label = token_id.clone();
+                        let now = (js_sys::Date::now() / 1000.0) as i64;
+                        let tokens = user.tokens.iter().map(|token| {
+                            let (account, token_id) = (name.clone(), token.token_id.clone());
+                            let label = if token.name.is_empty() { token_id.clone() } else { token.name.clone() };
+                            let expired = token.expires_at != 0 && token.expires_at <= now;
+                            let title = token_title(token);
+                            let read_only = token.read_only;
                             view! {
-                                <span class="chip">
+                                <span class="chip" class:expired=expired title=title>
                                     <code class="chip-text">{label}</code>
+                                    {read_only.then(|| view! { <span class="muted">" read only"</span> })}
+                                    {expired.then(|| view! { <span class="badge non_compliant">"expired"</span> })}
                                     <button class="chip-x" title="Revoke this token" on:click=move |_| {
                                         let (account, token_id) = (account.clone(), token_id.clone());
                                         crate::ux::confirm_then(
@@ -372,7 +484,7 @@ pub fn UsersConfig() -> impl IntoView {
                                 </span>
                             }
                         }).collect::<Vec<_>>();
-                        let no_token = user.token_ids.is_empty();
+                        let no_token = user.tokens.is_empty();
                         view! {
                             <tr>
                                 <td><b>{name.clone()}</b>
@@ -408,7 +520,7 @@ pub fn UsersConfig() -> impl IntoView {
                                         let ask = Ask { danger: !disabled, ..Ask::plain(format!("{verb} {}?", user.name), format!("{verb} the account {}?{warn}", user.name), verb) };
                                         crate::ux::confirm_then(ask, move || upsert_user(session, message, toggle_request(&user, !disabled), || {}, reload));
                                     }>{if disabled { "Enable" } else { "Disable" }}</button>
-                                    <button title="Create an API token for this account" on:click=move |_| create_token(token_for.clone())>"New API token"</button>
+                                    <button title="Create an API token for this account" on:click=move |_| { message.set(None); token_form.set(Some(TokenForm::new(token_for.clone()))) }>"New API token"</button>
                                     {mfa.then(|| view! {
                                         <button title="For a user who lost their authenticator app and recovery codes" on:click=move |_| {
                                             let name = mfa_name.clone();

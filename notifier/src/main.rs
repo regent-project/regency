@@ -204,6 +204,10 @@ async fn run(mut central: regencylib::central::Resolved<Config>) -> anyhow::Resu
                 let mut fleet = fleet.lock().expect("fleet");
                 match kind {
                     "subscription" => fleet.set_subscription(id, parse(&change)),
+                    "subscription_test" => {
+                        let events = fleet.test_requested(parse(&change), live);
+                        emit(&tx, events);
+                    }
                     "approval" => {
                         let events = fleet.approval_changed(id, parse(&change), live);
                         emit(&tx, events);
@@ -300,6 +304,19 @@ async fn run(mut central: regencylib::central::Resolved<Config>) -> anyhow::Resu
                         }
                         let recipients = fleet.lock().expect("fleet").recipients(&event);
                         for subscription in recipients {
+                            // D39: a test goes out at once, not batched
+                            if event.kind == regencylib::collab::EventKind::Test {
+                                let (sender, event) = (sender.clone(), event.clone());
+                                tokio::spawn(async move {
+                                    let errors = sender.send(&subscription, &[event]).await;
+                                    if errors.is_empty() {
+                                        info!(subscription_id = %subscription.subscription_id, "test message sent");
+                                    } else {
+                                        warn!(subscription_id = %subscription.subscription_id, errors = %errors.join("; "), "test message not delivered");
+                                    }
+                                });
+                                continue;
+                            }
                             outbox.push(subscription, event.clone());
                         }
                     }

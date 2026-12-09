@@ -653,6 +653,13 @@ pub enum CommandBody {
         password_hash: Option<String>,
         sessions_after: i64,
     },
+    /// D39: an API token was used (at the hour); applied as the latest use.
+    #[serde(rename = "user.token_used")]
+    UserTokenUsed {
+        name: String,
+        token_id: String,
+        at: i64,
+    },
     /// D36: a principal's own preferences.
     #[serde(rename = "user.profile")]
     UserProfile(ProfileDoc),
@@ -681,6 +688,9 @@ pub enum CommandBody {
     SubscriptionUpsert(crate::collab::SubscriptionDoc),
     #[serde(rename = "subscription.delete")]
     SubscriptionDelete { subscription_id: String },
+    /// D39: send a test message through a rule.
+    #[serde(rename = "subscription.test")]
+    SubscriptionTest { subscription_id: String },
     /// D38: an Apply asked during a change freeze, awaiting approval.
     #[serde(rename = "approval.request")]
     ApprovalRequest(Box<crate::collab::ApprovalDoc>),
@@ -728,6 +738,11 @@ impl CommandBody {
                 sessions_after: _,
             } => "user.credentials",
             CommandBody::UserProfile(_) => "user.profile",
+            CommandBody::UserTokenUsed {
+                name: _,
+                token_id: _,
+                at: _,
+            } => "user.token_used",
             CommandBody::UserMfa { name: _, change: _ } => "user.mfa",
             CommandBody::AuditRecord(_) => "audit.record",
             CommandBody::CommentUpsert(_) => "comment.upsert",
@@ -736,6 +751,7 @@ impl CommandBody {
             CommandBody::ViewDelete { view_id: _ } => "view.delete",
             CommandBody::SubscriptionUpsert(_) => "subscription.upsert",
             CommandBody::SubscriptionDelete { subscription_id: _ } => "subscription.delete",
+            CommandBody::SubscriptionTest { subscription_id: _ } => "subscription.test",
             CommandBody::ApprovalRequest(_) => "approval.request",
             CommandBody::ApprovalDecide {
                 approval_id: _,
@@ -781,6 +797,11 @@ impl CommandBody {
                 sessions_after: _,
             } => name.clone(),
             CommandBody::UserProfile(profile) => profile.principal.clone(),
+            CommandBody::UserTokenUsed {
+                name,
+                token_id,
+                at: _,
+            } => format!("{name}.{token_id}"),
             CommandBody::UserMfa { name, change: _ } => name.clone(),
             CommandBody::AuditRecord(event) => event.target.clone(),
             CommandBody::CommentUpsert(comment) => comment.target.clone(),
@@ -789,6 +810,7 @@ impl CommandBody {
             CommandBody::ViewDelete { view_id } => view_id.clone(),
             CommandBody::SubscriptionUpsert(subscription) => subscription.name.clone(),
             CommandBody::SubscriptionDelete { subscription_id } => subscription_id.clone(),
+            CommandBody::SubscriptionTest { subscription_id } => subscription_id.clone(),
             CommandBody::ApprovalRequest(approval) => approval.summary.clone(),
             CommandBody::ApprovalDecide {
                 approval_id,
@@ -953,6 +975,8 @@ mod tests {
             detail: "invalid username or password".to_string(),
             address: "10.0.0.1".to_string(),
             command_id: String::new(),
+            before: None,
+            after: None,
         };
         let command = Command::new("audit:1", "service:api", CommandBody::AuditRecord(event));
         let back = Command::from_bytes(&command.to_bytes().unwrap()).unwrap();

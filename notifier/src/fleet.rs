@@ -115,6 +115,36 @@ impl Fleet {
             .collect();
     }
 
+    /// D39: a test message asked for a rule, seen live (not at catch-up:
+    /// a restart never sends old tests again).
+    pub fn test_requested(
+        &self,
+        test: Option<regencylib::collab::SubscriptionTest>,
+        live: bool,
+    ) -> Vec<Event> {
+        let Some(test) = test.filter(|_| live) else {
+            return Vec::new();
+        };
+        let name = self
+            .subscriptions
+            .get(&test.subscription_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        vec![Event {
+            kind: EventKind::Test,
+            host_id: String::new(),
+            hosts: Vec::new(),
+            key: test.command_id.clone(),
+            shard_key: test.subscription_id.clone(),
+            at: test.at,
+            line: format!(
+                "Test message for the rule \"{name}\", asked by {}: delivery works.",
+                principal_name(&test.requested_by)
+            ),
+            job_id: String::new(),
+        }]
+    }
+
     pub fn set_subscription(&mut self, id: &str, doc: Option<SubscriptionDoc>) {
         self.subscriptions.remove(id);
         if let Some(doc) = doc {
@@ -354,6 +384,15 @@ impl Fleet {
     /// The subscriptions told of `event` (Apply started: once per origin
     /// and subscription).
     pub fn recipients(&mut self, event: &Event) -> Vec<SubscriptionDoc> {
+        // D39: a test goes to its own rule (its shard key), paused or not
+        if event.kind == EventKind::Test {
+            return self
+                .subscriptions
+                .get(&event.shard_key)
+                .cloned()
+                .into_iter()
+                .collect();
+        }
         let mut found = Vec::new();
         for subscription in self.subscriptions.values() {
             if !subscription.enabled || !subscription.events.contains(&event.kind) {

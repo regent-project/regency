@@ -13,9 +13,9 @@ use chrono::Utc;
 use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
-    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_POLICIES, DB_STATE,
-    DB_USERS, HostDef, HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc, SourceHeadDoc, UserDoc,
-    jobs_db, month_offset,
+    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_POLICIES, DB_SETTINGS,
+    DB_STATE, DB_USERS, HostDef, HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc,
+    SourceHeadDoc, UserDoc, jobs_db, month_offset,
 };
 use regencylib::policy::Authorizer;
 use regencylib::selector::{DefaultPools, HostSelector, conflicting_hosts, resolve};
@@ -69,6 +69,8 @@ pub struct View {
     pub job_changes: broadcast::Sender<JobDoc>,
     /// D38: comments, saved views, subscriptions, approvals.
     pub collab: crate::collab::CollabStore,
+    /// D39: the settings document, for sign-in rules.
+    settings: RwLock<regencylib::model::SettingsDoc>,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(change: &Change) -> Option<T> {
@@ -105,6 +107,7 @@ impl View {
             host_changes: broadcast::channel(4096).0,
             job_changes: broadcast::channel(16384).0,
             collab: Default::default(),
+            settings: RwLock::default(),
         })
     }
 
@@ -115,6 +118,7 @@ impl View {
             (DB_USERS, "users"),
             (DB_POLICIES, "policies"),
             (DB_COLLAB, "collab"),
+            (DB_SETTINGS, "settings"),
         ] {
             health.register(check);
             let (view, health, cancel) = (self.clone(), health.clone(), cancel.clone());
@@ -260,6 +264,20 @@ impl View {
                 }
             }
             DB_COLLAB => self.collab.apply(&change),
+            DB_SETTINGS => {
+                if change.id != regencylib::model::SETTINGS_DOC_ID {
+                    return;
+                }
+                let settings = if change.deleted {
+                    Default::default()
+                } else {
+                    match parse(&change) {
+                        Some(settings) => settings,
+                        None => return,
+                    }
+                };
+                *self.settings.write().expect("settings") = settings;
+            }
             DB_POLICIES => {
                 let mut policies = self.policies.write().expect("policies");
                 policies.remove(&change.id);
@@ -324,6 +342,21 @@ impl View {
 
     pub fn authorizer(&self) -> Authorizer {
         self.authorizer.read().expect("authorizer").clone()
+    }
+
+    /// D39: one key of the settings document.
+    pub fn setting(&self, key: &str) -> Option<serde_json::Value> {
+        self.settings
+            .read()
+            .expect("settings")
+            .values
+            .get(key)
+            .cloned()
+    }
+
+    /// D39: sign-in rules of the settings document.
+    pub fn identity(&self) -> regencylib::identity::IdentitySettings {
+        regencylib::identity::IdentitySettings::from_doc(&self.settings.read().expect("settings"))
     }
 
     pub fn user(&self, name: &str) -> Option<UserDoc> {

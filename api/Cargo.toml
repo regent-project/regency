@@ -19,6 +19,7 @@ tonic-web = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+ldap3 = { workspace = true }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 tower-layer = "0.3"
 http = "1"

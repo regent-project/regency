@@ -1,4 +1,4 @@
-//! App-wide interaction helpers (UX review, `design/frontend-evolutions.md`):
+//! App-wide interaction helpers (UX review of 2026-12-06):
 //! toasts (A7), the styled confirmation dialog for every dangerous action
 //! (B3), relative timestamps (A6), copy and export (A7, A9), sortable table
 //! headers (A3), keyboard shortcuts (A11) and the About dialog (A8).
@@ -559,6 +559,10 @@ pub fn diff_lines<'a>(before: &'a str, after: &'a str) -> Vec<Line<'a>> {
 
 /// What an edit changes, as a unified diff (A5).
 pub fn diff_view(before: &str, after: &str) -> impl IntoView + use<> {
+    labelled_diff(before, after, "Changes since opened", true)
+}
+
+pub fn labelled_diff(before: &str, after: &str, label: &str, open: bool) -> impl IntoView + use<> {
     let lines = diff_lines(before, after);
     let (added, removed) = lines.iter().fold((0, 0), |(a, r), l| match l {
         Line::Added(_) => (a + 1, r),
@@ -577,8 +581,8 @@ pub fn diff_view(before: &str, after: &str) -> impl IntoView + use<> {
         })
         .collect();
     view! {
-        <details class="diff" open=true>
-            <summary>{format!("Changes since opened: +{added} −{removed}")}</summary>
+        <details class="diff" open=open>
+            <summary>{format!("{label}: +{added} −{removed}")}</summary>
             <pre class="diff-body">{rows}</pre>
         </details>
     }

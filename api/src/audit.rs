@@ -30,8 +30,30 @@ pub struct Entry<'a> {
     pub command_id: &'a str,
 }
 
+/// D39: largest before / after kept in an entry.
+const CHANGE_MAX: usize = 32 * 1024;
+
+/// Pretty JSON of an item, cropped to [`CHANGE_MAX`].
+pub fn snapshot(value: &impl serde::Serialize) -> Option<String> {
+    let mut text = serde_json::to_string_pretty(value).ok()?;
+    if text.len() > CHANGE_MAX {
+        let mut end = CHANGE_MAX;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n… (cropped)");
+    }
+    Some(text)
+}
+
 impl Auditor {
     pub fn record(&self, entry: Entry<'_>) {
+        self.record_change(entry, None, None);
+    }
+
+    /// D39: an entry with the item as it was and as it became.
+    pub fn record_change(&self, entry: Entry<'_>, before: Option<String>, after: Option<String>) {
         let at = chrono::Utc::now();
         let event = AuditEvent {
             id: AuditEvent::new_id(at, rand::random()),
@@ -44,6 +66,8 @@ impl Auditor {
             detail: entry.detail,
             address: entry.address.to_string(),
             command_id: entry.command_id.to_string(),
+            before,
+            after,
         };
         info!(
             target: "regency::audit",
