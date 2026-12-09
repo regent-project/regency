@@ -207,7 +207,9 @@ apply_partitions = {PARTITIONS}
     .await
     .expect("cancel publish timeout")
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // the runner learns it through the regency.control stream: give a slow
+    // machine time to deliver it before the task is queued
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
     let publisher = Publisher::new(&connection).await.unwrap();
     let assess_key = unique("run:c:");
@@ -275,11 +277,27 @@ apply_partitions = {PARTITIONS}
         .await
         .unwrap();
 
+    let expected = [
+        &assess_key,
+        &apply_key,
+        &raw_key,
+        &ssh_key,
+        &other_sdk_key,
+        &live_key,
+    ];
     let mut results = HashMap::new();
-    while results.len() < 6 {
+    while !expected.iter().all(|key| results.contains_key(*key)) {
         let delivery = tokio::time::timeout(Duration::from_secs(30), reports.next())
             .await
-            .expect("report")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "reports missing: {:?}",
+                    expected
+                        .iter()
+                        .filter(|key| !results.contains_key(**key))
+                        .collect::<Vec<_>>()
+                )
+            })
             .unwrap()
             .unwrap();
         delivery.ack(BasicAckOptions::default()).await.unwrap();
@@ -309,7 +327,10 @@ apply_partitions = {PARTITIONS}
             .to_string()
             .contains("D9")
     );
-    assert!(!results.contains_key(&cancelled_key));
+    assert!(
+        !results.contains_key(&cancelled_key),
+        "the task cancelled before it was queued ran anyway"
+    );
     // D19: external level 2 refuses SSH without a HostKey (unverified server)
     let refusal = results[&ssh_key].result.error().unwrap().to_string();
     assert!(refusal.contains("security level"), "{refusal}");
