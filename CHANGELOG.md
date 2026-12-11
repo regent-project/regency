@@ -66,15 +66,31 @@ autosign).
 
 Built on regent-sdk 0.30.0.
 
-**Upgrading:** additive, no migration. Run `regencyctl init` again (it
+**Who may Apply without asking is a policy.** Cedar's `apply` action is
+replaced by `apply.unattended` (the Apply runs at once: enforcers and
+admins) and `apply.request` (the Apply waits for someone's approval, with
+*Request Apply* buttons), and `freeze.bypass` lets chosen identities, CI
+for instance, Apply during a change freeze. Raw REPL output needs its own
+permission, `repl.read_raw`, and can be **searched** across every host
+and session.
+
+**Upgrading:** no data migration. Run `regencyctl init` again (it
 creates the notifier's accounts; the recorder creates the new
 `regency_collab` database by itself), then restart the recorder (new
 CouchDB views, `_security` of every database for the notifier). Upgrade
 recorder with api: an older recorder parks the new `user.*`, `audit.*`,
 `comment.*`, `view.*`, `subscription.*` and `approval.*` commands instead
 of applying them (audit entries are then only api's log lines).
-Second-factor secrets are encrypted with a key derived from api's
-`session_key`: changing that key means setting them up again. New Cedar
+api needs a new secret, `[api] mfa_seal_key` (≥ 32 random bytes, e.g.
+`/etc/regency/secrets/mfa-seal-key`; the all-in-one generates it):
+second-factor secrets are sealed with it, so `session_key` can be rotated
+alone. **Clean break of the Cedar action `apply`:** stored policies naming
+`Action::"apply"` no longer validate; rewrite them with
+`Action::"apply.unattended"` (or `"apply.request"`) before upgrading. New
+Cedar actions `repl.read_raw` (operators, enforcers, admins: reading raw
+REPL output), `apply.request` and `freeze.bypass` (granted by no shipped
+role, admins included); new shipped group `agents`. Cedar's `User` and
+`ServiceAccount` gain the attribute `kind`. New Cedar
 actions: `audit.read`, `comment.moderate`, `apply.approve` and
 `notification.manage` (admins), `activity.read` (every shipped role),
 `comment.write` and `view.share` (operators, enforcers); custom policies
@@ -123,6 +139,19 @@ No change.
   `DeleteSubscription` (fleet-wide rules, `notification.manage`; channels
   and e-mail from the notifiers' status); `ListApprovals`, `DecideApproval`
   (`apply.approve` on every host, never the requester).
+- D54: service accounts have a `kind` (`ci`, `agent`, `integration`;
+  `UpsertUserRequest.kind`, `User.kind`), set by admins only; users are
+  `human`. Cedar sees it as `principal.kind`; audit entries carry it
+  (`AuditEvent.kind`). New shipped role `agents` (read, Assess, comment,
+  `apply.request`).
+- D47: `RunNow` Apply runs at once with `apply.unattended` on every host,
+  else becomes an approval request when `apply.request` covers the rest
+  (the whole run), else is refused; during a change freeze, only
+  principals with `freeze.bypass` Apply at once (REPL Applies likewise);
+  `UpsertSchedule` of an Apply schedule needs `apply.unattended` on its
+  current hosts; the audit entry says which way it went.
+  `WhoAmIResponse.apply` (`unattended`, `request` or empty) tells clients
+  how to label Apply buttons.
 - `RunNow` with mode Apply: refused with `concurrent apply: …` while
   another principal's Apply (or a schedule's) runs on one of its hosts,
   unless `confirm_concurrent`; during a change freeze (setting
@@ -136,6 +165,13 @@ No change.
   `DisableMfa` (these three ask for the current password), `ResetUserMfa`
   (action `user.upsert`); TOTP RFC 6238, 5 wrong codes per 5 minutes,
   codes not reusable; `Profile` and `User` say whether a factor is set up.
+  The authenticator secrets are sealed with their own key, **`[api]
+  mfa_seal_key` (required)**, with `mfa_seal_key_id` and
+  `mfa_seal_previous_keys` for rotation (a secret sealed with an older key
+  is sealed again at its user's next code); rotating `session_key` keeps
+  every second factor. The all-in-one generates the key at its next start;
+  other installations create `/etc/regency/secrets/mfa-seal-key` (≥ 32
+  random bytes) before upgrading.
 - Audit log: sign-ins, second-factor checks, accepted commands, Cedar
   refusals and wrong confirmation passwords are recorded (and logged with
   target `regency::audit`); `ListAuditEvents` (Cedar action `audit.read`).
@@ -160,6 +196,12 @@ No change.
   `read_only` (reads only, never a command); `User.tokens` lists them with
   creation, expiry and last use; expired tokens are refused.
 - Audit entries of changes carry `before` / `after`.
+- Raw REPL output needs the new Cedar action **`repl.read_raw`** (shipped
+  for operators, enforcers and admins; read-only API tokens may use it):
+  `GetReplOutput` refuses it, `ListReplHistory` hides it
+  (`output_hidden`), `WatchLive` leaves it out. New RPC
+  `SearchReplOutput`: text search over every raw command's output within
+  retention (terminal escapes left out, bounded per search).
 - `TestSubscription` (`notification.manage`).
 - Default `session_ttl_sec`: 8 hours (was 12).
 
@@ -196,6 +238,13 @@ Test messages of a rule (*Test* button) are sent at once.
 
 ## frontend
 
+- Users page: a service account's *Used by* (integration, CI, AI agent),
+  shown in the accounts table; the audit log marks machine principals
+  (and its CSV export has a `kind` column).
+- Apply buttons say *Request Apply* (*Request* on assignment cards) when
+  your Applies wait for an approval (D47).
+- *Activity → REPL sessions*: search box over every raw command's output
+  (D41); raw commands whose output you may not read show *Output hidden*.
 - *Activity* page (the last day, live, filter by person or in progress)
   and, in the masthead, the runs in progress with who started them, the
   change freeze and the approvals waiting for you.

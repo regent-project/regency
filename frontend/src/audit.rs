@@ -34,6 +34,7 @@ fn csv(events: &[api::AuditEvent]) -> String {
     let mut text = ux::csv_line(&[
         "time",
         "principal",
+        "kind",
         "via",
         "action",
         "target",
@@ -46,6 +47,7 @@ fn csv(events: &[api::AuditEvent]) -> String {
         text.push_str(&ux::csv_line(&[
             format_ms(e.at),
             e.principal.clone(),
+            e.kind.clone(),
             e.via.clone(),
             e.action.clone(),
             e.target.clone(),
@@ -159,7 +161,14 @@ pub fn AuditLog() -> impl IntoView {
                     <tr>
                         <td class="nowrap">{ux::when(event.at)}</td>
                         <td title=format!("{} ({})", event.principal, if event.via.is_empty() { "—" } else { event.via.as_str() })>
-                            {who(&event.principal)}</td>
+                            {who(&event.principal)}
+                            // D54: machine principals stand out
+                            {match event.kind.as_str() {
+                                "agent" => Some(view! { " " <span class="badge unknown" title="AI agent (service account kind)">"agent"</span> }),
+                                "ci" => Some(view! { " " <span class="badge unknown" title="CI / CD (service account kind)">"CI"</span> }),
+                                "integration" => Some(view! { " " <span class="badge unknown" title="Integration (service account)">"integration"</span> }),
+                                _ => None,
+                            }}</td>
                         <td><code>{event.action.clone()}</code></td>
                         <td>{event.target.clone()}</td>
                         <td><span class=outcome_class(&event.outcome)>{humanize(&event.outcome)}</span></td>

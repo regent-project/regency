@@ -44,6 +44,7 @@ listen = "0.0.0.0:8443"
 tls_cert = 'C:\ProgramData\regency\tls\api-public.pem'
 tls_key = { SecRef = 'C:\ProgramData\regency\tls\api-public.key' }
 session_key = { SecRef = 'C:\ProgramData\regency\secrets\session-key' }
+mfa_seal_key = { SecRef = 'C:\ProgramData\regency\secrets\mfa-seal-key' }
 session_ttl_sec = 3600
 bootstrap_admin = "admin"
 # serve the web client (package regency-frontend) on the same port

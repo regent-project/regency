@@ -123,6 +123,7 @@ async fn bootstrap_admin(
             password_changed_at: None,
             password_history: Vec::new(),
             must_change_password: false,
+            kind: None,
         }),
     );
     let Some(publisher) = publisher.wait(Duration::from_secs(60)).await else {
@@ -164,6 +165,18 @@ async fn run(
         session_key.len() >= 32,
         "api.session_key must be at least 32 bytes"
     );
+    // D52
+    let mfa_seal_key = resolve_secret(&secrets, &section.mfa_seal_key).await?;
+    let mut previous_seal_keys = Vec::new();
+    for (id, reference) in &section.mfa_seal_previous_keys {
+        let key = resolve_secret(&secrets, reference).await?;
+        previous_seal_keys.push((id.clone(), key.as_bytes().to_vec()));
+    }
+    let secret_box = mfa::SecretBox::new(
+        (&section.mfa_seal_key_id, mfa_seal_key.as_bytes()),
+        &previous_seal_keys,
+    )
+    .map_err(|e| anyhow::anyhow!("api.mfa_seal_key: {e}"))?;
     let enrollment_keys = match &section.enrollment_key {
         Some(reference) => {
             let key = resolve_secret(&secrets, reference).await?;
@@ -208,7 +221,7 @@ async fn run(
         section.bootstrap_admin.clone(),
         config.oidc.clone(),
         config.common.security.external,
-        mfa::SecretBox::from_session_key(session_key.as_bytes()),
+        secret_box,
         directories,
     ));
     // D24: every replica follows regency.live (best effort: no readiness)
@@ -237,6 +250,7 @@ async fn run(
     // D38
     let activity = activity::ActivityHub::new();
     activity.spawn(&view, &cancel);
+    let audit_view = view.clone();
     let service = api::Api {
         view,
         activity,
@@ -245,6 +259,7 @@ async fn run(
         audit: audit::Auditor {
             publisher: publisher.clone(),
             wait: Duration::from_secs(section.publish_wait_sec),
+            view: audit_view,
         },
         publisher,
         publish_wait: Duration::from_secs(section.publish_wait_sec),

@@ -792,6 +792,9 @@ button.primary.danger, button.primary.danger:hover { background: var(--bad); bor
 .term pre.term-out, .term pre.term-note, .map-side .term pre { background: none; border: none; border-radius: 0; padding: 0; color: inherit; font-size: inherit; }
 .term pre.term-note { color: #9fb0c0; }
 .repl-history .term { max-height: 40vh; }
+.repl-search { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.repl-search input[type="search"] { flex: 1; max-width: 520px; }
+.repl-history .repl-match { margin: 0; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
 .term input.term-input, .term input.term-input:focus { border: none; box-shadow: none; outline: none; background: transparent; padding: 0; }
 /* D34: 3. Action / 4. Results */
 .repl-results-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }

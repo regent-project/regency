@@ -23,7 +23,42 @@ pub const DEFAULT_LOCKOUT_MINUTES: u64 = 15;
 pub const PASSWORD_HISTORY_MAX: usize = 24;
 
 /// Cedar actions a read-only API token may use.
-pub const READ_ACTIONS: [&str; 3] = ["read", "activity.read", "audit.read"];
+pub const READ_ACTIONS: [&str; 4] = ["read", "activity.read", "audit.read", "repl.read_raw"];
+
+/// D54: what kind of actor a principal is, set by admins on service
+/// accounts (users are always `human`); Cedar's `principal.kind`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    Human,
+    Ci,
+    Agent,
+    /// Service accounts whose kind was never set.
+    #[default]
+    Integration,
+}
+
+impl ActorKind {
+    pub const ALL: [ActorKind; 4] = [
+        ActorKind::Human,
+        ActorKind::Ci,
+        ActorKind::Agent,
+        ActorKind::Integration,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActorKind::Human => "human",
+            ActorKind::Ci => "ci",
+            ActorKind::Agent => "agent",
+            ActorKind::Integration => "integration",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == text)
+    }
+}
 
 /// What an API token may do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,7 +374,10 @@ mod tests {
     #[test]
     fn read_tokens_only_read() {
         assert!(TokenScope::Read.allows("read") && TokenScope::Read.allows("audit.read"));
-        assert!(!TokenScope::Read.allows("apply") && TokenScope::Full.allows("apply"));
+        assert!(
+            !TokenScope::Read.allows("apply.unattended")
+                && TokenScope::Full.allows("apply.unattended")
+        );
     }
 
     #[test]

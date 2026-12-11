@@ -2271,7 +2271,8 @@ fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
         entry.host_id.clone()
     };
     let job_id = entry.job_id.clone();
-    let has_output = kind == Kind::Raw && entry.output_bytes > 0;
+    let hidden = entry.output_hidden;
+    let has_output = kind == Kind::Raw && entry.output_bytes > 0 && !hidden;
     let toggle = move |_| {
         open.update(|o| *o = !*o);
         if output.with_untracked(Option::is_some) || !has_output {
@@ -2315,6 +2316,9 @@ fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
                     {(!items.is_empty()).then(|| view! { <pre>{items.clone()}</pre> })}
                     {move || match output.get() {
                         None if has_output => view! { <p class="muted">"Loading…"</p> }.into_any(),
+                        None if hidden => view! {
+                            <p class="muted small" title="Reading raw REPL output needs the repl.read_raw permission">"Output hidden."</p>
+                        }.into_any(),
                         None => view! { <p class="muted small">"No output."</p> }.into_any(),
                         Some(Err(e)) => view! { <p class="error small">{e}</p> }.into_any(),
                         Some(Ok((bytes, truncated))) => view! {
@@ -2364,6 +2368,7 @@ pub fn ReplSessions() -> impl IntoView {
                 "Every session is kept below, apart from regular jobs (same retention)."</p>
             <a class="button primary" href="/?repl=1">"Start REPL mode on the map"</a>
         </div>
+        <OutputSearch />
         <h2>"Past sessions"</h2>
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         {move || match sessions.get() {
@@ -2401,6 +2406,106 @@ pub fn ReplSessions() -> impl IntoView {
                 </table>
             }.into_any(),
         }}
+    }
+}
+
+/// D41: raw output of every session and host (`SearchReplOutput`).
+#[component]
+fn OutputSearch() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let query = RwSignal::new(String::new());
+    let match_case = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let result = RwSignal::new(None::<Result<api::SearchReplOutputResponse, String>>);
+    let search = move || {
+        let text = query.get_untracked();
+        if text.trim().is_empty() || busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let request = api::SearchReplOutputRequest {
+            query: text,
+            match_case: match_case.get_untracked(),
+            host_id: String::new(),
+            limit: 100,
+        };
+        spawn_local(async move {
+            let answer = match client()
+                .search_repl_output(authed(request, &session.token()))
+                .await
+            {
+                Ok(response) => Ok(response.into_inner()),
+                Err(status) => {
+                    session.check(&status);
+                    Err(status.message().to_string())
+                }
+            };
+            let _ = result.try_set(Some(answer));
+            let _ = busy.try_set(false);
+        });
+    };
+    view! {
+        <h2>"Search raw output"</h2>
+        <form class="repl-search" on:submit=move |ev| {
+            ev.prevent_default();
+            search();
+        }>
+            <input type="search" placeholder="Text printed by raw commands, on every host"
+                prop:value=move || query.get()
+                on:input=move |ev| query.set(event_target_value(&ev)) />
+            <label title="Upper and lower case must match">
+                <input type="checkbox" prop:checked=move || match_case.get()
+                    on:change=move |ev| match_case.set(event_target_checked(&ev)) />
+                " Match case"
+            </label>
+            <button type="submit" prop:disabled=move || busy.get()>
+                {move || if busy.get() { "Searching…" } else { "Search" }}
+            </button>
+        </form>
+        {move || result.get().map(|answer| match answer {
+            Err(e) => view! { <p class="error">{e}</p> }.into_any(),
+            Ok(found) if found.matches.is_empty() => view! {
+                <p class="muted">{format!("No match in {} raw commands.", found.searched)}</p>
+            }.into_any(),
+            Ok(found) => {
+                let summary = format!(
+                    "{} matching commands ({} searched{})",
+                    found.matches.len(),
+                    found.searched,
+                    if found.partial { ", older output not searched" } else { "" },
+                );
+                view! {
+                    <p class="muted small" title="Only hosts whose raw output you may read (repl.read_raw) are searched">{summary}</p>
+                    <table class="table repl-history">
+                        <thead><tr><th>"When"</th><th>"Host"</th><th>"Who"</th><th>"Input"</th><th>"Matching lines"</th></tr></thead>
+                        <tbody>
+                            {found.matches.into_iter().map(|m| {
+                                let entry = m.entry.unwrap_or_default();
+                                let info = entry.repl.clone().unwrap_or_default();
+                                let input = if info.cwd.is_empty() {
+                                    info.input.clone()
+                                } else {
+                                    format!("{} $ {}", info.cwd, info.input)
+                                };
+                                let mut lines = m.lines.join("\n");
+                                if m.more_lines > 0 {
+                                    lines.push_str(&format!("\n… {} more", m.more_lines));
+                                }
+                                view! {
+                                    <tr>
+                                        <td>{crate::ux::when(entry.finished_at)}</td>
+                                        <td><a href=format!("/hosts/{}", entry.host_id)>{entry.host_id.clone()}</a></td>
+                                        <td>{info.principal.clone()}</td>
+                                        <td><code class="repl-input-cell">{input}</code></td>
+                                        <td><pre class="repl-match">{lines}</pre></td>
+                                    </tr>
+                                }
+                            }).collect_view()}
+                        </tbody>
+                    </table>
+                }.into_any()
+            }
+        })}
     }
 }
 

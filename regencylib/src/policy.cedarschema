@@ -1,6 +1,8 @@
 entity Group;
-entity User in [Group];
-entity ServiceAccount in [Group];
+// D54: "human" for users; "ci", "agent" or "integration" for service
+// accounts (set by admins)
+entity User in [Group] { kind: String };
+entity ServiceAccount in [Group] { kind: String };
 entity Source;
 entity Assignment in [Source];
 entity Host in [Assignment, Source];
@@ -13,7 +15,7 @@ action "read" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host, Source, Assignment, DesiredState, Schedule, Settings, Policy],
 };
-action "assess", "apply", "cancel", "host.delete", "host.approve_cert", "host.enroll", "repl.run", "repl.raw" appliesTo {
+action "assess", "apply.unattended", "apply.request", "cancel", "host.delete", "host.approve_cert", "host.enroll", "repl.run", "repl.raw", "repl.read_raw" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host],
 };
@@ -25,7 +27,7 @@ action "apply.approve" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host],
 };
-action "activity.read", "view.share", "notification.manage" appliesTo {
+action "activity.read", "view.share", "notification.manage", "freeze.bypass" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Settings],
 };

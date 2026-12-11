@@ -342,6 +342,7 @@ pub fn WhoAmI() -> impl IntoView {
             Ok(me) => {
                 let me = me.into_inner();
                 session.set_pending(&me.pending_step);
+                let _ = session.apply.try_set(me.apply);
                 let _ = principal.try_set(me.principal);
             }
             Err(status) => session.check(&status),
@@ -887,7 +888,7 @@ pub fn Hosts() -> impl IntoView {
                 <button title="Check the selected hosts against their assignments (read only)"
                     on:click=move |_| run_picked(api::Mode::Assess)>"Assess"</button>
                 <button class="primary danger" title="Change the selected hosts to match their assignments"
-                    on:click=move |_| run_picked(api::Mode::Apply)>"Apply"</button>
+                    on:click=move |_| run_picked(api::Mode::Apply)>{move || session.apply_label()}</button>
                 <button class="small" on:click=move |_| picked.set(Default::default())>"Clear selection"</button>
             </div>
         </Show>

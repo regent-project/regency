@@ -435,7 +435,7 @@ pub fn HostStateExplorer(
     view! {
         <div class="toolbar">
             <button disabled=move || !runnable() on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
-            <button class="primary" disabled=move || !runnable() on:click=move |_| run(api::Mode::Apply)>"Apply"</button>
+            <button class="primary" disabled=move || !runnable() on:click=move |_| run(api::Mode::Apply)>{move || session.apply_label()}</button>
             <span class="muted">{move || message.get()}</span>
         </div>
         {move || load_error.get().map(|e| view! { <p class="error">{e}</p> })}

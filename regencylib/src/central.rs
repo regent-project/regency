@@ -961,7 +961,11 @@ mod tests {
     #[test]
     fn validation_merges_live_instances_local_layers() {
         let local = serde_json::json!({
-            "api": { "session_key": { "SecRef": "k" }, "tls_offloaded": false }
+            "api": {
+                "session_key": { "SecRef": "k" },
+                "mfa_seal_key": { "SecRef": "m" },
+                "tls_offloaded": false
+            }
         });
         let instance = InstanceStatus {
             schema_version: 1,
@@ -979,6 +983,7 @@ mod tests {
             config: local,
             origins: BTreeMap::from([
                 ("api.session_key.SecRef".to_string(), Origin::File),
+                ("api.mfa_seal_key.SecRef".to_string(), Origin::File),
                 ("api.tls_offloaded".to_string(), Origin::File),
             ]),
             central_revisions: BTreeMap::new(),

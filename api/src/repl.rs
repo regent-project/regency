@@ -163,25 +163,148 @@ pub fn entry(job: &JobDoc, report: Option<&ReportDoc>) -> api::ReplEntry {
         }
     }
     if let Some(raw) = report.and_then(|r| r.raw.as_ref()) {
-        if let Some(status) = raw.exit_status {
-            entry.set_exit_status(status);
-        }
-        entry.set_signal(raw.signal.clone().unwrap_or_default());
-        entry.set_stopped(raw.stopped.clone().unwrap_or_default());
-        entry.set_output_bytes(raw.output_bytes);
-        entry.set_truncated(raw.truncated);
-        entry.set_terminal_refused(raw.terminal_refused);
-        use base64::Engine as _;
-        if let Ok(preview) = base64::engine::general_purpose::STANDARD.decode(&raw.preview) {
-            entry.set_preview(preview);
-        }
+        fill_raw(&mut entry, raw);
     }
     entry
+}
+
+/// D41: an entry from the report alone (search results).
+pub fn report_entry(report: &ReportDoc) -> api::ReplEntry {
+    let mut entry = api::ReplEntry::new();
+    entry.set_job_id(report.job_id.as_str());
+    entry.set_host_id(report.host_id.as_str());
+    entry.set_state("COMPLETED");
+    entry.set_created_at(report.created_at.timestamp_millis());
+    entry.set_finished_at(report.finished_at.timestamp_millis());
+    entry.set_mode(mode_to(report.mode));
+    if let Some(info) = &report.repl {
+        entry.set_repl(info_to(info));
+    }
+    entry.set_result(report.state.compliance.as_str());
+    entry.set_error(report.state.error.clone().unwrap_or_default());
+    if let Some(raw) = &report.raw {
+        fill_raw(&mut entry, raw);
+    }
+    entry
+}
+
+fn fill_raw(entry: &mut api::ReplEntry, raw: &regencylib::model::RawSummary) {
+    if let Some(status) = raw.exit_status {
+        entry.set_exit_status(status);
+    }
+    entry.set_signal(raw.signal.clone().unwrap_or_default());
+    entry.set_stopped(raw.stopped.clone().unwrap_or_default());
+    entry.set_output_bytes(raw.output_bytes);
+    entry.set_truncated(raw.truncated);
+    entry.set_terminal_refused(raw.terminal_refused);
+    use base64::Engine as _;
+    if let Ok(preview) = base64::engine::general_purpose::STANDARD.decode(&raw.preview) {
+        entry.set_preview(preview);
+    }
+}
+
+/// D41: terminal output as text lines, escape sequences left out and each
+/// line as last drawn (text after a carriage return replaces what was
+/// before it).
+pub fn output_lines(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: parameters, then a final byte @ to ~
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ESC \
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' | '\r' => plain.push(c),
+            c if c.is_control() && c != '\t' => {}
+            c => plain.push(c),
+        }
+    }
+    plain
+        .split('\n')
+        .map(|line| {
+            let line = line.trim_end_matches('\r');
+            line.rsplit('\r').next().unwrap_or(line).to_string()
+        })
+        .collect()
+}
+
+pub const MATCH_LINES: usize = 5;
+const MATCH_LINE_CHARS: usize = 300;
+
+/// D41: the lines of `bytes` holding `query`, at most [`MATCH_LINES`], and
+/// how many more there are.
+pub fn matching_lines(bytes: &[u8], query: &str, match_case: bool) -> (Vec<String>, u32) {
+    let needle = if match_case {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    let mut lines = Vec::new();
+    let mut more = 0u32;
+    for line in output_lines(bytes) {
+        let found = if match_case {
+            line.contains(&needle)
+        } else {
+            line.to_lowercase().contains(&needle)
+        };
+        if !found {
+            continue;
+        }
+        if lines.len() < MATCH_LINES {
+            lines.push(line.chars().take(MATCH_LINE_CHARS).collect());
+        } else {
+            more += 1;
+        }
+    }
+    (lines, more)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_is_searched_as_drawn_on_the_terminal() {
+        let bytes = b"\x1b[1;31mError\x1b[0m: disk full\r\n\x1b]0;title\x07ok\r\nprogress 10%\rprogress 100%\r\nERROR again\n";
+        assert_eq!(
+            output_lines(bytes),
+            ["Error: disk full", "ok", "progress 100%", "ERROR again", ""]
+        );
+        let (lines, more) = matching_lines(bytes, "error", false);
+        assert_eq!(lines, ["Error: disk full", "ERROR again"]);
+        assert_eq!(more, 0);
+        assert_eq!(matching_lines(bytes, "error", true).0, Vec::<String>::new());
+        assert_eq!(matching_lines(bytes, "10%", false).0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn at_most_five_lines_are_listed() {
+        let bytes = "x\n".repeat(8);
+        let (lines, more) = matching_lines(bytes.as_bytes(), "x", true);
+        assert_eq!(lines.len(), MATCH_LINES);
+        assert_eq!(more, 3);
+    }
 
     fn message(kind: api::ReplKind, input: &str) -> api::ReplRunRequest {
         let mut message = api::ReplRunRequest::new();

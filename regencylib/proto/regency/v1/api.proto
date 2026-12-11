@@ -101,6 +101,9 @@ service Regency {
   rpc ListReplSessions(ListReplSessionsRequest) returns (ListReplSessionsResponse);
   rpc ListReplHistory(ListReplHistoryRequest) returns (ListReplHistoryResponse);
   rpc GetReplOutput(GetReplOutputRequest) returns (GetReplOutputResponse);
+  // D41: raw REPL output of every host and session within retention,
+  // newest first; only hosts the caller may `repl.read_raw`.
+  rpc SearchReplOutput(SearchReplOutputRequest) returns (SearchReplOutputResponse);
 
   // D38: collaborative teamwork. Activity stream (action activity.read).
   rpc WatchActivity(WatchActivityRequest) returns (stream ActivityEvent);
@@ -234,6 +237,7 @@ message AuditEvent {
   // not kept
   string before = 11;
   string after = 12;
+  string kind = 13;  // D54: the principal's kind, empty in older entries
 }
 
 message ListAuditEventsResponse {
@@ -249,6 +253,10 @@ message WhoAmIResponse {
   repeated string groups = 2;
   bool bootstrap_admin = 3;
   string pending_step = 4;  // D39, as LoginResponse
+  // D47: "unattended" (Apply runs at once on at least one host), "request"
+  // (Apply only as an approval request), "" (no Apply). A hint for buttons:
+  // RunNow decides per run.
+  string apply = 5;
 }
 
 message GetProfileRequest {}
@@ -704,6 +712,7 @@ message User {
   bool must_change_password = 9;
   int64 password_changed_at = 10;  // Unix seconds, 0 = unknown
   string pending_step = 11;  // as LoginResponse
+  string kind = 12;  // D54: human, ci, agent or integration
 }
 
 message ApiToken {
@@ -800,6 +809,9 @@ message UpsertUserRequest {
   // D39: with a new password, the user must choose their own at next
   // sign-in
   bool must_change_password = 7;
+  // D54: a service account's kind (ci, agent, integration); empty =
+  // integration. Users are always human.
+  string kind = 8;
 }
 
 message DeleteUserRequest {
@@ -977,6 +989,7 @@ message ReplEntry {
   string report_month = 16;
   string items_json = 17;             // REGENT / ANSIBLE: changes or remediations (SDK JSON array)
   bool terminal_refused = 18;         // raw: ran without a terminal (the host refused one)
+  bool output_hidden = 19;            // raw: the caller may not read its output (D41 repl.read_raw)
 }
 
 message ListReplHistoryResponse {
@@ -991,6 +1004,27 @@ message GetReplOutputResponse {
   bytes output = 1;          // terminal bytes, as received
   bool truncated = 2;
   uint64 output_bytes = 3;   // printed in all
+}
+
+message SearchReplOutputRequest {
+  string query = 1;         // text looked for in the output (terminal escapes left out)
+  bool match_case = 2;
+  string host_id = 3;       // optional: one host only
+  uint32 limit = 4;         // matching commands, default 50, at most 500
+}
+
+message ReplOutputMatch {
+  ReplEntry entry = 1;
+  repeated string lines = 2;  // the matching lines (at most 5, each cut at 300 characters)
+  uint32 more_lines = 3;      // matching lines not listed
+}
+
+message SearchReplOutputResponse {
+  repeated ReplOutputMatch matches = 1;  // newest first
+  // the search stopped before the end of retention (limit, or the amount
+  // of output read per search): older output was not searched
+  bool partial = 2;
+  uint32 searched = 3;  // raw commands whose output was read
 }
 
 // ------------------------------------------------------------ D38 teamwork

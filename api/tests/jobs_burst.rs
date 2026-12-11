@@ -102,6 +102,7 @@ async fn job_burst_with_a_slow_client_loses_no_job() {
 [api]
 listen = "127.0.0.1:{port}"
 session_key = {{ SecRef = "{key}" }}
+mfa_seal_key = {{ SecRef = "{key}" }}
 bootstrap_admin = "{admin}"
 bootstrap_password = {{ SecRef = "{admin_password}" }}
 [rabbitmq]

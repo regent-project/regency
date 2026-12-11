@@ -50,6 +50,8 @@ pub struct Session {
     /// D39: what the account must do before anything else
     /// (`change_password`, `set_up_second_factor`).
     pub pending: RwSignal<Option<String>>,
+    /// D47: `WhoAmIResponse.apply` ("unattended", "request", "").
+    pub apply: RwSignal<String>,
 }
 
 impl Session {
@@ -62,6 +64,20 @@ impl Session {
         if status.code() == tonic::Code::Unauthenticated {
             save_token(None);
             self.token.set(None);
+        }
+    }
+
+    /// D47: Apply buttons say "Request Apply" when the caller's Applies
+    /// become approval requests (reactive).
+    pub fn request_only(&self) -> bool {
+        self.apply.with(|a| a == "request")
+    }
+
+    pub fn apply_label(&self) -> &'static str {
+        if self.request_only() {
+            "Request Apply"
+        } else {
+            "Apply"
         }
     }
 
@@ -252,6 +268,7 @@ fn App() -> impl IntoView {
     let session = Session {
         token: RwSignal::new(saved_token()),
         pending: RwSignal::new(None),
+        apply: RwSignal::new(String::new()),
     };
     provide_context(session);
     if session.token.get_untracked().is_some() {

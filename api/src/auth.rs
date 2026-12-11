@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+use regencylib::identity::ActorKind;
 use regencylib::identity::TokenScope;
 use regencylib::model::{AccountKind, PendingStep};
 use regencylib::policy::{Principal, PrincipalKind};
@@ -128,6 +129,9 @@ pub struct SecondFactor {
     pub name: String,
     /// The recovery code used (its hash), to be struck off.
     pub recovery_code: Option<String>,
+    /// D52: the stored secret and the same secret sealed with the current
+    /// key, when it was sealed with an older one.
+    pub reseal: Option<(String, String)>,
 }
 
 /// D37: a TOTP enrollment in progress.
@@ -266,6 +270,7 @@ impl Authenticator {
             Principal {
                 kind,
                 name: name.to_string(),
+                actor: user.actor(),
                 groups: user.groups.into_iter().collect(),
             },
             via,
@@ -411,11 +416,12 @@ impl Authenticator {
             .mfa
             .as_ref()
             .ok_or_else(|| refused("no second factor"))?;
+        let mut reseal = None;
         let recovery_code = if mfa::looks_like_totp(code) {
             let secret = self
                 .secret_box
                 .open(&factor.totp_secret)
-                .ok_or_else(|| refused("TOTP secret unreadable (api.session_key changed?)"))?;
+                .ok_or_else(|| refused("TOTP secret unreadable (api.mfa_seal_key changed?)"))?;
             let step = mfa::matching_step(&secret, code, chrono::Utc::now().timestamp())
                 .ok_or_else(|| refused("wrong TOTP code"))?;
             let mut used = self.totp_used.lock().expect("totp used");
@@ -424,6 +430,9 @@ impl Authenticator {
                 return Err(refused("TOTP code already used"));
             }
             used.insert(name.to_string(), step);
+            if self.secret_box.needs_reseal(&factor.totp_secret) {
+                reseal = Some((factor.totp_secret.clone(), self.secret_box.seal(&secret)));
+            }
             None
         } else {
             let hash = mfa::recovery_hash(code);
@@ -436,6 +445,7 @@ impl Authenticator {
         Ok(SecondFactor {
             name: name.to_string(),
             recovery_code,
+            reseal,
         })
     }
 
@@ -568,6 +578,7 @@ impl Authenticator {
                         kind: PrincipalKind::User,
                         name: claims.sub.clone(),
                         groups: self.mapped(&claims.groups),
+                        actor: ActorKind::Human,
                     },
                     Via::Session,
                 ));
@@ -739,6 +750,7 @@ impl Authenticator {
                 kind: PrincipalKind::User,
                 name,
                 groups: self.mapped(&groups),
+                actor: ActorKind::Human,
             },
             Via::Oidc,
         ))

@@ -126,6 +126,11 @@ pub fn design(db: &str) -> Value {
             "repl_by_session".into(),
             json!({ "map": "function (doc) { if (doc.type === 'report' && doc.repl) emit([doc.repl.session_id, doc.finished_at], null); }" }),
         );
+        // D41: raw REPL reports with kept output, for the fleet-wide search
+        views.insert(
+            "repl_raw".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'report' && doc.repl && doc.raw && doc.raw.kept_bytes > 0) emit(doc.finished_at, null); }" }),
+        );
     } else if db == DB_STATE {
         views.insert(
             "by_month".into(),

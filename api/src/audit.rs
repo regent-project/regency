@@ -7,8 +7,10 @@
 use std::time::Duration;
 
 use regencylib::amqp::PublisherLink;
+use regencylib::identity::ActorKind;
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{AuditEvent, AuditOutcome};
+use regencylib::policy::{Principal, PrincipalKind};
 use regencylib::topology::EX_COMMANDS;
 use tracing::{info, warn};
 
@@ -16,6 +18,8 @@ use tracing::{info, warn};
 pub struct Auditor {
     pub publisher: PublisherLink,
     pub wait: Duration,
+    /// D54: the principals' kinds.
+    pub view: std::sync::Arc<crate::view::View>,
 }
 
 /// What an audit entry says, before its id and time.
@@ -48,6 +52,23 @@ pub fn snapshot(value: &impl serde::Serialize) -> Option<String> {
 }
 
 impl Auditor {
+    /// D54: empty when the principal is not one (a refused login's name).
+    fn kind_of(&self, principal: &str) -> String {
+        let Some(principal) = Principal::parse(principal) else {
+            return String::new();
+        };
+        match principal.kind {
+            PrincipalKind::User => ActorKind::Human,
+            PrincipalKind::ServiceAccount => self
+                .view
+                .user(&principal.name)
+                .map(|u| u.actor())
+                .unwrap_or_default(),
+        }
+        .as_str()
+        .to_string()
+    }
+
     pub fn record(&self, entry: Entry<'_>) {
         self.record_change(entry, None, None);
     }
@@ -55,6 +76,7 @@ impl Auditor {
     /// D39: an entry with the item as it was and as it became.
     pub fn record_change(&self, entry: Entry<'_>, before: Option<String>, after: Option<String>) {
         let at = chrono::Utc::now();
+        let entry_principal = entry.principal.clone();
         let event = AuditEvent {
             id: AuditEvent::new_id(at, rand::random()),
             at,
@@ -68,6 +90,7 @@ impl Auditor {
             command_id: entry.command_id.to_string(),
             before,
             after,
+            kind: self.kind_of(&entry_principal),
         };
         info!(
             target: "regency::audit",

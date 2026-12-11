@@ -133,10 +133,15 @@ their app and their recovery codes: Users page, *Reset 2FA* (needs
 API tokens and OIDC sign-ins are not affected: an identity provider
 applies its own second factor.
 
-The secrets of the authenticator apps are stored encrypted with a key
-derived from api's `session_key`. **Changing `session_key` means every
-user sets up their second factor again** (an administrator resets it
-first).
+The secrets of the authenticator apps are stored encrypted with their
+own key, api's `mfa_seal_key` (not `session_key`: rotating the session
+key keeps every second factor). To rotate `mfa_seal_key`, give the new
+key with a new `mfa_seal_key_id` and keep the old one under
+`mfa_seal_previous_keys`: each secret is sealed again with the new key
+the next time its user enters a code, and the old key can be removed
+once everyone has signed in. Secrets stored before regency 0.12.0 were
+sealed with a key derived from `session_key`: keep `session_key`
+unchanged until their users have signed in once.
 
 ## Audit log
 
@@ -175,15 +180,33 @@ Built-in roles, by group membership:
 |---|---|
 | `viewers` | read everything |
 | `operators` | read, Assess, cancel |
-| `enforcers` | read, Assess, Apply, cancel |
-| `admins` | everything, including settings, configuration, users and policies |
+| `enforcers` | read, Assess, Apply (`apply.unattended`), cancel |
+| `agents` | read, Assess, comment, Apply only as a request (`apply.request`): for AI agents |
+| `admins` | everything, including settings, configuration, users and policies, except `freeze.bypass` |
+
+Apply has two actions, `apply.unattended` (runs at once) and
+`apply.request` (becomes an approval request): see
+[approvals](teamwork.md#concurrent-applies-approvals-and-change-freezes).
+
+**Kinds of principals.** A service account says what uses it: an
+*integration* (the default), *CI* or an *AI agent* (Users page, *Used by*;
+only admins set it, a token never declares its own). The kind is shown
+in the audit log and on the Users page, and policies can use it as
+`principal.kind` (`"human"` for users, `"ci"`, `"agent"`,
+`"integration"`). For instance, never let an agent Apply without
+approval, whatever its groups:
+
+```cedar
+forbid(principal, action in [Action::"apply.unattended", Action::"freeze.bypass"], resource)
+  when { principal.kind == "agent" };
+```
 
 Your own policies narrow or widen this, for example:
 
 ```cedar
 permit(
   principal in Group::"web-team",
-  action in [Action::"assess", Action::"apply"],
+  action in [Action::"assess", Action::"apply.unattended"],
   resource in Assignment::"infra/web"
 );
 ```

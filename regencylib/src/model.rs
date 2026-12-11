@@ -1793,9 +1793,20 @@ pub struct UserDoc {
     /// change the password.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub must_change_password: bool,
+    /// D54: a service account's kind, set by admins (`None`: integration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::identity::ActorKind>,
 }
 
 impl UserDoc {
+    /// D54: users are `human`.
+    pub fn actor(&self) -> crate::identity::ActorKind {
+        match self.account {
+            AccountKind::User => crate::identity::ActorKind::Human,
+            AccountKind::ServiceAccount => self.kind.unwrap_or_default(),
+        }
+    }
+
     /// D39: what the account is still to do before using regency.
     pub fn pending_step(
         &self,
@@ -1834,8 +1845,8 @@ impl PendingStep {
 /// D37: a local user's TOTP factor (RFC 6238) and recovery codes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MfaDoc {
-    /// The TOTP secret, encrypted by api (AES-256-GCM, key derived from
-    /// `api.session_key`): never in clear on RabbitMQ or in CouchDB.
+    /// The TOTP secret, encrypted by api (AES-256-GCM, `api.mfa_seal_key`,
+    /// D52): never in clear on RabbitMQ or in CouchDB.
     pub totp_secret: String,
     /// Unix seconds.
     pub enabled_at: i64,
@@ -1856,6 +1867,12 @@ pub enum MfaChange {
     },
     NewRecoveryCodes {
         code_hashes: Vec<String>,
+    },
+    /// D52: the same secret sealed with api's current key; ignored unless
+    /// the stored one is still `from` (a new enrolment wins).
+    Reseal {
+        from: String,
+        to: String,
     },
 }
 
@@ -1879,6 +1896,12 @@ impl MfaChange {
                 mfa.recovery_codes = code_hashes.clone();
                 Ok(Some(mfa))
             }
+            MfaChange::Reseal { from, to } => Ok(current.cloned().map(|mut mfa| {
+                if mfa.totp_secret == *from {
+                    mfa.totp_secret = to.clone();
+                }
+                mfa
+            })),
         }
     }
 }
@@ -1914,6 +1937,10 @@ pub struct AuditEvent {
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// D54: the principal's kind (`human`, `ci`, `agent`, `integration`);
+    /// empty in entries written before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2031,6 +2058,31 @@ mod tests {
 
     fn at(s: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(1_800_000_000 + s, 0).unwrap()
+    }
+
+    #[test]
+    fn a_reseal_never_overwrites_a_new_enrolment() {
+        let factor = MfaDoc {
+            totp_secret: "v1:old".to_string(),
+            enabled_at: 1,
+            recovery_codes: vec!["a".to_string()],
+        };
+        let reseal = MfaChange::Reseal {
+            from: "v1:old".to_string(),
+            to: "v2:k1:new".to_string(),
+        };
+        let after = reseal.apply(Some(&factor)).unwrap().unwrap();
+        assert_eq!(after.totp_secret, "v2:k1:new");
+        assert_eq!(after.recovery_codes, ["a"]);
+        let enrolled_again = MfaDoc {
+            totp_secret: "v2:k1:other".to_string(),
+            ..factor
+        };
+        assert_eq!(
+            reseal.apply(Some(&enrolled_again)),
+            Ok(Some(enrolled_again.clone()))
+        );
+        assert_eq!(reseal.apply(None), Ok(None));
     }
 
     #[test]

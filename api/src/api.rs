@@ -1,6 +1,6 @@
 //! The `regency.v1.Regency` service (D10, D12, D17).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +22,8 @@ use regencylib::model::{
     assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
-    Authorizer, DecisionCache, Principal, PrincipalKind, Resource, TEMPLATES, job_action,
+    APPLY_REQUEST, Authorizer, DecisionCache, Principal, PrincipalKind, Resource, TEMPLATES,
+    job_action,
 };
 use regencylib::proto as api;
 use regencylib::selector::{DefaultPools, HostSelector, resolve};
@@ -39,7 +40,9 @@ use tracing::{Instrument, Span, info, info_span, warn};
 use crate::audit::Entry;
 use crate::auth::{Authenticator, Caller, LoginOutcome, Via, hash_secret};
 use crate::convert::*;
+use crate::teamwork::{ApplyPath, Gate};
 use crate::view::{HostChange, View};
+use regencylib::identity::ActorKind;
 
 pub(crate) type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
@@ -200,11 +203,49 @@ impl Api {
         self.view.host_resource(host_id)
     }
 
+    /// D47: see `WhoAmIResponse.apply`.
+    fn apply_hint(&self, caller: &Caller) -> &'static str {
+        if caller.bootstrap {
+            return "unattended";
+        }
+        let (hostdefs, assignment_defs) = self.view.hostdefs();
+        let authorizer = self.view.authorizer();
+        let resources = Resource::hosts(&hostdefs, &assignment_defs);
+        let mut hint = "";
+        for resource in resources.values() {
+            if authorizer.is_authorized(
+                &caller.principal,
+                regencylib::policy::APPLY_UNATTENDED,
+                resource,
+            ) {
+                return "unattended";
+            }
+            if hint.is_empty()
+                && authorizer.is_authorized(&caller.principal, APPLY_REQUEST, resource)
+            {
+                hint = "request";
+            }
+        }
+        hint
+    }
+
     pub(crate) async fn publish_command(
         &self,
         caller: &Caller,
         command_id: &str,
         body: CommandBody,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.publish_command_noted(caller, command_id, body, "")
+            .await
+    }
+
+    /// [`Api::publish_command`] with `note` added to its audit entry.
+    pub(crate) async fn publish_command_noted(
+        &self,
+        caller: &Caller,
+        command_id: &str,
+        body: CommandBody,
+        note: &str,
     ) -> Result<Response<api::Accepted>, Status> {
         require(command_id, "command_id")?;
         if caller.scope != regencylib::identity::TokenScope::Full {
@@ -237,7 +278,11 @@ impl Api {
                 action: command.routing_key(),
                 target: command.body.target(),
                 outcome: AuditOutcome::Ok,
-                detail: audit_detail(&command.body),
+                detail: [audit_detail(&command.body), note.to_string()]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; "),
                 address: &caller.address,
                 command_id,
             },
@@ -698,6 +743,7 @@ fn audit_detail(body: &CommandBody) -> String {
             MfaChange::Disable => "second factor removed",
             MfaChange::UseRecoveryCode { code_hash: _ } => "recovery code used",
             MfaChange::NewRecoveryCodes { code_hashes: _ } => "new recovery codes",
+            MfaChange::Reseal { from: _, to: _ } => "second factor sealed with the current key",
         }
         .to_string(),
         CommandBody::UserUpsert(user) => {
@@ -705,6 +751,9 @@ fn audit_detail(body: &CommandBody) -> String {
                 "groups: {}",
                 user.groups.iter().cloned().collect::<Vec<_>>().join(", ")
             )];
+            if user.account == AccountKind::ServiceAccount {
+                parts.push(format!("kind: {}", user.actor().as_str()));
+            }
             if user.disabled {
                 parts.push("disabled".to_string());
             }
@@ -768,6 +817,7 @@ fn audit_message(event: AuditEvent) -> api::AuditEvent {
     message.set_command_id(event.command_id);
     message.set_before(event.before.unwrap_or_default());
     message.set_after(event.after.unwrap_or_default());
+    message.set_kind(event.kind);
     message
 }
 
@@ -1108,6 +1158,7 @@ impl Regency for Api {
                 response.groups_mut().push(group.as_str());
             }
             response.set_bootstrap_admin(caller.bootstrap);
+            response.set_apply(self.apply_hint(&caller));
             Ok(Response::new(response))
         }
         .instrument(rpc_span("WhoAmI"))
@@ -1327,6 +1378,26 @@ impl Regency for Api {
                     },
                 )
                 .await?;
+            }
+            // D52: best effort, the next code tries again
+            if let Some((from, to)) = factor.reseal {
+                let command_id = format!(
+                    "mfa-reseal:{name}:{}",
+                    &crate::mfa::recovery_hash(&to)[..16]
+                );
+                if let Err(status) = self
+                    .publish_command(
+                        &caller,
+                        &command_id,
+                        CommandBody::UserMfa {
+                            name: factor.name.clone(),
+                            change: MfaChange::Reseal { from, to },
+                        },
+                    )
+                    .await
+                {
+                    warn!(user = %name, error = %status.message(), "second factor not resealed");
+                }
             }
             let (token, expires_at) = self.auth.session(&name)?;
             self.audit.record(Entry {
@@ -1819,13 +1890,17 @@ impl Regency for Api {
                 let authorizer = api_ref.view.authorizer();
                 let mut cache = DecisionCache::default();
                 let mut readable = |entry: &api::LiveEntry| {
-                    !per_entry
-                        || api_ref.readable(
-                            &caller,
-                            &mut cache,
-                            &authorizer,
-                            &entry.host_id().to_string(),
-                        )
+                    let host_id = entry.host_id().to_string();
+                    (!per_entry || api_ref.readable(&caller, &mut cache, &authorizer, &host_id))
+                        // D41
+                        && (entry.kind() != "raw_output"
+                            || api_ref.allowed_to(
+                                &caller,
+                                &mut cache,
+                                &authorizer,
+                                "repl.read_raw",
+                                &host_id,
+                            ))
                 };
                 let mut last: HashMap<String, (u64, i64)> = HashMap::new();
                 if trimmed > 0 && tx.send(Ok(event(&|e| e.set_lost(trimmed)))).await.is_err() {
@@ -2425,6 +2500,7 @@ impl Regency for Api {
                     .map(PendingStep::as_str)
                     .unwrap_or_default();
                 let mut message = api::User::new();
+                message.set_kind(user.actor().as_str());
                 message.set_name(user.name);
                 message.set_service_account(user.account == AccountKind::ServiceAccount);
                 for group in user.groups {
@@ -2528,32 +2604,44 @@ impl Regency for Api {
                     ));
                 }
             }
-            let action = job_action(job);
             let authorizer = self.view.authorizer();
             let resources = if caller.bootstrap {
                 Default::default()
             } else {
                 Resource::hosts(&hostdefs, &assignment_defs)
             };
-            let denied: Vec<&str> = resolution
-                .targets
-                .iter()
-                .filter(|t| {
-                    !caller.bootstrap
-                        && !authorizer.is_authorized(
-                            &caller.principal,
-                            action,
-                            &resources
-                                .get(&t.host_id)
-                                .cloned()
-                                .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[])),
-                        )
-                })
-                .map(|t| t.host_id.as_str())
-                .collect();
-            if !denied.is_empty() {
-                return Err(self.refused(&caller, action, format!("{denied:?}")));
-            }
+            let denied = |actions: &[&str]| -> Vec<&str> {
+                resolution
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        let resource = resources
+                            .get(&t.host_id)
+                            .cloned()
+                            .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[]));
+                        !caller.bootstrap
+                            && !actions
+                                .iter()
+                                .any(|a| authorizer.is_authorized(&caller.principal, a, &resource))
+                    })
+                    .map(|t| t.host_id.as_str())
+                    .collect()
+            };
+            // D47: at once with `apply.unattended` on every host, else an
+            // approval request when `apply.request` covers the rest
+            let action = job_action(job);
+            let unattended = denied(&[action]);
+            let path = if unattended.is_empty() {
+                ApplyPath::Unattended
+            } else if job != regent_sdk::task::Mode::Apply {
+                return Err(self.refused(&caller, action, format!("{unattended:?}")));
+            } else {
+                let refused = denied(&[action, APPLY_REQUEST]);
+                if !refused.is_empty() {
+                    return Err(self.refused(&caller, APPLY_REQUEST, format!("{refused:?}")));
+                }
+                ApplyPath::Request
+            };
             let run = RunCommand {
                 selector,
                 ad_hoc,
@@ -2568,21 +2656,24 @@ impl Regency for Api {
                 .map(|t| t.host_id.clone())
                 .collect();
             let command_id = message.command_id().to_string();
-            if let Some(answer) = self
+            match self
                 .gate_apply(
                     &caller,
                     &command_id,
                     &run,
                     &hosts,
+                    path,
                     message.confirm_concurrent(),
                     &message.reason().to_string(),
                 )
                 .await?
             {
-                return Ok(answer);
+                Gate::Answered(answer) => Ok(answer),
+                Gate::Run(note) => {
+                    self.publish_command_noted(&caller, &command_id, CommandBody::Run(run), note)
+                        .await
+                }
             }
-            self.publish_command(&caller, &command_id, CommandBody::Run(run))
-                .await
         }
         .instrument(rpc_span("RunNow"))
         .await
@@ -2683,6 +2774,47 @@ impl Regency for Api {
                 "schedule.upsert",
                 &Resource::Schedule(schedule.schedule_id.clone()),
             )?;
+            // D47 / D12: an Apply schedule fires unattended, so its author
+            // needs `apply.unattended` on the hosts it runs on now (and again
+            // at each fire time, in the scheduler)
+            if schedule.mode == regent_sdk::task::Mode::Apply && !caller.bootstrap {
+                let (hostdefs, assignment_defs) = self.view.hostdefs();
+                let selector = HostSelector {
+                    assignments: BTreeSet::from([schedule.assignment.clone()]),
+                    ..HostSelector::default()
+                };
+                let resolution = resolve(
+                    &selector,
+                    &hostdefs,
+                    &assignment_defs,
+                    &DefaultPools::default(),
+                    None,
+                );
+                let authorizer = self.view.authorizer();
+                let resources = Resource::hosts(&hostdefs, &assignment_defs);
+                let denied: Vec<&str> = resolution
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        !authorizer.is_authorized(
+                            &caller.principal,
+                            regencylib::policy::APPLY_UNATTENDED,
+                            &resources
+                                .get(&t.host_id)
+                                .cloned()
+                                .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[])),
+                        )
+                    })
+                    .map(|t| t.host_id.as_str())
+                    .collect();
+                if !denied.is_empty() {
+                    return Err(self.refused(
+                        &caller,
+                        regencylib::policy::APPLY_UNATTENDED,
+                        format!("an Apply schedule runs without approval: {denied:?}"),
+                    ));
+                }
+            }
             self.publish_command(
                 &caller,
                 &message.command_id().to_string(),
@@ -3111,6 +3243,23 @@ impl Regency for Api {
                         .map_err(internal)?,
                 )
             };
+            // D54: set by admins on service accounts only
+            let kind = match message.kind().to_string().as_str() {
+                "" => None,
+                text => match ActorKind::parse(text) {
+                    Some(ActorKind::Human) | None => {
+                        return Err(Status::invalid_argument(
+                            "kind: ci, agent or integration (users are human)",
+                        ));
+                    }
+                    Some(kind) if message.service_account() => Some(kind),
+                    Some(_) => {
+                        return Err(Status::invalid_argument(
+                            "only service accounts have a kind (users are human)",
+                        ));
+                    }
+                },
+            };
             let user = UserDoc {
                 name: name.clone(),
                 account: if message.service_account() {
@@ -3136,6 +3285,7 @@ impl Regency for Api {
                     message.must_change_password()
                 },
                 mfa: existing.and_then(|u| u.mfa),
+                kind,
             };
             self.upsert_user(&caller, &message.command_id().to_string(), user)
                 .await
@@ -3361,6 +3511,13 @@ impl Regency for Api {
                 && repl_request.info.kind != regencylib::repl::ReplKind::Raw
                 && let Some(freeze) = self.change_freeze().await?
                 && freeze.active_at(chrono::Utc::now())
+                // D47
+                && (caller.bootstrap
+                    || !self.view.authorizer().is_authorized(
+                        &caller.principal,
+                        regencylib::policy::FREEZE_BYPASS,
+                        &Resource::Settings,
+                    ))
             {
                 return Err(Status::failed_precondition(format!(
                     "change freeze: {} (Applies need an approval: use Apply from the map or the hosts)",
@@ -3550,9 +3707,24 @@ impl Regency for Api {
                     {
                         continue;
                     }
-                    response
-                        .entries_mut()
-                        .push(crate::repl::entry(&job, reports.get(&job.job_id)));
+                    let mut entry = crate::repl::entry(&job, reports.get(&job.job_id));
+                    // D41
+                    if job
+                        .repl
+                        .as_ref()
+                        .is_some_and(|r| r.kind == regencylib::repl::ReplKind::Raw)
+                        && !caller.bootstrap
+                        && !cache.allowed_to(
+                            &authorizer,
+                            &caller.principal,
+                            "repl.read_raw",
+                            &self.host_resource(&job.host_id),
+                        )
+                    {
+                        entry.set_preview(Vec::new());
+                        entry.set_output_hidden(true);
+                    }
+                    response.entries_mut().push(entry);
                     if response.entries().len() >= limit {
                         break 'months;
                     }
@@ -3589,7 +3761,12 @@ impl Regency for Api {
                 else {
                     continue;
                 };
-                self.allow(&caller, "read", &self.host_resource(&stored.doc.host_id))?;
+                let host = self.host_resource(&stored.doc.host_id);
+                self.allow(&caller, "read", &host)?;
+                // D41
+                if stored.doc.raw.is_some() {
+                    self.allow(&caller, "repl.read_raw", &host)?;
+                }
                 let mut response = api::GetReplOutputResponse::new();
                 if let Some(raw) = &stored.doc.raw {
                     response.set_truncated(raw.truncated);
@@ -3612,6 +3789,126 @@ impl Regency for Api {
         .instrument(rpc_span("GetReplOutput"))
         .await
         .pipe(|r| self.done("GetReplOutput", started, r))
+    }
+
+    async fn search_repl_output(
+        &self,
+        request: Request<api::SearchReplOutputRequest>,
+    ) -> Result<Response<api::SearchReplOutputResponse>, Status> {
+        // D41: bounded work per search; the answer says when it stopped early
+        const PAGE: usize = 200;
+        const MAX_COMMANDS: u32 = 5_000;
+        const MAX_BYTES: u64 = 256 * 1024 * 1024;
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let query = message.query().to_string();
+            if query.trim().is_empty() || query.chars().count() > 200 {
+                return Err(Status::invalid_argument("query: 1 to 200 characters"));
+            }
+            let host_filter = message.host_id().to_string();
+            let limit = match message.limit() {
+                0 => 50,
+                n => n.min(500) as usize,
+            };
+            let authorizer = self.view.authorizer();
+            let mut cache = DecisionCache::default();
+            let mut response = api::SearchReplOutputResponse::new();
+            let (mut searched, mut bytes_read) = (0u32, 0u64);
+            'months: for month in self.report_months().await? {
+                let db = outcomes_db(&month);
+                let mut after: Option<(Value, String)> = None;
+                loop {
+                    let mut params = vec![
+                        ("descending", json!(true)),
+                        ("include_docs", json!(true)),
+                        ("limit", json!(PAGE + usize::from(after.is_some()))),
+                    ];
+                    if let Some((key, id)) = &after {
+                        params.push(("startkey", key.clone()));
+                        params.push(("startkey_docid", json!(id)));
+                    }
+                    let mut rows = self
+                        .view
+                        .couch
+                        .view::<Value, Value>(&db, "regency", "repl_raw", &params)
+                        .await
+                        .map_err(internal)?;
+                    if after.is_some() && !rows.is_empty() {
+                        rows.remove(0);
+                    }
+                    if rows.is_empty() {
+                        break;
+                    }
+                    let last = rows
+                        .last()
+                        .map(|r| (r.key.clone(), r.id.clone().unwrap_or_default()));
+                    for row in rows {
+                        let Some(report) = row
+                            .doc
+                            .and_then(|d| serde_json::from_value::<ReportDoc>(d).ok())
+                        else {
+                            continue;
+                        };
+                        if !host_filter.is_empty() && report.host_id != host_filter {
+                            continue;
+                        }
+                        let host = self.host_resource(&report.host_id);
+                        if !caller.bootstrap
+                            && !(cache.allowed(&authorizer, &caller.principal, &host)
+                                && cache.allowed_to(
+                                    &authorizer,
+                                    &caller.principal,
+                                    "repl.read_raw",
+                                    &host,
+                                ))
+                        {
+                            continue;
+                        }
+                        if searched >= MAX_COMMANDS || bytes_read >= MAX_BYTES {
+                            response.set_partial(true);
+                            break 'months;
+                        }
+                        let Some(output) = self
+                            .view
+                            .couch
+                            .get_attachment(
+                                &db,
+                                &report_doc_id(&report.job_id),
+                                regencylib::model::OUTPUT_ATTACHMENT,
+                            )
+                            .await
+                            .map_err(internal)?
+                        else {
+                            continue;
+                        };
+                        searched += 1;
+                        bytes_read += output.len() as u64;
+                        let (lines, more) =
+                            crate::repl::matching_lines(&output, &query, message.match_case());
+                        if lines.is_empty() {
+                            continue;
+                        }
+                        if response.matches().len() >= limit {
+                            response.set_partial(true);
+                            break 'months;
+                        }
+                        let mut found = api::ReplOutputMatch::new();
+                        found.set_entry(crate::repl::report_entry(&report));
+                        found.lines_mut().extend(lines);
+                        found.set_more_lines(more);
+                        response.matches_mut().push(found);
+                    }
+                    after = last;
+                }
+            }
+            response.set_searched(searched);
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("SearchReplOutput"))
+        .await
+        .pipe(|r| self.done("SearchReplOutput", started, r))
     }
 
     async fn issue_enrollment_token(
@@ -3662,6 +3959,23 @@ impl ApiRef {
             || cache.allowed(
                 authorizer,
                 &caller.principal,
+                &self.view.host_resource(host_id),
+            )
+    }
+
+    pub(crate) fn allowed_to(
+        &self,
+        caller: &Caller,
+        cache: &mut DecisionCache,
+        authorizer: &Authorizer,
+        action: &'static str,
+        host_id: &str,
+    ) -> bool {
+        caller.bootstrap
+            || cache.allowed_to(
+                authorizer,
+                &caller.principal,
+                action,
                 &self.view.host_resource(host_id),
             )
     }

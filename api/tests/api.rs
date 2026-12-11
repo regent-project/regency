@@ -81,6 +81,7 @@ async fn backend_authenticates_authorizes_and_streams() {
                     password_changed_at: None,
                     password_history: Vec::new(),
                     must_change_password: false,
+                    kind: None,
                 },
             ),
         )
@@ -221,6 +222,7 @@ async fn backend_authenticates_authorizes_and_streams() {
                 "user.*",
                 "policy.*",
                 "config.*",
+                "approval.*",
             ][..],
         ),
         (&audit_queue, &["audit.*"][..]),
@@ -290,6 +292,7 @@ async fn backend_authenticates_authorizes_and_streams() {
 [api]
 listen = "127.0.0.1:{port}"
 session_key = {{ SecRef = "{key}" }}
+mfa_seal_key = {{ SecRef = "{key}" }}
 bootstrap_admin = "{admin}"
 bootstrap_password = {{ SecRef = "{admin_password}" }}
 [rabbitmq]
@@ -723,6 +726,44 @@ external = 1
             .code(),
         tonic::Code::PermissionDenied
     );
+    // D47: with `apply.request`, an Apply becomes an approval request
+    couch
+        .put(
+            DB_POLICIES,
+            &Stored::new(
+                policy_doc_id(&format!("{alice}-request")),
+                PolicyDoc {
+                    policy_id: format!("{alice}-request"),
+                    text: format!(
+                        r#"permit(principal == User::"{alice}", action == Action::"apply.request", resource);"#
+                    ),
+                    description: String::new(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut requested = None;
+    for _ in 0..50 {
+        match client.run_now(authed(run(api::Mode::Apply), &token)).await {
+            Ok(accepted) => {
+                requested = Some(accepted.into_inner());
+                break;
+            }
+            Err(status) => assert_eq!(status.code(), tonic::Code::PermissionDenied),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let requested = requested.expect("the policy reached api");
+    assert!(requested.pending_approval());
+    let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let command = Command::from_bytes(&delivery.data).unwrap();
+    assert_eq!(command.command_id, requested.command_id().to_string());
+    assert!(matches!(command.body, CommandBody::ApprovalRequest(_)));
     let mut settings = api::SetSettingsRequest::new();
     settings.set_command_id("c-settings");
     settings.set_key("retention_months");
@@ -1020,7 +1061,7 @@ external = 1
         ("login", AuditOutcome::Denied),
         ("login", AuditOutcome::Ok),
         ("run", AuditOutcome::Ok),
-        ("apply", AuditOutcome::Denied),
+        ("apply.request", AuditOutcome::Denied),
         ("user.mfa", AuditOutcome::Denied),
         ("user.mfa", AuditOutcome::Ok),
         ("login.mfa", AuditOutcome::Denied),
@@ -1085,6 +1126,7 @@ external = 1
                     password_changed_at: Some(now),
                     password_history: Vec::new(),
                     must_change_password: true,
+                    kind: None,
                 },
             ),
         )

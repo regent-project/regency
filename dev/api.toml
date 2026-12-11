@@ -26,6 +26,7 @@ format = "text"
 [api]
 listen = "127.0.0.1:8080"
 session_key = { SecRef = "dev/secrets/session-key" }
+mfa_seal_key = { SecRef = "dev/secrets/mfa-seal-key" }
 bootstrap_admin = "admin"
 enrollment_key = { SecRef = "dev/secrets/enrollment-key" }
 # the web client (trunk build output), same origin: http://127.0.0.1:8080/

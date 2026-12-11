@@ -34,6 +34,7 @@ data:
     [api]
     listen = "0.0.0.0:8080"
     session_key = { SecRef = "/etc/regency/secrets/session-key" }
+    mfa_seal_key = { SecRef = "/etc/regency/secrets/mfa-seal-key" }
     bootstrap_admin = "admin"
     enrollment_key = { SecRef = "/etc/regency/secrets/enrollment-key" }
     frontend_dir = "/usr/share/regency/web"

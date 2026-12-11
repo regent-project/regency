@@ -25,6 +25,10 @@ const ROLE_GROUPS: &[(&str, &str)] = &[
     ("viewers", "read everything"),
     ("operators", "read, Assess, cancel"),
     ("enforcers", "read, Assess, Apply, cancel"),
+    (
+        "agents",
+        "read, Assess, Apply only as a request waiting for approval (AI agents)",
+    ),
     ("admins", "everything"),
 ];
 
@@ -46,6 +50,8 @@ struct UserForm {
     confirm: String,
     disabled: bool,
     must_change: bool,
+    /// D54: a service account's kind; empty = integration.
+    actor: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +138,11 @@ impl UserForm {
             service_account: user.service_account,
             groups: user.groups.join(", "),
             disabled: user.disabled,
+            actor: if user.service_account {
+                user.kind.clone()
+            } else {
+                String::new()
+            },
             ..Default::default()
         }
     }
@@ -172,6 +183,11 @@ impl UserForm {
             groups: parse_groups(&self.groups),
             disabled: self.disabled,
             must_change_password: self.must_change && !self.password.is_empty(),
+            kind: if self.service_account {
+                self.actor.clone()
+            } else {
+                String::new()
+            },
         })
     }
 }
@@ -186,6 +202,11 @@ fn toggle_request(user: &api::User, disabled: bool) -> api::UpsertUserRequest {
         groups: user.groups.clone(),
         disabled,
         must_change_password: false,
+        kind: if user.service_account {
+            user.kind.clone()
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -382,6 +403,15 @@ pub fn UsersConfig() -> impl IntoView {
                         <option value="service" selected=flag(|f| f.service_account)>"Service account (API tokens only)"</option>
                     </select>
                 </label>
+                <Show when=flag(|f| f.service_account)>
+                    <label title="Set by admins only: recorded in the audit log, usable in policies (principal.kind)">"Used by"
+                        <select on:change=edit(|f, v| f.actor = v)>
+                            {[("integration", "an integration (default)"), ("ci", "CI / CD pipelines"), ("agent", "an AI agent")].into_iter().map(|(value, label)| view! {
+                                <option value=value selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.actor == value || (value == "integration" && f.actor.is_empty())))>{label}</option>
+                            }).collect::<Vec<_>>()}
+                        </select>
+                    </label>
+                </Show>
                 <label>"Groups (comma separated; policies grant rights to groups)"
                     <input prop:value=read(|f| f.groups.clone()) placeholder="operators, dba"
                         on:input=edit(|f, v| f.groups = v) />
@@ -489,7 +519,13 @@ pub fn UsersConfig() -> impl IntoView {
                             <tr>
                                 <td><b>{name.clone()}</b>
                                     {bootstrap.then(|| view! { " " <span class="badge unknown" title="Created at installation; always authorized; can be disabled, not deleted">"bootstrap admin"</span> })}</td>
-                                <td>{if user.service_account { "Service account" } else { "User" }}</td>
+                                <td>{if user.service_account {
+                                    match user.kind.as_str() {
+                                        "ci" => "Service account · CI",
+                                        "agent" => "Service account · AI agent",
+                                        _ => "Service account",
+                                    }
+                                } else { "User" }}</td>
                                 <td>{if user.groups.is_empty() {
                                     view! { <span class="muted">"none"</span> }.into_any()
                                 } else {
@@ -564,7 +600,7 @@ const NEW_POLICY: &str = r#"// Members of group "dba" may read everything, and A
 permit(principal in Group::"dba", action == Action::"read", resource);
 permit(
   principal in Group::"dba",
-  action in [Action::"assess", Action::"apply"],
+  action in [Action::"assess", Action::"apply.unattended"],
   resource in Assignment::"ui/db"
 );
 "#;

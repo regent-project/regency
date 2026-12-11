@@ -81,6 +81,7 @@ pub fn stubs() {
         .method(method("list_repl_sessions", "ListReplSessions", "ListReplSessionsRequest", "ListReplSessionsResponse", false))
         .method(method("list_repl_history", "ListReplHistory", "ListReplHistoryRequest", "ListReplHistoryResponse", false))
         .method(method("get_repl_output", "GetReplOutput", "GetReplOutputRequest", "GetReplOutputResponse", false))
+        .method(method("search_repl_output", "SearchReplOutput", "SearchReplOutputRequest", "SearchReplOutputResponse", false))
         .build();
     Builder::new().compile(&[service]);
 }

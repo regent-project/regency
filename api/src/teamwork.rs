@@ -23,6 +23,22 @@ use tonic::{Request, Response, Status};
 use tracing::{Instrument, info};
 
 use crate::activity::Entry as ActivityEntry;
+
+/// D47: how an Apply's caller may run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApplyPath {
+    /// `apply.unattended` on every host
+    Unattended,
+    /// `apply.request` (on the hosts `apply.unattended` does not cover)
+    Request,
+}
+
+/// D47: what [`Api::gate_apply`] decided.
+pub(crate) enum Gate {
+    /// Publish the run; the audit log notes this.
+    Run(&'static str),
+    Answered(Response<api::Accepted>),
+}
 use crate::api::{Api, EventStream, Pipe, internal, require, rpc_span, until_shutdown};
 use crate::audit::Entry;
 use crate::auth::Caller;
@@ -156,27 +172,29 @@ impl Api {
         Ok(())
     }
 
-    /// D38 before an Apply is published: another principal's Apply in
-    /// progress on its hosts needs the caller's confirmation; a change
-    /// freeze turns it into an approval request. `Some` = answered here.
+    /// D38 / D47: whether an Apply runs at once (`Gate::Run`, with what the
+    /// audit log adds) or is answered here (an approval request), or refused
+    /// (concurrent Apply not confirmed).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn gate_apply(
         &self,
         caller: &Caller,
         command_id: &str,
         run: &RunCommand,
         hosts: &[String],
+        path: ApplyPath,
         confirmed: bool,
         reason: &str,
-    ) -> Result<Option<Response<api::Accepted>>, Status> {
+    ) -> Result<Gate, Status> {
         if run.mode != Mode::Apply {
-            return Ok(None);
+            return Ok(Gate::Run(""));
         }
         // a retried request whose approval was already asked
         if self.view.collab.approval(command_id).is_some() {
             let mut accepted = api::Accepted::new();
             accepted.set_command_id(command_id);
             accepted.set_pending_approval(true);
-            return Ok(Some(Response::new(accepted)));
+            return Ok(Gate::Answered(Response::new(accepted)));
         }
         if !confirmed {
             let concurrent = self
@@ -197,12 +215,26 @@ impl Api {
                 )));
             }
         }
-        let Some(freeze) = self.change_freeze().await? else {
-            return Ok(None);
+        let freeze = self
+            .change_freeze()
+            .await?
+            .filter(|f| f.active_at(Utc::now()));
+        let note = match (path, &freeze) {
+            (ApplyPath::Unattended, None) => return Ok(Gate::Run("")),
+            // the bootstrap admin is never exempt from a freeze
+            (ApplyPath::Unattended, Some(_))
+                if !caller.bootstrap
+                    && self.may(
+                        caller,
+                        regencylib::policy::FREEZE_BYPASS,
+                        &Resource::Settings,
+                    ) =>
+            {
+                return Ok(Gate::Run("change freeze bypassed (freeze.bypass)"));
+            }
+            (ApplyPath::Unattended, Some(_)) => "approval required: change freeze",
+            (ApplyPath::Request, _) => "approval required: apply.request",
         };
-        if !freeze.active_at(Utc::now()) {
-            return Ok(None);
-        }
         require(command_id, "command_id")?;
         let now = Utc::now();
         let approval = ApprovalDoc {
@@ -215,20 +247,21 @@ impl Api {
             summary: run.command_target(),
             hosts: hosts.iter().take(1000).cloned().collect(),
             reason: reason.chars().take(1000).collect(),
-            freeze_reason: freeze.reason.clone(),
+            freeze_reason: freeze.map(|f| f.reason).unwrap_or_default(),
             status: ApprovalStatus::Pending,
             decision: None,
         };
         let mut accepted = self
-            .publish_command(
+            .publish_command_noted(
                 caller,
                 command_id,
                 CommandBody::ApprovalRequest(Box::new(approval)),
+                note,
             )
             .await?
             .into_inner();
         accepted.set_pending_approval(true);
-        Ok(Some(Response::new(accepted)))
+        Ok(Gate::Answered(Response::new(accepted)))
     }
 
     fn comment_resource(&self, target: &CommentTarget, host_id: &str) -> Resource {

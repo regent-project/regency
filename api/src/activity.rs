@@ -453,6 +453,7 @@ mod tests {
             command_id: command.to_string(),
             before: None,
             after: None,
+            kind: String::new(),
         }
     }
 

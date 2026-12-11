@@ -68,7 +68,7 @@ pub async fn run_now(
     if let Ok(response) = &answer
         && response.get_ref().pending_approval
     {
-        ux::toast("Change freeze: your Apply waits for someone's approval (Activity → Approvals)");
+        ux::toast("Your Apply waits for someone's approval (Activity → Approvals)");
         if let Some(team) = use_context::<Team>() {
             load_approvals(session, team);
         }

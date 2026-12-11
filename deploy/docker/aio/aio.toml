@@ -27,7 +27,7 @@ secrets = [
   "agent-gateway.rabbitmq", "agent-gateway.couchdb",
   "sourcesync.rabbitmq", "sourcesync.couchdb",
   "notifier.rabbitmq", "notifier.couchdb",
-  "session-key", "enrollment-key",
+  "session-key", "mfa-seal-key", "enrollment-key",
 ]
 # The runner generates its own SSH key (runner.toml, [runner] ssh_key) in
 # secrets_dir at its first start.

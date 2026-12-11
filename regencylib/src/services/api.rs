@@ -3,6 +3,7 @@
 use crate::config::CommonConfig;
 use regent_sdk::secrets::SecretReference;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::security::{Level, Violations};
 
@@ -95,6 +96,16 @@ pub struct ApiSection {
     pub session_key: SecretReference,
     #[serde(default = "default_session_ttl")]
     pub session_ttl_sec: i64,
+    /// D52: key sealing the second factors' TOTP secrets (>= 32 bytes),
+    /// shared by every replica, independent of `session_key`.
+    pub mfa_seal_key: SecretReference,
+    /// D52: id recorded with every secret `mfa_seal_key` seals.
+    #[serde(default = "default_mfa_seal_key_id")]
+    pub mfa_seal_key_id: String,
+    /// D52: earlier sealing keys by id: they still open what they sealed,
+    /// sealed again with the current key at the user's next code.
+    #[serde(default)]
+    pub mfa_seal_previous_keys: BTreeMap<String, SecretReference>,
     /// Bootstrap admin (D12): always authorized, created at first start.
     #[serde(default = "default_admin")]
     pub bootstrap_admin: String,
@@ -141,6 +152,9 @@ fn default_listen() -> String {
 /// D39: a working day (was 12 h).
 fn default_session_ttl() -> i64 {
     8 * 3600
+}
+fn default_mfa_seal_key_id() -> String {
+    "k1".to_string()
 }
 fn default_admin() -> String {
     "admin".to_string()

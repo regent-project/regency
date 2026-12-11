@@ -3958,6 +3958,7 @@ fn group_card(
         ..
     } = signals;
     let CardActions { ask, run_attribute } = actions;
+    let session = expect_context::<crate::Session>();
     let reference = group.label.clone();
     let related =
         move || hovered_cluster.with(|c| c.as_ref().is_some_and(|c| c.1.contains(&reference)));
@@ -4001,8 +4002,12 @@ fn group_card(
             </g>
             <g class="btn apply" on:click=move |ev| { ev.stop_propagation(); ask(t2.clone(), api::Mode::Apply, count); }>
                 <rect x=x(1.0) y=by width=bw height="22" rx="6" />
-                <text x=x(1.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">"Apply"</text>
-                <title>"Apply this assignment's desired state on its hosts: changes them (only this assignment)"</title>
+                <text x=x(1.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">{move || if session.request_only() { "Request" } else { "Apply" }}</text>
+                <title>{move || if session.request_only() {
+                    "Ask for an Apply of this assignment's desired state on its hosts: it runs once someone approves it"
+                } else {
+                    "Apply this assignment's desired state on its hosts: changes them (only this assignment)"
+                }}</title>
             </g>
             <g class="btn run" on:click=move |ev| { ev.stop_propagation(); run_attribute(t3.clone(), count); }>
                 <rect x=x(2.0) y=by width=bw height="22" rx="6" />

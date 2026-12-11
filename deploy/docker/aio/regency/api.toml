@@ -29,6 +29,7 @@ restart_jitter_sec = 0
 [api]
 listen = "0.0.0.0:8080"
 session_key = { SecRef = "/var/lib/regency/secrets/session-key" }
+mfa_seal_key = { SecRef = "/var/lib/regency/secrets/mfa-seal-key" }
 bootstrap_admin = "admin"
 enrollment_key = { SecRef = "/var/lib/regency/secrets/enrollment-key" }
 frontend_dir = "/usr/share/regency/web"

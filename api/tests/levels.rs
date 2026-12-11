@@ -47,6 +47,7 @@ external = {external}
 [api]
 listen = "127.0.0.1:{port}"
 session_key = {{ SecRef = "{key}" }}
+mfa_seal_key = {{ SecRef = "{key}" }}
 {api_extra}
 [rabbitmq]
 url = "amqp://127.0.0.1:1"

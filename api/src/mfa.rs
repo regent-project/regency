@@ -10,31 +10,66 @@ use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub const STEP_SEC: i64 = 30;
 pub const DIGITS: u32 = 6;
 pub const RECOVERY_CODES: usize = 10;
 const SECRET_BYTES: usize = 20;
-const VERSION: &str = "v1:";
+/// `v2:{key id}:{base64(nonce + ciphertext)}` (D52).
+const VERSION: &str = "v2:";
 
-/// Key of the stored TOTP secrets, derived from `api.session_key` (shared by
-/// every replica): changing that key means enrolling again.
+/// D52: keys of the stored TOTP secrets, `[api] mfa_seal_key` (current) and
+/// `mfa_seal_previous_keys`, independent of `api.session_key`. Each sealed
+/// secret names the key that sealed it.
 #[derive(Clone)]
 pub struct SecretBox {
-    key: [u8; 32],
+    current: String,
+    keys: BTreeMap<String, [u8; 32]>,
+}
+
+fn derive(material: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    hkdf::Hkdf::<Sha256>::new(Some(salt), material)
+        .expand(info, &mut key)
+        .expect("32 bytes is a valid HKDF output");
+    key
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 impl SecretBox {
-    pub fn from_session_key(session_key: &[u8]) -> Self {
-        let mut key = [0u8; 32];
-        hkdf::Hkdf::<Sha256>::new(Some(b"regency-mfa"), session_key)
-            .expand(b"totp-secret v1", &mut key)
-            .expect("32 bytes is a valid HKDF output");
-        Self { key }
+    pub fn new(current: (&str, &[u8]), previous: &[(String, Vec<u8>)]) -> Result<Self, String> {
+        let mut keys = BTreeMap::new();
+        for (id, material) in std::iter::once((current.0, current.1))
+            .chain(previous.iter().map(|(id, m)| (id.as_str(), m.as_slice())))
+        {
+            if !valid_id(id) {
+                return Err(format!(
+                    "MFA sealing key id {id:?}: letters, digits, '-', '_' or '.' only"
+                ));
+            }
+            if material.len() < 32 {
+                return Err(format!("MFA sealing key {id:?} is shorter than 32 bytes"));
+            }
+            let key = derive(material, b"regency-mfa-seal", b"totp-secret v2");
+            if keys.insert(id.to_string(), key).is_some() {
+                return Err(format!("MFA sealing key id {id:?} is given twice"));
+            }
+        }
+        Ok(Self {
+            current: current.0.to_string(),
+            keys,
+        })
     }
 
     pub fn seal(&self, secret: &[u8]) -> String {
-        let cipher = Aes256Gcm::new_from_slice(&self.key).expect("32-byte key");
+        let cipher = Aes256Gcm::new_from_slice(&self.keys[&self.current]).expect("32-byte key");
         let nonce_bytes: [u8; 12] = rand::random();
         let nonce = Nonce::from(nonce_bytes);
         let sealed = cipher
@@ -42,20 +77,30 @@ impl SecretBox {
             .expect("AES-GCM encryption of a short secret");
         let mut out = nonce_bytes.to_vec();
         out.extend_from_slice(&sealed);
-        format!("{VERSION}{}", STANDARD.encode(out))
+        format!("{VERSION}{}:{}", self.current, STANDARD.encode(out))
     }
 
     pub fn open(&self, sealed: &str) -> Option<Vec<u8>> {
-        let raw = STANDARD.decode(sealed.strip_prefix(VERSION)?).ok()?;
+        let (id, data) = sealed.strip_prefix(VERSION)?.split_once(':')?;
+        let key = self.keys.get(id)?;
+        let raw = STANDARD.decode(data).ok()?;
         if raw.len() < 12 {
             return None;
         }
         let (nonce, data) = raw.split_at(12);
         let nonce: [u8; 12] = nonce.try_into().ok()?;
-        Aes256Gcm::new_from_slice(&self.key)
+        Aes256Gcm::new_from_slice(key)
             .ok()?
             .decrypt(&Nonce::from(nonce), data)
             .ok()
+    }
+
+    /// Sealed with an older key.
+    pub fn needs_reseal(&self, sealed: &str) -> bool {
+        sealed
+            .strip_prefix(VERSION)
+            .and_then(|rest| rest.split_once(':'))
+            .is_none_or(|(id, _)| id != self.current)
     }
 }
 
@@ -174,15 +219,35 @@ mod tests {
     }
 
     #[test]
-    fn secrets_are_sealed_with_the_session_key() {
-        let boxed = SecretBox::from_session_key(&[7u8; 32]);
+    fn secrets_are_sealed_with_the_current_key() {
+        let boxed = SecretBox::new(("k2", &[7u8; 32]), &[]).unwrap();
         let secret = new_secret();
         let sealed = boxed.seal(&secret);
-        assert!(sealed.starts_with("v1:"));
+        assert!(sealed.starts_with("v2:k2:"));
         assert!(!sealed.contains(&base32(&secret)));
         assert_eq!(boxed.open(&sealed), Some(secret.clone()));
-        let other = SecretBox::from_session_key(&[8u8; 32]);
+        assert!(!boxed.needs_reseal(&sealed));
+        let other = SecretBox::new(("k2", &[8u8; 32]), &[]).unwrap();
         assert_eq!(other.open(&sealed), None);
+    }
+
+    #[test]
+    fn older_keys_still_open_and_ask_for_a_reseal() {
+        let secret = new_secret();
+        let old = SecretBox::new(("k1", &[1u8; 32]), &[]).unwrap();
+        let sealed = old.seal(&secret);
+        let rotated = SecretBox::new(("k2", &[2u8; 32]), &[("k1".into(), vec![1u8; 32])]).unwrap();
+        assert_eq!(rotated.open(&sealed), Some(secret.clone()));
+        assert!(rotated.needs_reseal(&sealed));
+        let without = SecretBox::new(("k2", &[2u8; 32]), &[]).unwrap();
+        assert_eq!(without.open(&sealed), None);
+    }
+
+    #[test]
+    fn bad_keys_are_refused() {
+        assert!(SecretBox::new(("k:1", &[1u8; 32]), &[]).is_err());
+        assert!(SecretBox::new(("k1", &[1u8; 31]), &[]).is_err());
+        assert!(SecretBox::new(("k1", &[1u8; 32]), &[("k1".into(), vec![2u8; 32])]).is_err());
     }
 
     #[test]

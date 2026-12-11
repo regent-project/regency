@@ -1398,7 +1398,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
                                 {revision_cell(&item)}
                                 <td>
                                     <button disabled=count == 0 title="Assess now every host it selects" on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
-                                    <button disabled=count == 0 title="Apply now every host it selects" on:click=move |_| run_apply(api::Mode::Apply)>"Apply"</button>
+                                    <button disabled=count == 0 title="Apply now every host it selects" on:click=move |_| run_apply(api::Mode::Apply)>{move || session.apply_label()}</button>
                                 {editable.then(|| view! {
                                     <button on:click=move |_| open_form(AssignmentForm::from_item(&edit_item))>"Edit"</button>
                                     <button on:click=move |_| {

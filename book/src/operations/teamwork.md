@@ -67,14 +67,33 @@ Several notifier replicas send each event once (shard locks on RabbitMQ);
 delivery is best effort (three tries, then logged and counted in
 `regency_notifier_batches_total`).
 
-## Concurrent Applies and change freezes
+## Concurrent Applies, approvals and change freezes
 
 An Apply on hosts where someone else's Apply (or a schedule's) is running
 asks for confirmation first.
 
+**Who needs an approval is a policy.** Two Cedar actions cover Apply:
+
+| Action | The Apply… | Shipped roles |
+|---|---|---|
+| `apply.unattended` | runs at once | enforcers, admins |
+| `apply.request` | becomes an approval request (buttons say *Request Apply*) | admins (through "everything"); give it to whoever must ask first, e.g. AI agents |
+
+A request waits for someone else's approval: a person with `apply.approve`
+on every host it selects (admins in the shipped roles); never its
+requester. Approving runs it at once; requests expire after 24 hours. When
+`apply.unattended` covers only some of a run's hosts, the whole run becomes
+a request. A principal with neither action cannot Apply.
+
 *Activity → Approvals* starts a **change freeze** (a reason, an optional
-end). During it, every Apply asked from regency waits for someone else's
-approval: a person with `apply.approve` on every host it selects (admins in
-the shipped roles); never its requester. Approving runs it at once;
-requests expire after 24 hours. REPL Applies are refused during a freeze;
-schedules keep running (pause them if the freeze must stop them too).
+end). During it, every Apply asked from regency becomes a request, even
+with `apply.unattended`, unless its principal also has **`freeze.bypass`**
+(on `Settings::"global"`): no shipped role has it, not even admins; give
+it with a policy to the identities that must deploy during a freeze (CI
+service accounts, for instance). REPL Applies are refused during a freeze
+(unless `freeze.bypass`); schedules keep running (pause them if the
+freeze must stop them too). An Apply schedule's author needs
+`apply.unattended` (checked when it is saved and at every run).
+
+The audit log says which way an Apply went: run at once, request (and
+why), or freeze bypassed.

@@ -977,6 +977,7 @@ mod tests {
             command_id: String::new(),
             before: None,
             after: None,
+            kind: String::new(),
         };
         let command = Command::new("audit:1", "service:api", CommandBody::AuditRecord(event));
         let back = Command::from_bytes(&command.to_bytes().unwrap()).unwrap();

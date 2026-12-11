@@ -151,7 +151,17 @@ output is kept up to `repl_output_max_bytes` per host and command
 
 | Cedar action | Allows | Shipped roles |
 |---|---|---|
-| `repl.run` | Regent and Ansible commands (with `assess` / `apply` for the mode) | operators, enforcers, admins |
+| `repl.run` | Regent and Ansible commands (with `assess` / `apply.unattended` for the mode) | operators, enforcers, admins |
 | `repl.raw` | raw commands (a shell on every selected host) | admins |
+| `repl.read_raw` | reading raw commands' output (history, live, search) | operators, enforcers, admins |
 
-Anyone who may read a host may read its REPL history.
+Anyone who may read a host sees its REPL history. Raw output can hold
+secrets printed on the host, so reading it also needs `repl.read_raw`:
+without it, a raw command shows its input and result but *Output hidden*.
+
+**Searching raw output:** *Activity → REPL sessions* has a search box
+over the output of every raw command within retention, on every host and
+in every session (only hosts whose output you may read). Terminal colours
+and cursor moves are left out; each match lists its first five lines. One
+search reads at most 5,000 commands' output (256 MiB), newest first: it
+says when older output was not searched.

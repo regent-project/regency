@@ -11,12 +11,22 @@
 //!   (Assess, cancel), `enforcers` (+ Apply), `admins` (everything). D34:
 //!   operators and enforcers get `repl.run` (REPL Regent / Ansible, with
 //!   their own `assess` / `apply`); only admins get `repl.raw` (raw shell).
+//!   D41: reading raw REPL output needs `repl.read_raw` (operators,
+//!   enforcers, admins), not only `read` on the host.
 //!   D37: `audit.read` (the audit log) is for admins only.
 //!   D38: everyone reads the activity stream (`activity.read`); operators
 //!   and enforcers comment (`comment.write`) and share saved views
 //!   (`view.share`); admins only moderate comments, approve Applies during
 //!   a change freeze (`apply.approve`) and manage the notification rules
 //!   (`notification.manage`).
+//!   D47: an Apply runs at once with `apply.unattended` (enforcers,
+//!   admins); with `apply.request` only it becomes an approval request.
+//!   `freeze.bypass` (Apply at once during a change freeze) is granted by
+//!   no shipped role, not even admins: a stored policy gives it (e.g. to
+//!   CI service accounts).
+//!   D54: group `agents` (AI agents): read, Assess, comment, and Apply only
+//!   as a request (`apply.request`). Principals carry `kind` (`human`,
+//!   `ci`, `agent`, `integration`) for policy conditions.
 //! - The bootstrap admin is always permitted (lockout guard).
 //!
 //! Live-view filtering evaluates each host once per subscription and caches
@@ -27,8 +37,10 @@ use std::str::FromStr;
 
 use cedar_policy::{
     Context, Decision, Entities, Entity, EntityId, EntityTypeName, EntityUid, PolicyId, PolicySet,
-    Request, Schema, ValidationMode, Validator,
+    Request, RestrictedExpression, Schema, ValidationMode, Validator,
 };
+
+use crate::identity::ActorKind;
 
 use crate::model::PolicyDoc;
 
@@ -43,15 +55,19 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ),
     (
         "builtin-operator",
-        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"activity.read", Action::"assess", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
+        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
     ),
     (
         "builtin-enforcer",
-        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"activity.read", Action::"assess", Action::"apply", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
+        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"apply.unattended", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
+    ),
+    (
+        "builtin-agent",
+        r#"permit(principal in Group::"agents", action in [Action::"read", Action::"activity.read", Action::"assess", Action::"apply.request", Action::"comment.write"], resource);"#,
     ),
     (
         "builtin-admin",
-        r#"permit(principal in Group::"admins", action, resource);"#,
+        r#"permit(principal in Group::"admins", action, resource) unless { action == Action::"freeze.bypass" };"#,
     ),
 ];
 
@@ -67,6 +83,8 @@ pub struct Principal {
     pub kind: PrincipalKind,
     pub name: String,
     pub groups: Vec<String>,
+    /// D54: Cedar's `principal.kind`.
+    pub actor: ActorKind,
 }
 
 impl Principal {
@@ -75,6 +93,7 @@ impl Principal {
             kind: PrincipalKind::User,
             name: name.to_string(),
             groups: groups.iter().map(|g| g.to_string()).collect(),
+            actor: ActorKind::Human,
         }
     }
 
@@ -90,7 +109,8 @@ impl Principal {
         }
     }
 
-    /// Parse [`Principal::display`] (groups are not part of it).
+    /// Parse [`Principal::display`] (groups and a service account's kind are
+    /// not part of it: integration).
     pub fn parse(text: &str) -> Option<Self> {
         let (kind, rest) = text.split_once("::")?;
         let kind = match kind {
@@ -103,6 +123,10 @@ impl Principal {
             kind,
             name,
             groups: Vec::new(),
+            actor: match kind {
+                PrincipalKind::User => ActorKind::Human,
+                PrincipalKind::ServiceAccount => ActorKind::Integration,
+            },
         })
     }
 }
@@ -202,7 +226,17 @@ impl Authorizer {
             entities.push(Entity::new_no_attrs(group.clone(), HashSet::new()));
         }
         let principal_uid = uid(principal.type_name(), &principal.name);
-        entities.push(Entity::new_no_attrs(principal_uid.clone(), groups));
+        let Ok(principal_entity) = Entity::new(
+            principal_uid.clone(),
+            HashMap::from([(
+                "kind".to_string(),
+                RestrictedExpression::new_string(principal.actor.as_str().to_string()),
+            )]),
+            groups,
+        ) else {
+            return false;
+        };
+        entities.push(principal_entity);
 
         let resource_uid = match resource {
             Resource::Host {
@@ -316,21 +350,32 @@ fn validate(schema: &Schema, id: &str, set: &PolicySet) -> Result<(), PolicyErro
     }
 }
 
-/// Per-subscription cache of read decisions (live-view filtering).
+/// Per-subscription cache of decisions (live-view filtering).
 #[derive(Default)]
-pub struct DecisionCache(HashMap<Resource, bool>);
+pub struct DecisionCache(HashMap<(&'static str, Resource), bool>);
 
 impl DecisionCache {
+    /// `read`
     pub fn allowed(
         &mut self,
         authorizer: &Authorizer,
         principal: &Principal,
         resource: &Resource,
     ) -> bool {
+        self.allowed_to(authorizer, principal, "read", resource)
+    }
+
+    pub fn allowed_to(
+        &mut self,
+        authorizer: &Authorizer,
+        principal: &Principal,
+        action: &'static str,
+        resource: &Resource,
+    ) -> bool {
         *self
             .0
-            .entry(resource.clone())
-            .or_insert_with(|| authorizer.is_authorized(principal, "read", resource))
+            .entry((action, resource.clone()))
+            .or_insert_with(|| authorizer.is_authorized(principal, action, resource))
     }
 }
 
@@ -386,13 +431,18 @@ impl Resource {
     }
 }
 
-/// Cedar action of a job (D12).
+/// Cedar action of a job run at once (D12, D47).
 pub fn job_action(job: regent_sdk::task::Mode) -> &'static str {
     match job {
         regent_sdk::task::Mode::Assess => "assess",
-        regent_sdk::task::Mode::Apply => "apply",
+        regent_sdk::task::Mode::Apply => APPLY_UNATTENDED,
     }
 }
+
+/// D47
+pub const APPLY_UNATTENDED: &str = "apply.unattended";
+pub const APPLY_REQUEST: &str = "apply.request";
+pub const FREEZE_BYPASS: &str = "freeze.bypass";
 
 #[cfg(test)]
 mod tests {
@@ -417,8 +467,10 @@ mod tests {
         assert!(authz.is_authorized(&viewer, "read", &h));
         assert!(!authz.is_authorized(&viewer, "assess", &h));
         assert!(authz.is_authorized(&operator, "assess", &h));
-        assert!(!authz.is_authorized(&operator, "apply", &h));
-        assert!(authz.is_authorized(&enforcer, "apply", &h));
+        assert!(!authz.is_authorized(&operator, "apply.unattended", &h));
+        assert!(authz.is_authorized(&enforcer, "apply.unattended", &h));
+        assert!(!authz.is_authorized(&enforcer, "apply.request", &h));
+        assert!(!authz.is_authorized(&enforcer, "freeze.bypass", &Resource::Settings));
         // D34: the REPL's engine modes follow assess / apply; raw is admin only
         assert!(!authz.is_authorized(&viewer, "repl.run", &h));
         assert!(authz.is_authorized(&operator, "repl.run", &h));
@@ -426,6 +478,14 @@ mod tests {
         assert!(!authz.is_authorized(&enforcer, "repl.raw", &h));
         let admin = Principal::user("a", &["admins"]);
         assert!(authz.is_authorized(&admin, "repl.raw", &h));
+        // D41
+        assert!(!authz.is_authorized(&viewer, "repl.read_raw", &h));
+        assert!(authz.is_authorized(&operator, "repl.read_raw", &h));
+        assert!(authz.is_authorized(&enforcer, "repl.read_raw", &h));
+        assert!(authz.is_authorized(&admin, "repl.read_raw", &h));
+        // D47: nobody bypasses a change freeze unless a policy says so
+        assert!(authz.is_authorized(&admin, "apply.request", &h));
+        assert!(!authz.is_authorized(&admin, "freeze.bypass", &Resource::Settings));
         // D37
         assert!(authz.is_authorized(&admin, "audit.read", &Resource::Settings));
         assert!(!authz.is_authorized(&enforcer, "audit.read", &Resource::Settings));
@@ -441,14 +501,46 @@ mod tests {
     fn stored_policies_follow_the_hierarchy() {
         let doc = PolicyDoc {
             policy_id: "web-team".into(),
-            text: r#"permit(principal == User::"alice", action == Action::"apply", resource in Assignment::"git/web");"#.into(),
+            text: r#"permit(principal == User::"alice", action == Action::"apply.unattended", resource in Assignment::"git/web");"#.into(),
             description: String::new(),
         };
         Authorizer::validate_policy(&doc.policy_id, &doc.text).unwrap();
         let authz = Authorizer::new(&[doc], None);
         let alice = Principal::user("alice", &[]);
-        assert!(authz.is_authorized(&alice, "apply", &host("web-01", "git/web")));
-        assert!(!authz.is_authorized(&alice, "apply", &host("db-01", "git/db")));
+        assert!(authz.is_authorized(&alice, "apply.unattended", &host("web-01", "git/web")));
+        assert!(!authz.is_authorized(&alice, "apply.unattended", &host("db-01", "git/db")));
+    }
+
+    #[test]
+    fn agents_only_request_applies_and_kinds_reach_conditions() {
+        let authz = Authorizer::new(&[], None);
+        let mut agent = Principal::user("bot", &["agents"]);
+        agent.kind = PrincipalKind::ServiceAccount;
+        agent.actor = ActorKind::Agent;
+        let h = host("web-01", "git/web");
+        assert!(authz.is_authorized(&agent, "assess", &h));
+        assert!(authz.is_authorized(&agent, "apply.request", &h));
+        assert!(!authz.is_authorized(&agent, "apply.unattended", &h));
+        let doc = PolicyDoc {
+            policy_id: "no-agent-apply".into(),
+            text: r#"permit(principal in Group::"enforcers", action, resource);
+forbid(principal, action == Action::"apply.unattended", resource) when { principal.kind == "agent" };"#
+                .into(),
+            description: String::new(),
+        };
+        Authorizer::validate_policy(&doc.policy_id, &doc.text).unwrap();
+        let authz = Authorizer::new(&[doc], None);
+        let mut enforcing_agent = agent.clone();
+        enforcing_agent.groups = vec!["enforcers".into()];
+        assert!(!authz.is_authorized(&enforcing_agent, "apply.unattended", &h));
+        let mut ci = enforcing_agent.clone();
+        ci.actor = ActorKind::Ci;
+        assert!(authz.is_authorized(&ci, "apply.unattended", &h));
+        assert!(authz.is_authorized(
+            &Principal::user("e", &["enforcers"]),
+            "apply.unattended",
+            &h
+        ));
     }
 
     #[test]
