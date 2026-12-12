@@ -1272,6 +1272,9 @@ pub struct Schedule {
     pub author_groups: Vec<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// D50: the Git source defining it (read-only in regency, D11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 fn yes() -> bool {
@@ -1323,6 +1326,32 @@ pub struct SourceDef {
     /// Git credentials (D9: a reference only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<SecretReference>,
+    /// D50: what a Git source may define besides the catalog.
+    #[serde(default, skip_serializing_if = "SourceSync::is_off")]
+    pub sync: SourceSync,
+}
+
+/// D50: a Git source's `schedules/` and `policies/` folders, off unless an
+/// admin turns them on (whoever commits there acts as `run_as` / writes
+/// Cedar policies).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSync {
+    #[serde(default)]
+    pub schedules: bool,
+    #[serde(default)]
+    pub policies: bool,
+    /// Author of its schedules (re-checked at fire time, D12): the principal
+    /// who last saved the source with `schedules` on, stamped by api.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_as_groups: Vec<String>,
+}
+
+impl SourceSync {
+    pub fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 fn default_poll() -> u64 {
@@ -2117,6 +2146,9 @@ pub struct PolicyDoc {
     pub text: String,
     #[serde(default)]
     pub description: String,
+    /// D50: the Git source defining it (read-only in regency, D11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 pub fn policy_doc_id(policy_id: &str) -> String {

@@ -579,6 +579,7 @@ message Schedule {
   oneof recurrence {
     uint64 every_seconds = 2;
     CronRecurrence cron = 3;
+    bool on_change = 12;      // D50: once per revision of the assignment
   }
   reserved 4, 5;  // former selector, desired_state (D23)
   string assignment = 11;     // source/name (D23)
@@ -587,6 +588,7 @@ message Schedule {
   bool enabled = 8;
   string author = 9;          // set by api
   string rev = 10;            // CouchDB revision (read only)
+  string source = 13;         // D50: defined by this Git source (read-only)
 }
 
 message CronRecurrence {
@@ -716,6 +718,7 @@ message Policy {
   string text = 2;
   string description = 3;
   bool builtin = 4;
+  string source = 5;    // D50: defined by this Git source (read-only)
 }
 
 message ListPoliciesResponse {

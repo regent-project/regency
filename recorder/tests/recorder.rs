@@ -332,6 +332,7 @@ first_cleanup_delay_sec = 0
         author: "User::\"admin\"".into(),
         author_groups: vec![],
         enabled: true,
+        source: None,
     };
     let refused_source = unique("nosource");
     let commands = [

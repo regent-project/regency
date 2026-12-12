@@ -79,6 +79,13 @@ Every change is now written to the **audit log before it is made**
 can be required, and the audit log is **kept 13 months** by default,
 apart from jobs and reports.
 
+**Apply on each new commit, schedules and policies in Git** (like Argo
+CD's auto-sync): a schedule can run *on each change* of its assignment (a
+new commit of its states, or an edit in regency), once per revision. A Git
+source can also hold `schedules/` and Cedar `policies/`, read-only in
+regency, when an administrator turns them on for it; its schedules run as
+that administrator.
+
 **Pause Apply on a host**, like `puppet agent --disable`: from the host
 page, with a reason and an optional end, so an emergency fix is not undone
 by the next scheduled Apply. While paused, Applies are skipped and
@@ -113,10 +120,19 @@ actions: `audit.read`, `comment.moderate`, `apply.approve` and
 `comment.write` and `view.share` (operators, enforcers); custom policies
 may need them. Sessions now last 8 hours unless `session_ttl_sec` says
 otherwise. The notifier is a new package (`regency-notifier`) and image
-target (`notifier`); the all-in-one runs it.
+target (`notifier`); the all-in-one runs it. Restart the recorder before the
+scheduler and sourcesync: it gives them read access to the jobs databases
+(scheduler, on-change schedules) and to `regency_schedules` /
+`regency_policies` (sourcesync, Git schedules and policies).
 
 ## scheduler
 
+- D50: schedules *on each change* (`Recurrence::OnChange`): fired once per
+  revision of their assignment after it settled
+  (`[scheduler] on_change_settle_sec`, 30 s), keys
+  `chg:{schedule}:{revision}:{host}`, no TTL; a revision whose jobs exist
+  in the jobs databases (this month or the previous one) is not fired
+  again, so the scheduler now reads the jobs databases.
 - D45: follows host pauses (`pause:` documents of `regency_schedules`);
   an Apply for a paused host is not published but recorded as
   `CANCELLED` ("skipped: host paused by …"), unless the run was confirmed
@@ -130,6 +146,10 @@ target (`notifier`); the all-in-one runs it.
 
 ## recorder
 
+- D50: schedules and policies with a `source` (from Git) are written and
+  deleted by sourcesync only, and sourcesync writes no other; the
+  scheduler's and sourcesync's new read rights are set on the databases'
+  `_security` at start.
 - D45: commands `host.pause` (the `pause:{host}` document in
   `regency_schedules`) and `host.resume` (deletes it); deleting a host
   deletes its pause. The notifier role now reads `regency_schedules`.
@@ -159,6 +179,11 @@ target (`notifier`); the all-in-one runs it.
 
 ## api
 
+- D50: `Schedule.on_change`, `Schedule.source` and `Policy.source`;
+  Git-owned schedules and policies are refused for edit and delete
+  (`FAILED_PRECONDITION`); saving a Git source with `sync.schedules` needs
+  `schedule.upsert` and stamps the caller as `run_as`, `sync.policies`
+  needs `policy.upsert`.
 - D45: `PauseHost` / `ResumeHost` (action `host.pause`; the command, then
   a notice on `regency.control` for the runners), `ListPauses`,
   `HostSummary.pause`; `RunNow` Apply on paused hosts answers
@@ -255,7 +280,10 @@ target (`notifier`); the all-in-one runs it.
 
 ## sourcesync
 
-No change.
+- D50: `schedules/<name>.yaml` and `policies/<name>.cedar` of sources whose
+  `sync` turns them on (ids `<source>.<name>`; schedules run as the
+  source's `run_as`); follows `regency_schedules` and `regency_policies` to
+  apply only differences; a file error deletes nothing.
 
 ## notifier
 
@@ -282,6 +310,14 @@ the end; reads the pauses in `regency_schedules`).
 
 ## frontend
 
+- D50: *On each change* recurrence on the Schedules page; schedules and
+  policies from Git shown read-only with their source; the Git source form
+  gains *Schedules from schedules/* and *Policies from policies/*.
+- D43: the map's view is in its address (display, label keys, links,
+  assignment cards clicked open, find box, selected host), so it follows
+  back / forward, can be sent as a link and saved with *Views* in the map's
+  toolbar, like the Hosts and Jobs pages. Moved cards and hosts and panel
+  sizes stay in the browser.
 - D45: *Pause Apply…* on the host page (reason, 1 hour to 1 week or until
   resumed) and the pause banner with *Resume Apply*; *Apply paused* tag in
   the Hosts table, line in the map's host panel and hover tip, amber pause

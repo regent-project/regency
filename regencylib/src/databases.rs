@@ -35,9 +35,9 @@ pub const ROLE_NOTIFIER: &str = "regency_notifier";
 pub fn reader_roles(db: &str) -> Vec<&'static str> {
     match db {
         DB_SETTINGS => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_RUNNER, ROLE_NOTIFIER],
-        DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API, ROLE_NOTIFIER],
+        DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API, ROLE_NOTIFIER, ROLE_SOURCESYNC],
         DB_USERS => vec![ROLE_API],
-        DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER],
+        DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER, ROLE_SOURCESYNC],
         DB_CATALOG => vec![ROLE_SCHEDULER, ROLE_API, ROLE_SOURCESYNC, ROLE_NOTIFIER],
         DB_STATE => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_NOTIFIER],
         DB_COLLAB => vec![ROLE_API, ROLE_NOTIFIER],
@@ -49,7 +49,8 @@ pub fn reader_roles(db: &str) -> Vec<&'static str> {
             ROLE_RUNNER,
             ROLE_NOTIFIER,
         ],
-        db if db.starts_with(JOBS_PREFIX) => vec![ROLE_API, ROLE_NOTIFIER],
+        // scheduler: D50 on-change schedules look for their jobs
+        db if db.starts_with(JOBS_PREFIX) => vec![ROLE_API, ROLE_NOTIFIER, ROLE_SCHEDULER],
         db if db.starts_with(OUTCOMES_PREFIX) || db.starts_with(AUDIT_PREFIX) => {
             vec![ROLE_API]
         }

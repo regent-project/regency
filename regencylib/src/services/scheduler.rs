@@ -36,6 +36,14 @@ pub struct SchedulerSection {
     /// none (runners of the Ansible image).
     #[serde(default = "default_ansible_pool")]
     pub ansible_pool: String,
+    /// D50: an on-change schedule fires once its assignment's revision has
+    /// not changed for this long (a sync writes its documents one by one).
+    #[serde(default = "default_on_change_settle")]
+    pub on_change_settle_sec: u64,
+}
+
+fn default_on_change_settle() -> u64 {
+    30
 }
 
 fn default_ansible_pool() -> String {
@@ -67,6 +75,7 @@ impl Default for SchedulerSection {
             command_prefetch: default_prefetch(),
             bootstrap_admin: default_admin(),
             ansible_pool: default_ansible_pool(),
+            on_change_settle_sec: default_on_change_settle(),
         }
     }
 }

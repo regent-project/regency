@@ -992,6 +992,16 @@ pub fn recurring_key(schedule_id: &str, rev: &str, slot: i64, host_id: &str) -> 
     format!("rec:{schedule_id}:{rev}:{slot}:{host_id}")
 }
 
+/// D50: key of an on-change schedule's task, once per assignment revision.
+pub fn change_key(schedule_id: &str, revision: &str, host_id: &str) -> String {
+    format!("{}{host_id}", change_key_prefix(schedule_id, revision))
+}
+
+/// Every task of one on-change firing starts with this (`_all_docs` range).
+pub fn change_key_prefix(schedule_id: &str, revision: &str) -> String {
+    format!("chg:{schedule_id}:{revision}:")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

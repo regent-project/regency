@@ -44,6 +44,24 @@ Rules worth knowing:
 - Editing a schedule changes its revision; jobs of the new revision get new
   keys.
 
+### On each change
+
+A schedule's recurrence can also be **on each change** (like Argo CD's
+auto-sync): it runs once each time its assignment's revision changes, that
+is, a new commit of its desired states or Ansible content, or an edit of
+the assignment or its states in regency. A commit that leaves the
+assignment unchanged runs nothing.
+
+- The scheduler waits until the revision has not changed for
+  `[scheduler] on_change_settle_sec` (30 s by default), since a sync
+  writes its documents one by one.
+- Each revision runs once (task keys `chg:{schedule}:{revision}:{host}`).
+  A restarted or new scheduler finds the jobs of a revision already run in
+  the jobs databases and does not run it again.
+- Its tasks do not expire: a revision that runs late is followed by the
+  next one anyway.
+- Creating such a schedule runs the current revision at once.
+
 ## Reading reports
 
 A job's report tells you:

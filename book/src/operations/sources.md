@@ -89,6 +89,43 @@ errors, and like any file error they never delete what the source defined
 before: move the hosts to `hosts/`, then put each inventory's selector in
 the assignments using it (`Selector:`) and delete `inventories/`.
 
+## Schedules and policies in Git
+
+A Git source can also hold **schedules** and **Cedar policies**, when an
+administrator turns them on for it (the source's form, *Schedules from
+schedules/* and *Policies from policies/*). They are off by default: whoever
+can commit to those folders runs jobs or grants rights.
+
+```text
+<path>/
+  schedules/
+    web-nightly.yaml
+  policies/
+    web-team.cedar
+```
+
+```yaml
+# schedules/web-nightly.yaml
+Assignment: web            # this source's, or <source>/<name>
+Mode: Apply                # Assess (default) or Apply
+Cron: "0 3 * * *"          # or Every: 15m, or OnChange: true
+Timezone: Europe/Paris     # with Cron only; UTC by default
+Pool: dmz                  # optional
+Enabled: true              # default
+```
+
+- Their ids are `<source>.<file name>` (`infra.web-nightly`). They are
+  read-only in regency (edited in Git), like the source's other items. A
+  schedule or policy of the same id made in regency is never replaced:
+  the file is reported as an error.
+- **Schedules run as the administrator who turned them on** (the last one
+  to save the source with *Schedules* ticked). Their rights are checked at
+  each run, as for any schedule. Saving the source again makes them run as
+  you.
+- Policies are checked against the schema like policies written on the
+  **Policies** page; a file that does not validate is an error.
+- Settings and users are never read from Git.
+
 ## Adding a source
 
 **Administration → Sources → New source**: id, repository URL, branch, path

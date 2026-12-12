@@ -18,7 +18,7 @@ use regencylib::model::{
     AUDIT_PREFIX, AccountKind, AuditEvent, AuditOutcome, CatalogBody, CatalogItem, CatalogState,
     DB_ORDERS, DB_SETTINGS, HostPause, JOBS_PREFIX, JobDoc, MfaChange, MfaDoc, OUTCOME_ATTACHMENT,
     OUTCOMES_PREFIX, PendingStep, PolicyDoc, Preferences, ProfileDoc, RUN_LOG_ATTACHMENT,
-    ReportDoc, SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceKind, TokenHash, UserDoc,
+    ReportDoc, SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceDef, SourceKind, TokenHash, UserDoc,
     assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
@@ -526,6 +526,71 @@ impl Api {
             }
         }
         Ok(None)
+    }
+
+    /// D50: schedules from Git are edited in Git only (D11).
+    async fn not_from_git_schedule(&self, schedule_id: &str) -> Result<(), Status> {
+        let stored = self
+            .view
+            .couch
+            .get::<Schedule>(DB_ORDERS, &format!("schedule:{schedule_id}"))
+            .await
+            .map_err(internal)?;
+        match stored.and_then(|s| s.doc.source) {
+            Some(source) => Err(Status::failed_precondition(format!(
+                "schedule {schedule_id} comes from Git source {source}: edit it there"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn not_from_git_policy(&self, policy_id: &str) -> Result<(), Status> {
+        match self
+            .view
+            .policies()
+            .into_iter()
+            .find(|p| p.policy_id == policy_id)
+            .and_then(|p| p.source)
+        {
+            Some(source) => Err(Status::failed_precondition(format!(
+                "policy {policy_id} comes from Git source {source}: edit it there"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// D50: turning a Git source's `schedules/` or `policies/` on takes the
+    /// rights they give whoever commits there; its schedules run as the
+    /// caller (re-checked at fire time, D12).
+    fn stamp_source_sync(&self, caller: &Caller, source: &mut SourceDef) -> Result<(), Status> {
+        if source.sync.schedules {
+            self.allow(
+                caller,
+                "schedule.upsert",
+                &Resource::Schedule(source.source_id.clone()),
+            )?;
+        }
+        if source.sync.policies {
+            self.allow(
+                caller,
+                "policy.upsert",
+                &Resource::Policy(source.source_id.clone()),
+            )?;
+        }
+        if (source.sync.schedules || source.sync.policies) && source.kind != SourceKind::Git {
+            return Err(Status::invalid_argument(
+                "schedules / policies from a source: Git sources only",
+            ));
+        }
+        (source.sync.run_as, source.sync.run_as_groups) = if source.sync.schedules {
+            (
+                Some(caller.principal.display()),
+                caller.principal.groups.clone(),
+            )
+        } else {
+            (None, Vec::new())
+        };
+        Ok(())
     }
 
     fn catalog_resource(&self, item: &CatalogItem) -> Resource {
@@ -2570,6 +2635,7 @@ impl Regency for Api {
                         policy_id: id.to_string(),
                         text: text.to_string(),
                         description: "shipped role template".into(),
+                        source: None,
                     },
                     true,
                 )
@@ -2588,6 +2654,7 @@ impl Regency for Api {
                     message.set_text(policy.text);
                     message.set_description(policy.description);
                     message.set_builtin(builtin);
+                    message.set_source(policy.source.unwrap_or_default());
                     response.policies_mut().push(message);
                 }
             }
@@ -2903,6 +2970,7 @@ impl Regency for Api {
                 caller.principal.groups.clone(),
             )?;
             schedule.validate().map_err(Status::invalid_argument)?;
+            self.not_from_git_schedule(&schedule.schedule_id).await?;
             let assignment = assignment_doc_id(&schedule.assignment).unwrap_or_default();
             if self.view.catalog_item(&assignment).is_none() {
                 return Err(Status::not_found(format!(
@@ -2977,6 +3045,7 @@ impl Regency for Api {
             let caller = self.caller(&request).await?;
             let schedule_id = request.get_ref().schedule_id().to_string();
             require(&schedule_id, "schedule_id")?;
+            self.not_from_git_schedule(&schedule_id).await?;
             self.allow(
                 &caller,
                 "schedule.delete",
@@ -3370,6 +3439,10 @@ impl Regency for Api {
                 }
             }
             self.allow(&caller, "catalog.upsert", &self.catalog_resource(&item))?;
+            let mut item = item;
+            if let CatalogBody::Source(source) = &mut item.body {
+                self.stamp_source_sync(&caller, source)?;
+            }
             self.publish_command(
                 &caller,
                 &message.command_id().to_string(),
@@ -3656,11 +3729,13 @@ impl Regency for Api {
                 policy_id: message.policy_id().to_string(),
                 text: message.text().to_string(),
                 description: message.description().to_string(),
+                source: None,
             };
             require(&policy.policy_id, "policy_id")?;
             if policy.policy_id.starts_with("builtin-") {
                 return Err(Status::invalid_argument("builtin-* ids are reserved"));
             }
+            self.not_from_git_policy(&policy.policy_id)?;
             // D12: validated against the schema before acceptance
             Authorizer::validate_policy(&policy.policy_id, &policy.text)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -3689,6 +3764,7 @@ impl Regency for Api {
         async {
             let caller = self.caller(&request).await?;
             let policy_id = request.get_ref().policy_id().to_string();
+            self.not_from_git_policy(&policy_id)?;
             self.allow(
                 &caller,
                 "policy.delete",

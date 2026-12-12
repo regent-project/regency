@@ -160,8 +160,10 @@ async fn run(
         let firing = schedules::fire_loop(
             state.clone(),
             dispatcher.clone(),
+            couch.clone(),
             owned_rx.clone(),
             config.scheduler.shards,
+            Duration::from_secs(config.scheduler.on_change_settle_sec),
             watchdog.clone(),
             session.clone(),
             skips.clone(),

@@ -46,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
             path: None,
             poll_interval_sec: 300,
             credentials: None,
+            sync: Default::default(),
         }),
         CatalogBody::Hostdef(HostDef {
             source_id: "smoke".into(),

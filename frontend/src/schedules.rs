@@ -96,6 +96,8 @@ struct ScheduleForm {
     /// Editing an existing schedule: its id is fixed.
     existing: bool,
     cron: bool,
+    /// D50: fires once per revision of the assignment (then `cron` is false).
+    on_change: bool,
     every: String,
     expression: String,
     timezone: String,
@@ -111,6 +113,7 @@ impl ScheduleForm {
             schedule_id: String::new(),
             existing: false,
             cron: false,
+            on_change: false,
             every: "1h".into(),
             expression: "0 3 * * *".into(),
             timezone: "UTC".into(),
@@ -134,6 +137,7 @@ impl ScheduleForm {
                 form.expression = cron.expression.clone();
                 form.timezone = cron.timezone.clone();
             }
+            Some(api::schedule::Recurrence::OnChange(_)) => form.on_change = true,
             None => {}
         }
         form.mode = schedule.mode;
@@ -152,7 +156,9 @@ impl ScheduleForm {
         if self.assignment.is_empty() {
             return Err("pick an assignment".into());
         }
-        let recurrence = if self.cron {
+        let recurrence = if self.on_change {
+            api::schedule::Recurrence::OnChange(true)
+        } else if self.cron {
             if self.expression.trim().is_empty() {
                 return Err("cron expression is required".into());
             }
@@ -238,6 +244,7 @@ fn recurrence_text(schedule: &api::Schedule) -> String {
             };
             format!("{} ({zone})", cron.expression)
         }
+        Some(api::schedule::Recurrence::OnChange(_)) => "on each change".into(),
         None => "?".into(),
     }
 }
@@ -458,11 +465,14 @@ pub fn Schedules() -> impl IntoView {
                     </select>
                 </label>
                 <label>"Recurrence"
-                    <select on:change=edit(|f, v| f.cron = v == "cron")>
-                        <option value="every" selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.cron))>"Fixed interval"</option>
+                    <select on:change=edit(|f, v| { f.cron = v == "cron"; f.on_change = v == "change"; })>
+                        <option value="every" selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.cron && !f.on_change))>"Fixed interval"</option>
                         <option value="cron" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.cron))>"Cron expression"</option>
+                        <option value="change" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.on_change))
+                            title="Runs once each time the assignment changes: a new commit of its desired states or content, or an edit here">"On each change"</option>
                     </select>
                 </label>
+                <Show when=move || form.with(|f| f.as_ref().is_none_or(|f| !f.on_change))>
                 <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| f.cron))
                     fallback=move || view! {
                         <label>"Every"
@@ -478,6 +488,7 @@ pub fn Schedules() -> impl IntoView {
                         <input prop:value=read(|f| f.timezone.clone()) placeholder="UTC, Europe/Paris…"
                             on:input=edit(|f, v| f.timezone = v) />
                     </label>
+                </Show>
                 </Show>
                 <label>"Runner pool"
                     <input prop:value=read(|f| f.pool.clone()) placeholder="empty: each host's own pool"
@@ -505,6 +516,7 @@ pub fn Schedules() -> impl IntoView {
                         let schedule_id = schedule.schedule_id.clone();
                         let (toggle, to_edit, to_delete, to_run) = (schedule.clone(), schedule.clone(), schedule_id.clone(), schedule.clone());
                         let enabled = schedule.enabled;
+                        let from_git = schedule.source.clone();
                         let next = {
                             let schedule = schedule.clone();
                             move || match (enabled, next_fire_ms(&schedule, now.get())) {
@@ -544,6 +556,8 @@ pub fn Schedules() -> impl IntoView {
                                 <td>
                                     <button title="Run it once now, besides its recurrence (marked “run now” in the jobs' origin)"
                                         on:click=move |_| run_now(session, to_run.clone())>"Run now"</button>
+                                    {if from_git.is_empty() {
+                                        view! {
                                     <button on:click=move |_| set_enabled(toggle.clone(), !enabled)>
                                         {if enabled { "Disable" } else { "Enable" }}
                                     </button>
@@ -555,6 +569,10 @@ pub fn Schedules() -> impl IntoView {
                                             move || remove(session, message, schedule_id, reload),
                                         );
                                     }>"Delete"</button>
+                                        }.into_any()
+                                    } else {
+                                        view! { <span class="badge unknown" title="Defined in the Git source's schedules/ folder: edited there">{format!("Git: {from_git}")}</span> }.into_any()
+                                    }}
                                 </td>
                             </tr>
                         }
@@ -611,6 +629,7 @@ mod tests {
             enabled: false,
             author: "admin".into(),
             rev: "3-abc".into(),
+            source: String::new(),
         };
         let form = ScheduleForm::from_schedule(&schedule);
         assert!(form.existing && form.cron);
@@ -632,6 +651,14 @@ mod tests {
             form.to_schedule().unwrap().recurrence,
             Some(api::schedule::Recurrence::EverySeconds(3_600))
         );
+        form.on_change = true;
+        let on_change = form.to_schedule().unwrap();
+        assert_eq!(
+            on_change.recurrence,
+            Some(api::schedule::Recurrence::OnChange(true))
+        );
+        assert!(ScheduleForm::from_schedule(&on_change).on_change);
+        assert_eq!(recurrence_text(&on_change), "on each change");
     }
 
     #[test]

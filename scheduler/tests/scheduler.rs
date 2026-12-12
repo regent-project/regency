@@ -49,6 +49,7 @@ async fn scheduler_fires_schedules_and_runs() {
         path: None,
         poll_interval_sec: 300,
         credentials: None,
+        sync: Default::default(),
     }));
     let hostdef = item(CatalogBody::Hostdef(HostDef {
         source_id: source.clone(),
@@ -87,6 +88,7 @@ async fn scheduler_fires_schedules_and_runs() {
         author: author.to_string(),
         author_groups: vec![],
         enabled: true,
+        source: None,
     };
     let allowed = unique("o");
     let denied = unique("o");

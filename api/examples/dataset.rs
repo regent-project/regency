@@ -620,6 +620,7 @@ async fn main() -> anyhow::Result<()> {
         path: None,
         poll_interval_sec: 300,
         credentials: None,
+        sync: Default::default(),
     })];
     for (name, yaml) in [
         ("baseline", BASELINE),
@@ -927,6 +928,7 @@ async fn ensure_git_source(
             path: None,
             poll_interval_sec: 60,
             credentials: None,
+            sync: Default::default(),
         }),
         revision: VERSION.into(),
     };

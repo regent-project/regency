@@ -242,6 +242,9 @@ struct SourceForm {
     poll: String,
     secret: String,
     provider: String,
+    /// D50: `schedules/` and `policies/` of the repository.
+    schedules: bool,
+    policies: bool,
 }
 
 impl SourceForm {
@@ -258,6 +261,8 @@ impl SourceForm {
                 .unwrap_or_default(),
             secret: str_of(&item["credentials"], "SecRef"),
             provider: str_of(&item["credentials"], "Provider"),
+            schedules: item["sync"]["schedules"].as_bool().unwrap_or(false),
+            policies: item["sync"]["policies"].as_bool().unwrap_or(false),
         }
     }
 
@@ -291,6 +296,9 @@ impl SourceForm {
                     reference["Provider"] = json!(self.provider.trim());
                 }
                 item["credentials"] = reference;
+            }
+            if self.schedules || self.policies {
+                item["sync"] = json!({ "schedules": self.schedules, "policies": self.policies });
             }
         }
         Ok(item)
@@ -373,6 +381,16 @@ pub fn SourcesConfig() -> impl IntoView {
                     {input("Poll interval (s)", |f| f.poll.clone(), |f, v| f.poll = v, "300")}
                     {input("Credentials: secret reference", |f| f.secret.clone(), |f, v| f.secret = v, "git_token")}
                     {input("Credentials: provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
+                    <label title="Schedules in the repository's schedules/ folder; they run as you (your rights are checked at each run)">
+                        <input type="checkbox" prop:checked=move || form.get().is_some_and(|f| f.schedules)
+                            on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.schedules = on }); } />
+                        " Schedules from schedules/ (run as you)"
+                    </label>
+                    <label title="Cedar policies in the repository's policies/ folder: whoever can commit there grants rights">
+                        <input type="checkbox" prop:checked=move || form.get().is_some_and(|f| f.policies)
+                            on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.policies = on }); } />
+                        " Policies from policies/"
+                    </label>
                 </Show>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>

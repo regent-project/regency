@@ -107,11 +107,12 @@ pub fn map_state(state: &str) -> &str {
 }
 
 /// D31 graph display: how host → assignment links are drawn.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Links {
     /// One plain ribbon per (cluster, assignment), as wide as its hosts;
     /// its statistics when its assignment is hovered or selected; a host's
     /// own links only on demand (hovering it, a ribbon hovered or opened).
+    #[default]
     Grouped,
     /// Every host's links (bundled only when zoomed far out or folded).
     PerHost,
@@ -834,6 +835,91 @@ impl Display {
         {
             let _ = storage.set_item(Self::KEY, &json);
         }
+    }
+}
+
+/// D43: the map's view in its URL, so it can be shared, saved as a view
+/// (D38) and followed by back / forward. `display` is always written: a URL
+/// with it is a whole view (missing keys = defaults); a URL without it
+/// (`/?host=web-01` from another page) only selects a host.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct MapQuery {
+    pub display: Display,
+    pub links: Links,
+    /// Assignment cards clicked open.
+    pub chosen: BTreeSet<String>,
+    pub find: String,
+}
+
+impl MapQuery {
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let display = get("display")?;
+        let list = |key: &str| -> Vec<String> {
+            get(key)
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        Some(Self {
+            display: Display {
+                by_labels: display == "labels",
+                keys: list("keys"),
+                assignments: get("cards").as_deref() == Some("1"),
+            },
+            links: match get("links").as_deref() {
+                Some("per-host") => Links::PerHost,
+                _ => Links::Grouped,
+            },
+            chosen: list("chosen").into_iter().collect(),
+            find: get("find").unwrap_or_default(),
+        })
+    }
+
+    /// Query pairs, empty values left out by `page_url`.
+    pub fn params(&self, host: Option<&str>) -> Vec<(&'static str, String)> {
+        let Display {
+            by_labels,
+            keys,
+            assignments,
+        } = &self.display;
+        let join = |items: &mut dyn Iterator<Item = &String>| {
+            items.map(String::as_str).collect::<Vec<_>>().join(",")
+        };
+        vec![
+            (
+                "display",
+                if *by_labels { "labels" } else { "graph" }.to_string(),
+            ),
+            (
+                "keys",
+                if *by_labels {
+                    join(&mut keys.iter())
+                } else {
+                    String::new()
+                },
+            ),
+            (
+                "cards",
+                if *by_labels && *assignments {
+                    "1".to_string()
+                } else {
+                    String::new()
+                },
+            ),
+            (
+                "links",
+                match (by_labels, self.links) {
+                    (false, Links::PerHost) => "per-host".to_string(),
+                    _ => String::new(),
+                },
+            ),
+            ("chosen", join(&mut self.chosen.iter())),
+            ("find", self.find.trim().to_string()),
+            ("host", host.unwrap_or_default().to_string()),
+        ]
     }
 }
 
@@ -2305,27 +2391,6 @@ pub fn Map() -> impl IntoView {
         }
         find_text.set(id);
     };
-    Effect::new({
-        let navigate = navigate.clone();
-        move |previous: Option<Option<String>>| {
-            let id = selected.get();
-            if previous.is_some_and(|p| p != id) {
-                let url = match &id {
-                    Some(id) => format!("/?host={}", js_sys::encode_uri_component(id)),
-                    None => "/".to_string(),
-                };
-                navigate(
-                    &url,
-                    NavigateOptions {
-                        replace: true,
-                        scroll: false,
-                        ..Default::default()
-                    },
-                );
-            }
-            id
-        }
-    });
     // canvas: redrawn on the next animation frame after a change only (job
     // events included: a host with a job only changes colour)
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
@@ -2892,6 +2957,65 @@ pub fn Map() -> impl IntoView {
         center.set(None);
         fitted.set(None);
     };
+    // D43: the view and the URL follow each other (a saved view or back /
+    // forward sets the view; the view changing replaces the URL)
+    let query = use_query_map();
+    Effect::new(move |_| {
+        let (view, host) = query.with(|q| (MapQuery::parse(|key| q.get(key)), q.get("host")));
+        if let Some(MapQuery {
+            display: wanted,
+            links,
+            chosen: cards,
+            find,
+        }) = view
+        {
+            if display.with_untracked(|d| *d != wanted) {
+                set_display(Box::new(move |d: &mut Display| *d = wanted));
+            }
+            if links_mode.get_untracked() != links {
+                links.save();
+                opened.set(BTreeSet::new());
+                links_mode.set(links);
+            }
+            if chosen.with_untracked(|c| *c != cards) {
+                chosen.set(cards);
+            }
+            if find_text.with_untracked(|f| *f != find) {
+                find_text.set(find);
+            }
+        }
+        let host = host.filter(|h| !h.is_empty());
+        if selected.with_untracked(|s| *s != host) {
+            selected.set(host);
+        }
+    });
+    Effect::new({
+        let navigate = navigate.clone();
+        let location = leptos_router::hooks::use_location();
+        move |_| {
+            let view = MapQuery {
+                display: display.get(),
+                links: links_mode.get(),
+                chosen: chosen.get(),
+                find: find_text.get(),
+            };
+            let url = crate::pages::page_url("/", &view.params(selected.get().as_deref()));
+            let current = match location.search.get_untracked() {
+                search if search.is_empty() => "/".to_string(),
+                search => format!("/?{search}"),
+            };
+            if url != current && location.pathname.get_untracked() == "/" {
+                navigate(
+                    &url,
+                    NavigateOptions {
+                        replace: true,
+                        scroll: false,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    });
     let toggle_group = move |name: String| {
         hold_view();
         glide();
@@ -2952,6 +3076,7 @@ pub fn Map() -> impl IntoView {
                             {move || find_suggestions.get().into_iter().map(|id| view! { <option value=id /> }).collect_view()}
                         </datalist>
                     </form>
+                    <crate::team::SavedViews page="map" path="/" />
                     <select title="Show hosts by assignment (the graph) or in boxes by label values"
                         on:change=move |ev| {
                             let by_labels = event_target_value(&ev) == "labels";
@@ -4095,6 +4220,46 @@ fn group_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn query_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn a_map_view_goes_through_its_url_and_back() {
+        let view = MapQuery {
+            display: Display {
+                by_labels: true,
+                keys: vec!["env".into(), "role".into()],
+                assignments: true,
+            },
+            links: Links::Grouped,
+            chosen: BTreeSet::from(["git/web".to_string()]),
+            find: "web-0".into(),
+        };
+        let params = view.params(Some("web-01"));
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert!(pairs.contains(&("display", "labels")));
+        assert!(pairs.contains(&("keys", "env,role")));
+        assert!(pairs.contains(&("host", "web-01")));
+        assert_eq!(MapQuery::parse(query_of(&pairs)), Some(view));
+    }
+
+    #[test]
+    fn the_graph_view_always_names_its_display_and_a_bare_host_link_is_no_view() {
+        let params = MapQuery::default().params(None);
+        let written: Vec<_> = params.iter().filter(|(_, v)| !v.is_empty()).collect();
+        assert_eq!(written, vec![&("display", "graph".to_string())]);
+        assert_eq!(MapQuery::parse(query_of(&[("host", "web-01")])), None);
+        let per_host = MapQuery::parse(query_of(&[("display", "graph"), ("links", "per-host")]))
+            .expect("a view");
+        assert_eq!(per_host.links, Links::PerHost);
+        assert!(!per_host.display.by_labels);
+    }
 
     #[test]
     fn map_names_compliance_only() {

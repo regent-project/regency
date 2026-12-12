@@ -17,6 +17,11 @@
 //!   first, last wins; `DesiredState` for one) and `Priority` (integer,
 //!   default 0: order among a host's assignments, lower first).
 //! - `inventories/` is gone (D29): its files are errors.
+//! - D50, only when the source turns them on (`sync`):
+//!   `schedules/<name>.yaml` (`Assignment`, `Mode`, one of `Every` /
+//!   `Cron` + `Timezone` / `OnChange: true`, `Pool`, `Enabled`) and
+//!   `policies/<name>.cedar` (Cedar text). Their ids are
+//!   `<source>.<name>`.
 //!
 //! Items are rejected when they carry inline credentials (D9) or break the
 //! catalog's checks (names, label keys).
@@ -25,12 +30,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use regencylib::labels::LabelSelector;
 use regencylib::model::{
-    AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef, HostDef,
+    AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef, HostDef, PolicyDoc,
+    Schedule,
 };
+use regencylib::policy::Authorizer;
+use regencylib::recurrence::{Recurrence, parse_duration};
 use regencylib::validate::reject_inline_secrets;
 use regent_sdk::engine::EngineKind;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::transports::Connection;
+use regent_sdk::task::Mode;
 use yaml_serde::Value;
 
 /// A file of the tree: path relative to the source's `path`, content.
@@ -258,6 +267,124 @@ pub fn parse(source_id: &str, sha: &str, files: &[File]) -> (Vec<CatalogItem>, V
     (items, errors)
 }
 
+/// D50: `schedules/<name>.yaml`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct ScheduleFile {
+    assignment: String,
+    #[serde(default = "assess")]
+    mode: Mode,
+    #[serde(default)]
+    every: Option<String>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    on_change: bool,
+    #[serde(default)]
+    pool: Option<String>,
+    #[serde(default = "enabled")]
+    enabled: bool,
+}
+
+fn assess() -> Mode {
+    Mode::Assess
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// The id of a schedule or policy defined by a source's file.
+pub fn owned_id(source_id: &str, name: &str) -> String {
+    format!("{source_id}.{name}")
+}
+
+/// Author left empty: the source's `run_as`, set by the caller.
+fn parse_schedule(source_id: &str, name: &str, text: &str) -> Result<Schedule, String> {
+    let file: ScheduleFile = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
+    let recurrence = match (&file.every, &file.cron, file.on_change) {
+        (Some(every), None, false) => Recurrence::Every {
+            seconds: parse_duration(every.trim())
+                .ok_or_else(|| format!("Every: `{every}`: e.g. 15m, 1h30m, 1d"))?,
+        },
+        (None, Some(cron), false) => Recurrence::Cron {
+            expression: cron.trim().to_string(),
+            timezone: file.timezone.clone().unwrap_or_else(|| "UTC".to_string()),
+        },
+        (None, None, true) => Recurrence::OnChange,
+        _ => return Err("give one of `Every`, `Cron` or `OnChange: true`".to_string()),
+    };
+    if file.timezone.is_some() && file.cron.is_none() {
+        return Err("`Timezone` goes with `Cron`".to_string());
+    }
+    recurrence.validate().map_err(|e| e.to_string())?;
+    Ok(Schedule {
+        schedule_id: owned_id(source_id, name),
+        recurrence,
+        assignment: qualify(source_id, &file.assignment),
+        mode: file.mode,
+        pool: file.pool.filter(|p| !p.trim().is_empty()),
+        author: String::new(),
+        author_groups: Vec::new(),
+        enabled: file.enabled,
+        source: Some(source_id.to_string()),
+    })
+}
+
+fn cedar_stem(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("policies/")?;
+    if rest.contains('/') {
+        return None;
+    }
+    rest.strip_suffix(".cedar")
+}
+
+/// D50: the schedules and policies of a source's tree, with the problems
+/// of the files left out.
+pub fn parse_owned(
+    source_id: &str,
+    files: &[File],
+) -> (Vec<Schedule>, Vec<PolicyDoc>, Vec<String>) {
+    let mut schedules = Vec::new();
+    let mut policies = Vec::new();
+    let mut errors = Vec::new();
+    for file in files {
+        let schedule = stem(&file.path, "schedules");
+        let policy = cedar_stem(&file.path);
+        if schedule.is_none() && policy.is_none() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&file.content) else {
+            errors.push(format!("{}: not UTF-8", file.path));
+            continue;
+        };
+        if let Some(name) = schedule {
+            match parse_schedule(source_id, name, text) {
+                Ok(schedule) => schedules.push(schedule),
+                Err(e) => errors.push(format!("{}: {e}", file.path)),
+            }
+        } else if let Some(name) = policy {
+            let policy_id = owned_id(source_id, name);
+            if policy_id.starts_with("builtin-") {
+                errors.push(format!("{}: builtin-* ids are reserved", file.path));
+                continue;
+            }
+            match Authorizer::validate_policy(&policy_id, text) {
+                Ok(()) => policies.push(PolicyDoc {
+                    policy_id,
+                    text: text.to_string(),
+                    description: format!("from {}", file.path),
+                    source: Some(source_id.to_string()),
+                }),
+                Err(e) => errors.push(format!("{}: {e}", file.path)),
+            }
+        }
+    }
+    (schedules, policies, errors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +395,51 @@ mod tests {
             path: path.to_string(),
             content: content.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn schedules_and_policies_of_a_source() {
+        let files = [
+            file(
+                "schedules/web-nightly.yaml",
+                "Assignment: web\nMode: Apply\nCron: \"0 3 * * *\"\nTimezone: Europe/Paris\n",
+            ),
+            file(
+                "schedules/web-sync.yaml",
+                "Assignment: other/db\nOnChange: true\n",
+            ),
+            file(
+                "schedules/both.yaml",
+                "Assignment: web\nEvery: 5m\nOnChange: true\n",
+            ),
+            file(
+                "policies/web-team.cedar",
+                r#"permit(principal in Group::"web", action == Action::"assess", resource);"#,
+            ),
+            file(
+                "policies/broken.cedar",
+                "permit(principal, action, nothing);",
+            ),
+            file("policies/notes.txt", "not a policy"),
+        ];
+        let (schedules, policies, errors) = parse_owned("git", &files);
+        assert_eq!(schedules.len(), 2, "{errors:?}");
+        let nightly = &schedules[0];
+        assert_eq!(nightly.schedule_id, "git.web-nightly");
+        assert_eq!(nightly.assignment, "git/web");
+        assert_eq!(nightly.mode, Mode::Apply);
+        assert_eq!(nightly.source.as_deref(), Some("git"));
+        assert_eq!(schedules[1].recurrence, Recurrence::OnChange);
+        assert_eq!(schedules[1].assignment, "other/db");
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].policy_id, "git.web-team");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("schedules/both.yaml")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("policies/broken.cedar"))
+        );
     }
 
     #[test]

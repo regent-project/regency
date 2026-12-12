@@ -769,15 +769,18 @@ pub fn PoliciesConfig() -> impl IntoView {
         <For each=move || policies.get() key=|p| format!("{p:?}") let:policy>
             {
                 let builtin = policy.builtin;
+                let from_git = policy.source.clone();
+                let read_only = builtin || !from_git.is_empty();
                 let id = policy.policy_id.clone();
                 let to_edit = policy.clone();
                 view! {
                     <div class="card">
                         <h2>{id.clone()} " "
-                            {builtin.then(|| view! { <span class="badge unknown" title="Shipped with regency, always loaded, read-only">"shipped role"</span> })}</h2>
+                            {builtin.then(|| view! { <span class="badge unknown" title="Shipped with regency, always loaded, read-only">"shipped role"</span> })}
+                            {(!from_git.is_empty()).then(|| view! { <span class="badge unknown" title="Defined in the Git source's policies/ folder: edited there">{format!("Git: {from_git}")}</span> })}</h2>
                         {(!policy.description.is_empty()).then(|| view! { <p class="muted">{policy.description.clone()}</p> })}
                         <pre><code>{policy.text.clone()}</code></pre>
-                        {(!builtin).then(|| view! {
+                        {(!read_only).then(|| view! {
                             <div class="toolbar">
                                 <button on:click=move |_| { message.set(None); form.set(Some(PolicyForm::from_policy(&to_edit))) }>"Edit"</button>
                                 <button on:click=move |_| {

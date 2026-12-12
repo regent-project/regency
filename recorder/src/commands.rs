@@ -12,9 +12,9 @@ use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
     AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_CONFIG, DB_ORDERS,
     DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS, HostDoc, HostPause, JOBS_PREFIX, MfaChange,
-    OUTCOMES_PREFIX, SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc, SourceKind, SourceRevision,
-    Stored, UserDoc, host_doc_id, pause_doc_id, policy_doc_id, profile_doc_id, schedule_doc_id,
-    source_head_doc_id, user_doc_id,
+    OUTCOMES_PREFIX, PolicyDoc, SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceHeadDoc, SourceKind,
+    SourceRevision, Stored, UserDoc, host_doc_id, pause_doc_id, policy_doc_id, profile_doc_id,
+    schedule_doc_id, source_head_doc_id, user_doc_id,
 };
 use regencylib::policy::{Authorizer, Principal};
 use regencylib::validate::reject_inline_secrets;
@@ -156,11 +156,54 @@ async fn check_owner(
     }
 }
 
+/// D50: the Git source owning a stored schedule / policy (`Some(None)`:
+/// stored, owned by nobody; `None`: not stored).
+async fn stored_owner<T: serde::de::DeserializeOwned>(
+    couch: &Couch,
+    db: &str,
+    doc_id: &str,
+    owner: impl Fn(&T) -> Option<String>,
+) -> Result<Option<Option<String>>, CommandError> {
+    Ok(couch
+        .get::<T>(db, doc_id)
+        .await?
+        .map(|stored| owner(&stored.doc)))
+}
+
+/// D50, like D11 for catalog items: Git-owned schedules and policies are
+/// written by sourcesync only, and sourcesync writes nothing else.
+fn git_owned(
+    issuer: &str,
+    new_owner: Option<&str>,
+    stored: Option<&Option<String>>,
+) -> Result<(), CommandError> {
+    let from_sourcesync = issuer == SOURCESYNC;
+    let stored_owner = stored.and_then(Option::as_deref);
+    if from_sourcesync && (new_owner.is_none() || stored.is_some_and(Option::is_none)) {
+        return refuse("sourcesync only writes schedules and policies of Git sources");
+    }
+    if !from_sourcesync && (new_owner.is_some() || stored_owner.is_some()) {
+        return refuse(format!(
+            "defined by Git source {}: edited there only",
+            stored_owner.or(new_owner).unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
 pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError> {
     let issuer = command.issued_by.as_str();
     match &command.body {
         CommandBody::ScheduleUpsert(schedule) => {
             schedule.validate().or_else(refuse)?;
+            let stored = stored_owner::<Schedule>(
+                couch,
+                DB_ORDERS,
+                &schedule_doc_id(&schedule.schedule_id),
+                |s| s.source.clone(),
+            )
+            .await?;
+            git_owned(issuer, schedule.source.as_deref(), stored.as_ref())?;
             if put_if_changed(
                 couch,
                 DB_ORDERS,
@@ -173,6 +216,12 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             }
         }
         CommandBody::ScheduleDelete { schedule_id } => {
+            let stored =
+                stored_owner::<Schedule>(couch, DB_ORDERS, &schedule_doc_id(schedule_id), |s| {
+                    s.source.clone()
+                })
+                .await?;
+            git_owned(issuer, stored.clone().flatten().as_deref(), stored.as_ref())?;
             if delete_doc(couch, DB_ORDERS, &schedule_doc_id(schedule_id)).await? {
                 info!(schedule_id = %schedule_id, "schedule deleted");
             }
@@ -605,6 +654,14 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
         CommandBody::PolicyUpsert(policy) => {
             Authorizer::validate_policy(&policy.policy_id, &policy.text)
                 .map_err(|e| CommandError::Refused(e.to_string()))?;
+            let stored = stored_owner::<PolicyDoc>(
+                couch,
+                DB_POLICIES,
+                &policy_doc_id(&policy.policy_id),
+                |p| p.source.clone(),
+            )
+            .await?;
+            git_owned(issuer, policy.source.as_deref(), stored.as_ref())?;
             if put_if_changed(
                 couch,
                 DB_POLICIES,
@@ -617,6 +674,12 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             }
         }
         CommandBody::PolicyDelete { policy_id } => {
+            let stored =
+                stored_owner::<PolicyDoc>(couch, DB_POLICIES, &policy_doc_id(policy_id), |p| {
+                    p.source.clone()
+                })
+                .await?;
+            git_owned(issuer, stored.clone().flatten().as_deref(), stored.as_ref())?;
             if delete_doc(couch, DB_POLICIES, &policy_doc_id(policy_id)).await? {
                 info!(policy_id = %policy_id, "policy deleted");
             }
@@ -709,4 +772,24 @@ async fn delete_host(couch: &Couch, host_id: &str) -> Result<(), CouchError> {
     delete_doc(couch, DB_ORDERS, &pause_doc_id(host_id)).await?;
     info!(host_id, removed, "host deleted");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_schedules_and_policies_are_sourcesyncs_only() {
+        let git = Some("git".to_string());
+        // sourcesync: new or its own, never a user's
+        assert!(git_owned(SOURCESYNC, Some("git"), None).is_ok());
+        assert!(git_owned(SOURCESYNC, Some("git"), Some(&git)).is_ok());
+        assert!(git_owned(SOURCESYNC, Some("git"), Some(&None)).is_err());
+        assert!(git_owned(SOURCESYNC, None, None).is_err());
+        // users: theirs only
+        assert!(git_owned("User::\"alice\"", None, Some(&None)).is_ok());
+        assert!(git_owned("User::\"alice\"", None, None).is_ok());
+        assert!(git_owned("User::\"alice\"", None, Some(&git)).is_err());
+        assert!(git_owned("User::\"alice\"", Some("git"), None).is_err());
+    }
 }

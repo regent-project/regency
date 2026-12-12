@@ -2,7 +2,9 @@
 //! shard ownership (`sourcesync.lock.<count>.shard-N`). A shard leader polls
 //! each of its Git sources at its interval (or on `source.refresh`), diffs the
 //! repository against the catalog and publishes `catalog.upsert` /
-//! `catalog.delete` commands (recorder writes them).
+//! `catalog.delete` commands (recorder writes them). D50: with the source's
+//! `sync` on, also its `schedules/` and `policies/` (`schedule.*`,
+//! `policy.*`), followed in their databases to diff them.
 
 mod git;
 mod parse;
@@ -20,7 +22,8 @@ use regencylib::couch::{Couch, Since, follow};
 use regencylib::hashing::bucket;
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
-    CatalogBody, CatalogItem, DB_CATALOG, SourceDef, SourceHeadDoc, SourceKind,
+    CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, PolicyDoc, Schedule, SourceDef,
+    SourceHeadDoc, SourceKind,
 };
 use regencylib::services::sourcesync::Config;
 use regencylib::shard::{self, ShardSpec, Watchdog};
@@ -130,8 +133,120 @@ impl Catalog {
     }
 }
 
+/// D50: schedules and policies (`regency_schedules`, `regency_policies`),
+/// by id.
+#[derive(Default)]
+struct Owned {
+    schedules: RwLock<HashMap<String, Schedule>>,
+    policies: RwLock<HashMap<String, PolicyDoc>>,
+}
+
+/// One command per schedule / policy changed, added or gone.
+#[derive(Default)]
+struct OwnedPlan {
+    commands: Vec<CommandBody>,
+    deletes: Vec<CommandBody>,
+}
+
+impl Owned {
+    /// What the source's files ask for, against what is stored; problems
+    /// go to `errors` (then nothing is deleted, as for catalog items).
+    fn plan(
+        &self,
+        source: &SourceDef,
+        schedules: Vec<Schedule>,
+        policies: Vec<PolicyDoc>,
+        errors: &mut Vec<String>,
+    ) -> OwnedPlan {
+        let mine = Some(source.source_id.clone());
+        let mut plan = OwnedPlan::default();
+        let mut schedules = schedules;
+        if !source.sync.schedules {
+            if !schedules.is_empty() {
+                warn!(
+                    files = schedules.len(),
+                    "schedules/ ignored: not turned on for this source"
+                );
+            }
+            schedules.clear();
+        } else if let Some(author) = &source.sync.run_as {
+            for schedule in &mut schedules {
+                schedule.author = author.clone();
+                schedule.author_groups = source.sync.run_as_groups.clone();
+            }
+        } else {
+            errors.push("schedules/: the source has no run_as (save it again)".to_string());
+            schedules.clear();
+        }
+        let mut policies = policies;
+        if !source.sync.policies {
+            if !policies.is_empty() {
+                warn!(
+                    files = policies.len(),
+                    "policies/ ignored: not turned on for this source"
+                );
+            }
+            policies.clear();
+        }
+        {
+            let stored = self.schedules.read().expect("schedules");
+            let mut wanted = HashSet::new();
+            for schedule in schedules {
+                match stored.get(&schedule.schedule_id) {
+                    Some(old) if old.source != mine => errors.push(format!(
+                        "schedules/: {} already exists outside this source",
+                        schedule.schedule_id
+                    )),
+                    old => {
+                        wanted.insert(schedule.schedule_id.clone());
+                        if old.is_none_or(|old| {
+                            serde_json::to_value(old).ok() != serde_json::to_value(&schedule).ok()
+                        }) {
+                            plan.commands.push(CommandBody::ScheduleUpsert(schedule));
+                        }
+                    }
+                }
+            }
+            for (id, old) in stored.iter() {
+                if old.source == mine && !wanted.contains(id) {
+                    plan.deletes.push(CommandBody::ScheduleDelete {
+                        schedule_id: id.clone(),
+                    });
+                }
+            }
+        }
+        let stored = self.policies.read().expect("policies");
+        let mut wanted = HashSet::new();
+        for policy in policies {
+            match stored.get(&policy.policy_id) {
+                Some(old) if old.source != mine => errors.push(format!(
+                    "policies/: {} already exists outside this source",
+                    policy.policy_id
+                )),
+                old => {
+                    wanted.insert(policy.policy_id.clone());
+                    if old.is_none_or(|old| {
+                        serde_json::to_value(old).ok() != serde_json::to_value(&policy).ok()
+                    }) {
+                        plan.commands.push(CommandBody::PolicyUpsert(policy));
+                    }
+                }
+            }
+        }
+        for (id, old) in stored.iter() {
+            if old.source == mine && !wanted.contains(id) {
+                plan.deletes.push(CommandBody::PolicyDelete {
+                    policy_id: id.clone(),
+                });
+            }
+        }
+        plan
+    }
+}
+
 struct Syncer {
     catalog: Arc<Catalog>,
+    owned: Arc<Owned>,
     /// D19 external level: minimum security of Git sources.
     git_level: regencylib::security::Level,
     secrets: SecretProvidersPool,
@@ -166,6 +281,9 @@ impl Syncer {
         .await
         .map_err(|e| e.to_string())??;
         let (mut items, mut errors) = parse::parse(&source.source_id, &sha, &files);
+        let (schedules, policies, owned_errors) = parse::parse_owned(&source.source_id, &files);
+        errors.extend(owned_errors);
+        let owned_plan = self.owned.plan(source, schedules, policies, &mut errors);
         // D29: an assignment with the priority and name of another source's
         // cannot be ordered against it: refused until one of them changes
         let others = self.catalog.assignments_except(&source.source_id);
@@ -238,6 +356,36 @@ impl Syncer {
                 deletes += 1;
             }
         }
+        let OwnedPlan {
+            commands: owned_upserts,
+            deletes: owned_deletes,
+        } = owned_plan;
+        let owned_deletes = if errors.is_empty() {
+            owned_deletes
+        } else {
+            Vec::new()
+        };
+        let owned_changes = owned_upserts.len() + owned_deletes.len();
+        for body in owned_upserts.into_iter().chain(owned_deletes) {
+            let command = Command::new(
+                format!(
+                    "sync:{}:{sha}:{}:{}",
+                    source.source_id,
+                    body.kind(),
+                    body.target()
+                ),
+                ISSUER,
+                body,
+            );
+            publisher
+                .publish_json(
+                    EX_COMMANDS,
+                    command.routing_key(),
+                    &command.to_bytes().map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         // D28: the head agent-based hosts on this repository are compared with
         let command = Command::new(
             format!(
@@ -270,6 +418,7 @@ impl Syncer {
             files = files.len(),
             upserts,
             deletes,
+            owned_changes,
             file_errors = errors.len(),
             duration_ms = started.elapsed().as_millis() as u64,
             "source synchronized"
@@ -300,7 +449,12 @@ async fn run(
     let couch = Couch::from_config(&config.common.couchdb, &secrets).await?;
     let catalog = Arc::new(Catalog::default());
     {
-        let (catalog, health, cancel) = (catalog.clone(), health.clone(), cancel.clone());
+        let (couch, catalog, health, cancel) = (
+            couch.clone(),
+            catalog.clone(),
+            health.clone(),
+            cancel.clone(),
+        );
         tokio::spawn(async move {
             follow(
                 &couch,
@@ -324,8 +478,47 @@ async fn run(
             .await;
         });
     }
+    let owned = Arc::new(Owned::default());
+    for (db, prefix, check) in [
+        (DB_ORDERS, "schedule:", "schedules"),
+        (DB_POLICIES, "policy:", "policies"),
+    ] {
+        health.register(check);
+        let (couch, owned, health, cancel) =
+            (couch.clone(), owned.clone(), health.clone(), cancel.clone());
+        tokio::spawn(async move {
+            follow(
+                &couch,
+                db,
+                Since::Start,
+                &cancel,
+                |change| {
+                    let Some(id) = change.id.strip_prefix(prefix).map(String::from) else {
+                        return;
+                    };
+                    let doc = change.doc.filter(|_| !change.deleted);
+                    if db == DB_ORDERS {
+                        let mut schedules = owned.schedules.write().expect("schedules");
+                        schedules.remove(&id);
+                        if let Some(schedule) = doc.and_then(|d| serde_json::from_value(d).ok()) {
+                            schedules.insert(id, schedule);
+                        }
+                    } else {
+                        let mut policies = owned.policies.write().expect("policies");
+                        policies.remove(&id);
+                        if let Some(policy) = doc.and_then(|d| serde_json::from_value(d).ok()) {
+                            policies.insert(id, policy);
+                        }
+                    }
+                },
+                || health.ready(check),
+            )
+            .await;
+        });
+    }
     let syncer = Arc::new(Syncer {
         catalog: catalog.clone(),
+        owned,
         git_level: config.common.security.external,
         secrets: secrets.clone(),
         workdir: PathBuf::from(&config.sourcesync.workdir),

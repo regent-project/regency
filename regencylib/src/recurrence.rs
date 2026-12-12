@@ -23,6 +23,10 @@ pub enum Recurrence {
         #[serde(default = "utc")]
         timezone: String,
     },
+    /// D50: fires once per revision of the schedule's assignment (a new
+    /// commit of its states or content, an API / frontend edit), like Argo
+    /// CD's auto-sync; no slots (keys `chg:{schedule}:{revision}:{host}`).
+    OnChange,
 }
 
 fn utc() -> String {
@@ -49,6 +53,8 @@ pub enum RecurrenceError {
     Timezone(String),
     #[error("cron expression `{0}` never fires")]
     Never(String),
+    #[error("an on-change schedule has no time slots")]
+    NoSlots,
 }
 
 impl Recurrence {
@@ -56,7 +62,9 @@ impl Recurrence {
     /// (`cron:` prefix optional), e.g. for CLIs.
     pub fn parse(text: &str, timezone: Option<&str>) -> Result<Self, RecurrenceError> {
         let text = text.trim();
-        let recurrence = if let Some(duration) = text.strip_prefix("every ") {
+        let recurrence = if text == "on change" {
+            Recurrence::OnChange
+        } else if let Some(duration) = text.strip_prefix("every ") {
             Recurrence::Every {
                 seconds: parse_duration(duration.trim()).ok_or(RecurrenceError::ZeroInterval)?,
             }
@@ -75,12 +83,16 @@ impl Recurrence {
     }
 
     pub fn validate(&self) -> Result<(), RecurrenceError> {
-        self.slot_at(Utc::now()).map(|_| ())
+        match self {
+            Recurrence::OnChange => Ok(()),
+            _ => self.slot_at(Utc::now()).map(|_| ()),
+        }
     }
 
     /// The slot containing `now`.
     pub fn slot_at(&self, now: DateTime<Utc>) -> Result<Slot, RecurrenceError> {
         match self {
+            Recurrence::OnChange => Err(RecurrenceError::NoSlots),
             Recurrence::Every { seconds } => {
                 if *seconds == 0 {
                     return Err(RecurrenceError::ZeroInterval);
@@ -182,6 +194,17 @@ pub fn parse_duration(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_change_has_no_slot_and_reads_as_a_word() {
+        let recurrence = Recurrence::parse("on change", None).expect("valid");
+        assert_eq!(recurrence, Recurrence::OnChange);
+        assert_eq!(
+            recurrence.slot_at(Utc::now()),
+            Err(RecurrenceError::NoSlots)
+        );
+        assert_eq!(serde_json::to_string(&recurrence).unwrap(), "\"on_change\"");
+    }
 
     fn t(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)

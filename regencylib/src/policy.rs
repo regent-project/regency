@@ -505,6 +505,7 @@ mod tests {
             policy_id: "web-team".into(),
             text: r#"permit(principal == User::"alice", action == Action::"apply.unattended", resource in Assignment::"git/web");"#.into(),
             description: String::new(),
+            source: None,
         };
         Authorizer::validate_policy(&doc.policy_id, &doc.text).unwrap();
         let authz = Authorizer::new(&[doc], None);
@@ -529,6 +530,7 @@ mod tests {
 forbid(principal, action == Action::"apply.unattended", resource) when { principal.kind == "agent" };"#
                 .into(),
             description: String::new(),
+            source: None,
         };
         Authorizer::validate_policy(&doc.policy_id, &doc.text).unwrap();
         let authz = Authorizer::new(&[doc], None);

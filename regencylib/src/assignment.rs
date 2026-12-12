@@ -1506,6 +1506,7 @@ mod tests {
                 path: Some("fleet".into()),
                 poll_interval_sec: 300,
                 credentials: None,
+                sync: Default::default(),
             }),
             revision: "1".into(),
         });

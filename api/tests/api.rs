@@ -96,6 +96,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             path: None,
             poll_interval_sec: 300,
             credentials: None,
+            sync: Default::default(),
         }),
         CatalogBody::Hostdef(HostDef {
             source_id: source.clone(),
@@ -752,6 +753,7 @@ external = 1
                         r#"permit(principal == User::"{alice}", action == Action::"apply.request", resource);"#
                     ),
                     description: String::new(),
+                    source: None,
                 },
             ),
         )

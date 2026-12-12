@@ -375,6 +375,7 @@ pub fn schedule_to(schedule: &Schedule, rev: &str) -> api::Schedule {
             cron.set_timezone(timezone.as_str());
             message.set_cron(cron);
         }
+        Recurrence::OnChange => message.set_on_change(true),
     }
     message.set_assignment(schedule.assignment.as_str());
     message.set_mode(mode_to(schedule.mode));
@@ -382,6 +383,7 @@ pub fn schedule_to(schedule: &Schedule, rev: &str) -> api::Schedule {
     message.set_enabled(schedule.enabled);
     message.set_author(schedule.author.as_str());
     message.set_rev(rev);
+    message.set_source(schedule.source.clone().unwrap_or_default());
     message
 }
 
@@ -394,6 +396,7 @@ pub fn schedule_from(
     use api::schedule::RecurrenceOneof;
     let recurrence = match message.recurrence() {
         RecurrenceOneof::EverySeconds(seconds) => Recurrence::Every { seconds },
+        RecurrenceOneof::OnChange(_) => Recurrence::OnChange,
         RecurrenceOneof::Cron(cron) => Recurrence::Cron {
             expression: cron.expression().to_string(),
             timezone: if cron.timezone().is_empty() {
@@ -418,6 +421,7 @@ pub fn schedule_from(
         author,
         author_groups,
         enabled: message.enabled(),
+        source: None,
     })
 }
 

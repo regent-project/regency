@@ -2,14 +2,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use regencylib::couch::Couch;
 use regencylib::hashing::bucket;
-use regencylib::messages::recurring_key;
-use regencylib::model::Schedule;
+use regencylib::messages::{change_key, change_key_prefix, recurring_key};
+use regencylib::model::{Schedule, jobs_db, month_offset};
 use regencylib::policy::{Principal, Resource, job_action};
-use regencylib::recurrence::Slot;
+use regencylib::recurrence::{Recurrence, Slot};
 use regencylib::selector::{HostSelector, resolve};
 use regencylib::shard::Watchdog;
 use tokio::sync::watch;
@@ -27,18 +28,80 @@ impl Skips {
     }
 }
 
-/// Fire due slots until `cancel`; ticks `watchdog` every round.
+type TaskKey = dyn Fn(&str, Option<&str>) -> String + Send + Sync;
+
+/// What a firing is: a time slot (interval, cron) or a revision (D50).
+enum Firing<'a> {
+    Slot { rev: &'a str, slot: Slot },
+    Change { revision: &'a str },
+}
+
+/// D50: on-change schedules, the revisions they saw and fired.
+#[derive(Default)]
+struct Changes {
+    /// schedule id → (revision, since when it is the current one)
+    seen: HashMap<String, (String, Instant)>,
+    /// schedule id → revision fired (by this process or found in the jobs)
+    fired: HashMap<String, String>,
+}
+
+impl Changes {
+    /// The revision to fire now: settled for `settle` and not fired yet.
+    fn due(&mut self, schedule_id: &str, revision: &str, settle: Duration) -> bool {
+        if self.fired.get(schedule_id).is_some_and(|r| r == revision) {
+            return false;
+        }
+        let entry = self
+            .seen
+            .entry(schedule_id.to_string())
+            .or_insert_with(|| (revision.to_string(), Instant::now()));
+        if entry.0 != revision {
+            *entry = (revision.to_string(), Instant::now());
+        }
+        entry.1.elapsed() >= settle
+    }
+}
+
+/// Whether some job of this firing exists (this month or the previous
+/// one): a former shard owner, or this one before a restart, fired it.
+async fn already_fired(
+    couch: &Couch,
+    schedule_id: &str,
+    revision: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, String> {
+    let start = format!("job:{}", change_key_prefix(schedule_id, revision));
+    let end = format!("{start}\u{fff0}");
+    for offset in [0, -1] {
+        let db = jobs_db(&month_offset(now, offset));
+        let found = couch
+            .all_docs_range::<serde_json::Value>(&db, &start, &end, false, 1)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !found.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Fire due slots and changed revisions until `cancel`; ticks `watchdog`
+/// every round.
+#[allow(clippy::too_many_arguments)]
 pub async fn fire_loop(
     state: State,
     dispatcher: Arc<Dispatcher>,
+    couch: Couch,
     mut owned: watch::Receiver<BTreeSet<u32>>,
     shards: u32,
+    settle: Duration,
     watchdog: Watchdog,
     cancel: CancellationToken,
     skips: Arc<Skips>,
 ) {
     // schedule id → (rev, slot) already fired by this process
     let mut fired: HashMap<String, (String, i64)> = HashMap::new();
+    let mut changes = Changes::default();
     loop {
         watchdog.tick();
         let now = Utc::now();
@@ -47,13 +110,59 @@ pub async fn fire_loop(
             // a shard taken over later fires its current slot again: same
             // keys, duplicates dropped downstream (D3)
             fired.clear();
+            changes = Changes::default();
         }
+        let mut assignments = None;
         for (schedule, rev) in state.schedules() {
             if !schedule.enabled
                 || !owned
                     .borrow()
                     .contains(&bucket(&schedule.schedule_id, shards))
             {
+                continue;
+            }
+            if schedule.recurrence == Recurrence::OnChange {
+                if !state.catalog_loaded() {
+                    continue;
+                }
+                let Some(revision) = assignments
+                    .get_or_insert_with(|| state.assignments())
+                    .revision_of(&schedule.assignment)
+                else {
+                    continue;
+                };
+                if !changes.due(&schedule.schedule_id, &revision, settle) {
+                    continue;
+                }
+                let span =
+                    info_span!("fire", schedule_id = %schedule.schedule_id, revision = %revision);
+                let result = async {
+                    if already_fired(&couch, &schedule.schedule_id, &revision, now).await? {
+                        return Ok(());
+                    }
+                    fire(
+                        &state,
+                        &dispatcher,
+                        &schedule,
+                        Firing::Change {
+                            revision: &revision,
+                        },
+                        &skips,
+                        &watchdog,
+                    )
+                    .await
+                }
+                .instrument(span)
+                .await;
+                match result {
+                    Ok(()) => {
+                        changes.fired.insert(schedule.schedule_id.clone(), revision);
+                    }
+                    Err(e) => {
+                        warn!(schedule_id = %schedule.schedule_id, error = %e, "firing failed, retried next round")
+                    }
+                }
+                watchdog.tick();
                 continue;
             }
             let slot = match schedule.recurrence.slot_at(now) {
@@ -73,8 +182,7 @@ pub async fn fire_loop(
                 &state,
                 &dispatcher,
                 &schedule,
-                &rev,
-                slot,
+                Firing::Slot { rev: &rev, slot },
                 &skips,
                 &watchdog,
             )
@@ -96,6 +204,8 @@ pub async fn fire_loop(
             .map(|(o, _)| o.schedule_id)
             .collect();
         fired.retain(|id, _| live.contains(id));
+        changes.seen.retain(|id, _| live.contains(id));
+        changes.fired.retain(|id, _| live.contains(id));
         // next round at the next second boundary
         let wait = 1000 - (Utc::now().timestamp_subsec_millis() as u64).min(999);
         tokio::select! {
@@ -109,8 +219,7 @@ async fn fire(
     state: &State,
     dispatcher: &Dispatcher,
     schedule: &Schedule,
-    rev: &str,
-    slot: Slot,
+    firing: Firing<'_>,
     skips: &Skips,
     watchdog: &Watchdog,
 ) -> Result<(), String> {
@@ -165,17 +274,39 @@ async fn fire(
         skips.skip("unauthorized");
     }
     if targets.is_empty() {
-        info!("slot fired with no target");
+        info!("fired with no target");
         return Ok(());
     }
-    let ttl = (slot.end - Utc::now())
-        .to_std()
-        .unwrap_or(Duration::from_millis(1));
     let scope = std::collections::BTreeSet::from([assignment.reference()]);
-    let schedule_id = schedule.schedule_id.clone();
-    let rev_owned = rev.to_string();
-    let key = move |host: &str, _: Option<&str>| {
-        recurring_key(&schedule_id, &rev_owned, slot.number, host)
+    let schedule_id = schedule.schedule_id.as_str();
+    // D50: a revision's tasks keep no TTL (like runs): a newer revision
+    // fires on its own
+    let (created_at, ttl, key): (_, _, Box<TaskKey>) = match firing {
+        Firing::Slot { rev, slot } => {
+            let ttl = (slot.end - Utc::now())
+                .to_std()
+                .unwrap_or(Duration::from_millis(1));
+            let rev = rev.to_string();
+            let schedule_id = schedule_id.to_string();
+            (
+                slot.start,
+                Some(ttl),
+                Box::new(move |host: &str, _: Option<&str>| {
+                    recurring_key(&schedule_id, &rev, slot.number, host)
+                }),
+            )
+        }
+        Firing::Change { revision } => {
+            let revision = revision.to_string();
+            let schedule_id = schedule_id.to_string();
+            (
+                Utc::now(),
+                None,
+                Box::new(move |host: &str, _: Option<&str>| {
+                    change_key(&schedule_id, &revision, host)
+                }),
+            )
+        }
     };
     let plan = Plan {
         mode: schedule.mode,
@@ -183,15 +314,36 @@ async fn fire(
             assignments: &assignments,
             scope: Some(&scope),
         },
-        created_at: slot.start,
+        created_at,
         origin: &schedule.schedule_id,
-        ttl: Some(ttl),
+        ttl,
         key: &key,
         progress: &|| watchdog.tick(),
         pauses: state.pauses_for(schedule.mode, false),
         ignore_pause: false,
     };
     let published = dispatcher.dispatch(&targets, &plan).await?;
-    info!(published, ttl_ms = ttl.as_millis() as u64, "slot fired");
+    info!(
+        published,
+        ttl_ms = ttl.map(|t| t.as_millis() as u64),
+        "fired"
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_revision_fires_once_after_it_settled() {
+        let mut changes = Changes::default();
+        assert!(!changes.due("s", "r1", Duration::from_secs(60)));
+        assert!(changes.due("s", "r1", Duration::ZERO));
+        changes.fired.insert("s".into(), "r1".into());
+        assert!(!changes.due("s", "r1", Duration::ZERO));
+        // a newer revision restarts the wait
+        assert!(!changes.due("s", "r2", Duration::from_secs(60)));
+        assert!(changes.due("s", "r2", Duration::ZERO));
+    }
 }

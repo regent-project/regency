@@ -22,10 +22,15 @@ may read the host or assignment reads its comments; writing needs
 
 ## Saved views
 
-The Hosts and Jobs pages' *Views* save the current filters under a name,
-for you, for a group (a team) or for everyone; sharing needs `view.share`.
-The filters are in the page's address too, so a filtered page can also be
-sent as a link.
+The Hosts, Jobs and map pages' *Views* save the current filters under a
+name, for you, for a group (a team) or for everyone; sharing needs
+`view.share`. The filters are in the page's address too, so a filtered page
+can also be sent as a link.
+
+On the map, a view holds the display (by assignment or by labels, with
+its label keys and the *Assignments* tick box), the links mode, the
+assignment cards clicked open, the find box and the selected host. Where
+you moved cards and hosts, and the panels' sizes, stay in your browser.
 
 ## Notifications
 

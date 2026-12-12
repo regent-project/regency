@@ -2,6 +2,7 @@
 //! pauses (D45), catalog, policies), each following its database's `_changes`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use regencylib::assignment::Assignments;
@@ -31,6 +32,8 @@ pub struct State {
     inner: Arc<RwLock<Inner>>,
     authorizer: Arc<RwLock<Authorizer>>,
     bootstrap_admin: String,
+    /// The catalog feed caught up once (D50: no revision is trusted before).
+    catalog_loaded: Arc<AtomicBool>,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(change: &Change) -> Option<T> {
@@ -53,7 +56,12 @@ impl State {
                 Some(bootstrap_admin.clone()),
             ))),
             bootstrap_admin,
+            catalog_loaded: Arc::default(),
         }
+    }
+
+    pub fn catalog_loaded(&self) -> bool {
+        self.catalog_loaded.load(Ordering::Relaxed)
     }
 
     pub fn spawn_followers(&self, couch: &Couch, health: &Health, cancel: &CancellationToken) {
@@ -72,7 +80,12 @@ impl State {
                     Since::Start,
                     &cancel,
                     |change| state.apply(db, change),
-                    || health.ready(check),
+                    || {
+                        if db == DB_CATALOG {
+                            state.catalog_loaded.store(true, Ordering::Relaxed);
+                        }
+                        health.ready(check)
+                    },
                 )
                 .await;
             });

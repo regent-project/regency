@@ -978,7 +978,7 @@ fn hosts_url(params: &[(&str, String)]) -> String {
     page_url("/hosts", params)
 }
 
-fn page_url(path: &str, params: &[(&str, String)]) -> String {
+pub(crate) fn page_url(path: &str, params: &[(&str, String)]) -> String {
     let query: Vec<String> = params
         .iter()
         .filter(|(_, v)| !v.trim().is_empty())
