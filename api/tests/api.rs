@@ -718,6 +718,20 @@ external = 1
     assert_eq!(command.command_id, command_id);
     assert_eq!(command.issued_by, format!("User::\"{alice}\""));
     assert!(matches!(command.body, CommandBody::Run(_)));
+    assert_eq!(command.ticket, None);
+    // D44: a change reference given as metadata goes with the command
+    let mut with_ticket = authed(run(api::Mode::Assess), &token);
+    with_ticket
+        .metadata_mut()
+        .insert("regency-ticket", " CHG-42 ".parse().unwrap());
+    client.run_now(with_ticket).await.unwrap();
+    let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let command = Command::from_bytes(&delivery.data).unwrap();
+    assert_eq!(command.ticket.as_deref(), Some("CHG-42"));
     assert_eq!(
         client
             .run_now(authed(run(api::Mode::Apply), &token))
@@ -764,6 +778,75 @@ external = 1
     let command = Command::from_bytes(&delivery.data).unwrap();
     assert_eq!(command.command_id, requested.command_id().to_string());
     assert!(matches!(command.body, CommandBody::ApprovalRequest(_)));
+
+    // D45: an Apply on a paused host needs the caller's confirmation
+    couch
+        .put(
+            DB_ORDERS,
+            &Stored::new(
+                pause_doc_id(&host),
+                HostPause {
+                    kind: HostPause::KIND.to_string(),
+                    host_id: host.clone(),
+                    reason: "emergency fix".to_string(),
+                    by: "User::\"admin\"".to_string(),
+                    since: chrono::Utc::now(),
+                    until: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut refused = None;
+    for _ in 0..50 {
+        match client.run_now(authed(run(api::Mode::Apply), &token)).await {
+            Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+                refused = Some(status);
+                break;
+            }
+            Ok(_) => {
+                commands.next().await;
+            }
+            Err(status) => panic!("{status:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let refused = refused.expect("the pause reached api");
+    assert!(
+        refused.message().starts_with("host paused: ")
+            && refused.message().contains("emergency fix"),
+        "{refused:?}"
+    );
+    let pauses = client
+        .list_pauses(authed(api::ListPausesRequest::new(), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        pauses
+            .pauses()
+            .iter()
+            .any(|p| p.host_id().to_string() == host)
+    );
+    let mut confirmed = run(api::Mode::Apply);
+    confirmed.set_confirm_paused(true);
+    client.run_now(authed(confirmed, &token)).await.unwrap();
+    let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match Command::from_bytes(&delivery.data).unwrap().body {
+        CommandBody::ApprovalRequest(approval) => assert!(approval.run.ignore_pause),
+        other => panic!("{other:?}"),
+    }
+    // an Assess is never paused
+    client
+        .run_now(authed(run(api::Mode::Assess), &token))
+        .await
+        .unwrap();
+    commands.next().await;
+
     let mut settings = api::SetSettingsRequest::new();
     settings.set_command_id("c-settings");
     settings.set_key("retention_months");

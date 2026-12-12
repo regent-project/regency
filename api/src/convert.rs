@@ -72,6 +72,8 @@ pub struct HostMeta {
     /// another engine selecting it.
     pub engine: String,
     pub incompatible: Vec<String>,
+    /// D45
+    pub pause: Option<regencylib::model::HostPause>,
 }
 
 /// D28: how an agent-based host's state source compares with regency's.
@@ -92,6 +94,7 @@ pub fn host_summary(doc: &HostDoc, meta: &HostMeta) -> api::HostSummary {
         agent,
         engine,
         incompatible,
+        pause,
     } = meta;
     let mut summary = api::HostSummary::new();
     summary.set_host_id(doc.host_id.as_str());
@@ -152,6 +155,9 @@ pub fn host_summary(doc: &HostDoc, meta: &HostMeta) -> api::HostSummary {
             effective,
         ));
     }
+    if let Some(pause) = pause {
+        summary.set_pause(pause_info(pause));
+    }
     if let Some(report) = &doc.agent {
         summary.set_agent(report.agent.as_str());
         summary.set_agent_version(report.agent_version.as_str());
@@ -169,6 +175,16 @@ pub fn host_summary(doc: &HostDoc, meta: &HostMeta) -> api::HostSummary {
         }
     }
     summary
+}
+
+/// D45
+pub fn pause_info(pause: &regencylib::model::HostPause) -> api::HostPauseInfo {
+    let mut info = api::HostPauseInfo::new();
+    info.set_reason(pause.reason.as_str());
+    info.set_by(pause.by.as_str());
+    info.set_since(ms(pause.since));
+    info.set_until(pause.until.map(ms).unwrap_or(0));
+    info
 }
 
 /// D30: a host's state for one assignment: from the newest job of that

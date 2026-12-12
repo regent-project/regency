@@ -1,5 +1,7 @@
 //! Retention (D8): drop whole monthly databases older than
-//! `retention_months`, after resetting the host states that refer to them;
+//! `retention_months` (jobs, reports), after resetting the host states that
+//! refer to them, and audit databases older than `audit_retention_months`
+//! (D44);
 //! pre-create next month's databases. Every replica runs it (idempotent: 404
 //! on drop, 412 on create), no election.
 
@@ -37,6 +39,7 @@ pub async fn ensure_settings(couch: &Couch) -> Result<(), CouchError> {
 /// `retention_months` < 1 or unknown → nothing.
 pub fn months_to_drop(
     databases: &[String],
+    prefixes: &[&str],
     now: chrono::DateTime<Utc>,
     retention: Option<i64>,
 ) -> Vec<String> {
@@ -47,11 +50,7 @@ pub fn months_to_drop(
     let protected = month_offset(now, -1);
     let mut months: Vec<String> = databases
         .iter()
-        .filter_map(|db| {
-            db.strip_prefix(JOBS_PREFIX)
-                .or_else(|| db.strip_prefix(OUTCOMES_PREFIX))
-                .or_else(|| db.strip_prefix(AUDIT_PREFIX))
-        })
+        .filter_map(|db| prefixes.iter().find_map(|p| db.strip_prefix(p)))
         .filter(|m| m.len() == 6 && m.chars().all(|c| c.is_ascii_digit()))
         .filter(|m| **m < *cutoff.as_str() && **m < *protected.as_str())
         .map(str::to_string)
@@ -69,22 +68,40 @@ pub async fn run_once(writer: &Writer) -> Result<(), CouchError> {
     writer.ensure_month(&month_offset(now, 1)).await?;
 
     ensure_settings(couch).await?;
-    let retention = couch
+    let settings = couch
         .get::<SettingsDoc>(DB_SETTINGS, SETTINGS_DOC_ID)
         .await?
-        .and_then(|stored| stored.doc.retention_months());
+        .map(|stored| stored.doc)
+        .unwrap_or_default();
+    forget_instances(couch, now).await?;
+    let databases = couch.all_dbs().await?;
+    // D44: the audit log has its own retention
+    let audit_retention = settings.audit_retention_months();
+    if audit_retention.is_none_or(|r| r < 1) {
+        warn!(retention = ?audit_retention, "audit_retention_months unreadable or < 1: no audit month dropped");
+    }
+    for month in months_to_drop(&databases, &[AUDIT_PREFIX], now, audit_retention) {
+        let db = format!("{AUDIT_PREFIX}{month}");
+        if couch.delete_db(&db).await? {
+            info!(
+                db,
+                month,
+                retention = audit_retention,
+                "database dropped by retention"
+            );
+        }
+        writer.forget(&db);
+    }
+    let retention = settings.retention_months();
     if retention.is_none_or(|r| r < 1) {
         warn!(retention = ?retention, "retention_months unreadable or < 1: nothing dropped");
         return Ok(());
     }
-    forget_instances(couch, now).await?;
-    let databases = couch.all_dbs().await?;
-    for month in months_to_drop(&databases, now, retention) {
+    for month in months_to_drop(&databases, &[JOBS_PREFIX, OUTCOMES_PREFIX], now, retention) {
         let reset = reset_hosts(couch, &month).await?;
         for db in [
             format!("{JOBS_PREFIX}{month}"),
             format!("{OUTCOMES_PREFIX}{month}"),
-            format!("{AUDIT_PREFIX}{month}"),
         ] {
             if couch.delete_db(&db).await? {
                 info!(
@@ -182,16 +199,26 @@ mod tests {
             "regency_jobs_bogus".to_string(),
         ])
         .collect();
-        assert_eq!(months_to_drop(&dbs, now, Some(3)), ["202606", "202607"]);
+        let p = [JOBS_PREFIX, OUTCOMES_PREFIX];
+        assert_eq!(months_to_drop(&dbs, &p, now, Some(3)), ["202606", "202607"]);
         // guards
-        assert!(months_to_drop(&dbs, now, Some(0)).is_empty());
-        assert!(months_to_drop(&dbs, now, None).is_empty());
+        assert!(months_to_drop(&dbs, &p, now, Some(0)).is_empty());
+        assert!(months_to_drop(&dbs, &p, now, None).is_empty());
         assert_eq!(
-            months_to_drop(&dbs, now, Some(1)),
+            months_to_drop(&dbs, &p, now, Some(1)),
             ["202606", "202607", "202608", "202609"]
         );
-        // D37: the audit log follows the same months
-        let audit = vec!["regency_audit_202605".to_string()];
-        assert_eq!(months_to_drop(&audit, now, Some(3)), ["202605"]);
+        // D44: the audit log by its own retention, never jobs and reports
+        let audit = vec![
+            "regency_audit_202509".to_string(),
+            "regency_audit_202510".to_string(),
+            "regency_audit_202605".to_string(),
+        ];
+        assert_eq!(
+            months_to_drop(&audit, &[AUDIT_PREFIX], now, Some(13)),
+            ["202509"]
+        );
+        assert!(months_to_drop(&dbs, &[AUDIT_PREFIX], now, Some(1)).is_empty());
+        assert!(months_to_drop(&audit, &p, now, Some(1)).is_empty());
     }
 }

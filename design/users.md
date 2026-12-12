@@ -14,13 +14,8 @@ before/after, secrets inventory page, agent certificate autosign).
 
 ## Left to do
 
-1. **WebAuthn** second factor (security keys, passkeys): needs a
-   relying-party id / origin setting and a WebAuthn library in api.
-2. **SAML** sign-in (next to OIDC and LDAP).
-3. **SCIM** provisioning of accounts and groups from the identity provider.
-4. **Session hardening:** an HttpOnly cookie option instead of the token in
-   the browser's localStorage; a list of one's own sessions (today only
-   *Sign out other sessions*).
+Moved to `open-decisions.md` (TODO-13 sessions, TODO-23 WebAuthn,
+TODO-24 SAML, TODO-25 SCIM).
 
 ## Notes
 

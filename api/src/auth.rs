@@ -44,6 +44,8 @@ pub struct Caller {
     /// D39: an API token (account, token id, hour) whose use is to be
     /// recorded (once an hour per replica).
     pub token_use: Option<(String, String, i64)>,
+    /// D44: change reference (metadata `regency-ticket`).
+    pub ticket: Option<String>,
 }
 
 impl Caller {
@@ -56,6 +58,7 @@ impl Caller {
             scope: TokenScope::Full,
             pending: None,
             token_use: None,
+            ticket: None,
         }
     }
 }

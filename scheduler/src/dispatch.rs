@@ -12,6 +12,7 @@ use regencylib::amqp::Publisher;
 use regencylib::assignment::{Assignments, Effective};
 use regencylib::hashing::bucket;
 use regencylib::messages::{JobState, LifecycleEvent, SCHEMA_VERSION, TaskEnvelope, TaskHeader};
+use regencylib::model::HostPause;
 use regencylib::repl::{self, RawTaskEnvelope, ReplAction, ReplRequest};
 use regencylib::selector::{DefaultPools, ResolvedHost};
 use regencylib::topology::{self, EX_LIFECYCLE, EX_TASKS, TopologyConfig};
@@ -64,6 +65,11 @@ pub struct Plan<'a> {
     /// Called after each published task: firing a large schedule is slow but
     /// alive, which the shard watchdog (D3) must see.
     pub progress: &'a (dyn Fn() + Sync),
+    /// D45: paused hosts (empty unless the plan is a pausable Apply); their
+    /// tasks are recorded as skipped instead.
+    pub pauses: HashMap<String, HostPause>,
+    /// D45: an Apply confirmed on paused hosts.
+    pub ignore_pause: bool,
 }
 
 pub struct Dispatcher {
@@ -321,6 +327,7 @@ impl Dispatcher {
                         assignment: None,
                         engine: EngineKind::Embedded,
                         repl: Some(info.clone()),
+                        ignore_pause: false,
                     },
                     host: target.builder.clone(),
                     line: repl::line_in(line, info.cwd.as_deref()),
@@ -390,7 +397,24 @@ impl Dispatcher {
             self.published.with_label_values(&["refused"]).inc();
             return Ok(false);
         }
-        let envelope = TaskEnvelope::new(task, plan.created_at, plan.origin).checking(checked);
+        let envelope = TaskEnvelope::new(task, plan.created_at, plan.origin)
+            .checking(checked)
+            .ignoring_pause(plan.ignore_pause);
+        if let Some(pause) = plan.pauses.get(&target.host_id) {
+            let mut event = LifecycleEvent::for_task(&envelope.header, JobState::Cancelled);
+            event.details = Some(format!("skipped: {}", pause.describe()));
+            self.publisher
+                .publish_json(
+                    EX_LIFECYCLE,
+                    &event.routing_key(),
+                    &event.to_bytes().map_err(|e| e.to_string())?,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            debug!(host_id = %target.host_id, job_id = %key, "Apply skipped: host paused");
+            self.published.with_label_values(&["paused"]).inc();
+            return Ok(false);
+        }
         let payload = envelope.to_bytes().map_err(|e| e.to_string())?;
         let mut properties =
             BasicProperties::default().with_content_type("application/json".into());

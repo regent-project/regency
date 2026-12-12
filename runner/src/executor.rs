@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use lapin::BasicProperties;
 use lapin::message::Delivery;
 use regencylib::amqp::{Handled, Publisher};
-use regencylib::control::Cancels;
+use regencylib::control::{Cancels, Pauses};
 use regencylib::live::RawForwarder;
 use regencylib::live::{LiveLink, RunLogLimit};
 use regencylib::messages::{
@@ -35,6 +35,8 @@ pub struct Executor {
     pub publisher: Publisher,
     pub secrets: SecretProvidersPool,
     pub cancels: Cancels,
+    /// D45: hosts whose queued Applies are skipped.
+    pub pauses: Pauses,
     /// Cancelled on connection loss or at the end of the shutdown grace:
     /// running tasks stop and are handed back (never recorded as cancelled).
     pub stop_tasks: CancellationToken,
@@ -59,6 +61,7 @@ impl Executor {
         publisher: Publisher,
         secrets: SecretProvidersPool,
         cancels: Cancels,
+        pauses: Pauses,
         stop_tasks: CancellationToken,
         instance: String,
         pool: String,
@@ -72,6 +75,7 @@ impl Executor {
             publisher,
             secrets,
             cancels,
+            pauses,
             stop_tasks,
             instance,
             pool,
@@ -178,6 +182,11 @@ impl Executor {
         // D7: queued and cancelled → not run
         if self.cancels.is_cancelled(&key) {
             return self.skip_cancelled(&envelope.header, job).await;
+        }
+        if envelope.header.pausable()
+            && let Some(pause) = self.pauses.paused(envelope.task.host_id())
+        {
+            return self.skip_paused(&envelope.header, job, &pause).await;
         }
         // D9: never run a task carrying inline credentials; D19: nor one whose
         // host connection is weaker than this runner's external level
@@ -566,6 +575,36 @@ impl Executor {
         }
         .instrument(span)
         .await
+    }
+
+    /// D45: recorded as skipped (`CANCELLED`, the pause as details).
+    async fn skip_paused(
+        &self,
+        envelope: &TaskHeader,
+        job: &'static str,
+        pause: &regencylib::model::HostPause,
+    ) -> Handled {
+        match self
+            .lifecycle(
+                envelope,
+                JobState::Cancelled,
+                Some(format!("skipped: {}", pause.describe())),
+            )
+            .await
+        {
+            Ok(()) => {
+                info!("Apply skipped: host paused");
+                self.metrics
+                    .tasks
+                    .with_label_values(&[job, "skipped_paused"])
+                    .inc();
+                Handled::Ack
+            }
+            Err(e) => {
+                warn!(error = %e, "cannot publish CANCELLED");
+                Handled::Requeue
+            }
+        }
     }
 
     async fn skip_cancelled(&self, envelope: &TaskHeader, job: &'static str) -> Handled {

@@ -74,6 +74,20 @@ for instance, Apply during a change freeze. Raw REPL output needs its own
 permission, `repl.read_raw`, and can be **searched** across every host
 and session.
 
+Every change is now written to the **audit log before it is made**
+(no entry, no change), can carry a **change reference** (ticket), which
+can be required, and the audit log is **kept 13 months** by default,
+apart from jobs and reports.
+
+**Pause Apply on a host**, like `puppet agent --disable`: from the host
+page, with a reason and an optional end, so an emergency fix is not undone
+by the next scheduled Apply. While paused, Applies are skipped and
+recorded as skipped (cancelled, with who paused it and why), Assess keeps
+running so the drift stays visible; an Apply started by hand asks first.
+Paused hosts carry a mark on the map, in the Hosts table and in host
+panels; notification rules can tell when a host is paused and when a
+pause ends.
+
 **Upgrading:** no data migration. Run `regencyctl init` again (it
 creates the notifier's accounts; the recorder creates the new
 `regency_collab` database by itself), then restart the recorder (new
@@ -89,7 +103,10 @@ alone. **Clean break of the Cedar action `apply`:** stored policies naming
 `Action::"apply.unattended"` (or `"apply.request"`) before upgrading. New
 Cedar actions `repl.read_raw` (operators, enforcers, admins: reading raw
 REPL output), `apply.request` and `freeze.bypass` (granted by no shipped
-role, admins included); new shipped group `agents`. Cedar's `User` and
+role, admins included); new shipped group `agents`. New Cedar action
+`host.pause` (operators, enforcers, admins). Upgrade the scheduler,
+runners and api together for pauses (an older runner ignores the pause
+notices; an older recorder parks `host.pause`). Cedar's `User` and
 `ServiceAccount` gain the attribute `kind`. New Cedar
 actions: `audit.read`, `comment.moderate`, `apply.approve` and
 `notification.manage` (admins), `activity.read` (every shipped role),
@@ -100,13 +117,25 @@ target (`notifier`); the all-in-one runs it.
 
 ## scheduler
 
-No change.
+- D45: follows host pauses (`pause:` documents of `regency_schedules`);
+  an Apply for a paused host is not published but recorded as
+  `CANCELLED` ("skipped: host paused by …"), unless the run was confirmed
+  on paused hosts (`ignore_pause`); metric result `paused`.
 
 ## runner
 
-No change.
+- D45: follows pause notices on `regency.control` and skips the Applies
+  already queued for a paused host (recorded as `CANCELLED`, metric
+  `skipped_paused`); REPL commands and confirmed runs are not affected.
 
 ## recorder
+
+- D45: commands `host.pause` (the `pause:{host}` document in
+  `regency_schedules`) and `host.resume` (deletes it); deleting a host
+  deletes its pause. The notifier role now reads `regency_schedules`.
+- D44: audit databases are dropped by `audit_retention_months` (default
+  13), no longer by `retention_months`; `settings.set` checks it and
+  `require_ticket`.
 
 - Teamwork: commands `comment.upsert` / `comment.delete`, `view.upsert` /
   `view.delete`, `subscription.upsert` / `subscription.delete`,
@@ -130,6 +159,11 @@ No change.
 
 ## api
 
+- D45: `PauseHost` / `ResumeHost` (action `host.pause`; the command, then
+  a notice on `regency.control` for the runners), `ListPauses`,
+  `HostSummary.pause`; `RunNow` Apply on paused hosts answers
+  `FAILED_PRECONDITION` "host paused: …" unless `confirm_paused` (which
+  needs `host.pause` on them); audit entries show the reason and end.
 - Teamwork: `WatchActivity` (the last day's runs, cancellations, schedule,
   catalog, comment and approval commands from the audit log, with each
   run's job counts; action `activity.read`); `ListComments`,
@@ -139,6 +173,14 @@ No change.
   `DeleteSubscription` (fleet-wide rules, `notification.manage`; channels
   and e-mail from the notifiers' status); `ListApprovals`, `DecideApproval`
   (`apply.approve` on every host, never the requester).
+- D44: a command that changes something is published only after its
+  audit entry (publisher confirm); otherwise `UNAVAILABLE` "audit log
+  unavailable, nothing done". Change references: request metadata
+  `regency-ticket` (≤ 200 characters), kept on the command envelope
+  (`ticket`), in the audit entry (`AuditEvent.ticket`, searched by the
+  text filter) and on approvals; setting `require_ticket` refuses changes
+  without one (`FAILED_PRECONDITION` "ticket required"). Setting
+  `audit_retention_months` (default 13) bounds the audit months read.
 - D54: service accounts have a `kind` (`ci`, `agent`, `integration`;
   `UpsertUserRequest.kind`, `User.kind`), set by admins only; users are
   `human`. Cedar sees it as `principal.kind`; audit entries carry it
@@ -229,6 +271,8 @@ from level 2) and `[[notifier.channels]]` of kind `slack`, `pagerduty`
 references (`https://` from level 2). A rule receives events about every
 host its selector and assignments select. Health port 9097.
 Test messages of a rule (*Test* button) are sent at once.
+D45: events `host_paused` and `pause_expired` (told within 5 minutes of
+the end; reads the pauses in `regency_schedules`).
 
 ## regencyctl
 
@@ -238,6 +282,15 @@ Test messages of a rule (*Test* button) are sent at once.
 
 ## frontend
 
+- D45: *Pause Apply…* on the host page (reason, 1 hour to 1 week or until
+  resumed) and the pause banner with *Resume Apply*; *Apply paused* tag in
+  the Hosts table, line in the map's host panel and hover tip, amber pause
+  badge on the map; Apply on paused hosts asks for confirmation; the
+  notification rules offer the two pause events.
+- Change reference (D44): *+ Change ref* in the masthead (kept for the
+  tab, sent with every request), also asked in confirmations; Audit log
+  *Ticket* column (and CSV); Settings → *Audit log*: months kept and
+  *Every change needs a change reference*.
 - Users page: a service account's *Used by* (integration, CI, AI agent),
   shown in the accounts table; the audit log marks machine principals
   (and its CSV export has a `kind` column).

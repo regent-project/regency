@@ -1056,3 +1056,18 @@ button.link:hover { text-decoration: underline; }
 .card .card-head h2 { margin: 0; }
 .card .card-head button { margin-left: auto; }
 td.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+/* D44: change reference */
+.ticket-field { display: block; margin: .25rem 0 .75rem; }
+.ticket-field input { width: 100%; }
+.ticket-input { width: 12rem; }
+.topbar .ticket-chip { white-space: nowrap; }
+
+/* D45: Apply paused on a host */
+.badge.paused { --tone: var(--warn); }
+.paused-line { color: var(--warn); font-weight: 600; }
+.host-pause { margin: .5rem 0 1rem; }
+.pause-banner { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .6rem .8rem;
+  border: 1px solid var(--warn); border-left-width: 4px; border-radius: 6px; font-weight: 600; }
+.pause-form summary { cursor: pointer; color: var(--muted); }
+.pause-form form { display: flex; gap: .5rem; margin-top: .5rem; flex-wrap: wrap; }
+.pause-form input[type=text] { flex: 1; min-width: 16rem; }

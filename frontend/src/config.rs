@@ -919,7 +919,70 @@ pub fn SettingsConfig() -> impl IntoView {
             </label>
             <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
         </div>
+        <AuditSettings />
         <IdentitySettings />
+    }
+}
+
+/// D44: the audit log's own retention and required change references.
+#[component]
+fn AuditSettings() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let months = RwSignal::new("13".to_string());
+    let require_ticket = RwSignal::new(false);
+    let message = RwSignal::new(None::<(bool, String)>);
+    spawn_scoped(async move {
+        if let Ok(response) = client()
+            .get_settings(authed(api::GetSettingsRequest {}, &session.token()))
+            .await
+        {
+            let values: Value =
+                serde_json::from_str(&response.into_inner().settings_json).unwrap_or_default();
+            if let Some(m) = values["audit_retention_months"].as_i64() {
+                let _ = months.try_set(m.to_string());
+            }
+            let _ = require_ticket.try_set(values["require_ticket"].as_bool().unwrap_or(false));
+        }
+    });
+    let save = move |_| {
+        let months = months.get_untracked().trim().to_string();
+        let require = require_ticket.get_untracked();
+        spawn_local(async move {
+            for (key, value) in [
+                ("audit_retention_months", months),
+                ("require_ticket", require.to_string()),
+            ] {
+                let request = api::SetSettingsRequest {
+                    command_id: command_id("settings"),
+                    key: key.into(),
+                    value_json: value,
+                };
+                let result = client()
+                    .set_settings(authed(request, &session.token()))
+                    .await
+                    .map(|_| "settings accepted".to_string());
+                let failed = result.is_err();
+                report(message, session, result);
+                if failed {
+                    return;
+                }
+            }
+        });
+    };
+    view! {
+        <h2>"Audit log"</h2>
+        {message_view(message)}
+        <div class="card form">
+            <label>"Months of audit log kept (apart from jobs and reports; the current and previous months are always kept)"
+                <input type="number" min="1" prop:value=move || months.get() on:input=move |ev| months.set(event_target_value(&ev)) />
+            </label>
+            <label class="check" title="Applies, catalog, schedule, policy, settings, configuration, host and account changes; REPL commands and Assess runs are not concerned">
+                <input type="checkbox" prop:checked=move || require_ticket.get()
+                    on:change=move |ev| require_ticket.set(event_target_checked(&ev)) />
+                " Every change needs a change reference (masthead's Change ref, or the confirmation dialog)"
+            </label>
+            <div class="toolbar"><button class="primary" on:click=save>"Save"</button></div>
+        </div>
     }
 }
 

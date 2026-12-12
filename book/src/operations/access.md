@@ -160,11 +160,47 @@ configuration and notification rules keep what the item was before and
 after (up to 32 KiB each): unfold *Change* on the entry to see the
 difference.
 
-Filter by who, action (`login`, `user.`, `policy.`…), outcome and text,
-and export what is loaded as CSV. Reading it needs the Cedar action
-`audit.read` (the `admins` group). The log is kept as long as jobs and
-reports (`retention_months`, Settings). Every entry is also a JSON log line
-of api (target `regency::audit`), for your log database.
+Filter by who, action (`login`, `user.`, `policy.`…), outcome and text
+(ticket included), and export what is loaded as CSV. Reading it needs the
+Cedar action `audit.read` (the `admins` group).
+
+**No change without its entry.** A change is carried out only once its
+audit entry is safely queued for storage (RabbitMQ publisher confirm): if
+that fails, api answers *audit log unavailable, nothing done* and the
+change is not made (retry with the same command id). Sign-ins and
+refusals are recorded on a best-effort basis: they are always in api's
+logs.
+
+**Retention.** The audit log has its own setting,
+`audit_retention_months` (Settings → *Audit log*, default 13), apart
+from the jobs and reports' `retention_months`; the current and previous
+months are always kept.
+
+**Change references (tickets).** A change can carry a reference, such as
+a change number: *+ Change ref* at the top of the web client (kept for
+the tab, sent with every change made from it, also asked in
+confirmations), `regency-ticket` request metadata for API clients. It is
+stored with the audit entry (column *Ticket*) and with the command
+itself, and an approved Apply keeps its requester's reference. With
+*Every change needs a change reference* (setting `require_ticket`), api
+refuses Applies, catalog, schedule, policy, settings, configuration,
+host and account changes without one (`FAILED_PRECONDITION` "ticket
+required"); Assess runs, REPL commands, comments, views and your own
+profile never need one.
+
+### Exporting to a SIEM
+
+Every entry is also one JSON line of api's log, target `regency::audit`,
+with the fields `principal`, `kind`, `via`, `action`, `audit_target`,
+`outcome` (`ok`, `denied`, `failed`), `detail`, `address`, `command_id`
+and `ticket`, next to the usual `timestamp`, `service` and `instance`.
+Your log shipper already collects api's output: keep the lines whose
+`target` is `regency::audit` and route them to the SIEM. For instance,
+Grafana Loki: `{service="api"} | json | target="regency::audit"`;
+Elasticsearch: `target:"regency::audit"`; Vector or Fluent Bit: a filter
+on the `target` field before a syslog or HTTP sink. These lines do not
+depend on RabbitMQ or CouchDB, so the SIEM also sees what could not be
+stored.
 
 ## Authorization (Cedar)
 

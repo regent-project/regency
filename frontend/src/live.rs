@@ -615,6 +615,7 @@ pub fn HostTip(host: api::HostSummary, running: Option<api::JobSummary>) -> impl
             {crate::pages::engine_badge(crate::pages::engine_of(&host))} " "
             <b>{host.host_id.clone()}</b> " " {crate::pages::badge(state)}
         </div>
+        {host.pause.as_ref().map(|pause| view! { <p class="paused-line">{crate::pause::line(pause)}</p> })}
         // D30: its state per assignment
         {crate::pages::assignment_states(&host)}
         {match running {

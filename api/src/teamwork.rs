@@ -148,8 +148,9 @@ impl Api {
         issued_by: &str,
         command_id: &str,
         body: CommandBody,
+        ticket: Option<String>,
     ) -> Result<(), Status> {
-        let command = Command::new(command_id, issued_by, body);
+        let command = Command::new(command_id, issued_by, body).with_ticket(ticket);
         let publisher = self
             .publisher
             .wait(self.publish_wait)
@@ -250,6 +251,7 @@ impl Api {
             freeze_reason: freeze.map(|f| f.reason).unwrap_or_default(),
             status: ApprovalStatus::Pending,
             decision: None,
+            ticket: caller.ticket.clone(),
         };
         let mut accepted = self
             .publish_command_noted(
@@ -907,6 +909,7 @@ impl Api {
                     &doc.requested_by,
                     &approval_id,
                     CommandBody::Run(doc.run.clone()),
+                    doc.ticket.clone(),
                 )
                 .await?;
                 self.audit.record(Entry {

@@ -6,7 +6,7 @@
 //! | `regency.reports` | protobuf | [`crate::proto::ReportEnvelope`] |
 //! | `regency.lifecycle` | JSON | [`LifecycleEvent`] |
 //! | `regency.commands` | JSON | [`Command`] |
-//! | stream `regency.control` | JSON | [`CancelRequest`] |
+//! | stream `regency.control` | JSON | [`CancelRequest`], [`PauseNotice`] (D45) |
 //!
 //! Every message carries `schema_version`; a reader refuses a higher major
 //! version than it knows (it is dead-lettered and the services are upgraded).
@@ -84,6 +84,18 @@ pub struct TaskHeader {
     /// D34: a REPL command (raw ones are [`crate::repl::RawTaskEnvelope`]s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repl: Option<crate::repl::ReplInfo>,
+    /// D45: run even if the host is paused (an Apply confirmed by its
+    /// issuer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_pause: bool,
+}
+
+impl TaskHeader {
+    /// D45: whether a pause of the host stops this task (regular Applies;
+    /// REPL commands are a person at work on the host).
+    pub fn pausable(&self) -> bool {
+        self.mode == Mode::Apply && self.repl.is_none() && !self.ignore_pause
+    }
 }
 
 impl TaskHeader {
@@ -124,9 +136,16 @@ impl TaskEnvelope {
                 assignment: None,
                 engine: task.engine(),
                 repl: None,
+                ignore_pause: false,
             },
             task,
         }
+    }
+
+    /// D45
+    pub fn ignoring_pause(mut self, ignore: bool) -> Self {
+        self.header.ignore_pause = ignore;
+        self
     }
 
     /// D34: a REPL command (ad hoc: never a host's state).
@@ -532,6 +551,40 @@ impl CancelRequest {
     }
 }
 
+/// D45: a host paused or resumed, on the stream `regency.control` next to
+/// the cancel requests, so runners skip the Applies already queued for it
+/// (the scheduler builds no new ones).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PauseNotice {
+    pub schema_version: u32,
+    pub host_id: String,
+    pub at: DateTime<Utc>,
+    /// `None`: resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<crate::model::HostPause>,
+}
+
+impl PauseNotice {
+    pub fn new(host_id: &str, pause: Option<crate::model::HostPause>) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            host_id: host_id.to_string(),
+            at: Utc::now(),
+            pause,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, MessageError> {
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MessageError> {
+        let notice: Self = serde_json::from_slice(bytes)?;
+        check_version(notice.schema_version)?;
+        Ok(notice)
+    }
+}
+
 /// `run` command body (D10, D16).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCommand {
@@ -549,6 +602,9 @@ pub struct RunCommand {
     /// D34: a REPL command (then `ad_hoc` is unused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repl: Option<crate::repl::ReplRequest>,
+    /// D45: an Apply confirmed on paused hosts runs there anyway.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_pause: bool,
 }
 
 impl RunCommand {
@@ -623,6 +679,11 @@ pub enum CommandBody {
         host_id: String,
         fingerprint: String,
     },
+    /// D45: Apply paused on a host (replaces an earlier pause).
+    #[serde(rename = "host.pause")]
+    HostPause(crate::model::HostPause),
+    #[serde(rename = "host.resume")]
+    HostResume { host_id: String },
     #[serde(rename = "catalog.upsert")]
     CatalogUpsert(CatalogItem),
     #[serde(rename = "catalog.delete")]
@@ -726,6 +787,8 @@ impl CommandBody {
             CommandBody::HostDelete { .. } => "host.delete",
             CommandBody::HostCertPending { .. } => "host.cert_pending",
             CommandBody::HostApproveCert { .. } => "host.approve_cert",
+            CommandBody::HostPause(_) => "host.pause",
+            CommandBody::HostResume { host_id: _ } => "host.resume",
             CommandBody::CatalogUpsert(_) => "catalog.upsert",
             CommandBody::CatalogDelete { .. } => "catalog.delete",
             CommandBody::SourceRefresh { .. } => "source.refresh",
@@ -765,6 +828,33 @@ impl CommandBody {
 }
 
 impl CommandBody {
+    /// D44: commands that change the fleet or the configuration, refused
+    /// without a ticket while `require_ticket` is set. REPL commands and
+    /// Assess runs, personal settings, comments and views are not.
+    pub fn needs_ticket(&self) -> bool {
+        match self {
+            CommandBody::Run(run) => run.mode == Mode::Apply && run.repl.is_none(),
+            CommandBody::ApprovalRequest(approval) => approval.run.repl.is_none(),
+            CommandBody::ScheduleUpsert(_)
+            | CommandBody::ScheduleDelete { .. }
+            | CommandBody::SettingsSet { .. }
+            | CommandBody::HostDelete { .. }
+            | CommandBody::HostApproveCert { .. }
+            | CommandBody::HostPause(_)
+            | CommandBody::HostResume { host_id: _ }
+            | CommandBody::CatalogUpsert(_)
+            | CommandBody::CatalogDelete { .. }
+            | CommandBody::UserUpsert(_)
+            | CommandBody::UserDelete { .. }
+            | CommandBody::PolicyUpsert(_)
+            | CommandBody::PolicyDelete { .. }
+            | CommandBody::ConfigSet { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+impl CommandBody {
     /// What the command acts on, for the audit log (D37).
     pub fn target(&self) -> String {
         match self {
@@ -782,6 +872,8 @@ impl CommandBody {
                 host_id,
                 fingerprint: _,
             } => host_id.clone(),
+            CommandBody::HostPause(pause) => pause.host_id.clone(),
+            CommandBody::HostResume { host_id } => host_id.clone(),
             CommandBody::CatalogUpsert(item) => item.doc_id(),
             CommandBody::CatalogDelete {
                 doc_id,
@@ -839,6 +931,9 @@ pub struct Command {
     pub issued_at: DateTime<Utc>,
     /// Principal that issued it (`User::"alice"`, `service:sourcesync`…).
     pub issued_by: String,
+    /// D44: change reference (e.g. a change number), free text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
     #[serde(flatten)]
     pub body: CommandBody,
 }
@@ -854,8 +949,15 @@ impl Command {
             command_id: command_id.into(),
             issued_at: Utc::now(),
             issued_by: issued_by.into(),
+            ticket: None,
             body,
         }
+    }
+
+    /// D44
+    pub fn with_ticket(mut self, ticket: Option<String>) -> Self {
+        self.ticket = ticket;
+        self
     }
 
     pub fn routing_key(&self) -> &'static str {
@@ -907,6 +1009,40 @@ mod tests {
             serde_json::to_string(&JobState::Cancelling).unwrap(),
             "\"CANCELLING\""
         );
+    }
+
+    #[test]
+    fn pauses_route_to_recorder_and_stop_regular_applies_only() {
+        let pause = crate::model::HostPause {
+            kind: crate::model::HostPause::KIND.to_string(),
+            host_id: "web-01".to_string(),
+            reason: "hotfix".to_string(),
+            by: "User::\"alice\"".to_string(),
+            since: Utc::now(),
+            until: None,
+        };
+        let command = Command::new("c1", "User::\"alice\"", CommandBody::HostPause(pause));
+        let back = Command::from_bytes(&command.to_bytes().unwrap()).unwrap();
+        assert_eq!(back.routing_key(), "host.pause");
+        assert_eq!(back.body.target(), "web-01");
+        assert!(back.body.needs_ticket());
+        assert!(crate::topology::RECORDER_COMMAND_KEYS.contains(&"host.*"));
+        let task = |mode: Mode| {
+            TaskEnvelope::new(
+                RegentTask::from(
+                    ManagedHostBuilder::new("web-01", "10.0.0.1:22", None),
+                    DesiredState::new(),
+                    mode,
+                ),
+                Utc::now(),
+                "o",
+            )
+        };
+        assert!(task(Mode::Apply).header.pausable());
+        assert!(!task(Mode::Assess).header.pausable());
+        assert!(!task(Mode::Apply).ignoring_pause(true).header.pausable());
+        let header = TaskHeader::from_bytes(&task(Mode::Apply).to_bytes().unwrap()).unwrap();
+        assert!(!header.ignore_pause, "absent from older tasks: false");
     }
 
     #[test]
@@ -978,6 +1114,7 @@ mod tests {
             before: None,
             after: None,
             kind: String::new(),
+            ticket: String::new(),
         };
         let command = Command::new("audit:1", "service:api", CommandBody::AuditRecord(event));
         let back = Command::from_bytes(&command.to_bytes().unwrap()).unwrap();

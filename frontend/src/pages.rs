@@ -712,6 +712,7 @@ pub fn Hosts() -> impl IntoView {
                     pool: String::new(),
                     ad_hoc_yaml: String::new(),
                     confirm_concurrent: false,
+                    confirm_paused: false,
                     reason: String::new(),
                 };
                 match crate::team::run_now(session, request).await {
@@ -944,6 +945,7 @@ pub fn Hosts() -> impl IntoView {
                             <crate::team::NoteMark host_id=host.host_id.clone() />
                         </td>
                         <td>{badge(host_state(&host).to_string())}
+                            {crate::pause::mark(host.pause.as_ref())}
                             {(!host.error.is_empty()).then(|| view! { <div class="muted">{host.error.clone()}</div> })}</td>
                         <td>{addresses.join(", ")}</td>
                         <td>{def_sources.join(", ")}
@@ -1303,6 +1305,9 @@ pub fn HostPage() -> impl IntoView {
 
     view! {
         <h1>{host_id.clone()}</h1>
+        // D45: a pause is what matters first during an incident
+        <crate::pause::HostPause host_id=host_id.clone()
+            live=Signal::derive(move || summary.get().map(|host| host.pause)) />
         // D38: the team's notes first, before the host's state (handover)
         <section class="host-comments">
             <h2>"Comments"</h2>

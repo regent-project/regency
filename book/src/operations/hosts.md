@@ -176,6 +176,35 @@ picked up by the next firing.
   the attribute type and its name, tagged with the assignment each comes
   from.
 
+## Pausing Apply on a host
+
+During an incident you may fix a host by hand; the next scheduled Apply
+would undo the fix. **Pause Apply** on the host page (like
+`puppet agent --disable "reason"`): give a reason (shown to everyone) and
+how long (1 hour to 1 week, or until resumed). While a host is paused:
+
+- **Applies are skipped**, whether from a schedule, a run, or already
+  queued when you paused it. Each skipped Apply is recorded as a job
+  `CANCELLED` with "skipped: host paused by … : <reason>" (not a failure,
+  no colour change).
+- **Assess keeps running**: the host's colour shows how far it drifted
+  from its desired state, which is what you need before resuming.
+- **An Apply started by hand asks first** ("Apply is paused on some
+  hosts… Apply anyway?"). Confirming needs the right to pause those hosts;
+  the Apply then runs on them anyway.
+- REPL commands are not affected (they are a person at work on the host).
+
+The host shows an amber pause badge on the map, an *Apply paused* tag in
+the Hosts table and the pause in its panel and hover tip. *Resume Apply*
+on the host page ends the pause; a pause with an end stops counting by
+itself at that time. Notification rules can send *Apply was paused on a
+host* and *A host's pause expired*.
+
+Pausing and resuming need the Cedar action `host.pause` (operators,
+enforcers and admins in the shipped roles) and are audited like every
+change. Agent-based hosts apply their own repository: a pause shows on
+them but does not stop regops yet.
+
 ## Editing on the map
 
 The map edits assignments and labels where they are drawn. A group of

@@ -245,12 +245,16 @@ pub enum EventKind {
     ApplyStarted,
     /// An Apply waits for approval (change freeze).
     ApprovalRequested,
+    /// D45: Apply paused on a host.
+    HostPaused,
+    /// D45: a host's pause reached its end (Apply runs again).
+    PauseExpired,
     /// D39: a test message asked by an admin (never subscribed to).
     Test,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 7] = [
+    pub const ALL: [EventKind; 9] = [
         EventKind::JobFailed,
         EventKind::HostNonCompliant,
         EventKind::HostFailed,
@@ -258,6 +262,8 @@ impl EventKind {
         EventKind::CertPending,
         EventKind::ApplyStarted,
         EventKind::ApprovalRequested,
+        EventKind::HostPaused,
+        EventKind::PauseExpired,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -269,6 +275,8 @@ impl EventKind {
             EventKind::CertPending => "cert_pending",
             EventKind::ApplyStarted => "apply_started",
             EventKind::ApprovalRequested => "approval_requested",
+            EventKind::HostPaused => "host_paused",
+            EventKind::PauseExpired => "pause_expired",
             EventKind::Test => "test",
         }
     }
@@ -287,6 +295,8 @@ impl EventKind {
             EventKind::CertPending => "Certificate pending approval",
             EventKind::ApplyStarted => "Apply started",
             EventKind::ApprovalRequested => "Apply awaiting approval",
+            EventKind::HostPaused => "Apply paused on a host",
+            EventKind::PauseExpired => "Host pause expired",
             EventKind::Test => "Test message",
         }
     }
@@ -295,8 +305,13 @@ impl EventKind {
     pub fn severity(self) -> &'static str {
         match self {
             EventKind::JobFailed | EventKind::HostFailed | EventKind::HostOffline => "error",
-            EventKind::HostNonCompliant | EventKind::CertPending => "warning",
-            EventKind::ApplyStarted | EventKind::ApprovalRequested | EventKind::Test => "info",
+            EventKind::HostNonCompliant | EventKind::CertPending | EventKind::PauseExpired => {
+                "warning"
+            }
+            EventKind::ApplyStarted
+            | EventKind::ApprovalRequested
+            | EventKind::HostPaused
+            | EventKind::Test => "info",
         }
     }
 }
@@ -485,6 +500,9 @@ pub struct ApprovalDoc {
     pub status: ApprovalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<ApprovalDecision>,
+    /// D44: the requester's change reference, carried by the approved run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
 }
 
 fn approval_kind() -> String {
@@ -596,6 +614,7 @@ mod tests {
                 mode: Mode::Apply,
                 pool: None,
                 repl: None,
+                ignore_pause: false,
             },
             summary: String::new(),
             hosts: Vec::new(),
@@ -603,6 +622,7 @@ mod tests {
             freeze_reason: String::new(),
             status: ApprovalStatus::Pending,
             decision: None,
+            ticket: None,
         };
         let decision = |status, by: &str| ApprovalDecision {
             status,

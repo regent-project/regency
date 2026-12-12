@@ -1,8 +1,9 @@
 //! D37: the audit log. api records who did what (logins, second factors,
 //! every command accepted, every Cedar refusal) as `audit.record` commands;
-//! recorder writes them to `regency_audit_YYYYMM`. Best effort: an entry
-//! that cannot be published is logged (the JSON logs keep it) and the RPC
-//! goes on.
+//! recorder writes them to `regency_audit_YYYYMM`. D44: a command that
+//! changes something is published only after its entry is (publisher
+//! confirm); logins and refusals stay best effort (logged when they cannot
+//! be published: the JSON logs keep them).
 
 use std::time::Duration;
 
@@ -73,10 +74,41 @@ impl Auditor {
         self.record_change(entry, None, None);
     }
 
-    /// D39: an entry with the item as it was and as it became.
+    /// D39: an entry with the item as it was and as it became. Best effort
+    /// (logins, refusals).
     pub fn record_change(&self, entry: Entry<'_>, before: Option<String>, after: Option<String>) {
+        let command = self.command(entry, before, after, None);
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = this.send(&command).await {
+                warn!(error = %e, "audit entry not recorded");
+            }
+        });
+    }
+
+    /// D44: an entry of a command that changes something, stored (publisher
+    /// confirm) before the command is published; an error means the command
+    /// must not be.
+    pub async fn record_command(
+        &self,
+        entry: Entry<'_>,
+        before: Option<String>,
+        after: Option<String>,
+        ticket: Option<&str>,
+    ) -> Result<(), String> {
+        let command = self.command(entry, before, after, ticket);
+        self.send(&command).await
+    }
+
+    fn command(
+        &self,
+        entry: Entry<'_>,
+        before: Option<String>,
+        after: Option<String>,
+        ticket: Option<&str>,
+    ) -> Command {
         let at = chrono::Utc::now();
-        let entry_principal = entry.principal.clone();
+        let kind = self.kind_of(&entry.principal);
         let event = AuditEvent {
             id: AuditEvent::new_id(at, rand::random()),
             at,
@@ -90,11 +122,13 @@ impl Auditor {
             command_id: entry.command_id.to_string(),
             before,
             after,
-            kind: self.kind_of(&entry_principal),
+            kind,
+            ticket: ticket.unwrap_or_default().to_string(),
         };
         info!(
             target: "regency::audit",
             principal = %event.principal,
+            kind = %event.kind,
             via = %event.via,
             action = %event.action,
             audit_target = %event.target,
@@ -102,31 +136,49 @@ impl Auditor {
             detail = %event.detail,
             address = %event.address,
             command_id = %event.command_id,
+            ticket = %event.ticket,
             "audit"
         );
-        let command = Command::new(
+        Command::new(
             format!("audit:{}", event.id),
             "service:api",
             CommandBody::AuditRecord(event),
-        );
-        let this = self.clone();
-        tokio::spawn(async move {
-            let Some(publisher) = this.publisher.wait(this.wait).await else {
-                warn!("audit entry not recorded: RabbitMQ unavailable");
-                return;
-            };
-            let published = match command.to_bytes() {
-                Ok(bytes) => publisher
-                    .publish_json(EX_COMMANDS, command.routing_key(), &bytes)
-                    .await
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            if let Err(e) = published {
-                warn!(error = %e, "audit entry not recorded");
-            }
-        });
+        )
     }
+
+    async fn send(&self, command: &Command) -> Result<(), String> {
+        let publisher = self
+            .publisher
+            .wait(self.wait)
+            .await
+            .ok_or_else(|| "RabbitMQ unavailable".to_string())?;
+        let bytes = command.to_bytes().map_err(|e| e.to_string())?;
+        publisher
+            .publish_json(EX_COMMANDS, command.routing_key(), &bytes)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// D44: longest ticket kept.
+const TICKET_MAX: usize = 200;
+
+/// D44: the change reference of a request (metadata `regency-ticket`),
+/// trimmed; empty = none.
+pub fn ticket<T>(request: &tonic::Request<T>) -> Result<Option<String>, tonic::Status> {
+    let Some(value) = request.metadata().get("regency-ticket") else {
+        return Ok(None);
+    };
+    let text = value
+        .to_str()
+        .map_err(|_| tonic::Status::invalid_argument("regency-ticket: printable ASCII only"))?
+        .trim();
+    if text.chars().count() > TICKET_MAX {
+        return Err(tonic::Status::invalid_argument(format!(
+            "regency-ticket: at most {TICKET_MAX} characters"
+        )));
+    }
+    Ok((!text.is_empty()).then(|| text.to_string()))
 }
 
 /// The client's address, with `X-Forwarded-For` when a proxy set it.

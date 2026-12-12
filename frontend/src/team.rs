@@ -21,6 +21,8 @@ const RETRY_MS: u64 = 5_000;
 const APPROVALS_POLL: Duration = Duration::from_secs(30);
 /// api's prefix of a refused concurrent Apply.
 const CONCURRENT_PREFIX: &str = "concurrent apply: ";
+/// D45: api's prefix of a refused Apply on paused hosts.
+const PAUSED_PREFIX: &str = "host paused: ";
 
 /// `User::"alice"` → `alice`; other principals with their kind.
 pub fn who(principal: &str) -> String {
@@ -41,7 +43,7 @@ pub async fn confirm(ask: ux::Ask) -> bool {
 }
 
 /// Start a run. An Apply on hosts where someone else's Apply is in
-/// progress is confirmed first; during a change freeze the answer says the
+/// progress, or on paused hosts (D45), is confirmed first; during a change freeze the answer says the
 /// Apply waits for approval (a toast says so too).
 pub async fn run_now(
     session: Session,
@@ -50,20 +52,41 @@ pub async fn run_now(
     let mut answer = client()
         .run_now(authed(request.clone(), &session.token()))
         .await;
-    if let Err(status) = &answer
-        && status.code() == tonic::Code::FailedPrecondition
-        && let Some(who) = status.message().strip_prefix(CONCURRENT_PREFIX)
-    {
-        let ask = ux::Ask::danger(
-            "Another Apply is in progress",
-            format!("Apply already in progress on: {who}. Apply anyway?"),
-            "Apply anyway",
-        );
+    // each confirmation once: concurrent Applies, paused hosts (D45)
+    for _ in 0..2 {
+        let Err(status) = &answer else { break };
+        if status.code() != tonic::Code::FailedPrecondition {
+            break;
+        }
+        let ask = if let Some(who) = status.message().strip_prefix(CONCURRENT_PREFIX)
+            && !request.confirm_concurrent
+        {
+            request.confirm_concurrent = true;
+            ux::Ask::danger(
+                "Another Apply is in progress",
+                format!("Apply already in progress on: {who}. Apply anyway?"),
+                "Apply anyway",
+            )
+        } else if let Some(hosts) = status.message().strip_prefix(PAUSED_PREFIX)
+            && !request.confirm_paused
+        {
+            request.confirm_paused = true;
+            ux::Ask::danger(
+                "Apply is paused on some hosts",
+                format!(
+                    "Paused: {hosts}. Someone paused Apply there (e.g. an emergency fix). Apply on them anyway?"
+                ),
+                "Apply anyway",
+            )
+        } else {
+            break;
+        };
         if !confirm(ask).await {
             return Err(tonic::Status::cancelled("not confirmed"));
         }
-        request.confirm_concurrent = true;
-        answer = client().run_now(authed(request, &session.token())).await;
+        answer = client()
+            .run_now(authed(request.clone(), &session.token()))
+            .await;
     }
     if let Ok(response) = &answer
         && response.get_ref().pending_approval
@@ -72,6 +95,13 @@ pub async fn run_now(
         if let Some(team) = use_context::<Team>() {
             load_approvals(session, team);
         }
+    }
+    if let Err(status) = &answer
+        && ux::ticket_required(status)
+    {
+        ux::toast_error(
+            "This change needs a change reference: set it with “+ Change ref” at the top, then try again",
+        );
     }
     answer
 }
@@ -980,7 +1010,7 @@ pub fn SavedViews(
 
 // ---------------------------------------------------------------- notifications
 
-const EVENTS: [(&str, &str); 7] = [
+const EVENTS: [(&str, &str); 9] = [
     ("job_failed", "A job failed"),
     ("host_non_compliant", "A host became non-compliant"),
     ("host_failed", "A host failed (error)"),
@@ -988,6 +1018,8 @@ const EVENTS: [(&str, &str); 7] = [
     ("cert_pending", "A certificate awaits approval"),
     ("apply_started", "An Apply started"),
     ("approval_requested", "An Apply awaits approval"),
+    ("host_paused", "Apply was paused on a host"),
+    ("pause_expired", "A host's pause expired"),
 ];
 
 fn split_list(text: &str) -> Vec<String> {

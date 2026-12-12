@@ -4,7 +4,7 @@
 //! - Assess: shared queue `regency.tasks.<pool>.assess`, competing runners.
 //! - Apply: partitions `regency.tasks.<pool>.<P>.<N>` owned through exclusive
 //!   lock queues (`regencylib::shard`), at most `ceil(P / live)` each.
-//! - Cancels: follows the stream `regency.control`.
+//! - Cancels and host pauses (D45): follows the stream `regency.control`.
 //! - Secrets: its own `SecretProvidersPool` (D9).
 
 mod config;
@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::Parser;
 use lapin::{Channel, Connection};
 use regencylib::amqp::{Handled, Publisher, closed, connect_retrying, consume, consume_on};
-use regencylib::control::{self, Cancels};
+use regencylib::control::{self, Cancels, Pauses};
 use regencylib::shard::{self, ShardSpec, Watchdog};
 use regencylib::telemetry::{Health, counter, gauge, shutdown_signal};
 use regencylib::topology::{self, apply_queue, assess_queue, repl_queue};
@@ -144,12 +144,14 @@ async fn run(
 
     let lookback = Duration::from_secs(config.runner.control_lookback_sec);
     let cancels = Cancels::new(lookback + Duration::from_secs(3600));
+    let pauses = Pauses::default();
     {
         let health = health.clone();
         tokio::spawn(control::follow(
             config.common.rabbitmq.clone(),
             secrets.clone(),
             cancels.clone(),
+            pauses.clone(),
             lookback,
             drain.clone(),
             move |ok| {
@@ -228,6 +230,7 @@ async fn run(
             publisher,
             secrets.clone(),
             cancels.clone(),
+            pauses.clone(),
             stop_tasks.clone(),
             instance.clone(),
             pool.clone(),

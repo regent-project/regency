@@ -16,14 +16,14 @@ use regencylib::messages::{
 };
 use regencylib::model::{
     AUDIT_PREFIX, AccountKind, AuditEvent, AuditOutcome, CatalogBody, CatalogItem, CatalogState,
-    DB_ORDERS, DB_SETTINGS, JOBS_PREFIX, JobDoc, MfaChange, MfaDoc, OUTCOME_ATTACHMENT,
+    DB_ORDERS, DB_SETTINGS, HostPause, JOBS_PREFIX, JobDoc, MfaChange, MfaDoc, OUTCOME_ATTACHMENT,
     OUTCOMES_PREFIX, PendingStep, PolicyDoc, Preferences, ProfileDoc, RUN_LOG_ATTACHMENT,
     ReportDoc, SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceKind, TokenHash, UserDoc,
     assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
-    APPLY_REQUEST, Authorizer, DecisionCache, Principal, PrincipalKind, Resource, TEMPLATES,
-    job_action,
+    APPLY_REQUEST, Authorizer, DecisionCache, HOST_PAUSE, Principal, PrincipalKind, Resource,
+    TEMPLATES, job_action,
 };
 use regencylib::proto as api;
 use regencylib::selector::{DefaultPools, HostSelector, resolve};
@@ -96,6 +96,42 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
 }
 
 impl Api {
+    /// The `regency.control` publisher (D7, D45), connected on first use.
+    async fn control(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<CancelPublisher>>, Status> {
+        let mut guard = self.cancels.lock().await;
+        if guard.is_none() {
+            let environment = regencylib::control::environment(&self.rabbitmq, &self.secrets)
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            *guard = Some(
+                CancelPublisher::new(&environment)
+                    .await
+                    .map_err(|e| Status::unavailable(e.to_string()))?,
+            );
+        }
+        Ok(guard)
+    }
+
+    /// D45: tell runners, so the Applies already queued for the host are
+    /// skipped (or run again after a resume).
+    async fn notify_pause(&self, notice: &regencylib::messages::PauseNotice) -> Result<(), Status> {
+        let mut guard = self.control().await?;
+        if let Err(e) = guard
+            .as_ref()
+            .expect("connected")
+            .publish_pause(notice)
+            .await
+        {
+            *guard = None;
+            return Err(Status::unavailable(format!(
+                "recorded, but runners were not told (queued Applies may still run): retry: {e}"
+            )));
+        }
+        Ok(())
+    }
+
     /// The authenticated caller of an RPC; refused while its sign-in must
     /// first change its password or set up a second factor (D39).
     pub(crate) async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {
@@ -121,6 +157,7 @@ impl Api {
     ) -> Result<Caller, Status> {
         let mut caller = self.auth.authenticate(request.metadata()).await?;
         caller.address = crate::audit::address(request);
+        caller.ticket = crate::audit::ticket(request)?;
         Span::current().record("principal", caller.principal.display().as_str());
         if let Some((account, token_id, hour)) = caller.token_use.clone() {
             self.record_token_use(&caller, account, token_id, hour)
@@ -253,7 +290,15 @@ impl Api {
                 "a read-only API token cannot change anything",
             ));
         }
-        let command = Command::new(command_id, caller.principal.display(), body);
+        // D44: a change reference, when the settings ask for one
+        if caller.ticket.is_none() && body.needs_ticket() && self.view.require_ticket() {
+            return Err(Status::failed_precondition(format!(
+                "{TICKET_REQUIRED}: give the change reference ({} needs one)",
+                body.kind()
+            )));
+        }
+        let command = Command::new(command_id, caller.principal.display(), body)
+            .with_ticket(caller.ticket.clone());
         let publisher = self
             .publisher
             .wait(self.publish_wait)
@@ -261,34 +306,50 @@ impl Api {
             .ok_or_else(|| {
                 Status::unavailable("RabbitMQ unavailable, retry with the same command_id")
             })?;
-        publisher
-            .publish_json(
-                EX_COMMANDS,
-                command.routing_key(),
-                &command.to_bytes().map_err(internal)?,
+        let bytes = command.to_bytes().map_err(internal)?;
+        let detail = [audit_detail(&command.body), note.to_string()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let entry = |outcome, detail: String| Entry {
+            principal: caller.principal.display(),
+            via: caller.via.as_str(),
+            action: command.routing_key(),
+            target: command.body.target(),
+            outcome,
+            detail,
+            address: &caller.address,
+            command_id,
+        };
+        // D44: the audit entry is stored first; without it nothing is done
+        let (before, after) = self.change_of(&command.body).await;
+        self.audit
+            .record_command(
+                entry(AuditOutcome::Ok, detail),
+                before,
+                after,
+                caller.ticket.as_deref(),
             )
             .await
-            .map_err(|e| Status::unavailable(format!("command not accepted, retry: {e}")))?;
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "audit log unavailable, nothing done; retry with the same command_id: {e}"
+                ))
+            })?;
+        if let Err(e) = publisher
+            .publish_json(EX_COMMANDS, command.routing_key(), &bytes)
+            .await
+        {
+            self.audit.record(entry(
+                AuditOutcome::Failed,
+                format!("not published after its audit entry: {e}"),
+            ));
+            return Err(Status::unavailable(format!(
+                "command not accepted, retry: {e}"
+            )));
+        }
         info!(command_id, kind = command.routing_key(), "command accepted");
-        let (before, after) = self.change_of(&command.body).await;
-        self.audit.record_change(
-            Entry {
-                principal: caller.principal.display(),
-                via: caller.via.as_str(),
-                action: command.routing_key(),
-                target: command.body.target(),
-                outcome: AuditOutcome::Ok,
-                detail: [audit_detail(&command.body), note.to_string()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                address: &caller.address,
-                command_id,
-            },
-            before,
-            after,
-        );
         let mut accepted = api::Accepted::new();
         accepted.set_command_id(command_id);
         Ok(Response::new(accepted))
@@ -408,18 +469,28 @@ impl Api {
     }
 
     /// Retained months (`YYYYMM`) whose database with `prefix` exists, newest
-    /// first. Derived from `retention_months` (D8): `_all_dbs` is reserved to
-    /// CouchDB server admins, which api is not.
+    /// first. Derived from `retention_months` (D8), or
+    /// `audit_retention_months` for the audit log (D44): `_all_dbs` is
+    /// reserved to CouchDB server admins, which api is not.
     async fn retained_months(&self, prefix: &str) -> Result<Vec<String>, Status> {
-        let retention = self
+        let settings = self
             .view
             .couch
             .get::<SettingsDoc>(DB_SETTINGS, SETTINGS_DOC_ID)
             .await
             .map_err(internal)?
-            .and_then(|s| s.doc.retention_months())
-            .unwrap_or(regencylib::model::DEFAULT_RETENTION_MONTHS)
-            .clamp(1, 120);
+            .map(|s| s.doc)
+            .unwrap_or_default();
+        let retention = if prefix == AUDIT_PREFIX {
+            settings
+                .audit_retention_months()
+                .unwrap_or(regencylib::model::DEFAULT_AUDIT_RETENTION_MONTHS)
+        } else {
+            settings
+                .retention_months()
+                .unwrap_or(regencylib::model::DEFAULT_RETENTION_MONTHS)
+        }
+        .clamp(1, 120);
         let now = chrono::Utc::now();
         let mut months = Vec::new();
         // + 1: a month is dropped only once older than the retention (D8)
@@ -725,6 +796,14 @@ impl Api {
 /// D12 local passwords.
 const MIN_PASSWORD: usize = 12;
 
+/// D44: start of the refusal of a command without a ticket (clients ask for
+/// one when they see it).
+pub(crate) const TICKET_REQUIRED: &str = "ticket required";
+
+/// D45: start of the refusal of an Apply on paused hosts (clients ask the
+/// caller to confirm when they see it).
+pub(crate) const HOST_PAUSED: &str = "host paused: ";
+
 /// D37: what the audit log adds to a command's kind and target.
 fn audit_detail(body: &CommandBody) -> String {
     match body {
@@ -759,6 +838,14 @@ fn audit_detail(body: &CommandBody) -> String {
             }
             parts.join("; ")
         }
+        CommandBody::HostPause(pause) => match pause.until {
+            Some(until) => format!(
+                "until {}: {}",
+                until.format("%Y-%m-%d %H:%M UTC"),
+                pause.reason
+            ),
+            None => format!("until resumed: {}", pause.reason),
+        },
         _ => String::new(),
     }
 }
@@ -786,7 +873,7 @@ impl AuditFilter {
             && event.action.starts_with(&self.action)
             && (self.outcome.is_empty() || event.outcome.as_str() == self.outcome)
             && (self.text.is_empty()
-                || [&event.target, &event.detail, &event.address]
+                || [&event.target, &event.detail, &event.address, &event.ticket]
                     .iter()
                     .any(|field| field.to_lowercase().contains(&self.text)))
     }
@@ -818,6 +905,7 @@ fn audit_message(event: AuditEvent) -> api::AuditEvent {
     message.set_before(event.before.unwrap_or_default());
     message.set_after(event.after.unwrap_or_default());
     message.set_kind(event.kind);
+    message.set_ticket(event.ticket);
     message
 }
 
@@ -2166,6 +2254,35 @@ impl Regency for Api {
         .pipe(|r| self.done("GetReport", started, r))
     }
 
+    async fn list_pauses(
+        &self,
+        request: Request<api::ListPausesRequest>,
+    ) -> Result<Response<api::ListPausesResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let authorizer = self.view.authorizer();
+            let mut response = api::ListPausesResponse::new();
+            for pause in self.view.pauses() {
+                if caller.bootstrap
+                    || authorizer.is_authorized(
+                        &caller.principal,
+                        "read",
+                        &self.host_resource(&pause.host_id),
+                    )
+                {
+                    let mut info = crate::convert::pause_info(&pause);
+                    info.set_host_id(pause.host_id.as_str());
+                    response.pauses_mut().push(info);
+                }
+            }
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("ListPauses"))
+        .await
+        .pipe(|r| self.done("ListPauses", started, r))
+    }
+
     async fn list_schedules(
         &self,
         request: Request<api::ListSchedulesRequest>,
@@ -2642,12 +2759,46 @@ impl Regency for Api {
                 }
                 ApplyPath::Request
             };
+            // D45: paused hosts only when the caller confirms (and may
+            // pause them)
+            let paused: Vec<(String, HostPause)> = if job == regent_sdk::task::Mode::Apply {
+                resolution
+                    .targets
+                    .iter()
+                    .filter_map(|t| {
+                        self.view
+                            .pause_of(&t.host_id)
+                            .map(|p| (t.host_id.clone(), p))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !paused.is_empty() {
+                if !message.confirm_paused() {
+                    let list: Vec<String> = paused
+                        .iter()
+                        .map(|(host, pause)| format!("{host} ({})", pause.reason))
+                        .collect();
+                    return Err(Status::failed_precondition(format!(
+                        "{HOST_PAUSED}{}",
+                        list.join(", ")
+                    )));
+                }
+                let hosts: Vec<&str> = paused.iter().map(|(host, _)| host.as_str()).collect();
+                let refused = denied(&[HOST_PAUSE]);
+                let refused: Vec<&&str> = hosts.iter().filter(|h| refused.contains(h)).collect();
+                if !refused.is_empty() {
+                    return Err(self.refused(&caller, HOST_PAUSE, format!("{refused:?}")));
+                }
+            }
             let run = RunCommand {
                 selector,
                 ad_hoc,
                 mode: job,
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: None,
+                ignore_pause: !paused.is_empty(),
             };
             // D38: concurrent Applies, change freeze
             let hosts: Vec<String> = resolution
@@ -2697,17 +2848,7 @@ impl Regency for Api {
                 .ok_or_else(|| Status::not_found("no such job"))?;
             self.allow(&caller, "cancel", &self.host_resource(&job.host_id))?;
             // D7: append to regency.control, then CANCELLING
-            let mut guard = self.cancels.lock().await;
-            if guard.is_none() {
-                let environment = regencylib::control::environment(&self.rabbitmq, &self.secrets)
-                    .await
-                    .map_err(|e| Status::unavailable(e.to_string()))?;
-                *guard = Some(
-                    CancelPublisher::new(&environment)
-                        .await
-                        .map_err(|e| Status::unavailable(e.to_string()))?,
-                );
-            }
+            let mut guard = self.control().await?;
             let request = CancelRequest::new(&job_id, &caller.principal.display());
             if let Err(e) = guard.as_ref().expect("set above").publish(&request).await {
                 *guard = None;
@@ -2873,10 +3014,16 @@ impl Regency for Api {
             if let Some(checked) = regencylib::identity::validate(&key, &value) {
                 value = checked.map_err(Status::invalid_argument)?;
             }
-            if key == "retention_months" && value.as_i64().is_none_or(|m| m < 1) {
-                return Err(Status::invalid_argument(
-                    "retention_months must be an integer >= 1",
-                ));
+            if (key == "retention_months" || key == regencylib::model::AUDIT_RETENTION_MONTHS_KEY)
+                && value.as_i64().is_none_or(|m| m < 1)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "{key} must be an integer >= 1"
+                )));
+            }
+            // D44
+            if key == regencylib::model::REQUIRE_TICKET_KEY && !value.is_boolean() {
+                return Err(Status::invalid_argument("require_ticket must be true or false"));
             }
             if key == regencylib::model::RUN_LOG_MAX_BYTES_KEY && value.as_u64().is_none() {
                 return Err(Status::invalid_argument(
@@ -3085,6 +3232,90 @@ impl Regency for Api {
         .instrument(rpc_span("DeleteHost"))
         .await
         .pipe(|r| self.done("DeleteHost", started, r))
+    }
+
+    async fn pause_host(
+        &self,
+        request: Request<api::PauseHostRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let host_id = message.host_id().to_string();
+            require(&host_id, "host_id")?;
+            let reason = message.reason().to_string().trim().to_string();
+            if reason.is_empty() {
+                return Err(Status::invalid_argument("a pause needs a reason"));
+            }
+            if reason.chars().count() > HostPause::MAX_REASON {
+                return Err(Status::invalid_argument(format!(
+                    "the reason is at most {} characters",
+                    HostPause::MAX_REASON
+                )));
+            }
+            let now = chrono::Utc::now();
+            let until = match message.until() {
+                0 => None,
+                ms => match chrono::DateTime::from_timestamp_millis(ms) {
+                    Some(until) if until > now => Some(until),
+                    _ => return Err(Status::invalid_argument("`until` must be in the future")),
+                },
+            };
+            self.allow(&caller, HOST_PAUSE, &self.host_resource(&host_id))?;
+            let pause = HostPause {
+                kind: HostPause::KIND.to_string(),
+                host_id: host_id.clone(),
+                reason,
+                by: caller.principal.display(),
+                since: now,
+                until,
+            };
+            let accepted = self
+                .publish_command(
+                    &caller,
+                    &message.command_id().to_string(),
+                    CommandBody::HostPause(pause.clone()),
+                )
+                .await?;
+            self.notify_pause(&regencylib::messages::PauseNotice::new(
+                &host_id,
+                Some(pause),
+            ))
+            .await?;
+            Ok(accepted)
+        }
+        .instrument(rpc_span("PauseHost"))
+        .await
+        .pipe(|r| self.done("PauseHost", started, r))
+    }
+
+    async fn resume_host(
+        &self,
+        request: Request<api::ResumeHostRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let host_id = request.get_ref().host_id().to_string();
+            require(&host_id, "host_id")?;
+            self.allow(&caller, HOST_PAUSE, &self.host_resource(&host_id))?;
+            let accepted = self
+                .publish_command(
+                    &caller,
+                    &request.get_ref().command_id().to_string(),
+                    CommandBody::HostResume {
+                        host_id: host_id.clone(),
+                    },
+                )
+                .await?;
+            self.notify_pause(&regencylib::messages::PauseNotice::new(&host_id, None))
+                .await?;
+            Ok(accepted)
+        }
+        .instrument(rpc_span("ResumeHost"))
+        .await
+        .pipe(|r| self.done("ResumeHost", started, r))
     }
 
     async fn approve_certificate(
@@ -3571,6 +3802,7 @@ impl Regency for Api {
                 mode,
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: Some(repl_request),
+                ignore_pause: false,
             });
             self.publish_command(&caller, &message.command_id().to_string(), body)
                 .await

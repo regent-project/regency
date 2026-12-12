@@ -1,5 +1,6 @@
 //! The cancellation stream `regency.control` (D7), over the RabbitMQ stream
-//! protocol: api appends [`CancelRequest`]s, runners follow it.
+//! protocol: api appends [`CancelRequest`]s and [`PauseNotice`]s (D45),
+//! runners follow it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::{RabbitMqConfig, resolve_secret};
-use crate::messages::CancelRequest;
+use crate::messages::{CancelRequest, PauseNotice};
 use crate::topology::STREAM_CONTROL;
 
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +94,18 @@ impl CancelPublisher {
         let body = request
             .to_bytes()
             .map_err(|e| ControlError::Stream(e.to_string()))?;
+        self.send(body).await
+    }
+
+    /// D45
+    pub async fn publish_pause(&self, notice: &PauseNotice) -> Result<(), ControlError> {
+        let body = notice
+            .to_bytes()
+            .map_err(|e| ControlError::Stream(e.to_string()))?;
+        self.send(body).await
+    }
+
+    async fn send(&self, body: Vec<u8>) -> Result<(), ControlError> {
         let status = self
             .producer
             .send_with_confirm(Message::builder().body(body).build())
@@ -102,7 +115,7 @@ impl CancelPublisher {
             Ok(())
         } else {
             Err(ControlError::Stream(
-                "cancel request not confirmed".to_string(),
+                "control message not confirmed".to_string(),
             ))
         }
     }
@@ -204,12 +217,41 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Follow `regency.control` from `now - lookback`, feeding `cancels`, until
+/// D45: what a runner knows about paused hosts, from the stream's
+/// [`PauseNotice`]s (the newest per host wins).
+#[derive(Clone, Default)]
+pub struct Pauses {
+    inner: Arc<Mutex<HashMap<String, PauseNotice>>>,
+}
+
+impl Pauses {
+    pub fn note(&self, notice: PauseNotice) {
+        let mut inner = self.inner.lock().expect("pauses lock");
+        if inner
+            .get(&notice.host_id)
+            .is_some_and(|known| known.at > notice.at)
+        {
+            return;
+        }
+        inner.insert(notice.host_id.clone(), notice);
+    }
+
+    /// The pause of a host, if it holds now.
+    pub fn paused(&self, host_id: &str) -> Option<crate::model::HostPause> {
+        let now = chrono::Utc::now();
+        let mut inner = self.inner.lock().expect("pauses lock");
+        inner.retain(|_, notice| notice.pause.as_ref().is_some_and(|p| p.is_active(now)));
+        inner.get(host_id).and_then(|notice| notice.pause.clone())
+    }
+}
+
+/// Follow `regency.control` from `now - lookback`, feeding `cancels` and `pauses`, until
 /// `cancel`; resubscribes on errors. `on_ready(true)` once subscribed.
 pub async fn follow(
     config: RabbitMqConfig,
     secrets: SecretProvidersPool,
     cancels: Cancels,
+    pauses: Pauses,
     lookback: Duration,
     cancel: CancellationToken,
     on_ready: impl Fn(bool),
@@ -261,7 +303,15 @@ pub async fn follow(
                             let running = cancels.cancel(&request.job_id);
                             info!(job_id = %request.job_id, principal = %request.requested_by, running, "cancellation requested");
                         }
-                        Err(e) => warn!(error = %e, "unreadable cancel request skipped"),
+                        Err(cancel_error) => match PauseNotice::from_bytes(data) {
+                            Ok(notice) => {
+                                info!(host_id = %notice.host_id, paused = notice.pause.is_some(), "host pause changed");
+                                pauses.note(notice);
+                            }
+                            Err(_) => {
+                                warn!(error = %cancel_error, "unreadable control message skipped")
+                            }
+                        },
                     }
                 }
                 Some(Err(e)) => warn!(error = %e, "regency.control delivery error"),
@@ -290,5 +340,35 @@ mod tests {
         assert!(cancels.start("k1", CancellationToken::new()).is_none());
         assert!(!cancels.cancel("k2"));
         assert!(cancels.is_cancelled("k2"));
+    }
+
+    #[test]
+    fn the_newest_pause_notice_wins_and_expires() {
+        let pause = |until: Option<chrono::DateTime<chrono::Utc>>| crate::model::HostPause {
+            kind: crate::model::HostPause::KIND.to_string(),
+            host_id: "web-01".to_string(),
+            reason: "hotfix".to_string(),
+            by: "User::\"alice\"".to_string(),
+            since: chrono::Utc::now(),
+            until,
+        };
+        let pauses = Pauses::default();
+        let paused = PauseNotice::new("web-01", Some(pause(None)));
+        let mut resumed = PauseNotice::new("web-01", None);
+        resumed.at = paused.at - chrono::Duration::seconds(5);
+        pauses.note(paused);
+        pauses.note(resumed.clone());
+        assert!(pauses.paused("web-01").is_some());
+        resumed.at = chrono::Utc::now() + chrono::Duration::seconds(1);
+        pauses.note(resumed);
+        assert!(pauses.paused("web-01").is_none());
+        let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+        pauses.note(PauseNotice::new("web-02", Some(pause(Some(past)))));
+        assert!(pauses.paused("web-02").is_none());
+        let wire = PauseNotice::new("web-03", Some(pause(None)))
+            .to_bytes()
+            .unwrap();
+        assert!(CancelRequest::from_bytes(&wire).is_err());
+        assert!(PauseNotice::from_bytes(&wire).is_ok());
     }
 }

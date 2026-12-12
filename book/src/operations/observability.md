@@ -23,6 +23,10 @@ OpenTelemetry Collector…):
 - `[log] level` takes `tracing` directives (`info,lapin=warn`); `RUST_LOG`
   overrides it. `[log] format = "text"` is for local development.
 
+**Audit log export:** api writes every audit entry as a log line with
+target `regency::audit`; see
+[Exporting to a SIEM](access.md#exporting-to-a-siem).
+
 ## Metrics and health
 
 Each service serves, on its health port (`[health] listen`):

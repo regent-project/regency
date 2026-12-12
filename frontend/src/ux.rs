@@ -437,6 +437,15 @@ pub fn UxHost() -> impl IntoView {
                     on:click=|ev| ev.stop_propagation()>
                     <h2>{ask.title.clone()}</h2>
                     <p>{ask.text.clone()}</p>
+                    // D44: changes carry a change reference (asked by the settings or not)
+                    {ask.danger.then(|| view! {
+                        <label class="ticket-field" title="Kept in the audit log with this change, and with the next ones from this tab">
+                            "Change reference "
+                            <input placeholder="e.g. CHG-1234 (optional unless required)"
+                                prop:value=move || crate::client::ticket().get()
+                                on:change=move |ev| crate::client::set_ticket(&event_target_value(&ev)) />
+                        </label>
+                    })}
                     <div class="actions">
                         <button on:click=move |_| answer(false)>"Cancel"</button>
                         <button class=if ask.danger { "primary danger" } else { "primary" }
@@ -462,6 +471,45 @@ pub fn UxHost() -> impl IntoView {
             </div>
         </Show>
     }
+}
+
+/// D44: the tab's change reference in the masthead: set, changed or
+/// cleared here; sent with every request.
+#[component]
+pub fn TicketChip() -> impl IntoView {
+    let editing = RwSignal::new(false);
+    let ticket = crate::client::ticket();
+    view! {
+        {move || if editing.get() {
+            view! {
+                <input class="ticket-input" autofocus=true placeholder="Change reference"
+                    prop:value=move || ticket.get_untracked()
+                    on:change=move |ev| {
+                        crate::client::set_ticket(&event_target_value(&ev));
+                        editing.set(false);
+                    }
+                    on:blur=move |_| editing.set(false) />
+            }.into_any()
+        } else if ticket.with(String::is_empty) {
+            view! {
+                <button class="small ticket-chip" title="Give a change reference (e.g. a change number): it goes with the changes you make from this tab, into the audit log"
+                    on:click=move |_| editing.set(true)>"+ Change ref"</button>
+            }.into_any()
+        } else {
+            view! {
+                <span class="chip active ticket-chip" title="Change reference sent with your changes from this tab (audit log)">
+                    <button class="chip-text" on:click=move |_| editing.set(true)>{move || ticket.get()}</button>
+                    <button class="chip-x" aria-label="Clear the change reference" on:click=move |_| crate::client::set_ticket("")>"×"</button>
+                </span>
+            }.into_any()
+        }}
+    }
+}
+
+/// D44: api refused a command without a change reference.
+pub fn ticket_required(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status.message().starts_with("ticket required")
 }
 
 /// Help / About (A8): the book and the versions of this web client and of

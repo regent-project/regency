@@ -53,7 +53,56 @@ pub fn authed<T>(message: T, token: &str) -> Request<T> {
     if let Ok(value) = format!("Bearer {token}").parse() {
         request.metadata_mut().insert("authorization", value);
     }
+    // D44: the change reference goes with every request; api keeps it with
+    // the commands that change something
+    let ticket = leptos::prelude::GetUntracked::get_untracked(&ticket());
+    if !ticket.is_empty()
+        && let Ok(value) = ticket.parse()
+    {
+        request.metadata_mut().insert("regency-ticket", value);
+    }
     request
+}
+
+const TICKET_KEY: &str = "regency.ticket";
+
+thread_local! {
+    static TICKET: std::cell::Cell<Option<leptos::prelude::RwSignal<String>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// D44: the change reference (e.g. a change number) of this tab, kept until
+/// the tab closes (sessionStorage). Printable ASCII only (a request header).
+pub fn ticket() -> leptos::prelude::RwSignal<String> {
+    use leptos::prelude::*;
+    if let Some(signal) = TICKET.get() {
+        return signal;
+    }
+    let saved = web_sys::window()
+        .and_then(|w| w.session_storage().ok().flatten())
+        .and_then(|s| s.get_item(TICKET_KEY).ok().flatten())
+        .unwrap_or_default();
+    let signal = RwSignal::new(saved);
+    TICKET.set(Some(signal));
+    signal
+}
+
+pub fn set_ticket(text: &str) {
+    use leptos::prelude::*;
+    let text: String = text
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(200)
+        .collect();
+    if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
+        let _ = if text.is_empty() {
+            storage.remove_item(TICKET_KEY)
+        } else {
+            storage.set_item(TICKET_KEY, &text)
+        };
+    }
+    ticket().set(text);
 }
 
 /// A client-chosen command id (D10), unique enough for retries.

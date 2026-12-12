@@ -10,6 +10,10 @@ cleanup daily; the current and previous months are never dropped.
 Hosts are never removed by retention: a host whose last report is dropped
 keeps its existence and "last seen" date, with an *unknown* state.
 
+The audit log (`regency_audit_YYYYMM`) has its own setting,
+`audit_retention_months` (default 13, Settings → *Audit log*), with the
+same guards.
+
 ## What to back up
 
 | Data | Where | Back up? |

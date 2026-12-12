@@ -1,5 +1,5 @@
-//! In-memory copies of what the scheduler reads (D8: schedules, catalog,
-//! policies), each following its database's `_changes`.
+//! In-memory copies of what the scheduler reads (D8: schedules and host
+//! pauses (D45), catalog, policies), each following its database's `_changes`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -8,10 +8,11 @@ use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
     AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, HostDef,
-    PolicyDoc, Schedule,
+    HostPause, PolicyDoc, Schedule,
 };
 use regencylib::policy::Authorizer;
 use regencylib::telemetry::Health;
+use regent_sdk::task::Mode;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -19,6 +20,8 @@ use tracing::warn;
 struct Inner {
     /// schedule id → (schedule, CouchDB `_rev`)
     schedules: HashMap<String, (Schedule, String)>,
+    /// D45: host id → pause (also in `regency_schedules`).
+    pauses: HashMap<String, HostPause>,
     catalog: HashMap<String, CatalogItem>,
     policies: HashMap<String, PolicyDoc>,
 }
@@ -83,6 +86,15 @@ impl State {
         let mut inner = self.inner.write().expect("state lock");
         match db {
             DB_ORDERS => {
+                if let Some(host_id) = change.id.strip_prefix("pause:") {
+                    inner.pauses.remove(host_id);
+                    if !change.deleted
+                        && let Some(pause) = parse::<HostPause>(&change)
+                    {
+                        inner.pauses.insert(host_id.to_string(), pause);
+                    }
+                    return;
+                }
                 let Some(schedule_id) = change.id.strip_prefix("schedule:") else {
                     return;
                 };
@@ -131,6 +143,22 @@ impl State {
             .schedules
             .values()
             .cloned()
+            .collect()
+    }
+
+    /// D45: the pauses holding now, for a pausable Apply (empty otherwise).
+    pub fn pauses_for(&self, mode: Mode, ignore_pause: bool) -> HashMap<String, HostPause> {
+        if mode != Mode::Apply || ignore_pause {
+            return HashMap::new();
+        }
+        let now = chrono::Utc::now();
+        self.inner
+            .read()
+            .expect("state lock")
+            .pauses
+            .iter()
+            .filter(|(_, pause)| pause.is_active(now))
+            .map(|(host, pause)| (host.clone(), pause.clone()))
             .collect()
     }
 

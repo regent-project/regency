@@ -159,6 +159,9 @@ pub struct Frame<'a> {
     pub repl: Option<&'a crate::repl::ReplFrame>,
     /// D38: hosts with comments: an "i" badge at their upper-right corner.
     pub noted: &'a std::collections::HashSet<String>,
+    /// D45: hosts where Apply is paused: a pause badge at their upper-left
+    /// corner.
+    pub paused: &'a std::collections::HashSet<String>,
 }
 
 fn dash(pattern: &[f64]) -> JsValue {
@@ -799,6 +802,27 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             note_badge(ctx, palette, p.x + DOT * 0.85, p.y - DOT * 0.85, DOT * 0.6);
         }
     }
+    // D45: paused hosts, at every zoom (an emergency fix in progress)
+    for p in hosts.iter().filter(|p| f.paused.contains(&p.host_id)) {
+        pause_badge(ctx, palette, p.x - DOT * 0.85, p.y - DOT * 0.85, DOT * 0.6);
+    }
+}
+
+/// D45: the badge of a paused host: an amber disc with two bars, ringed in
+/// the canvas colour.
+fn pause_badge(ctx: &Ctx, palette: &Palette, x: f64, y: f64, r: f64) {
+    ctx.set_fill_style_str(&palette.canvas);
+    ctx.begin_path();
+    circle(ctx, x, y, r * 1.25);
+    ctx.fill();
+    ctx.set_fill_style_str("#f79009");
+    ctx.begin_path();
+    circle(ctx, x, y, r);
+    ctx.fill();
+    ctx.set_fill_style_str("#ffffff");
+    let (w, h) = (r * 0.28, r * 1.0);
+    ctx.fill_rect(x - r * 0.38, y - h / 2.0, w, h);
+    ctx.fill_rect(x + r * 0.1, y - h / 2.0, w, h);
 }
 
 /// D38: the badge of a host with comments: a disc in the link colour with

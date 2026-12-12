@@ -1430,6 +1430,7 @@ fn run_now(session: Session, message: Message, selector: api::HostSelector, job:
             pool: String::new(),
             ad_hoc_yaml: String::new(),
             confirm_concurrent: false,
+            confirm_paused: false,
             reason: String::new(),
         };
         let result = crate::team::run_now(session, request)

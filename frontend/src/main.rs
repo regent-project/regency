@@ -31,6 +31,7 @@ mod map;
 mod mfa;
 mod onboarding;
 mod pages;
+mod pause;
 mod prefs;
 mod repl;
 mod runs;
@@ -348,6 +349,7 @@ fn App() -> impl IntoView {
                     <team::TeamRunner />
                     <team::Presence />
                     <span class="spacer"></span>
+                    <ux::TicketChip />
                     <button class="icon-button round" title="Light / dark theme (kept in your profile)" aria-label="Light / dark theme"
                         on:click=move |_| prefs::toggle_theme(session, theme)>
                         {move || if theme.0.get() == "dark" {

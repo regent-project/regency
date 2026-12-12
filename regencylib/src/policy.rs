@@ -55,11 +55,11 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ),
     (
         "builtin-operator",
-        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
+        r#"permit(principal in Group::"operators", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"host.pause", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
     ),
     (
         "builtin-enforcer",
-        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"apply.unattended", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
+        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"host.pause", Action::"apply.unattended", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
     ),
     (
         "builtin-agent",
@@ -443,6 +443,8 @@ pub fn job_action(job: regent_sdk::task::Mode) -> &'static str {
 pub const APPLY_UNATTENDED: &str = "apply.unattended";
 pub const APPLY_REQUEST: &str = "apply.request";
 pub const FREEZE_BYPASS: &str = "freeze.bypass";
+/// D45
+pub const HOST_PAUSE: &str = "host.pause";
 
 #[cfg(test)]
 mod tests {

@@ -343,6 +343,7 @@ mod wire {
                 principal: "User::\"alice\"".to_string(),
                 timeout_sec: 120,
             }),
+            ignore_pause: false,
         }
     }
 

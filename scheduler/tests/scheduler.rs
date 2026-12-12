@@ -225,6 +225,7 @@ apply_partitions = 2
             mode: Mode::Apply,
             pool: None,
             repl: None,
+            ignore_pause: false,
         }),
     );
     publisher

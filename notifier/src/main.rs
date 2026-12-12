@@ -1,7 +1,8 @@
 //! regency notifier (D38): sends job failures, hosts turning non-compliant,
-//! failed or silent, pending certificates, Applies starting and Applies
-//! awaiting approval by e-mail, Slack, PagerDuty or webhook, as the
-//! fleet-wide notification rules (`regency_collab`) say.
+//! failed or silent, pending certificates, Applies starting, Applies
+//! awaiting approval and host pauses set or expiring (D45) by e-mail,
+//! Slack, PagerDuty or webhook, as the fleet-wide notification rules
+//! (`regency_collab`) say.
 //!
 //! Every replica follows the same CouchDB feeds (like api, D1) and detects
 //! the same events; an event is sent by the owner of its shard only
@@ -22,7 +23,9 @@ use clap::Parser;
 use regencylib::amqp::connect_retrying;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::hashing::bucket;
-use regencylib::model::{DB_CATALOG, DB_COLLAB, DB_STATE, JobDoc, jobs_db, month_offset};
+use regencylib::model::{
+    DB_CATALOG, DB_COLLAB, DB_ORDERS, DB_STATE, JobDoc, jobs_db, month_offset,
+};
 use regencylib::services::notifier::Config;
 use regencylib::shard::{self, ShardSpec, Watchdog};
 use regencylib::telemetry::{Health, counter, shutdown_signal};
@@ -175,6 +178,27 @@ async fn run(mut central: regencylib::central::Resolved<Config>) -> anyhow::Resu
         );
     }
     {
+        let (fleet, tx) = (fleet.clone(), events_tx.clone());
+        spawn_follow(
+            &couch,
+            DB_ORDERS,
+            &cancel,
+            &health,
+            move |change, live| {
+                let Some(host_id) = change.id.strip_prefix("pause:") else {
+                    return;
+                };
+                let events =
+                    fleet
+                        .lock()
+                        .expect("fleet")
+                        .pause_changed(host_id, parse(&change), live);
+                emit(&tx, events);
+            },
+            || {},
+        );
+    }
+    {
         let (fleet, batch) = (fleet.clone(), fleet.clone());
         spawn_follow(
             &couch,
@@ -321,7 +345,12 @@ async fn run(mut central: regencylib::central::Resolved<Config>) -> anyhow::Resu
                         }
                     }
                     _ = scan.tick() => {
-                        let events = fleet.lock().expect("fleet").offline_scan(Utc::now(), offline_after);
+                        let events = {
+                            let mut fleet = fleet.lock().expect("fleet");
+                            let mut events = fleet.offline_scan(Utc::now(), offline_after);
+                            events.extend(fleet.pause_scan(Utc::now()));
+                            events
+                        };
                         let owned = owned_rx.borrow().clone();
                         for event in events {
                             if !owned.contains(&bucket(&event.shard_key, shards)) {

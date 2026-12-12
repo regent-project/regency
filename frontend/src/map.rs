@@ -2475,6 +2475,12 @@ pub fn Map() -> impl IntoView {
                     .map(|(h, _)| h.clone())
                     .collect()
             });
+            let paused: std::collections::HashSet<String> = hosts.with_untracked(|h| {
+                h.values()
+                    .filter(|host| host.pause.is_some())
+                    .map(|host| host.host_id.clone())
+                    .collect()
+            });
             let draw = |layout: &Layout| {
                 // hosts picked on their own
                 let picked = picks.with_untracked(|p| {
@@ -2542,6 +2548,7 @@ pub fn Map() -> impl IntoView {
                             names,
                             repl: repl_now.as_ref(),
                             noted: &noted,
+                            paused: &paused,
                         };
                         if redraw && let Some(ctx) = context(&hosts_canvas) {
                             canvas::draw_hosts(&ctx, w, h, dpr, &palette, &frame);
@@ -2668,6 +2675,7 @@ pub fn Map() -> impl IntoView {
                 pool: String::new(),
                 ad_hoc_yaml: String::new(),
                 confirm_concurrent: false,
+                confirm_paused: false,
                 reason: String::new(),
             };
             let kept_id = request.command_id.clone();
@@ -3712,6 +3720,7 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
         <dl>
             {with_name.then(|| view! { <dt>"Host"</dt><dd><b>{host.host_id.clone()}</b></dd> })}
             <dt>"State"</dt><dd>{badge(host_state(&host).to_string())}</dd>
+            {crate::pause::lines(host.pause.as_ref())}
             <dt>"Assignments"</dt><dd>{assignments_line(&host)}{crate::pages::assignment_states(&host)}</dd>
             {crate::pages::engine_lines(&host)}
             {crate::pages::agent_lines(&host)}

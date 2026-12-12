@@ -69,6 +69,7 @@ fn run_now(session: Session, schedule: api::Schedule) {
             pool: schedule.pool.clone(),
             ad_hoc_yaml: String::new(),
             confirm_concurrent: false,
+            confirm_paused: false,
             reason: String::new(),
         };
         spawn_local(async move {

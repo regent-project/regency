@@ -15,7 +15,7 @@ action "read" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host, Source, Assignment, DesiredState, Schedule, Settings, Policy],
 };
-action "assess", "apply.unattended", "apply.request", "cancel", "host.delete", "host.approve_cert", "host.enroll", "repl.run", "repl.raw", "repl.read_raw" appliesTo {
+action "assess", "apply.unattended", "apply.request", "cancel", "host.delete", "host.approve_cert", "host.enroll", "host.pause", "repl.run", "repl.raw", "repl.read_raw" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Host],
 };

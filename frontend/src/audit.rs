@@ -42,6 +42,7 @@ fn csv(events: &[api::AuditEvent]) -> String {
         "detail",
         "address",
         "command_id",
+        "ticket",
     ]);
     for e in events {
         text.push_str(&ux::csv_line(&[
@@ -55,6 +56,7 @@ fn csv(events: &[api::AuditEvent]) -> String {
             e.detail.clone(),
             e.address.clone(),
             e.command_id.clone(),
+            e.ticket.clone(),
         ]));
     }
     text
@@ -136,7 +138,7 @@ pub fn AuditLog() -> impl IntoView {
                         <option value="failed">"Failed"</option>
                     </select>
                 </label>
-                {field("Search", "target, detail, address", text)}
+                {field("Search", "target, detail, address, ticket", text)}
                 <button class="primary" on:click=move |_| fetch(false)>"Search"</button>
             </div>
         </div>
@@ -154,7 +156,7 @@ pub fn AuditLog() -> impl IntoView {
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         <table class="audit">
             <thead><tr>
-                <th>"Time"</th><th>"Who"</th><th>"Action"</th><th>"Target"</th><th>"Outcome"</th><th>"Detail"</th><th>"From"</th>
+                <th>"Time"</th><th>"Who"</th><th>"Action"</th><th>"Target"</th><th>"Ticket"</th><th>"Outcome"</th><th>"Detail"</th><th>"From"</th>
             </tr></thead>
             <tbody>
                 <For each=move || events.get() key=|e| e.id.clone() let:event>
@@ -171,6 +173,7 @@ pub fn AuditLog() -> impl IntoView {
                             }}</td>
                         <td><code>{event.action.clone()}</code></td>
                         <td>{event.target.clone()}</td>
+                        <td>{event.ticket.clone()}</td>
                         <td><span class=outcome_class(&event.outcome)>{humanize(&event.outcome)}</span></td>
                         <td class="muted">{event.detail.clone()}
                             {(!event.before.is_empty() || !event.after.is_empty()).then(|| crate::ux::labelled_diff(

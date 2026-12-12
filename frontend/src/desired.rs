@@ -389,6 +389,7 @@ pub fn HostStateExplorer(
                 pool: String::new(),
                 ad_hoc_yaml: String::new(),
                 confirm_concurrent: false,
+                confirm_paused: false,
                 reason: String::new(),
             };
             let text = match crate::team::run_now(session, request).await {

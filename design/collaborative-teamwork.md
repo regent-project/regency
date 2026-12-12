@@ -12,12 +12,8 @@ it.
 
 ## Left to do
 
-1. **Saved views of the map** (live view): its display, label keys, find
-   box and selection live in the browser (localStorage), not in the URL,
-   so a view cannot be saved or shared yet. The saved-view types already
-   allow the `map` page.
-2. **A lab run** of the teamwork features at fleet scale (notifier with
-   real SMTP / Slack, approvals with several users).
+Moved to `open-decisions.md` (TODO-28 saved views of the map; the lab
+run is under "Decided, not done").
 
 ## Constraints (agreed)
 

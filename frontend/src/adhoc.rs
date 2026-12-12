@@ -326,6 +326,7 @@ pub fn AdHocDialog(
                     pool: String::new(),
                     ad_hoc_yaml: text.clone(),
                     confirm_concurrent: false,
+                    confirm_paused: false,
                     reason: String::new(),
                 };
                 match crate::team::run_now(session, request).await {

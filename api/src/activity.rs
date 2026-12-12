@@ -454,6 +454,7 @@ mod tests {
             before: None,
             after: None,
             kind: String::new(),
+            ticket: String::new(),
         }
     }
 

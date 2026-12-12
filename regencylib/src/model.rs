@@ -1014,6 +1014,13 @@ impl HostDoc {
 /// The single settings document of `regency_settings`.
 pub const SETTINGS_DOC_ID: &str = "settings:global";
 pub const DEFAULT_RETENTION_MONTHS: i64 = 3;
+/// D44: months of audit log kept (`regency_audit_YYYYMM`), apart from
+/// `retention_months`.
+pub const AUDIT_RETENTION_MONTHS_KEY: &str = "audit_retention_months";
+pub const DEFAULT_AUDIT_RETENTION_MONTHS: i64 = 13;
+/// D44: commands that change the fleet or the configuration need a
+/// `ticket` (change reference).
+pub const REQUIRE_TICKET_KEY: &str = "require_ticket";
 /// D25: public URL of the agent gateway shown to regops agents (`https://…`);
 /// absent or empty = the web client's host and the agent gateway's port.
 pub const AGENT_GATEWAY_URL_KEY: &str = "agent_gateway_url";
@@ -1044,6 +1051,10 @@ impl SettingsDoc {
                     serde_json::Value::from(DEFAULT_RETENTION_MONTHS),
                 ),
                 (
+                    AUDIT_RETENTION_MONTHS_KEY.to_string(),
+                    serde_json::Value::from(DEFAULT_AUDIT_RETENTION_MONTHS),
+                ),
+                (
                     RUN_LOG_MAX_BYTES_KEY.to_string(),
                     serde_json::Value::from(DEFAULT_RUN_LOG_MAX_BYTES),
                 ),
@@ -1070,6 +1081,23 @@ impl SettingsDoc {
             .get(crate::repl::SETTING_OUTPUT_MAX_BYTES)
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(crate::repl::DEFAULT_OUTPUT_MAX_BYTES)
+    }
+
+    /// D44: absent = the default; `None` if set but not an integer (no
+    /// drop then, like `retention_months`).
+    pub fn audit_retention_months(&self) -> Option<i64> {
+        match self.values.get(AUDIT_RETENTION_MONTHS_KEY) {
+            None => Some(DEFAULT_AUDIT_RETENTION_MONTHS),
+            Some(value) => value.as_i64(),
+        }
+    }
+
+    /// D44
+    pub fn require_ticket(&self) -> bool {
+        self.values
+            .get(REQUIRE_TICKET_KEY)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
     }
 
     /// `None` if absent or not an integer (D8 guard: no drop then).
@@ -1175,6 +1203,48 @@ pub fn normalize_revocation(
     Some(Ok(serde_json::Value::from(
         out.into_iter().collect::<Vec<_>>(),
     )))
+}
+
+// ---------------------------------------------------------------- pauses (D45)
+
+pub fn pause_doc_id(host_id: &str) -> String {
+    format!("pause:{host_id}")
+}
+
+/// D45: Apply paused on a host (`puppet agent --disable`), in
+/// `regency_schedules` next to the schedules it overrides (read by the
+/// scheduler, api and the notifier; also for hosts never run). Resuming
+/// deletes it; past `until` it no longer counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostPause {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub host_id: String,
+    pub reason: String,
+    /// Principal who paused it (stamped by api).
+    pub by: String,
+    pub since: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl HostPause {
+    pub const KIND: &'static str = "pause";
+    /// Longest reason kept.
+    pub const MAX_REASON: usize = 500;
+
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
+
+    /// e.g. `paused by User::"alice" until 2026-12-12 10:00 UTC: disk full`.
+    pub fn describe(&self) -> String {
+        let until = match self.until {
+            Some(until) => format!(" until {}", until.format("%Y-%m-%d %H:%M UTC")),
+            None => String::new(),
+        };
+        format!("host paused by {}{until}: {}", self.by, self.reason)
+    }
 }
 
 // ---------------------------------------------------------------- schedules (D16)
@@ -1941,6 +2011,9 @@ pub struct AuditEvent {
     /// empty in entries written before.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// D44: the change reference given with the command.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 //! What the notifier follows (`_changes` of `regency_state`, the catalog,
-//! `regency_collab` and the jobs databases) and the events it
-//! detects in it (D38). Pure logic: no I/O.
+//! the host pauses of `regency_schedules`, `regency_collab` and the jobs
+//! databases) and the events it detects in it (D38). Pure logic: no I/O.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use regencylib::collab::{ApprovalDoc, ApprovalStatus, EventKind, SubscriptionDoc};
 use regencylib::labels::{HostLabels, LabelSelector};
 use regencylib::messages::JobState;
-use regencylib::model::{AssignmentDef, CatalogBody, CatalogItem, HostDef, HostDoc, JobDoc};
+use regencylib::model::{
+    AssignmentDef, CatalogBody, CatalogItem, HostDef, HostDoc, HostPause, JobDoc,
+};
 use regencylib::selector::assignments_of;
 use regent_sdk::task::Mode;
 
@@ -70,7 +72,14 @@ pub struct Fleet {
     sent_applies: Remembered,
     /// host → `last_seen` it was reported offline at
     offline: HashMap<String, DateTime<Utc>>,
+    /// D45: host id → pause
+    pauses: HashMap<String, HostPause>,
+    sent_expiries: Remembered,
 }
+
+/// D45: how late an expired pause is still told (a notifier started after
+/// it does not tell old ones).
+const EXPIRY_GRACE_MINUTES: i64 = 5;
 
 fn compliance_kind(compliance: &str) -> Option<EventKind> {
     match compliance {
@@ -308,6 +317,73 @@ impl Fleet {
         }]
     }
 
+    /// D45: a pause set (told when `live`) or removed.
+    pub fn pause_changed(
+        &mut self,
+        host_id: &str,
+        doc: Option<HostPause>,
+        live: bool,
+    ) -> Vec<Event> {
+        let Some(pause) = doc else {
+            self.pauses.remove(host_id);
+            return Vec::new();
+        };
+        let before = self.pauses.insert(host_id.to_string(), pause.clone());
+        if !live || before.is_some_and(|b| b.since == pause.since) {
+            return Vec::new();
+        }
+        let until = match pause.until {
+            Some(until) => format!(" until {}", until.format("%Y-%m-%d %H:%M UTC")),
+            None => " until resumed".to_string(),
+        };
+        vec![Event {
+            kind: EventKind::HostPaused,
+            host_id: host_id.to_string(),
+            hosts: vec![host_id.to_string()],
+            key: format!("host_paused:{host_id}:{}", pause.since.timestamp()),
+            shard_key: host_id.to_string(),
+            at: pause.since,
+            line: format!(
+                "{host_id}: Apply paused by {}{until}: {}",
+                principal_name(&pause.by),
+                pause.reason
+            ),
+            job_id: String::new(),
+        }]
+    }
+
+    /// D45: pauses whose end just passed (once each).
+    pub fn pause_scan(&mut self, now: DateTime<Utc>) -> Vec<Event> {
+        let mut events = Vec::new();
+        for (host_id, pause) in &self.pauses {
+            let Some(until) = pause.until else {
+                continue;
+            };
+            if until > now || now - until > chrono::Duration::minutes(EXPIRY_GRACE_MINUTES) {
+                continue;
+            }
+            let key = format!("pause_expired:{host_id}:{}", until.timestamp());
+            if !self.sent_expiries.insert(key.clone()) {
+                continue;
+            }
+            events.push(Event {
+                kind: EventKind::PauseExpired,
+                host_id: host_id.clone(),
+                hosts: vec![host_id.clone()],
+                key,
+                shard_key: host_id.clone(),
+                at: until,
+                line: format!(
+                    "{host_id}: pause by {} ended, scheduled Applies run again (it was: {})",
+                    principal_name(&pause.by),
+                    pause.reason
+                ),
+                job_id: String::new(),
+            });
+        }
+        events
+    }
+
     /// Agent-based hosts silent for `after` (once per silence).
     pub fn offline_scan(&mut self, now: DateTime<Utc>, after: chrono::Duration) -> Vec<Event> {
         let mut events = Vec::new();
@@ -531,5 +607,41 @@ mod tests {
         let hour = chrono::Duration::hours(1);
         assert_eq!(fleet.offline_scan(Utc::now(), hour).len(), 1);
         assert!(fleet.offline_scan(Utc::now(), hour).is_empty());
+    }
+
+    #[test]
+    fn pauses_are_told_when_set_and_when_they_expire() {
+        let mut fleet = Fleet::default();
+        let now = Utc::now();
+        let pause = HostPause {
+            kind: HostPause::KIND.to_string(),
+            host_id: "web-01".to_string(),
+            reason: "hotfix".to_string(),
+            by: "User::\"alice\"".to_string(),
+            since: now,
+            until: Some(now + chrono::Duration::minutes(30)),
+        };
+        assert!(
+            fleet
+                .pause_changed("web-01", Some(pause.clone()), false)
+                .is_empty()
+        );
+        let mut again = pause.clone();
+        again.since = now + chrono::Duration::seconds(1);
+        let events = fleet.pause_changed("web-01", Some(again), true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::HostPaused);
+        assert!(fleet.pause_scan(now).is_empty());
+        let later = now + chrono::Duration::minutes(31);
+        let expired = fleet.pause_scan(later);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].kind, EventKind::PauseExpired);
+        assert!(fleet.pause_scan(later).is_empty());
+        assert!(
+            fleet
+                .pause_scan(now + chrono::Duration::hours(2))
+                .is_empty()
+        );
+        assert!(fleet.pause_changed("web-01", None, true).is_empty());
     }
 }

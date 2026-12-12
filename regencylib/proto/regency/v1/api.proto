@@ -54,6 +54,8 @@ service Regency {
   rpc ListReports(ListReportsRequest) returns (ListReportsResponse);
   rpc GetReport(GetReportRequest) returns (GetReportResponse);
   rpc ListSchedules(ListSchedulesRequest) returns (ListSchedulesResponse);
+  // D45: hosts where Apply is paused now (those the caller may read)
+  rpc ListPauses(ListPausesRequest) returns (ListPausesResponse);
   rpc ListCatalog(ListCatalogRequest) returns (ListCatalogResponse);
   rpc GetEffectiveState(GetEffectiveStateRequest) returns (GetEffectiveStateResponse);
   // D27: the final state of a stack of desired states (an assignment being
@@ -74,6 +76,9 @@ service Regency {
   rpc DeleteSchedule(DeleteScheduleRequest) returns (Accepted);
   rpc SetSettings(SetSettingsRequest) returns (Accepted);
   rpc DeleteHost(DeleteHostRequest) returns (Accepted);
+  // D45: pause / resume Apply on a host (Cedar action host.pause)
+  rpc PauseHost(PauseHostRequest) returns (Accepted);
+  rpc ResumeHost(ResumeHostRequest) returns (Accepted);
   rpc ApproveCertificate(ApproveCertificateRequest) returns (Accepted);
   rpc UpsertCatalogItem(UpsertCatalogItemRequest) returns (Accepted);
   rpc DeleteCatalogItem(DeleteCatalogItemRequest) returns (Accepted);
@@ -238,6 +243,9 @@ message AuditEvent {
   string before = 11;
   string after = 12;
   string kind = 13;  // D54: the principal's kind, empty in older entries
+  // D44: the change reference given with the command (request metadata
+  // `regency-ticket`, sent with any command RPC)
+  string ticket = 14;
 }
 
 message ListAuditEventsResponse {
@@ -371,6 +379,23 @@ message HostSummary {
   // D33: assignments selecting the host but bound to another engine: never
   // run on it, shown greyed (not in `assignments`).
   repeated string incompatible_assignments = 33;
+  // D45: Apply paused on the host (unset = not paused).
+  HostPauseInfo pause = 34;
+}
+
+// D45: why and until when Apply is paused on a host.
+message HostPauseInfo {
+  string reason = 1;
+  string by = 2;          // principal
+  int64 since = 3;        // Unix ms
+  int64 until = 4;        // Unix ms, 0 = until resumed
+  string host_id = 5;     // set by ListPauses
+}
+
+message ListPausesRequest {}
+
+message ListPausesResponse {
+  repeated HostPauseInfo pauses = 1;
 }
 
 // D30: a host's state for one assignment.
@@ -748,6 +773,10 @@ message RunNowRequest {
   bool confirm_concurrent = 7;
   // D38: why, shown to approvers during a change freeze
   string reason = 8;
+  // D45: an Apply on paused hosts is refused (FAILED_PRECONDITION,
+  // "host paused: …") unless the caller confirms it (needs host.pause on
+  // them); it then runs there anyway
+  bool confirm_paused = 9;
 }
 
 message CancelJobRequest {
@@ -772,6 +801,18 @@ message SetSettingsRequest {
 }
 
 message DeleteHostRequest {
+  string command_id = 1;
+  string host_id = 2;
+}
+
+message PauseHostRequest {
+  string command_id = 1;
+  string host_id = 2;
+  string reason = 3;   // required
+  int64 until = 4;     // Unix ms; 0 = until resumed
+}
+
+message ResumeHostRequest {
   string command_id = 1;
   string host_id = 2;
 }

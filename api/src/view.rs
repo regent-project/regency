@@ -13,9 +13,9 @@ use chrono::Utc;
 use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
-    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_POLICIES, DB_SETTINGS,
-    DB_STATE, DB_USERS, HostDef, HostDoc, JobDoc, PolicyDoc, Preferences, ProfileDoc,
-    SourceHeadDoc, UserDoc, jobs_db, month_offset,
+    AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_ORDERS, DB_POLICIES,
+    DB_SETTINGS, DB_STATE, DB_USERS, HostDef, HostDoc, HostPause, JobDoc, PolicyDoc, Preferences,
+    ProfileDoc, SourceHeadDoc, UserDoc, jobs_db, month_offset,
 };
 use regencylib::policy::Authorizer;
 use regencylib::selector::{DefaultPools, HostSelector, conflicting_hosts, resolve};
@@ -71,6 +71,8 @@ pub struct View {
     pub collab: crate::collab::CollabStore,
     /// D39: the settings document, for sign-in rules.
     settings: RwLock<regencylib::model::SettingsDoc>,
+    /// D45: host id → pause (from `regency_schedules`).
+    pauses: RwLock<HashMap<String, HostPause>>,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(change: &Change) -> Option<T> {
@@ -108,6 +110,7 @@ impl View {
             job_changes: broadcast::channel(16384).0,
             collab: Default::default(),
             settings: RwLock::default(),
+            pauses: RwLock::default(),
         })
     }
 
@@ -119,6 +122,7 @@ impl View {
             (DB_POLICIES, "policies"),
             (DB_COLLAB, "collab"),
             (DB_SETTINGS, "settings"),
+            (DB_ORDERS, "pauses"),
         ] {
             health.register(check);
             let (view, health, cancel) = (self.clone(), health.clone(), cancel.clone());
@@ -278,6 +282,25 @@ impl View {
                 };
                 *self.settings.write().expect("settings") = settings;
             }
+            DB_ORDERS => {
+                let Some(host_id) = change.id.strip_prefix("pause:") else {
+                    return;
+                };
+                {
+                    let mut pauses = self.pauses.write().expect("pauses");
+                    pauses.remove(host_id);
+                    if !change.deleted
+                        && let Some(pause) = parse::<HostPause>(&change)
+                    {
+                        pauses.insert(host_id.to_string(), pause);
+                    }
+                }
+                // live views show the pause with the host's summary
+                let doc = self.hosts.read().expect("hosts").get(host_id).cloned();
+                if let Some(doc) = doc {
+                    let _ = self.host_changes.send(HostChange::Upsert(Box::new(doc)));
+                }
+            }
             DB_POLICIES => {
                 let mut policies = self.policies.write().expect("policies");
                 policies.remove(&change.id);
@@ -359,6 +382,11 @@ impl View {
         regencylib::identity::IdentitySettings::from_doc(&self.settings.read().expect("settings"))
     }
 
+    /// D44
+    pub fn require_ticket(&self) -> bool {
+        self.settings.read().expect("settings").require_ticket()
+    }
+
     pub fn user(&self, name: &str) -> Option<UserDoc> {
         self.users.read().expect("users").get(name).cloned()
     }
@@ -429,6 +457,28 @@ impl View {
 
     /// Labels, conflict flag and effective desired state (every assignment
     /// selecting it, D29) of a host, from the catalog (D11, D23).
+    /// D45: the host's pause, if it holds now.
+    pub fn pause_of(&self, host_id: &str) -> Option<HostPause> {
+        self.pauses
+            .read()
+            .expect("pauses")
+            .get(host_id)
+            .filter(|pause| pause.is_active(Utc::now()))
+            .cloned()
+    }
+
+    /// D45: every pause holding now.
+    pub fn pauses(&self) -> Vec<HostPause> {
+        let now = Utc::now();
+        self.pauses
+            .read()
+            .expect("pauses")
+            .values()
+            .filter(|pause| pause.is_active(now))
+            .cloned()
+            .collect()
+    }
+
     pub fn host_meta(&self, host_id: &str) -> crate::convert::HostMeta {
         let report = self
             .hosts
@@ -508,6 +558,7 @@ impl View {
             agent,
             engine,
             incompatible,
+            pause: self.pause_of(host_id),
         }
     }
 

@@ -11,7 +11,7 @@
 //! | `regency_agent_gateway` | reads settings (deny list), state (pins) |
 //! | `regency_sourcesync` | reads catalog |
 //! | `regency_runner` | reads config, settings (run log limit, D24) |
-//! | `regency_notifier` | reads collab (subscriptions), state, catalog, settings, jobs (D38) |
+//! | `regency_notifier` | reads collab (subscriptions), schedules (pauses, D45), state, catalog, settings, jobs (D38) |
 //!
 //! Every service role also reads `regency_config` (D21).
 
@@ -35,7 +35,7 @@ pub const ROLE_NOTIFIER: &str = "regency_notifier";
 pub fn reader_roles(db: &str) -> Vec<&'static str> {
     match db {
         DB_SETTINGS => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_RUNNER, ROLE_NOTIFIER],
-        DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API],
+        DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API, ROLE_NOTIFIER],
         DB_USERS => vec![ROLE_API],
         DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER],
         DB_CATALOG => vec![ROLE_SCHEDULER, ROLE_API, ROLE_SOURCESYNC, ROLE_NOTIFIER],

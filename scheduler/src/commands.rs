@@ -76,6 +76,8 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
             ttl: None,
             key: &key,
             progress: &|| {},
+            pauses: state.pauses_for(run.mode, run.ignore_pause),
+            ignore_pause: run.ignore_pause,
         };
         match dispatcher.dispatch(&resolution.targets, &plan).await {
             Ok(published) => {

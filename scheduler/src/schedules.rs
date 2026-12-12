@@ -188,6 +188,8 @@ async fn fire(
         ttl: Some(ttl),
         key: &key,
         progress: &|| watchdog.tick(),
+        pauses: state.pauses_for(schedule.mode, false),
+        ignore_pause: false,
     };
     let published = dispatcher.dispatch(&targets, &plan).await?;
     info!(published, ttl_ms = ttl.as_millis() as u64, "slot fired");

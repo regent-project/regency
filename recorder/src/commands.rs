@@ -11,9 +11,10 @@ use regencylib::couch::{Couch, CouchError};
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
     AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_CONFIG, DB_ORDERS,
-    DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS, HostDoc, JOBS_PREFIX, MfaChange, OUTCOMES_PREFIX,
-    SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc, SourceKind, SourceRevision, Stored, UserDoc,
-    host_doc_id, policy_doc_id, profile_doc_id, schedule_doc_id, source_head_doc_id, user_doc_id,
+    DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS, HostDoc, HostPause, JOBS_PREFIX, MfaChange,
+    OUTCOMES_PREFIX, SETTINGS_DOC_ID, SettingsDoc, SourceHeadDoc, SourceKind, SourceRevision,
+    Stored, UserDoc, host_doc_id, pause_doc_id, policy_doc_id, profile_doc_id, schedule_doc_id,
+    source_head_doc_id, user_doc_id,
 };
 use regencylib::policy::{Authorizer, Principal};
 use regencylib::validate::reject_inline_secrets;
@@ -180,6 +181,15 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             if key == "retention_months" && value.as_i64().is_none_or(|months| months < 1) {
                 return refuse("retention_months must be an integer >= 1");
             }
+            // D44
+            if key == regencylib::model::AUDIT_RETENTION_MONTHS_KEY
+                && value.as_i64().is_none_or(|months| months < 1)
+            {
+                return refuse("audit_retention_months must be an integer >= 1");
+            }
+            if key == regencylib::model::REQUIRE_TICKET_KEY && !value.is_boolean() {
+                return refuse("require_ticket must be true or false");
+            }
             if key == regencylib::model::RUN_LOG_MAX_BYTES_KEY && value.as_u64().is_none() {
                 return refuse("run_log_max_bytes must be an integer >= 0 (0 = no log kept)");
             }
@@ -197,6 +207,25 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             info!(setting = %command_key(command), "setting changed");
         }
         CommandBody::HostDelete { host_id } => delete_host(couch, host_id).await?,
+        CommandBody::HostPause(pause) => {
+            if pause.host_id.is_empty() || pause.reason.trim().is_empty() {
+                return refuse("a pause needs a host and a reason");
+            }
+            if pause.reason.chars().count() > HostPause::MAX_REASON {
+                return refuse(format!(
+                    "a pause reason is at most {} characters",
+                    HostPause::MAX_REASON
+                ));
+            }
+            if put_if_changed(couch, DB_ORDERS, &pause_doc_id(&pause.host_id), pause).await? {
+                info!(host_id = %pause.host_id, until = ?pause.until, "host paused");
+            }
+        }
+        CommandBody::HostResume { host_id } => {
+            if delete_doc(couch, DB_ORDERS, &pause_doc_id(host_id)).await? {
+                info!(host_id = %host_id, "host resumed");
+            }
+        }
         CommandBody::HostCertPending {
             host_id,
             fingerprint,
@@ -677,6 +706,7 @@ async fn delete_host(couch: &Couch, host_id: &str) -> Result<(), CouchError> {
         }
     }
     delete_doc(couch, DB_STATE, &host_doc_id(host_id)).await?;
+    delete_doc(couch, DB_ORDERS, &pause_doc_id(host_id)).await?;
     info!(host_id, removed, "host deleted");
     Ok(())
 }
