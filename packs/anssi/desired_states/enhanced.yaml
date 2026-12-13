@@ -1,0 +1,18 @@
+# ANSSI-BP-028 v2.0, level enhanced (stack it on intermediary): R10 (no module loading after boot:
+# load every module the host needs at boot first), R36 (umask 077 for users). Not automated: R1, R7,
+# R29, R37, R38, R45, R64, R71, R73 (see ops/auditd-* for auditd itself).
+Attributes:
+  - Name: anssi-R10-modules-disabled
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/62-regent-anssi-enhanced.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.modules_disabled = 1"
+  - Name: anssi-R36-umask
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/login.defs
+      State: !Present
+        Create: true
+      Line: !Raw "UMASK 077"

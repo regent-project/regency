@@ -24,6 +24,25 @@ async fn put<T: serde::Serialize>(couch: &Couch, db: &str, id: &str, doc: T) {
     couch.put(db, &Stored::new(id, doc)).await.unwrap();
 }
 
+/// The hosts of `origin`'s tasks published within `seconds`.
+async fn tasks_of(tasks: &mut lapin::Consumer, origin: &str, seconds: u64) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let mut seen = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(delivery))) =
+            tokio::time::timeout(Duration::from_secs(2), tasks.next()).await
+        else {
+            continue;
+        };
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        let envelope = TaskEnvelope::from_bytes(&delivery.data).unwrap();
+        if envelope.header.origin == origin {
+            seen.push(envelope.header.host_id.clone());
+        }
+    }
+    seen
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker"]
 async fn scheduler_fires_schedules_and_runs() {
@@ -50,6 +69,7 @@ async fn scheduler_fires_schedules_and_runs() {
         poll_interval_sec: 300,
         credentials: None,
         sync: Default::default(),
+        collector: None,
     }));
     let hostdef = item(CatalogBody::Hostdef(HostDef {
         source_id: source.clone(),
@@ -62,6 +82,7 @@ async fn scheduler_fires_schedules_and_runs() {
         labels: BTreeMap::from([("role".to_string(), "web".to_string())]),
         pool: Some(pool.clone()),
         engine: regent_sdk::engine::EngineKind::Embedded,
+        collected_sources: Vec::new(),
     }));
     let state = item(CatalogBody::DesiredState(DesiredStateDef {
         source_id: source.clone(),
@@ -75,6 +96,7 @@ async fn scheduler_fires_schedules_and_runs() {
         selector: regencylib::labels::LabelSelector::parse(r#"{role="web"}"#).unwrap(),
         priority: 0,
         desired_states: vec![format!("{source}/base")],
+        exclude: Vec::new(),
     }));
     for doc in [&source_item, &hostdef, &state, &assignment] {
         put(&couch, DB_CATALOG, &doc.doc_id(), doc).await;
@@ -89,6 +111,7 @@ async fn scheduler_fires_schedules_and_runs() {
         author_groups: vec![],
         enabled: true,
         source: None,
+        waves: None,
     };
     let allowed = unique("o");
     let denied = unique("o");
@@ -228,6 +251,8 @@ apply_partitions = 2
             pool: None,
             repl: None,
             ignore_pause: false,
+            waves: None,
+            author_groups: Vec::new(),
         }),
     );
     publisher
@@ -267,6 +292,65 @@ apply_partitions = 2
         }
     }
     assert!(saw_run, "run command not expanded");
+
+    // D59: a run in waves of one host: the second host only once the
+    // first one's job completed
+    let second = format!("{host}-b");
+    let second_def = item(CatalogBody::Hostdef(HostDef {
+        host_id: second.clone(),
+        builder: ManagedHostBuilder::new(
+            &second,
+            "localhost",
+            Some(Connection::Localhost(TargetUser::current_user())),
+        ),
+        ..match &hostdef.body {
+            CatalogBody::Hostdef(def) => def.clone(),
+            _ => unreachable!(),
+        }
+    }));
+    put(&couch, DB_CATALOG, &second_def.doc_id(), &second_def).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let jobs = jobs_db(&month_of(chrono::Utc::now()));
+    regencylib::databases::ensure(&couch, &jobs).await.unwrap();
+    let rollout_id = unique("cmd");
+    let command = Command::new(
+        rollout_id.clone(),
+        "User::\"admin\"",
+        CommandBody::Run(RunCommand {
+            selector: HostSelector::hosts([host.clone(), second.clone()]),
+            ad_hoc: None,
+            mode: Mode::Apply,
+            pool: None,
+            repl: None,
+            ignore_pause: false,
+            waves: Some(regencylib::rollout::WavePlan::with_sizes("1").unwrap()),
+            author_groups: Vec::new(),
+        }),
+    );
+    publisher
+        .publish_json(EX_COMMANDS, "run", &command.to_bytes().unwrap())
+        .await
+        .unwrap();
+    let first_wave = tasks_of(&mut tasks, &rollout_id, 15).await;
+    assert_eq!(first_wave, vec![host.clone()], "one host first");
+    let job_id = run_key(&rollout_id, &host, Some(&format!("{source}/web")));
+    let mut job = JobDoc::from_event(&LifecycleEvent::new(
+        &job_id,
+        JobState::Completed,
+        command.issued_at,
+        &rollout_id,
+        &host,
+        Mode::Apply,
+    ));
+    job.result = Some(HostState {
+        compliance: "remediated".to_string(),
+        items: Vec::new(),
+        error: None,
+    });
+    put(&couch, &jobs, &job_doc_id(&job_id), &job).await;
+    let second_wave = tasks_of(&mut tasks, &rollout_id, 30).await;
+    assert_eq!(second_wave, vec![second.clone()], "then the next wave");
+
     child.kill().await.unwrap();
     for q in [
         topology::assess_queue(&pool),

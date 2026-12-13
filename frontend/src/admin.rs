@@ -29,6 +29,10 @@ const ROLE_GROUPS: &[(&str, &str)] = &[
         "agents",
         "read, Assess, Apply only as a request waiting for approval (AI agents)",
     ),
+    (
+        "auditors",
+        "read, the audit log and the compliance evidence export",
+    ),
     ("admins", "everything"),
 ];
 

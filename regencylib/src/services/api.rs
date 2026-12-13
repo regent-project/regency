@@ -132,6 +132,11 @@ pub struct ApiSection {
     /// D24: live updates kept in memory per job (older ones are dropped).
     #[serde(default = "default_live_job_entries")]
     pub live_job_entries: usize,
+    /// D60: on start, read `regency.auth` back this far (sign-in failures
+    /// and used codes seen by the other replicas); keep it at least
+    /// `login_lockout_minutes`.
+    #[serde(default = "default_auth_lookback")]
+    pub auth_lookback_sec: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -170,6 +175,9 @@ fn default_live_lookback() -> u64 {
 }
 fn default_live_job_entries() -> usize {
     5000
+}
+fn default_auth_lookback() -> u64 {
+    86_400
 }
 fn default_username_claim() -> String {
     "preferred_username".to_string()

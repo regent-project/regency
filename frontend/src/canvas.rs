@@ -783,8 +783,9 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     }
 
     // names, in map units like the dots (they grow and shrink with them),
-    // in full; shown once readable
-    if f.names && NAME_FONT * vp.k >= 7.0 {
+    // in full; shown once readable (D57: from the zoom the user chose)
+    let drawing = crate::prefs::map_drawing();
+    if f.names && NAME_FONT * vp.k >= drawing.names_px {
         ctx.set_fill_style_str(&palette.muted);
         ctx.set_font(&format!("{NAME_FONT}px system-ui, sans-serif"));
         ctx.set_text_align("center");
@@ -792,18 +793,21 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             let _ = ctx.fill_text(&p.host_id, p.x, p.y + DOT + 1.0 + NAME_FONT);
         }
         // D33: the engine badge at the lower-right corner, from the same zoom
-        for p in &hosts {
+        for p in hosts.iter().filter(|_| drawing.engine_badges) {
             engine_badge(ctx, p.badge, p.x + DOT * 0.85, p.y + DOT * 0.85, DOT * 0.55);
         }
     }
     // D38: commented hosts, at every zoom (a note is for whoever looks)
-    if !f.noted.is_empty() {
+    if !f.noted.is_empty() && drawing.comment_badges {
         for p in hosts.iter().filter(|p| f.noted.contains(&p.host_id)) {
             note_badge(ctx, palette, p.x + DOT * 0.85, p.y - DOT * 0.85, DOT * 0.6);
         }
     }
     // D45: paused hosts, at every zoom (an emergency fix in progress)
-    for p in hosts.iter().filter(|p| f.paused.contains(&p.host_id)) {
+    for p in hosts
+        .iter()
+        .filter(|p| drawing.pause_badges && f.paused.contains(&p.host_id))
+    {
         pause_badge(ctx, palette, p.x - DOT * 0.85, p.y - DOT * 0.85, DOT * 0.6);
     }
 }
@@ -995,14 +999,15 @@ fn draw_frozen(
         }
         ctx.stroke();
     }
-    if f.names && NAME_FONT * vp.k >= 7.0 {
+    let drawing = crate::prefs::map_drawing();
+    if f.names && NAME_FONT * vp.k >= drawing.names_px {
         ctx.set_fill_style_str(&palette.muted);
         ctx.set_font(&format!("{NAME_FONT}px system-ui, sans-serif"));
         ctx.set_text_align("center");
         for p in &hosts {
             let _ = ctx.fill_text(&p.host_id, p.x, p.y + DOT + 1.0 + NAME_FONT);
         }
-        for p in &hosts {
+        for p in hosts.iter().filter(|_| drawing.engine_badges) {
             engine_badge(ctx, p.badge, p.x + DOT * 0.85, p.y + DOT * 0.85, DOT * 0.55);
         }
     }

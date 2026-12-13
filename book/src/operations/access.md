@@ -8,6 +8,7 @@
 | API tokens | programs (CI, scripts); belong to a service account |
 | OIDC (one or more providers) | people through your SSO (Keycloak, Entra ID, Google, Authentik…), programs with client credentials |
 | LDAP / Active Directory | people in your directory, without a local account |
+| SCIM provisioning | accounts and groups pushed by your identity provider (see below); they sign in through OIDC or LDAP |
 | bootstrap admin | the first login and break-glass access |
 
 The **bootstrap admin** (`admin`) is created at first start with the
@@ -67,7 +68,7 @@ Also in **Settings → Sign-in and accounts**, for local accounts:
 
 | Setting | Default | Effect |
 |---|---|---|
-| Failed sign-ins before lockout | 10 (0 = never) | a name with that many failed sign-ins is refused for the lockout duration, even with the right password (counted by each api replica) |
+| Failed sign-ins before lockout | 10 (0 = never) | a name with that many failed sign-ins is refused for the lockout duration, even with the right password |
 | Lockout duration | 15 min | |
 | Password maximum age | 0 (never) | older passwords must be changed at the next sign-in |
 | Previous passwords that cannot be reused | 0 | up to 24 |
@@ -79,6 +80,24 @@ authentication is required and missing, signing in leads to the Profile
 page only: nothing else works until the password is changed or the
 second factor set up. The bootstrap admin's password set at installation
 never expires.
+
+Failed sign-ins, wrong second-factor codes (5 per 5 minutes) and used
+authenticator codes (never accepted twice) are counted across every api
+replica: each one shares what it sees on the RabbitMQ stream
+`regency.auth` (kept a day) and reads the others'. A replica that starts
+reads the stream back `[api] auth_lookback_sec` (a day); keep it longer
+than the lockout duration.
+
+### Web sessions
+
+The web client keeps its session in an **HttpOnly cookie**
+(`regency_session`, `SameSite=Strict`, `Secure` when api is reached over
+HTTPS), out of reach of scripts in the page; every request also carries
+the session's `x-regency-csrf` header, so another site cannot use the
+cookie. This needs the web client served by api itself (the default); a
+web client served from another origin keeps the session token in the
+browser's storage as before. API tokens, `regencyctl` and other programs
+use the `authorization` header and no cookie.
 
 ## API tokens
 
@@ -98,13 +117,39 @@ preferences*), whatever their role; no policy is needed for it:
 - **Preferences**, kept by regency so they follow you to every browser:
   theme (light, dark or the system's; the top bar's theme button saves
   your choice too), timestamps (relative or date and time), time zone
-  (the browser's or UTC) and the page regency opens on.
+  (the browser's or UTC) and the page regency opens on (one of the main
+  pages or one of your saved views).
+- **Display**: how regency looks for you, never what you may do. Most
+  choices are made where you see them, and the Display card lists them
+  all, each with its *Reset*:
+  - **density**: comfortable, or compact with smaller rows and paddings;
+  - **absolute dates** as `2026-12-12 18:03:49`, ISO 8601, or in your
+    browser's language;
+  - the **top bar's counters** (fleet, jobs in progress, applies to
+    approve, runs in progress). A change freeze is always shown;
+  - the **sidebar**: *Customize* at its bottom hides entries (their pages
+    stay reachable by address), moves them within their section, and
+    pins the current page with its filters under *Favorites*. The *Views*
+    menu of a page also pins a saved view;
+  - **tables** (Hosts, Jobs, Needs attention): the *Columns* menu above
+    each one shows, hides and orders columns. It also adds a column per
+    label key on Hosts and Needs attention (e.g. `env`), and sets the rows
+    per page and the default sort. Exports keep every column;
+  - **default views**: *Make default* on a saved view opens its page with
+    it when you open the page without filters;
+  - the **Live view**: *Make default* in its toolbar keeps the display
+    (by assignment or by labels, with its keys) and the links mode. The
+    Display card also turns the moving flow off, chooses from which zoom
+    host names appear, and which badges are drawn.
 - **Password** (local accounts): give the current one and a new one of at
   least 12 characters. Every other session of the account is signed out;
   the one you use stays signed in. At security level 3, password login is
   only for the bootstrap admin, so other accounts have no password here.
-- **Sign out other sessions** (local accounts): ends every session of the
-  account but this one, e.g. after losing a laptop.
+- **Sessions**: every session signed in with a password (or a directory)
+  is listed with its browser, address, sign-in time and last use (to the
+  hour); *End* signs one out on every api replica. *Sign out other
+  sessions* (local accounts) ends all of them but this one, e.g. after
+  losing a laptop. *Log out* ends the session you use.
 
 An administrator setting a new password for an account (Users page) also
 ends that account's sessions. API tokens are not sessions: revoke them on
@@ -126,6 +171,30 @@ codes for five minutes. From the Profile page you can get new recovery
 codes (the unused ones stop working) or turn the second factor off. Both
 ask for your password.
 
+### Security keys and passkeys
+
+Next to (or instead of) an authenticator app, users can register
+**security keys and passkeys** (WebAuthn: YubiKey, Windows Hello, Touch
+ID, a phone): Profile, *Add a security key*, give it a name and your
+password, then follow the browser. Signing in then offers *Use a security
+key*; the app's codes and the recovery codes keep working. The first
+second factor (app or key) comes with the recovery codes. A user can
+register up to ten keys and remove them one by one.
+
+Security keys need two settings, made once by an administrator in
+**Settings → Sign-in and accounts**:
+
+- **WebAuthn domain**: the domain users reach the web client at
+  (`regency.example.com`). Keys are bound to it: changing it later makes
+  every registered key unusable.
+- **WebAuthn origins**: the web client's addresses within that domain
+  (`https://regency.example.com`; `http://` only for `localhost`).
+  *Use this address* fills both from the page you are on.
+
+Browsers need the WebAuthn JSON methods (Chrome and Edge 129, Firefox
+119, Safari 18.4 or later). `regencyctl login` cannot use a security key:
+use a recovery code there, or an API token.
+
 An administrator can remove the second factor of a user who lost both
 their app and their recovery codes: Users page, *Reset 2FA* (needs
 `user.upsert`). The 2FA column shows who has one.
@@ -139,9 +208,39 @@ key keeps every second factor). To rotate `mfa_seal_key`, give the new
 key with a new `mfa_seal_key_id` and keep the old one under
 `mfa_seal_previous_keys`: each secret is sealed again with the new key
 the next time its user enters a code, and the old key can be removed
-once everyone has signed in. Secrets stored before regency 0.12.0 were
-sealed with a key derived from `session_key`: keep `session_key`
-unchanged until their users have signed in once.
+once everyone has signed in.
+
+## Provisioning with SCIM
+
+Identity providers that provision accounts (Entra ID, Okta, OneLogin,
+Keycloak or authentik with their SCIM plugins…) can create, update,
+deactivate and delete regency accounts and groups through **SCIM 2.0** at
+`https://<api address>/scim/v2`:
+
+1. Create a service account (Users page), in a group whose policy permits
+   the action `scim.provision` (admins have it), and give it an API token.
+2. In the identity provider, set the SCIM base URL to
+   `https://<api address>/scim/v2` and the token as the bearer token.
+
+What it gives:
+
+- A provisioned user is an account **without a password**: they sign in
+  through OIDC or LDAP as before, and the account makes the identity
+  provider's decisions take effect at once: `active: false` (or deleting
+  the user) refuses their sign-ins and API calls, even with a session
+  already open.
+- Provisioned **groups** count like OIDC and LDAP groups: their names go
+  through the group mappings, and their members get the mapped regency
+  groups, on top of the groups an administrator set on the account.
+- SCIM never takes over an account it did not create: a user name already
+  used by a local account is refused (`409`). A user name cannot change
+  (delete and create the user again).
+
+Supported: users and groups (create, read, `PUT`, `PATCH`, delete),
+filters `attribute eq "value"` on `userName`, `externalId`, `id`,
+`displayName`, and paging. Not supported: bulk operations, sorting,
+ETags, password changes. Every change goes through the audit log, with
+the change reference `scim`.
 
 ## Audit log
 

@@ -4,6 +4,7 @@
 mod commands;
 mod config;
 mod dispatch;
+mod rollouts;
 mod schedules;
 mod state;
 
@@ -157,6 +158,18 @@ async fn run(
         let (owned_tx, owned_rx) = watch::channel(BTreeSet::new());
 
         let ownership = shard::run(&spec, &connection, &watchdog, &owned_tx, &session);
+        let rollouts = rollouts::Active::default();
+        let driving = rollouts::drive(
+            state.clone(),
+            dispatcher.clone(),
+            couch.clone(),
+            owned_rx.clone(),
+            config.scheduler.shards,
+            rollouts.clone(),
+            watchdog.clone(),
+            skips.clone(),
+            session.clone(),
+        );
         let firing = schedules::fire_loop(
             state.clone(),
             dispatcher.clone(),
@@ -167,6 +180,7 @@ async fn run(
             watchdog.clone(),
             session.clone(),
             skips.clone(),
+            rollouts.clone(),
         );
         let report = async {
             let mut rx = owned_rx.clone();
@@ -187,8 +201,9 @@ async fn run(
             config.scheduler.command_prefetch,
             &session,
             |delivery| {
-                let (state, dispatcher) = (state.clone(), dispatcher.clone());
-                async move { commands::handle(&state, &dispatcher, delivery).await }
+                let (state, dispatcher, rollouts) =
+                    (state.clone(), dispatcher.clone(), rollouts.clone());
+                async move { commands::handle(&state, &dispatcher, &rollouts, delivery).await }
             },
         );
         // D3: stop firing at once on any connection error (ownership ends
@@ -196,6 +211,7 @@ async fn run(
         tokio::select! {
             result = ownership => if let Err(e) = result { warn!(error = %e, "shard ownership ended") },
             _ = firing => {}
+            _ = driving => {}
             result = commands => if let Err(e) = result { warn!(error = %e, "command consumer ended") },
             _ = report => {}
             _ = dispatcher.publisher.closed() => {}

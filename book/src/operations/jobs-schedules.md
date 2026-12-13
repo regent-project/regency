@@ -16,6 +16,10 @@ per assignment run (one for a hand-written attribute); follow them
 in **Jobs** (live, last 24 hours), where queued and running jobs can be
 **cancelled**.
 
+An Apply of an assignment, or an Apply schedule, can also go **in
+waves**: a few hosts first, then more, stopping by itself on failures
+([Apply in waves](waves.md)).
+
 ## Schedules
 
 A schedule runs an assignment on its hosts at a given interval or cron time (that assignment's

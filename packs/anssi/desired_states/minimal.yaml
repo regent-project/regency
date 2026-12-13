@@ -1,0 +1,25 @@
+# ANSSI-BP-028 v2.0, level minimal: what can be set the same way on every family.
+# Stack the family state (minimal-debian / minimal-rhel) next to it. Rules with no automation here:
+# R30, R53, R54, R56, R58, R59, R80 (to be checked by hand), R31 (PAM: per family, not shipped yet).
+Attributes:
+  - Name: anssi-R68-encrypt-method
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/login.defs
+      State: !Present
+        Create: true
+      Line: !Raw "ENCRYPT_METHOD SHA512"
+  - Name: anssi-R68-sha-crypt-min-rounds
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/login.defs
+      State: !Present
+        Create: true
+      Line: !Raw "SHA_CRYPT_MIN_ROUNDS 65536"
+  - Name: anssi-R31-pass-min-len
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/login.defs
+      State: !Present
+        Create: true
+      Line: !Raw "PASS_MIN_LEN 15"

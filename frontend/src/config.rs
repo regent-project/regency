@@ -245,6 +245,26 @@ struct SourceForm {
     /// D50: `schedules/` and `policies/` of the repository.
     schedules: bool,
     policies: bool,
+    /// D58: a workload manager's settings (`collector`).
+    endpoint: String,
+    api_version: String,
+    user: String,
+    ca_file: String,
+    /// The SSH host (regent-sdk host, YAML).
+    ssh_host: String,
+    name_match: String,
+    states: String,
+    /// `zone=topology.kubernetes.io/zone`, one per line.
+    copy_labels: String,
+    cluster_name: String,
+    stale_after: String,
+}
+
+/// D58: kinds read from a workload manager.
+const COLLECTING: [&str; 3] = ["slurm", "pbs", "kubernetes"];
+
+fn collects(kind: &str) -> bool {
+    COLLECTING.contains(&kind)
 }
 
 impl SourceForm {
@@ -263,7 +283,95 @@ impl SourceForm {
             provider: str_of(&item["credentials"], "Provider"),
             schedules: item["sync"]["schedules"].as_bool().unwrap_or(false),
             policies: item["sync"]["policies"].as_bool().unwrap_or(false),
+            endpoint: str_of(&item["collector"], "endpoint"),
+            api_version: str_of(&item["collector"], "api_version"),
+            user: str_of(&item["collector"], "user"),
+            ca_file: str_of(&item["collector"], "ca_file"),
+            ssh_host: item["collector"]
+                .get("ssh_host")
+                .filter(|h| !h.is_null())
+                .and_then(|h| yaml_serde::to_string(h).ok())
+                .unwrap_or_default(),
+            name_match: str_of(&item["collector"], "match"),
+            states: str_of(&item["collector"], "states"),
+            copy_labels: item["collector"]["copy_labels"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
+            cluster_name: str_of(&item["collector"], "cluster_name"),
+            stale_after: item["collector"]["stale_after_sec"]
+                .as_u64()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
         }
+    }
+
+    /// D58: the `collector` of a workload-manager source.
+    fn collector(&self) -> Result<Value, String> {
+        let mut collector = json!({});
+        for (key, value) in [
+            ("endpoint", &self.endpoint),
+            ("api_version", &self.api_version),
+            ("user", &self.user),
+            ("ca_file", &self.ca_file),
+            ("match", &self.name_match),
+            ("states", &self.states),
+            ("cluster_name", &self.cluster_name),
+        ] {
+            if !value.trim().is_empty() {
+                collector[key] = json!(value.trim());
+            }
+        }
+        if !self.ssh_host.trim().is_empty() {
+            let host: Value =
+                yaml_serde::from_str(&self.ssh_host).map_err(|e| format!("SSH host: {e}"))?;
+            collector["ssh_host"] = host;
+        }
+        let mut copy = serde_json::Map::new();
+        for line in self
+            .copy_labels
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let (short, from) = line
+                .split_once('=')
+                .ok_or_else(|| format!("copied label {line:?}: write key=node label"))?;
+            copy.insert(short.trim().to_string(), json!(from.trim()));
+        }
+        if !copy.is_empty() {
+            collector["copy_labels"] = Value::Object(copy);
+        }
+        for (key, value) in [
+            ("poll_interval_sec", &self.poll),
+            ("stale_after_sec", &self.stale_after),
+        ] {
+            if !value.trim().is_empty() {
+                collector[key] = json!(
+                    value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("{key}: seconds"))?
+                );
+            }
+        }
+        if self.kind != "kubernetes"
+            && self.endpoint.trim().is_empty()
+            && self.ssh_host.trim().is_empty()
+        {
+            return Err(
+                "a Slurm or PBS source needs an endpoint (slurmrestd) or an SSH host".into(),
+            );
+        }
+        if self.kind == "kubernetes" && self.endpoint.trim().is_empty() {
+            return Err("a Kubernetes source needs its API server URL".into());
+        }
+        Ok(collector)
     }
 
     fn to_item(&self) -> Result<Value, String> {
@@ -301,6 +409,16 @@ impl SourceForm {
                 item["sync"] = json!({ "schedules": self.schedules, "policies": self.policies });
             }
         }
+        if collects(&self.kind) {
+            item["collector"] = self.collector()?;
+            if !self.secret.trim().is_empty() {
+                let mut reference = json!({ "SecRef": self.secret.trim() });
+                if !self.provider.trim().is_empty() {
+                    reference["Provider"] = json!(self.provider.trim());
+                }
+                item["credentials"] = reference;
+            }
+        }
         Ok(item)
     }
 }
@@ -311,7 +429,11 @@ pub fn SourcesConfig() -> impl IntoView {
     let sources = RwSignal::new(Vec::<Entry>::new());
     let error = RwSignal::new(None::<String>);
     let message = RwSignal::new(None::<(bool, String)>);
-    let reload = move || load_catalog("source", sources, error);
+    let statuses = RwSignal::new(Vec::<Entry>::new());
+    let reload = move || {
+        load_catalog("source", sources, error);
+        load_catalog("collector", statuses, error);
+    };
     reload();
     let form = RwSignal::new(None::<SourceForm>);
     let save = move || {
@@ -371,7 +493,7 @@ pub fn SourcesConfig() -> impl IntoView {
                 {input("Source id", |f| f.source_id.clone(), |f, v| f.source_id = v, "infra")}
                 <label>"Kind"
                     <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.kind = v }); }>
-                        {["git", "api", "frontend"].map(|k| view! { <option value=k selected=move || form.get().is_some_and(|f| f.kind == k)>{k}</option> })}
+                        {["git", "api", "frontend", "slurm", "pbs", "kubernetes"].map(|k| view! { <option value=k selected=move || form.get().is_some_and(|f| f.kind == k)>{k}</option> })}
                     </select>
                 </label>
                 <Show when=move || form.get().is_some_and(|f| f.kind == "git")>
@@ -392,6 +514,51 @@ pub fn SourcesConfig() -> impl IntoView {
                         " Policies from policies/"
                     </label>
                 </Show>
+                // D58: workload managers label hosts defined elsewhere
+                <Show when=move || form.get().is_some_and(|f| collects(&f.kind))>
+                    <p class="muted small">"Its nodes' state becomes reserved labels (slurm_*, pbs_*, k8s_*) of the hosts with the same name; it never adds hosts."</p>
+                    <Show when=move || form.get().is_some_and(|f| f.kind != "pbs")>
+                        {input("Endpoint (slurmrestd or Kubernetes API server)", |f| f.endpoint.clone(), |f, v| f.endpoint = v, "https://slurm.example.org:6820")}
+                        {input("CA file of the endpoint", |f| f.ca_file.clone(), |f, v| f.ca_file = v, "/etc/regency/slurm-ca.pem")}
+                    </Show>
+                    <Show when=move || form.get().is_some_and(|f| f.kind == "slurm")>
+                        {input("slurmrestd API version", |f| f.api_version.clone(), |f, v| f.api_version = v, "v0.0.41")}
+                        {input("slurmrestd user (X-SLURM-USER-NAME)", |f| f.user.clone(), |f, v| f.user = v, "regency")}
+                    </Show>
+                    {input("Token: secret reference (slurmrestd JWT, Kubernetes bearer token)", |f| f.secret.clone(), |f, v| f.secret = v, "slurm_jwt")}
+                    {input("Token: provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
+                    <Show when=move || form.get().is_some_and(|f| f.kind != "kubernetes")>
+                        <label title="A regent-sdk host (YAML) reached over SSH: runs scontrol show nodes --json (Slurm without an endpoint) or pbsnodes -a -F json (PBS)">"SSH host (Slurm login node, PBS server)"
+                            <textarea rows="5" placeholder="id: login01\nconnection: !Ssh2 ..."
+                                prop:value=move || form.get().map(|f| f.ssh_host).unwrap_or_default()
+                                on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.ssh_host = v }); }></textarea>
+                        </label>
+                    </Show>
+                    <label>"Node names"
+                        <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name_match = v }); }>
+                            <option value="exact" selected=move || form.get().is_some_and(|f| f.name_match != "short")>"Equal to the host id"</option>
+                            <option value="short" selected=move || form.get().is_some_and(|f| f.name_match == "short")>"Up to the first dot (cn001 = cn001.hpc.example.org)"</option>
+                        </select>
+                    </label>
+                    <Show when=move || form.get().is_some_and(|f| f.kind != "kubernetes")>
+                        <label>"States"
+                            <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.states = v }); }>
+                                <option value="all" selected=move || form.get().is_some_and(|f| f.states != "flags")>"Every state (idle, allocated, …)"</option>
+                                <option value="flags" selected=move || form.get().is_some_and(|f| f.states == "flags")>"Only flags and down / error (fewer writes)"</option>
+                            </select>
+                        </label>
+                    </Show>
+                    <Show when=move || form.get().is_some_and(|f| f.kind == "kubernetes")>
+                        <label>"Node labels copied (k8s_<key>), one key=label per line"
+                            <textarea rows="3" placeholder="zone=topology.kubernetes.io/zone"
+                                prop:value=move || form.get().map(|f| f.copy_labels).unwrap_or_default()
+                                on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.copy_labels = v }); }></textarea>
+                        </label>
+                    </Show>
+                    {input("Cluster name (default: the source id, or Slurm's)", |f| f.cluster_name.clone(), |f, v| f.cluster_name = v, "hpc1")}
+                    {input("Read every (s, default 30)", |f| f.poll.clone(), |f, v| f.poll = v, "30")}
+                    {input("States read stale after (s, default 5 × the interval)", |f| f.stale_after.clone(), |f, v| f.stale_after = v, "150")}
+                </Show>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>
                     <button on:click=move |_| form.set(None)>"Cancel"</button>
@@ -399,24 +566,39 @@ pub fn SourcesConfig() -> impl IntoView {
             </div>
         </Show>
         <table>
-            <thead><tr><th>"Source"</th><th>"Kind"</th><th>"Repository"</th><th>"Branch / path"</th><th>"Poll"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Source"</th><th>"Kind"</th><th>"Repository"</th><th>"Branch / path"</th><th>"Poll"</th><th>"Revision / status"</th><th></th></tr></thead>
             <tbody>
                 <For each=move || sources.get() key=|e| (e.doc_id.clone(), str_of(&e.item, "revision")) let:entry>
                     {
                         let item = entry.item.clone();
                         let source_id = str_of(&item, "source_id");
                         let git = str_of(&item, "kind") == "git";
+                        let collecting = collects(&str_of(&item, "kind"));
+                        let status_id = format!("collector:{source_id}");
+                        let status = move || statuses.with(|s| s.iter().find(|e| e.doc_id == status_id).map(|e| e.item.clone()));
                         let (edit, doc_id, id_refresh, id_delete) = (item.clone(), entry.doc_id.clone(), source_id.clone(), source_id.clone());
                         view! {
                             <tr>
                                 <td>{source_id.clone()}</td>
                                 <td><span class="badge">{str_of(&item, "kind")}</span></td>
                                 <td><code>{str_of(&item, "repo")}</code></td>
-                                <td>{format!("{} {}", str_of(&item, "branch"), str_of(&item, "path"))}</td>
-                                <td>{item["poll_interval_sec"].as_u64().map(|p| format!("{p} s")).unwrap_or_default()}</td>
-                                <td class="muted"><code>{str_of(&item, "revision").chars().take(12).collect::<String>()}</code></td>
+                                <td>{if collecting {
+                                    str_of(&item["collector"], "endpoint")
+                                } else {
+                                    format!("{} {}", str_of(&item, "branch"), str_of(&item, "path"))
+                                }}</td>
+                                <td>{if collecting {
+                                    item["collector"]["poll_interval_sec"].as_u64().unwrap_or(30).to_string() + " s"
+                                } else {
+                                    item["poll_interval_sec"].as_u64().map(|p| format!("{p} s")).unwrap_or_default()
+                                }}</td>
+                                <td class="muted">{if collecting {
+                                    view! { <CollectorStatusCell status=Signal::derive(status) /> }.into_any()
+                                } else {
+                                    view! { <code>{str_of(&item, "revision").chars().take(12).collect::<String>()}</code> }.into_any()
+                                }}</td>
                                 <td>
-                                    {git.then(|| view! { <button on:click=move |_| refresh(id_refresh.clone())>"Sync now"</button> })}
+                                    {(git || collecting).then(|| view! { <button on:click=move |_| refresh(id_refresh.clone())>{if collecting { "Read now" } else { "Sync now" }}</button> })}
                                     <button on:click=move |_| form.set(Some(SourceForm::from_item(&edit)))>"Edit"</button>
                                     <button on:click=move |_| {
                                         let (doc_id, source_id) = (doc_id.clone(), id_delete.clone());
@@ -432,6 +614,39 @@ pub fn SourcesConfig() -> impl IntoView {
                 </For>
             </tbody>
         </table>
+    }
+}
+
+/// D58: a workload-manager source's last read.
+#[component]
+fn CollectorStatusCell(status: Signal<Option<Value>>) -> impl IntoView {
+    move || match status.get() {
+        None => view! { <span>"not read yet"</span> }.into_any(),
+        Some(s) => {
+            let read_at = s["read_at"].as_i64().unwrap_or(0);
+            let list = |key: &str| {
+                s[key]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default()
+            };
+            let (unmatched, clashes) = (list("unmatched"), list("clashes"));
+            let error = str_of(&s, "error");
+            view! {
+                <span>
+                    {if read_at > 0 { view! { "read " {crate::ux::when(read_at * 1000)} }.into_any() } else { view! { "never read" }.into_any() }}
+                    {format!(" · {} nodes, {} matched", s["nodes"].as_u64().unwrap_or(0), s["matched"].as_u64().unwrap_or(0))}
+                    {(!unmatched.is_empty()).then(|| view! { <span title=unmatched.clone()>" · unmatched: "{unmatched.chars().take(60).collect::<String>()}</span> })}
+                    {(!clashes.is_empty()).then(|| view! { <span class="error" title="Nodes several hosts claim: no labels">" · clashes: "{clashes}</span> })}
+                    {(!error.is_empty()).then(|| view! { <div class="error small">{error}</div> })}
+                </span>
+            }.into_any()
+        }
     }
 }
 
@@ -947,6 +1162,7 @@ pub fn SettingsConfig() -> impl IntoView {
 fn AuditSettings() -> impl IntoView {
     let session = expect_context::<Session>();
     let months = RwSignal::new("13".to_string());
+    let history = RwSignal::new("25".to_string());
     let require_ticket = RwSignal::new(false);
     let message = RwSignal::new(None::<(bool, String)>);
     spawn_scoped(async move {
@@ -959,15 +1175,20 @@ fn AuditSettings() -> impl IntoView {
             if let Some(m) = values["audit_retention_months"].as_i64() {
                 let _ = months.try_set(m.to_string());
             }
+            if let Some(m) = values["compliance_history_months"].as_i64() {
+                let _ = history.try_set(m.to_string());
+            }
             let _ = require_ticket.try_set(values["require_ticket"].as_bool().unwrap_or(false));
         }
     });
     let save = move |_| {
         let months = months.get_untracked().trim().to_string();
+        let history = history.get_untracked().trim().to_string();
         let require = require_ticket.get_untracked();
         spawn_local(async move {
             for (key, value) in [
                 ("audit_retention_months", months),
+                ("compliance_history_months", history),
                 ("require_ticket", require.to_string()),
             ] {
                 let request = api::SetSettingsRequest {
@@ -988,11 +1209,14 @@ fn AuditSettings() -> impl IntoView {
         });
     };
     view! {
-        <h2>"Audit log"</h2>
+        <h2>"Audit log and compliance history"</h2>
         {message_view(message)}
         <div class="card form">
             <label>"Months of audit log kept (apart from jobs and reports; the current and previous months are always kept)"
                 <input type="number" min="1" prop:value=move || months.get() on:input=move |ev| months.set(event_target_value(&ev)) />
+            </label>
+            <label title="Daily compliance per host and assignment, behind the evidence export and the trends; kept apart from jobs and reports">"Months of compliance history kept"
+                <input type="number" min="1" prop:value=move || history.get() on:input=move |ev| history.set(event_target_value(&ev)) />
             </label>
             <label class="check" title="Applies, catalog, schedule, policy, settings, configuration, host and account changes; REPL commands and Assess runs are not concerned">
                 <input type="checkbox" prop:checked=move || require_ticket.get()
@@ -1079,6 +1303,8 @@ fn IdentitySettings() -> impl IntoView {
     let mappings = RwSignal::new(String::new());
     let keep_unmapped = RwSignal::new(true);
     let autosign = RwSignal::new(String::new());
+    let rp_id = RwSignal::new(String::new());
+    let origins = RwSignal::new(String::new());
     let message = RwSignal::new(None::<(bool, String)>);
     spawn_scoped(async move {
         if let Ok(response) = client()
@@ -1110,8 +1336,41 @@ fn IdentitySettings() -> impl IntoView {
                     })
                     .unwrap_or_default(),
             );
+            let _ = rp_id.try_set(
+                values["webauthn_rp_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            let _ = origins.try_set(
+                values["webauthn_origins"]
+                    .as_array()
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default(),
+            );
         }
     });
+    let this_address = move |_| {
+        let Some(location) = web_sys::window().map(|w| w.location()) else {
+            return;
+        };
+        if let (Ok(origin), Ok(host)) = (location.origin(), location.hostname()) {
+            rp_id.set(host);
+            if !origins.get_untracked().lines().any(|l| l.trim() == origin) {
+                origins.update(|text| {
+                    if !text.trim().is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&origin);
+                });
+            }
+        }
+    };
     let save = move || {
         let mut values: Vec<(&'static str, Value)> = Vec::new();
         for (key, signal, what) in [
@@ -1145,6 +1404,8 @@ fn IdentitySettings() -> impl IntoView {
             Value::Bool(keep_unmapped.get_untracked()),
         ));
         values.push(("autosign_hosts", lines_value(&autosign.get_untracked())));
+        values.push(("webauthn_rp_id", Value::from(rp_id.get_untracked().trim())));
+        values.push(("webauthn_origins", lines_value(&origins.get_untracked())));
         spawn_local(async move {
             for (key, value) in values {
                 let request = api::SetSettingsRequest {
@@ -1193,6 +1454,13 @@ fn IdentitySettings() -> impl IntoView {
             <label>"Autosign: host ids whose self-signed certificate is approved at first contact, one pattern per line (* and ?; honoured at external security level 0 or 1 only)"
                 <textarea rows="3" placeholder="lab-*" prop:value=move || autosign.get() on:input=move |ev| autosign.set(event_target_value(&ev))></textarea>
             </label>
+            <label title="Security keys and passkeys are bound to this domain: changing it later makes every registered key unusable. Empty = security keys off">"WebAuthn domain (security keys and passkeys)"
+                <input placeholder="regency.example.com" prop:value=move || rp_id.get() on:input=move |ev| rp_id.set(event_target_value(&ev)) />
+            </label>
+            <label title="Addresses of the web client within that domain (https://, or http://localhost)">"WebAuthn origins, one per line"
+                <textarea rows="2" placeholder="https://regency.example.com" prop:value=move || origins.get() on:input=move |ev| origins.set(event_target_value(&ev))></textarea>
+            </label>
+            <div class="toolbar"><button on:click=this_address>"Use this address"</button></div>
             <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
         </div>
     }

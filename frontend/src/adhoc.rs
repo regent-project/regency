@@ -328,6 +328,7 @@ pub fn AdHocDialog(
                     confirm_concurrent: false,
                     confirm_paused: false,
                     reason: String::new(),
+                    waves: None,
                 };
                 match crate::team::run_now(session, request).await {
                     Ok(_) => {

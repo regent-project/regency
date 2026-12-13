@@ -1,0 +1,73 @@
+# ANSSI-BP-028 v2.0, level minimal, rhel family: R62 (legacy network services removed), R61 (regular updates).
+Attributes:
+  - Name: anssi-R62-remove-telnet
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: telnet
+      State: Absent
+  - Name: anssi-R62-remove-telnet-server
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: telnet-server
+      State: Absent
+  - Name: anssi-R62-remove-rsh
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: rsh
+      State: Absent
+  - Name: anssi-R62-remove-rsh-server
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: rsh-server
+      State: Absent
+  - Name: anssi-R62-remove-talk
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: talk
+      State: Absent
+  - Name: anssi-R62-remove-talk-server
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: talk-server
+      State: Absent
+  - Name: anssi-R62-remove-tftp
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: tftp
+      State: Absent
+  - Name: anssi-R62-remove-tftp-server
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: tftp-server
+      State: Absent
+  - Name: anssi-R62-remove-xinetd
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: xinetd
+      State: Absent
+  - Name: anssi-R62-remove-ypbind
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: ypbind
+      State: Absent
+  - Name: anssi-R62-remove-ypserv
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: ypserv
+      State: Absent
+  - Name: anssi-R62-remove-sendmail
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: sendmail
+      State: Absent
+  - Name: anssi-R61-updates-package
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: dnf-automatic
+      State: Present
+  - Name: anssi-R61-updates-timer
+    Become: !Sudo
+    Detail: !Service
+      Name: dnf-automatic-install.timer
+      State: Started
+      Enabled: true

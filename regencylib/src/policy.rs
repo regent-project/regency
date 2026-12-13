@@ -14,6 +14,8 @@
 //!   D41: reading raw REPL output needs `repl.read_raw` (operators,
 //!   enforcers, admins), not only `read` on the host.
 //!   D37: `audit.read` (the audit log) is for admins only.
+//!   D49: group `auditors`: read, the audit log and the compliance
+//!   evidence export (`evidence.export`), nothing else.
 //!   D38: everyone reads the activity stream (`activity.read`); operators
 //!   and enforcers comment (`comment.write`) and share saved views
 //!   (`view.share`); admins only moderate comments, approve Applies during
@@ -64,6 +66,10 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     (
         "builtin-agent",
         r#"permit(principal in Group::"agents", action in [Action::"read", Action::"activity.read", Action::"assess", Action::"apply.request", Action::"comment.write"], resource);"#,
+    ),
+    (
+        "builtin-auditor",
+        r#"permit(principal in Group::"auditors", action in [Action::"read", Action::"activity.read", Action::"audit.read", Action::"evidence.export"], resource);"#,
     ),
     (
         "builtin-admin",
@@ -491,6 +497,8 @@ mod tests {
         // D37
         assert!(authz.is_authorized(&admin, "audit.read", &Resource::Settings));
         assert!(!authz.is_authorized(&enforcer, "audit.read", &Resource::Settings));
+        assert!(!authz.is_authorized(&enforcer, "evidence.export", &Resource::Settings));
+        assert!(authz.is_authorized(&admin, "evidence.export", &Resource::Settings));
         assert!(!authz.is_authorized(&nobody, "read", &h));
         assert!(authz.is_authorized(
             &Principal::user("admin", &[]),

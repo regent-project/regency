@@ -605,6 +605,12 @@ pub struct RunCommand {
     /// D45: an Apply confirmed on paused hosts runs there anyway.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_pause: bool,
+    /// D59: the hosts are applied in waves (a rollout, id = command id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waves: Option<crate::rollout::WavePlan>,
+    /// D59: the issuer's groups, for the rollout's checks before each wave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub author_groups: Vec<String>,
 }
 
 impl RunCommand {
@@ -645,6 +651,17 @@ impl RunCommand {
         };
         format!("{what}: {}", parts.join("; "))
     }
+}
+
+/// D58: the body of `catalog.labels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogLabels {
+    pub status: crate::model::CollectorStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<crate::model::CollectedLabels>,
+    /// Host ids no longer labelled by the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
 }
 
 /// Command bodies; the serde tag is the routing key on `regency.commands`.
@@ -700,10 +717,20 @@ pub enum CommandBody {
     /// other `catalog.*` commands to recorder.
     #[serde(rename = "catalog.source_synced")]
     CatalogSourceSynced(crate::model::SourceHeadDoc),
+    /// D58: a workload-manager source was read: the hosts whose labels
+    /// changed (`removed`: no longer labelled) and its status. Routed with
+    /// the other `catalog.*` commands to recorder; from sourcesync only.
+    #[serde(rename = "catalog.labels")]
+    CatalogLabels(CatalogLabels),
     #[serde(rename = "user.upsert")]
     UserUpsert(UserDoc),
     #[serde(rename = "user.delete")]
     UserDelete { name: String },
+    /// D53: a SCIM group, created or replaced (from api's SCIM endpoint).
+    #[serde(rename = "user.scim_group")]
+    UserScimGroup(crate::model::ScimGroupDoc),
+    #[serde(rename = "user.scim_group_delete")]
+    UserScimGroupDelete { id: String },
     /// D36: a local user's own password change (a hash; `None` keeps it)
     /// and the time before which its sessions end. Applied to the stored
     /// account, whatever else changed meanwhile.
@@ -720,6 +747,30 @@ pub enum CommandBody {
         name: String,
         token_id: String,
         at: i64,
+    },
+    /// D59: Stop / Stop and cancel / Continue / Resume of a rollout,
+    /// authorized by api; `created_at` names its month (D8).
+    #[serde(rename = "rollout.control")]
+    RolloutControl {
+        rollout_id: String,
+        created_at: DateTime<Utc>,
+        action: crate::rollout::ControlAction,
+    },
+    /// D60: a session issued to `principal` (issuer: the principal).
+    #[serde(rename = "user.session")]
+    UserSession(crate::model::SessionDoc),
+    /// D60: a session was used (at the hour).
+    #[serde(rename = "user.session_used")]
+    UserSessionUsed {
+        principal: String,
+        session_id: String,
+        at: i64,
+    },
+    /// D60: a session ended by its owner (issuer: the principal).
+    #[serde(rename = "user.session_revoke")]
+    UserSessionRevoke {
+        principal: String,
+        session_id: String,
     },
     /// D36: a principal's own preferences.
     #[serde(rename = "user.profile")]
@@ -793,14 +844,32 @@ impl CommandBody {
             CommandBody::CatalogDelete { .. } => "catalog.delete",
             CommandBody::SourceRefresh { .. } => "source.refresh",
             CommandBody::CatalogSourceSynced(_) => "catalog.source_synced",
+            CommandBody::CatalogLabels(_) => "catalog.labels",
             CommandBody::UserUpsert(_) => "user.upsert",
             CommandBody::UserDelete { .. } => "user.delete",
+            CommandBody::UserScimGroup(_) => "user.scim_group",
+            CommandBody::UserScimGroupDelete { id: _ } => "user.scim_group_delete",
             CommandBody::UserCredentials {
                 name: _,
                 password_hash: _,
                 sessions_after: _,
             } => "user.credentials",
             CommandBody::UserProfile(_) => "user.profile",
+            CommandBody::UserSession(_) => "user.session",
+            CommandBody::RolloutControl {
+                rollout_id: _,
+                created_at: _,
+                action: _,
+            } => "rollout.control",
+            CommandBody::UserSessionUsed {
+                principal: _,
+                session_id: _,
+                at: _,
+            } => "user.session_used",
+            CommandBody::UserSessionRevoke {
+                principal: _,
+                session_id: _,
+            } => "user.session_revoke",
             CommandBody::UserTokenUsed {
                 name: _,
                 token_id: _,
@@ -846,6 +915,8 @@ impl CommandBody {
             | CommandBody::CatalogDelete { .. }
             | CommandBody::UserUpsert(_)
             | CommandBody::UserDelete { .. }
+            | CommandBody::UserScimGroup(_)
+            | CommandBody::UserScimGroupDelete { id: _ }
             | CommandBody::PolicyUpsert(_)
             | CommandBody::PolicyDelete { .. }
             | CommandBody::ConfigSet { .. } => true,
@@ -881,14 +952,34 @@ impl CommandBody {
             } => doc_id.clone(),
             CommandBody::SourceRefresh { source_id } => source_id.clone(),
             CommandBody::CatalogSourceSynced(head) => head.source_id.clone(),
+            CommandBody::CatalogLabels(labels) => labels.status.source_id.clone(),
             CommandBody::UserUpsert(user) => user.name.clone(),
             CommandBody::UserDelete { name } => name.clone(),
+            CommandBody::UserScimGroup(group) => format!("scim_group:{}", group.id),
+            CommandBody::UserScimGroupDelete { id } => format!("scim_group:{id}"),
             CommandBody::UserCredentials {
                 name,
                 password_hash: _,
                 sessions_after: _,
             } => name.clone(),
             CommandBody::UserProfile(profile) => profile.principal.clone(),
+            CommandBody::RolloutControl {
+                rollout_id,
+                created_at: _,
+                action: _,
+            } => rollout_id.clone(),
+            CommandBody::UserSession(session) => {
+                crate::model::session_doc_id(&session.principal, &session.id)
+            }
+            CommandBody::UserSessionUsed {
+                principal,
+                session_id,
+                at: _,
+            }
+            | CommandBody::UserSessionRevoke {
+                principal,
+                session_id,
+            } => crate::model::session_doc_id(principal, session_id),
             CommandBody::UserTokenUsed {
                 name,
                 token_id,
@@ -1082,7 +1173,7 @@ mod tests {
                     theme: "dark".to_string(),
                     timestamps: String::new(),
                     timezone: "utc".to_string(),
-                    start_page: String::new(),
+                    ..crate::model::Preferences::default()
                 },
             }),
         );

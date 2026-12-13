@@ -1,6 +1,6 @@
 # regency: workload-manager labels (D58)
 
-2026-12-12 · **proposal, for the user's approval** · builds on D9, D11,
+2026-12-12 · **proposal, implemented as written for the user's review** · builds on D9, D11,
 D19, D26, D28, D29, D48; goes with D59's drain hooks
 
 User's decision (2026-12-11, D58): node state from **Slurm, PBS and
@@ -177,3 +177,26 @@ the nodes it knows.
 4. api / frontend: sources page, host labels, completion.
 5. Tests: unit tests on fixtures; integration test with a fake slurmrestd
    and a `kind` cluster on the lab; book page `operations/hpc.md`.
+
+## Implementation notes (2026-12-12)
+
+Implemented as proposed, section 9 taken as written for the user's
+review. Where the code differs:
+
+- **Kubernetes is polled** (`GET /api/v1/nodes` at the source's interval),
+  not watched yet.
+- **SSH reads** use regent-sdk's `ManagedHost::run_raw`; its output is a
+  terminal stream, so the JSON is cut from the first `{` to the last `}`.
+- **Status** is a catalog doc `collector:{source}` (`read_at`, `nodes`,
+  `matched`, `unmatched`, `clashes`, `error`), published with each
+  `catalog.labels` command; the whole set is published again every 10
+  minutes so a lost command heals.
+- **Merging** happens in `regencylib::wlm::hostdefs`: collected labels are
+  copied into the host definitions (multi-valued values joined by `,` and
+  split again by `HostLabels::new` for reserved keys), and
+  `HostDef.collected_sources` feeds `source`. scheduler, api and notifier
+  run it on every catalog change and every 30 s (staleness).
+- `HostSummary` has no separate collected-labels field: they are in its
+  labels; the web client puts reserved keys on their own line.
+- The unit tests' fixtures follow the documented output formats; none
+  was recorded from a real cluster.

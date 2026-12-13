@@ -47,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
             poll_interval_sec: 300,
             credentials: None,
             sync: Default::default(),
+            collector: None,
         }),
         CatalogBody::Hostdef(HostDef {
             source_id: "smoke".into(),
@@ -59,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
             labels: [("env".to_string(), "dev".to_string())].into(),
             pool: None,
             engine: regent_sdk::engine::EngineKind::Embedded,
+            collected_sources: Vec::new(),
         }),
         CatalogBody::DesiredState(DesiredStateDef {
             source_id: "smoke".into(),
@@ -73,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(anyhow::Error::msg)?,
             priority: 0,
             desired_states: vec!["smoke/empty".into()],
+            exclude: Vec::new(),
         }),
     ];
     for (i, body) in items.into_iter().enumerate() {

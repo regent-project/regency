@@ -1,0 +1,322 @@
+# ANSSI-BP-028 v2.0, level intermediary (stack it on minimal): R8 (vm.mmap_min_addr), R9, R11, R12, R14
+# (sysctls, applied at the next boot or by `sysctl --system`), R32 (10-minute shell timeout), R33 (no root
+# SSH login, drop-in as in ops/sshd), R39 (sudo use_pty, env_reset). Left out on purpose: R39 noexec and
+# requiretty (they break sudo without a terminal, which runners use) and umask=0077 (files created through
+# sudo would be unreadable, e.g. /etc/profile.d). Not automated: R8 kernel command line, R5, R28, R50, R55,
+# R67, R69 and the manual rules. R13 (IPv6 off) is in intermediary-ipv6-off, to stack only where IPv6 is unused.
+Attributes:
+  - Name: anssi-R9-kernel.dmesg_restrict
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.dmesg_restrict = 1"
+  - Name: anssi-R9-kernel.kptr_restrict
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.kptr_restrict = 2"
+  - Name: anssi-R9-kernel.pid_max
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.pid_max = 65536"
+  - Name: anssi-R9-kernel.perf_cpu_time_max_percent
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.perf_cpu_time_max_percent = 1"
+  - Name: anssi-R9-kernel.perf_event_max_sample_rate
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.perf_event_max_sample_rate = 1"
+  - Name: anssi-R9-kernel.perf_event_paranoid
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.perf_event_paranoid = 2"
+  - Name: anssi-R9-kernel.randomize_va_space
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.randomize_va_space = 2"
+  - Name: anssi-R9-kernel.sysrq
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.sysrq = 0"
+  - Name: anssi-R9-kernel.unprivileged_bpf_disabled
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.unprivileged_bpf_disabled = 1"
+  - Name: anssi-R9-kernel.panic_on_oops
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.panic_on_oops = 1"
+  - Name: anssi-R8-vm.mmap_min_addr
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "vm.mmap_min_addr = 65536"
+  - Name: anssi-R11-kernel.yama.ptrace_scope
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.yama.ptrace_scope = 1"
+  - Name: anssi-R12-net.core.bpf_jit_harden
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.core.bpf_jit_harden = 2"
+  - Name: anssi-R12-net.ipv4.ip_forward
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.ip_forward = 0"
+  - Name: anssi-R12-net.ipv4.conf.all.accept_local
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.accept_local = 0"
+  - Name: anssi-R12-net.ipv4.conf.all.accept_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.accept_redirects = 0"
+  - Name: anssi-R12-net.ipv4.conf.default.accept_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.accept_redirects = 0"
+  - Name: anssi-R12-net.ipv4.conf.all.secure_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.secure_redirects = 0"
+  - Name: anssi-R12-net.ipv4.conf.default.secure_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.secure_redirects = 0"
+  - Name: anssi-R12-net.ipv4.conf.all.shared_media
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.shared_media = 0"
+  - Name: anssi-R12-net.ipv4.conf.default.shared_media
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.shared_media = 0"
+  - Name: anssi-R12-net.ipv4.conf.all.accept_source_route
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.accept_source_route = 0"
+  - Name: anssi-R12-net.ipv4.conf.default.accept_source_route
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.accept_source_route = 0"
+  - Name: anssi-R12-net.ipv4.conf.all.arp_filter
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.arp_filter = 1"
+  - Name: anssi-R12-net.ipv4.conf.all.arp_ignore
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.arp_ignore = 2"
+  - Name: anssi-R12-net.ipv4.conf.all.route_localnet
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.route_localnet = 0"
+  - Name: anssi-R12-net.ipv4.conf.all.drop_gratuitous_arp
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.drop_gratuitous_arp = 1"
+  - Name: anssi-R12-net.ipv4.conf.all.rp_filter
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.rp_filter = 1"
+  - Name: anssi-R12-net.ipv4.conf.default.rp_filter
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.rp_filter = 1"
+  - Name: anssi-R12-net.ipv4.conf.all.send_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.send_redirects = 0"
+  - Name: anssi-R12-net.ipv4.conf.default.send_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.send_redirects = 0"
+  - Name: anssi-R12-net.ipv4.icmp_ignore_bogus_error_responses
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.icmp_ignore_bogus_error_responses = 1"
+  - Name: anssi-R12-net.ipv4.ip_local_port_range
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.ip_local_port_range = 32768 65535"
+  - Name: anssi-R12-net.ipv4.tcp_rfc1337
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.tcp_rfc1337 = 1"
+  - Name: anssi-R12-net.ipv4.tcp_syncookies
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.tcp_syncookies = 1"
+  - Name: anssi-R14-fs.suid_dumpable
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "fs.suid_dumpable = 0"
+  - Name: anssi-R14-fs.protected_fifos
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "fs.protected_fifos = 2"
+  - Name: anssi-R14-fs.protected_regular
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "fs.protected_regular = 2"
+  - Name: anssi-R14-fs.protected_symlinks
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "fs.protected_symlinks = 1"
+  - Name: anssi-R14-fs.protected_hardlinks
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "fs.protected_hardlinks = 1"
+  - Name: anssi-R32-tmout
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/profile.d/regent-anssi-tmout.sh
+      State: !Present
+        Create: true
+      Line: !Raw "TMOUT=600"
+  - Name: anssi-R32-tmout-readonly
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/profile.d/regent-anssi-tmout.sh
+      State: !Present
+        Create: true
+      Line: !Raw "readonly TMOUT"
+  - Name: anssi-R33-permit-root-login
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-anssi.conf
+      State: !Present
+        Create: true
+      Line: !Raw "PermitRootLogin no"
+  - Name: anssi-R39-sudo-use-pty
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sudoers.d/regent-anssi
+      State: !Present
+        Create: true
+      Line: !Raw "Defaults use_pty"
+  - Name: anssi-R39-sudo-env-reset
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sudoers.d/regent-anssi
+      State: !Present
+        Create: true
+      Line: !Raw "Defaults env_reset"

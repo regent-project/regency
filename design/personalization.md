@@ -104,3 +104,33 @@ pub struct Preferences {
    resetting them.
 3. Nothing from section 3 (no admin defaults, no dashboards).
 4. `start_page` may be a saved view.
+
+## Implementation notes (2026-12-12)
+
+Implemented as proposed (section 6 taken as written, for the user's
+review), with these differences:
+
+- **Hidden lists instead of shown lists** for the top bar and the map's
+  badges (`masthead_hidden`, `map.hidden_badges`): empty keeps meaning
+  "as shipped", and hiding every item stays possible.
+- **Top bar counters** are those it has: fleet, jobs in progress, applies
+  to approve, runs in progress by the team (there is no Needs attention
+  counter in the top bar; that page's count is in the sidebar). The
+  change freeze is always shown.
+- **Map host names** are `names: near | default | far` (name font from
+  10 / 7 / 4.5 screen pixels) rather than a zoom number.
+- **Sidebar order** is changed with ↑ / ↓ in *Customize* mode, not by
+  dragging. Pins: *Pin this page* (current URL with its query) and *Pin*
+  in a page's *Views* menu, named through the browser's prompt.
+- **Columns**: the first column of each table (host, created) is fixed;
+  label columns on Hosts (every label, built-ins included) and Needs
+  attention (the host's own labels). The Jobs table has two extra columns
+  (updated, job id), hidden by default.
+- **Proto:** maps are repeated messages (`TableColumns`, `TablePrefs`,
+  `DefaultView`), as elsewhere in `api.proto`.
+- Code: `regencylib::model::{Preferences, SidebarPrefs, Pinned,
+  TablePrefs, MapPrefs}`; api `preferences_message` / `preferences_of`;
+  frontend `columns.rs`, `sidebar.rs`, `prefs::{DisplayCard,
+  StartPageChoice, change, map_drawing, masthead_shows}`.
+- Verified: unit tests (regencylib, api, frontend), clippy (wasm). Not
+  run in a browser.

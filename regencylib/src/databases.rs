@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use crate::couch::{Couch, CouchError};
 use crate::model::{
-    AUDIT_PREFIX, DB_CATALOG, DB_COLLAB, DB_CONFIG, DB_ORDERS, DB_POLICIES, DB_SETTINGS, DB_STATE,
-    DB_USERS, JOBS_PREFIX, OUTCOMES_PREFIX,
+    AUDIT_PREFIX, COMPLIANCE_PREFIX, DB_CATALOG, DB_COLLAB, DB_CONFIG, DB_ORDERS, DB_POLICIES,
+    DB_SETTINGS, DB_STATE, DB_USERS, JOBS_PREFIX, OUTCOMES_PREFIX,
 };
 
 pub const ROLE_RECORDER: &str = "regency_recorder";
@@ -34,7 +34,14 @@ pub const ROLE_NOTIFIER: &str = "regency_notifier";
 /// Reader roles of a database (D8 table).
 pub fn reader_roles(db: &str) -> Vec<&'static str> {
     match db {
-        DB_SETTINGS => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_RUNNER, ROLE_NOTIFIER],
+        // scheduler: D59 rollouts wait during a change freeze
+        DB_SETTINGS => vec![
+            ROLE_API,
+            ROLE_AGENT_GATEWAY,
+            ROLE_RUNNER,
+            ROLE_NOTIFIER,
+            ROLE_SCHEDULER,
+        ],
         DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API, ROLE_NOTIFIER, ROLE_SOURCESYNC],
         DB_USERS => vec![ROLE_API],
         DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER, ROLE_SOURCESYNC],
@@ -51,7 +58,10 @@ pub fn reader_roles(db: &str) -> Vec<&'static str> {
         ],
         // scheduler: D50 on-change schedules look for their jobs
         db if db.starts_with(JOBS_PREFIX) => vec![ROLE_API, ROLE_NOTIFIER, ROLE_SCHEDULER],
-        db if db.starts_with(OUTCOMES_PREFIX) || db.starts_with(AUDIT_PREFIX) => {
+        db if db.starts_with(OUTCOMES_PREFIX)
+            || db.starts_with(AUDIT_PREFIX)
+            || db.starts_with(COMPLIANCE_PREFIX) =>
+        {
             vec![ROLE_API]
         }
         _ => vec![],
@@ -131,6 +141,16 @@ pub fn design(db: &str) -> Value {
         views.insert(
             "repl_raw".into(),
             json!({ "map": "function (doc) { if (doc.type === 'report' && doc.repl && doc.raw && doc.raw.kept_bytes > 0) emit(doc.finished_at, null); }" }),
+        );
+    } else if db.starts_with(COMPLIANCE_PREFIX) {
+        // D49: trends of a host or of an assignment
+        views.insert(
+            "by_host".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'compliance_day') emit([doc.host_id, doc.day], null); }" }),
+        );
+        views.insert(
+            "by_assignment".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'compliance_day') emit([doc.assignment, doc.day], null); }" }),
         );
     } else if db == DB_STATE {
         views.insert(

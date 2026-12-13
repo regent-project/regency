@@ -51,6 +51,10 @@ pub async fn uri(
         url.set_password(Some(&password))
             .map_err(|_| AmqpError::Config("url cannot hold a password".into()))?;
     }
+    if matches!(url.path(), "" | "/") {
+        let vhost: String = url::form_urlencoded::byte_serialize(config.vhost.as_bytes()).collect();
+        url.set_path(&format!("/{vhost}"));
+    }
     url.query_pairs_mut()
         .append_pair("heartbeat", &config.heartbeat_sec.to_string());
     Ok(url.to_string())
@@ -566,5 +570,37 @@ mod closed_tests {
         assert!(!channel_level(
             &lapin::ErrorKind::IOError(std::sync::Arc::new(io)).into()
         ));
+    }
+}
+
+#[cfg(test)]
+mod uri_tests {
+    use super::uri;
+    use crate::config::{RabbitMqConfig, SecretsConfig};
+
+    async fn of(url: &str, vhost: &str) -> String {
+        let config = RabbitMqConfig {
+            url: url.to_string(),
+            vhost: vhost.to_string(),
+            ..RabbitMqConfig::default()
+        };
+        let secrets = SecretsConfig::default().pool().unwrap();
+        uri(&config, &secrets).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_vhost_setting_names_the_amqp_vhost_unless_the_url_does() {
+        assert_eq!(
+            of("amqp://mq:5672", "regency").await,
+            "amqp://mq:5672/regency?heartbeat=10"
+        );
+        assert_eq!(
+            of("amqp://mq:5672", "/").await,
+            "amqp://mq:5672/%2F?heartbeat=10"
+        );
+        assert_eq!(
+            of("amqp://mq:5672/team-a", "regency").await,
+            "amqp://mq:5672/team-a?heartbeat=10"
+        );
     }
 }

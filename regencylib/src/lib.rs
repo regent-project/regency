@@ -13,12 +13,14 @@
 
 pub mod amqp;
 pub mod assignment;
+pub mod authlimits;
 pub mod central;
 pub mod collab;
 pub mod config;
 pub mod control;
 pub mod couch;
 pub mod databases;
+pub mod evidence;
 pub mod hashing;
 pub mod identity;
 pub mod labels;
@@ -31,6 +33,7 @@ pub mod policy;
 pub mod process;
 pub mod recurrence;
 pub mod repl;
+pub mod rollout;
 pub mod security;
 pub mod selector;
 pub mod services;
@@ -42,6 +45,7 @@ pub mod testing;
 pub mod tokens;
 pub mod topology;
 pub mod validate;
+pub mod wlm;
 
 /// Generated protobuf messages (`proto/regency/v1/*.proto`).
 #[allow(clippy::all)]

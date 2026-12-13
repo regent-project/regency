@@ -23,6 +23,13 @@ anyhow = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
 chrono = { workspace = true }
+# D42: remote CLI of api (gRPC, prost types shared with the web client)
+regency-client = { path = "../regency-client" }
+tonic = { workspace = true, features = ["channel", "tls-aws-lc", "tls-native-roots"] }
+yaml_serde = { workspace = true }
+rand = { workspace = true }
+rpassword = "7"
+clap_complete = "4"
 
 [dev-dependencies]
 regex = "1"

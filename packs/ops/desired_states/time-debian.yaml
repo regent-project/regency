@@ -1,0 +1,13 @@
+# OPS baseline: time synchronisation with chrony (Debian, Ubuntu).
+Attributes:
+  - Name: ops-time-chrony-package
+    Become: !Sudo
+    Detail: !Apt
+      Package: chrony
+      State: Present
+  - Name: ops-time-chrony-service
+    Become: !Sudo
+    Detail: !Service
+      Name: chrony
+      State: Started
+      Enabled: true

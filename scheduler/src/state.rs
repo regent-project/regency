@@ -25,6 +25,8 @@ struct Inner {
     pauses: HashMap<String, HostPause>,
     catalog: HashMap<String, CatalogItem>,
     policies: HashMap<String, PolicyDoc>,
+    /// D59: the change freeze in force, if any.
+    freeze: Option<regencylib::collab::ChangeFreeze>,
 }
 
 #[derive(Clone)]
@@ -69,6 +71,7 @@ impl State {
             (DB_ORDERS, "schedules"),
             (DB_CATALOG, "catalog"),
             (DB_POLICIES, "policies"),
+            (regencylib::model::DB_SETTINGS, "settings"),
         ] {
             health.register(check);
             let (state, couch, health, cancel) =
@@ -134,6 +137,15 @@ impl State {
                     inner.catalog.insert(change.id.clone(), item);
                 }
             }
+            regencylib::model::DB_SETTINGS => {
+                if change.id == regencylib::model::SETTINGS_DOC_ID {
+                    inner.freeze = parse::<regencylib::model::SettingsDoc>(&change).and_then(|s| {
+                        regencylib::collab::ChangeFreeze::from_value(
+                            s.values.get(regencylib::collab::CHANGE_FREEZE_KEY),
+                        )
+                    });
+                }
+            }
             DB_POLICIES => {
                 inner.policies.remove(&change.id);
                 if !change.deleted
@@ -147,6 +159,17 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    /// D59: the reason of the change freeze in force now.
+    pub fn freeze(&self, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+        self.inner
+            .read()
+            .expect("state lock")
+            .freeze
+            .as_ref()
+            .filter(|f| f.active_at(now))
+            .map(|f| f.reason.clone())
     }
 
     pub fn schedules(&self) -> Vec<(Schedule, String)> {
@@ -178,13 +201,13 @@ impl State {
     /// Host definitions and assignments of the whole catalog.
     pub fn hosts(&self) -> (Vec<HostDef>, Vec<AssignmentDef>) {
         let inner = self.inner.read().expect("state lock");
-        let mut hostdefs = Vec::new();
+        // D58: with the labels workload managers give them, as of now
+        let hostdefs =
+            regencylib::wlm::hostdefs(inner.catalog.values(), chrono::Utc::now().timestamp());
         let mut assignments = Vec::new();
         for item in inner.catalog.values() {
-            match &item.body {
-                CatalogBody::Hostdef(def) => hostdefs.push(def.clone()),
-                CatalogBody::Assignment(def) => assignments.push(def.clone()),
-                _ => {}
+            if let CatalogBody::Assignment(def) = &item.body {
+                assignments.push(def.clone());
             }
         }
         (hostdefs, assignments)

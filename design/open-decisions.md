@@ -19,13 +19,35 @@ Rules:
 
 | ID | Decision | Priority | Size |
 |---|---|---|---|
-| — | Nothing open | | |
+| TODO-32 | SAML: which XML signature implementation | 3 | M |
 
 Priority 1 = the review's first gaps to close; 5 = only if an audience
 asks for it. New features keep being added meanwhile (no feature freeze,
 user, 2026-12-10).
 
 ---
+
+## G. Identity
+
+### TODO-32 — SAML: which XML signature implementation
+D53 decided SAML sign-in; it is not implemented because checking a SAML
+response's signature (XML-DSig, exclusive canonicalization, protection
+against signature wrapping) needs a library, and none is a clear choice
+(2026-12-13):
+- **`samael`** (the established Rust SAML crate) checks signatures through
+  the C libraries libxml2 + xmlsec1; its 0.0.22 does not build against
+  xmlsec 1.3 (current Arch, Ubuntu 26.04), and it adds C build
+  dependencies (clang for bindgen) to every api build.
+- **Pure-Rust crates** (`saml-rs` and its re-exports `samlify` /
+  `opensaml` / `samlet`, `xml-sec`, `bergshamra-*`, `gamlastan`): young,
+  few users, several published under look-alike names; signature checks
+  are where SAML implementations usually fail.
+- **No SAML in regency:** document putting a SAML-to-OIDC bridge in front
+  (Keycloak, authentik, Dex), which most SAML identity providers allow.
+
+Proposal: the third option now (documented), the first once a `samael`
+release builds against xmlsec 1.3, behind an api Cargo feature `saml` so
+default builds stay free of C XML libraries.
 
 ## H. Architecture and audiences
 

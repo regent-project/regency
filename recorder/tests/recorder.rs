@@ -333,6 +333,7 @@ first_cleanup_delay_sec = 0
         author_groups: vec![],
         enabled: true,
         source: None,
+        waves: None,
     };
     let refused_source = unique("nosource");
     let commands = [

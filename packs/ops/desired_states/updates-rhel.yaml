@@ -1,0 +1,15 @@
+# OPS baseline: automatic updates with dnf-automatic (RHEL / Rocky / Alma 8-9, CentOS Stream, Amazon Linux 2023).
+# dnf-automatic-install.timer downloads and installs whatever automatic.conf's apply_updates says.
+# Fedora 41+ (dnf5) names its timer dnf5-automatic.timer: override ops-updates-timer there.
+Attributes:
+  - Name: ops-updates-package
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: dnf-automatic
+      State: Present
+  - Name: ops-updates-timer
+    Become: !Sudo
+    Detail: !Service
+      Name: dnf-automatic-install.timer
+      State: Started
+      Enabled: true

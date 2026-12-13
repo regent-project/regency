@@ -99,8 +99,9 @@ pub fn for_service(service: &str) -> Option<Permissions> {
                 STATUS,
                 r"regency\.(commands|lifecycle)",
                 r"regency\.control",
+                r"regency\.auth",
             ],
-            &[r"regency\.live"],
+            &[r"regency\.live", r"regency\.auth"],
         ),
         "sourcesync" => p(
             &[EXCHANGES, r"amq\.gen-.+", r"sourcesync\..+"],

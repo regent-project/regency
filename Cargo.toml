@@ -12,6 +12,7 @@ members = [
     "notifier",
     "regencyctl",
     "regency-aio",
+    "regency-client",
 ]
 # The frontend is WASM only (built with trunk, see frontend/README.md).
 default-members = [
@@ -25,6 +26,7 @@ default-members = [
     "notifier",
     "regencyctl",
     "regency-aio",
+    "regency-client",
 ]
 
 [workspace.package]

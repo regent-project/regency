@@ -384,6 +384,147 @@ pub fn schedule_to(schedule: &Schedule, rev: &str) -> api::Schedule {
     message.set_author(schedule.author.as_str());
     message.set_rev(rev);
     message.set_source(schedule.source.clone().unwrap_or_default());
+    if let Some(plan) = &schedule.waves {
+        message.set_waves(wave_plan_to(plan));
+    }
+    message
+}
+
+/// D59
+pub fn wave_plan_to(plan: &regencylib::rollout::WavePlan) -> api::WavePlan {
+    use regencylib::rollout::Pause;
+    let mut message = api::WavePlan::new();
+    for size in &plan.sizes {
+        message.sizes_mut().push(size.to_string().as_str());
+    }
+    message.set_max_failures(plan.max_failures.to_string());
+    match plan.pause {
+        Pause::None => {}
+        Pause::Seconds(seconds) => message.set_pause_sec(seconds),
+        Pause::Manual => message.set_pause_manual(true),
+    }
+    message.set_non_compliant_is_ok(!plan.non_compliant_is_failure);
+    message.set_wave_timeout_sec(plan.wave_timeout_sec);
+    if let Some(first) = &plan.first {
+        message.set_first(first.to_string());
+    }
+    message
+}
+
+/// D59: a plan from the API (checked).
+pub fn wave_plan_from(
+    message: api::WavePlanView<'_>,
+) -> Result<regencylib::rollout::WavePlan, Status> {
+    use regencylib::rollout::{Pause, WavePlan, WaveSize};
+    let invalid = |e: String| Status::invalid_argument(format!("waves: {e}"));
+    let sizes = message
+        .sizes()
+        .iter()
+        .map(|size| WaveSize::parse(&size.to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let max_failures = match message.max_failures().to_string().trim() {
+        "" => WaveSize::Count(0),
+        text => WaveSize::parse(text).map_err(invalid)?,
+    };
+    let first = match message.first().to_string().trim() {
+        "" => None,
+        text => Some(
+            regencylib::labels::LabelSelector::parse(text)
+                .map_err(|e| invalid(format!("first: {e}")))?,
+        ),
+    };
+    let plan = WavePlan {
+        sizes,
+        max_failures,
+        pause: if message.pause_manual() {
+            Pause::Manual
+        } else if message.pause_sec() > 0 {
+            Pause::Seconds(message.pause_sec())
+        } else {
+            Pause::None
+        },
+        non_compliant_is_failure: !message.non_compliant_is_ok(),
+        wave_timeout_sec: if message.wave_timeout_sec() == 0 {
+            3600
+        } else {
+            message.wave_timeout_sec()
+        },
+        first,
+    };
+    plan.validate().map_err(invalid)?;
+    Ok(plan)
+}
+
+/// D59: a rollout, with `live` counts for its current wave.
+pub fn rollout_to(
+    doc: &regencylib::rollout::RolloutDoc,
+    live: Option<regencylib::rollout::WaveCounts>,
+) -> api::Rollout {
+    use regencylib::rollout::RolloutBody;
+    let mut message = api::Rollout::new();
+    message.set_rollout_id(doc.rollout_id.as_str());
+    message.set_origin(doc.origin.as_str());
+    message.set_author(doc.author.as_str());
+    message.set_created_at(doc.created_at.timestamp_millis());
+    message.set_plan(wave_plan_to(&doc.plan));
+    message.set_state(doc.state.as_str());
+    message.set_reason(doc.reason.as_str());
+    message.set_paused_until(
+        doc.paused_until
+            .map(|at| at.timestamp_millis())
+            .unwrap_or_default(),
+    );
+    let planned = doc.planned_waves();
+    message.set_planned_waves(planned.len() as u32);
+    message.set_hosts(doc.hosts.len() as u32);
+    if let Some(next) = planned.get(doc.waves.len()) {
+        for host in next {
+            message.next_hosts_mut().push(host.as_str());
+        }
+    }
+    match &doc.body {
+        RolloutBody::Schedule {
+            schedule_id,
+            rev: _,
+            slot: _,
+            revision: _,
+        } => message.set_schedule_id(schedule_id.as_str()),
+        RolloutBody::Run {
+            command_id: _,
+            issued_at: _,
+            run,
+        } => {
+            for assignment in &run.selector.assignments {
+                message.assignments_mut().push(assignment.as_str());
+            }
+        }
+    }
+    let last = doc.waves.len().saturating_sub(1);
+    for (index, wave) in doc.waves.iter().enumerate() {
+        let mut item = api::Wave::new();
+        for host in &wave.hosts {
+            item.hosts_mut().push(host.as_str());
+        }
+        item.set_started_at(wave.started_at.timestamp_millis());
+        item.set_ended_at(
+            wave.ended_at
+                .map(|at| at.timestamp_millis())
+                .unwrap_or_default(),
+        );
+        let counts = wave
+            .counts
+            .or(if index == last { live } else { None })
+            .unwrap_or_default();
+        item.set_ok(counts.ok as u32);
+        item.set_failed(counts.failed as u32);
+        item.set_skipped(counts.skipped as u32);
+        item.set_running(counts.running as u32);
+        for (host, why) in &wave.skipped {
+            item.skipped_hosts_mut().insert(host.as_str(), why.as_str());
+        }
+        message.waves_mut().push(item);
+    }
     message
 }
 
@@ -422,6 +563,11 @@ pub fn schedule_from(
         author_groups,
         enabled: message.enabled(),
         source: None,
+        waves: if message.has_waves() {
+            Some(wave_plan_from(message.waves())?)
+        } else {
+            None
+        },
     })
 }
 
@@ -488,6 +634,7 @@ mod tests {
                     state: DesiredState::new(),
                     blame: Vec::new(),
                     warnings: Vec::new(),
+                    waived: Vec::new(),
                 },
             ),
             revision: revision.into(),

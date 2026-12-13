@@ -23,7 +23,7 @@ use crate::state::State;
 pub struct Skips(pub prometheus::IntCounterVec);
 
 impl Skips {
-    fn skip(&self, reason: &str) {
+    pub fn skip(&self, reason: &str) {
         self.0.with_label_values(&[reason]).inc();
     }
 }
@@ -31,9 +31,16 @@ impl Skips {
 type TaskKey = dyn Fn(&str, Option<&str>) -> String + Send + Sync;
 
 /// What a firing is: a time slot (interval, cron) or a revision (D50).
-enum Firing<'a> {
-    Slot { rev: &'a str, slot: Slot },
-    Change { revision: &'a str },
+pub enum Firing<'a> {
+    Slot {
+        rev: &'a str,
+        slot: Slot,
+    },
+    /// `created_at`: a rollout's own (D59), else now.
+    Change {
+        revision: &'a str,
+        created_at: Option<DateTime<Utc>>,
+    },
 }
 
 /// D50: on-change schedules, the revisions they saw and fired.
@@ -98,6 +105,7 @@ pub async fn fire_loop(
     watchdog: Watchdog,
     cancel: CancellationToken,
     skips: Arc<Skips>,
+    rollouts: crate::rollouts::Active,
 ) {
     // schedule id → (rev, slot) already fired by this process
     let mut fired: HashMap<String, (String, i64)> = HashMap::new();
@@ -140,15 +148,29 @@ pub async fn fire_loop(
                     if already_fired(&couch, &schedule.schedule_id, &revision, now).await? {
                         return Ok(());
                     }
+                    let firing = Firing::Change {
+                        revision: &revision,
+                        created_at: None,
+                    };
+                    if schedule.waves.is_some() && schedule.mode == regent_sdk::task::Mode::Apply {
+                        return crate::rollouts::start_schedule(
+                            &state,
+                            &dispatcher,
+                            &rollouts,
+                            &schedule,
+                            firing,
+                            &skips,
+                        )
+                        .await;
+                    }
                     fire(
                         &state,
                         &dispatcher,
                         &schedule,
-                        Firing::Change {
-                            revision: &revision,
-                        },
+                        firing,
                         &skips,
                         &watchdog,
+                        None,
                     )
                     .await
                 }
@@ -178,17 +200,33 @@ pub async fn fire_loop(
                 continue;
             }
             let span = info_span!("fire", schedule_id = %schedule.schedule_id, slot = slot.number, rev = %rev);
-            match fire(
-                &state,
-                &dispatcher,
-                &schedule,
-                Firing::Slot { rev: &rev, slot },
-                &skips,
-                &watchdog,
-            )
-            .instrument(span)
-            .await
-            {
+            let firing = Firing::Slot { rev: &rev, slot };
+            let fired_now =
+                if schedule.waves.is_some() && schedule.mode == regent_sdk::task::Mode::Apply {
+                    crate::rollouts::start_schedule(
+                        &state,
+                        &dispatcher,
+                        &rollouts,
+                        &schedule,
+                        firing,
+                        &skips,
+                    )
+                    .instrument(span)
+                    .await
+                } else {
+                    fire(
+                        &state,
+                        &dispatcher,
+                        &schedule,
+                        firing,
+                        &skips,
+                        &watchdog,
+                        None,
+                    )
+                    .instrument(span)
+                    .await
+                };
+            match fired_now {
                 Ok(()) => {
                     fired.insert(schedule.schedule_id.clone(), (rev, slot.number));
                 }
@@ -215,19 +253,19 @@ pub async fn fire_loop(
     }
 }
 
-async fn fire(
+/// The hosts a fire time of `schedule` runs on: those its assignment
+/// selects and its author may still run it on (D12, D29). `None`: none.
+pub fn schedule_targets(
     state: &State,
     dispatcher: &Dispatcher,
     schedule: &Schedule,
-    firing: Firing<'_>,
     skips: &Skips,
-    watchdog: &Watchdog,
-) -> Result<(), String> {
+) -> Option<Vec<regencylib::selector::ResolvedHost>> {
     let assignments = state.assignments();
     let Some(assignment) = assignments.get(&schedule.assignment) else {
         warn!(assignment = %schedule.assignment, "slot skipped: unknown assignment");
         skips.skip("unknown_assignment");
-        return Ok(());
+        return None;
     };
     let (hostdefs, all_assignments) = state.hosts();
     // D29: the hosts its selector matches; D30: each runs this assignment
@@ -251,7 +289,7 @@ async fn fire(
     let Some(mut author) = Principal::parse(&schedule.author) else {
         warn!(author = %schedule.author, "slot skipped: unreadable author");
         skips.skip("bad_author");
-        return Ok(());
+        return None;
     };
     author.groups = schedule.author_groups.clone();
     let authorizer = state.authorizer();
@@ -273,11 +311,33 @@ async fn fire(
         );
         skips.skip("unauthorized");
     }
+    Some(targets)
+}
+
+/// Publish a fire time's tasks; `only`: the hosts of one wave (D59: then
+/// no TTL, a rollout outlasts its slot).
+pub async fn fire(
+    state: &State,
+    dispatcher: &Dispatcher,
+    schedule: &Schedule,
+    firing: Firing<'_>,
+    skips: &Skips,
+    watchdog: &Watchdog,
+    only: Option<&BTreeSet<String>>,
+) -> Result<(), String> {
+    let Some(targets) = schedule_targets(state, dispatcher, schedule, skips) else {
+        return Ok(());
+    };
+    let targets: Vec<_> = targets
+        .into_iter()
+        .filter(|t| only.is_none_or(|only| only.contains(&t.host_id)))
+        .collect();
     if targets.is_empty() {
         info!("fired with no target");
         return Ok(());
     }
-    let scope = std::collections::BTreeSet::from([assignment.reference()]);
+    let assignments = state.assignments();
+    let scope = std::collections::BTreeSet::from([schedule.assignment.clone()]);
     let schedule_id = schedule.schedule_id.as_str();
     // D50: a revision's tasks keep no TTL (like runs): a newer revision
     // fires on its own
@@ -286,21 +346,25 @@ async fn fire(
             let ttl = (slot.end - Utc::now())
                 .to_std()
                 .unwrap_or(Duration::from_millis(1));
+            let ttl = if only.is_some() { None } else { Some(ttl) };
             let rev = rev.to_string();
             let schedule_id = schedule_id.to_string();
             (
                 slot.start,
-                Some(ttl),
+                ttl,
                 Box::new(move |host: &str, _: Option<&str>| {
                     recurring_key(&schedule_id, &rev, slot.number, host)
                 }),
             )
         }
-        Firing::Change { revision } => {
+        Firing::Change {
+            revision,
+            created_at,
+        } => {
             let revision = revision.to_string();
             let schedule_id = schedule_id.to_string();
             (
-                Utc::now(),
+                created_at.unwrap_or_else(Utc::now),
                 None,
                 Box::new(move |host: &str, _: Option<&str>| {
                     change_key(&schedule_id, &revision, host)

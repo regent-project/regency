@@ -12,9 +12,10 @@ use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
     AccountKind, CatalogBody, CatalogItem, DB_CATALOG, DB_COLLAB, DB_CONFIG, DB_ORDERS,
     DB_POLICIES, DB_SETTINGS, DB_STATE, DB_USERS, HostDoc, HostPause, JOBS_PREFIX, MfaChange,
-    OUTCOMES_PREFIX, PolicyDoc, SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceHeadDoc, SourceKind,
-    SourceRevision, Stored, UserDoc, host_doc_id, pause_doc_id, policy_doc_id, profile_doc_id,
-    schedule_doc_id, source_head_doc_id, user_doc_id,
+    OUTCOMES_PREFIX, PolicyDoc, SETTINGS_DOC_ID, Schedule, SessionDoc, SettingsDoc, SourceHeadDoc,
+    SourceKind, SourceRevision, Stored, UserDoc, host_doc_id, pause_doc_id, policy_doc_id,
+    profile_doc_id, schedule_doc_id, scim_group_doc_id, session_doc_id, source_head_doc_id,
+    user_doc_id,
 };
 use regencylib::policy::{Authorizer, Principal};
 use regencylib::validate::reject_inline_secrets;
@@ -130,6 +131,85 @@ async fn source_kind(couch: &Couch, source_id: &str) -> Result<Option<SourceKind
         }))
 }
 
+/// D58: a workload-manager source's read: changed and removed `labels:`
+/// docs in one `_bulk_docs` (identical ones skipped), then its status.
+async fn write_collected_labels(
+    couch: &Couch,
+    issuer: &str,
+    labels: &regencylib::messages::CatalogLabels,
+) -> Result<(), CommandError> {
+    let regencylib::messages::CatalogLabels {
+        status,
+        changed,
+        removed,
+    } = labels;
+    let source_id = &status.source_id;
+    if issuer != SOURCESYNC {
+        return refuse("collected labels come from sourcesync only (D58)");
+    }
+    match source_kind(couch, source_id).await? {
+        Some(kind) if kind.collects() => {}
+        Some(_) => return refuse(format!("source {source_id} does not collect labels")),
+        None => return refuse(format!("unknown source {source_id}")),
+    }
+    let prefix = format!("labels:{source_id}:");
+    let stored: std::collections::HashMap<String, Stored<Value>> = couch
+        .all_docs_prefix::<Value>(DB_CATALOG, &prefix)
+        .await?
+        .into_iter()
+        .map(|doc| (doc.id.clone(), doc))
+        .collect();
+    let mut docs = Vec::new();
+    for host in changed {
+        if host.source_id != *source_id {
+            return refuse("collected labels of another source");
+        }
+        let item = CatalogItem {
+            body: CatalogBody::Labels(host.clone()),
+            revision: host.observed_at.to_string(),
+        };
+        item.validate().or_else(refuse)?;
+        let id = item.doc_id();
+        let mut wanted = serde_json::to_value(&item).map_err(CouchError::from)?;
+        let current = stored.get(&id);
+        if current.is_some_and(|c| c.doc == wanted) {
+            continue;
+        }
+        if let Some(object) = wanted.as_object_mut() {
+            object.insert("_id".to_string(), json!(id));
+            if let Some(rev) = current.and_then(|c| c.rev.clone()) {
+                object.insert("_rev".to_string(), json!(rev));
+            }
+        }
+        docs.push(wanted);
+    }
+    for host_id in removed {
+        let id = regencylib::model::collected_labels_doc_id(source_id, host_id);
+        if let Some(rev) = stored.get(&id).and_then(|c| c.rev.clone()) {
+            docs.push(json!({ "_id": id, "_rev": rev, "_deleted": true }));
+        }
+    }
+    let written = docs.len();
+    if written > 0 {
+        let failed = couch
+            .bulk_docs(DB_CATALOG, docs)
+            .await?
+            .into_iter()
+            .filter(|r| r.error.is_some())
+            .count();
+        if failed > 0 {
+            tracing::warn!(source_id = %source_id, failed, "collected labels not all written (the next full read rewrites them)");
+        }
+        info!(source_id = %source_id, written, "collected labels written");
+    }
+    let item = CatalogItem {
+        body: CatalogBody::CollectorStatus(status.clone()),
+        revision: status.read_at.to_string(),
+    };
+    put_if_changed(couch, DB_CATALOG, &item.doc_id(), &item).await?;
+    Ok(())
+}
+
 /// D11 ownership of an item of `source_id` written by `issuer`.
 async fn check_owner(
     couch: &Couch,
@@ -235,6 +315,12 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 && value.as_i64().is_none_or(|months| months < 1)
             {
                 return refuse("audit_retention_months must be an integer >= 1");
+            }
+            // D49
+            if key == regencylib::evidence::HISTORY_MONTHS_KEY
+                && value.as_i64().is_none_or(|months| months < 1)
+            {
+                return refuse("compliance_history_months must be an integer >= 1");
             }
             if key == regencylib::model::REQUIRE_TICKET_KEY && !value.is_boolean() {
                 return refuse("require_ticket must be true or false");
@@ -382,6 +468,9 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 }
             }
         }
+        CommandBody::CatalogLabels(labels) => {
+            write_collected_labels(couch, issuer, labels).await?;
+        }
         CommandBody::SourceRefresh { .. } | CommandBody::Run(_) => {
             // not routed here (D10); harmless if it ever is
         }
@@ -399,6 +488,16 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             };
             // D37: the second factor changes through user.mfa only
             user.mfa = existing.as_ref().and_then(|stored| stored.doc.mfa.clone());
+            // D53: SCIM never takes over an account it did not create, and
+            // only SCIM (or a deletion) unlinks one
+            let stored_scim = existing.as_ref().and_then(|stored| stored.doc.scim.clone());
+            match (&stored_scim, &user.scim) {
+                (None, Some(_)) if existing.is_some() => {
+                    return refuse("an account of that name exists outside SCIM");
+                }
+                (Some(stored), None) => user.scim = Some(stored.clone()),
+                _ => {}
+            }
             // D39: password age and history follow the stored hash; last uses
             // of tokens only move forward
             match existing.map(|stored| stored.doc) {
@@ -434,6 +533,21 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             }
             if put_if_changed(couch, DB_USERS, &id, &user).await? {
                 info!(user = %user.name, disabled = user.disabled, "account written");
+            }
+        }
+        CommandBody::UserScimGroup(group) => {
+            if group.id.is_empty() || group.id.contains(':') || group.display_name.trim().is_empty()
+            {
+                return refuse("invalid SCIM group");
+            }
+            let id = scim_group_doc_id(&group.id);
+            if put_if_changed(couch, DB_USERS, &id, group).await? {
+                info!(group = %group.display_name, members = group.members.len(), "SCIM group written");
+            }
+        }
+        CommandBody::UserScimGroupDelete { id } => {
+            if delete_doc(couch, DB_USERS, &scim_group_doc_id(id)).await? {
+                info!(group_id = %id, "SCIM group deleted");
             }
         }
         CommandBody::UserDelete { name } => {
@@ -527,6 +641,108 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
         }
         CommandBody::AuditRecord(_) => {
             return refuse("audit events are written by the writer");
+        }
+        CommandBody::UserSession(session) => {
+            if issuer != session.principal {
+                return refuse("a session is recorded under its own principal");
+            }
+            let id = session_doc_id(&session.principal, &session.id);
+            // a revocation recorded before the session itself is kept
+            let mut session = session.clone();
+            if let Some(stored) = couch.get::<SessionDoc>(DB_USERS, &id).await? {
+                session.revoked_at = stored.doc.revoked_at.or(session.revoked_at);
+                session.last_used = stored.doc.last_used.max(session.last_used);
+            }
+            if put_if_changed(couch, DB_USERS, &id, &session).await? {
+                info!(principal = %session.principal, session_id = %session.id, "session recorded");
+            }
+        }
+        CommandBody::UserSessionUsed {
+            principal,
+            session_id,
+            at,
+        } => {
+            if issuer != principal {
+                return refuse("a session's use is recorded under its own principal");
+            }
+            let id = session_doc_id(principal, session_id);
+            let Some(stored) = couch.get::<SessionDoc>(DB_USERS, &id).await? else {
+                return Ok(());
+            };
+            let mut session = stored.doc;
+            if session.last_used.is_some_and(|last| last >= *at) {
+                return Ok(());
+            }
+            session.last_used = Some(*at);
+            put_if_changed(couch, DB_USERS, &id, &session).await?;
+        }
+        CommandBody::RolloutControl {
+            rollout_id,
+            created_at,
+            action,
+        } => {
+            // D59: authorized by api
+            let record = regencylib::rollout::ControlRecord {
+                action: *action,
+                by: issuer.to_string(),
+                at: command.issued_at,
+                waves: 0,
+            };
+            let month = regencylib::model::month_of(*created_at);
+            let refused = std::sync::Mutex::new(None);
+            crate::writer::update_rollout(couch, &month, rollout_id, |stored| {
+                let Some(mut doc) = stored else {
+                    *refused.lock().expect("refused") = Some("no such rollout".to_string());
+                    return Ok(None);
+                };
+                let record = regencylib::rollout::ControlRecord {
+                    waves: doc.waves.len(),
+                    ..record.clone()
+                };
+                match doc.control(record) {
+                    Ok(()) => Ok(Some(doc)),
+                    Err(reason) => {
+                        *refused.lock().expect("refused") = Some(reason);
+                        Ok(None)
+                    }
+                }
+            })
+            .await?;
+            if let Some(reason) = refused.into_inner().expect("refused") {
+                return refuse(&reason);
+            }
+            info!(rollout_id = %rollout_id, action = action.as_str(), "rollout control applied");
+        }
+        CommandBody::UserSessionRevoke {
+            principal,
+            session_id,
+        } => {
+            if issuer != principal {
+                return refuse("only its owner ends a session");
+            }
+            let id = session_doc_id(principal, session_id);
+            let now = command.issued_at.timestamp();
+            let session = match couch.get::<SessionDoc>(DB_USERS, &id).await? {
+                Some(stored) if stored.doc.revoked_at.is_some() => return Ok(()),
+                Some(stored) => SessionDoc {
+                    revoked_at: Some(now),
+                    ..stored.doc
+                },
+                // the session's own record may still be on its way
+                None => SessionDoc {
+                    principal: principal.clone(),
+                    id: session_id.clone(),
+                    created_at: now,
+                    expires_at: now + regencylib::model::SESSION_FORGOTTEN_AFTER_SEC,
+                    address: String::new(),
+                    agent: String::new(),
+                    last_used: None,
+                    revoked_at: Some(now),
+                },
+            };
+            if put_if_changed(couch, DB_USERS, &id, &session).await? {
+                info!(principal = %principal, session_id = %session_id, "session ended");
+            }
         }
         CommandBody::UserProfile(profile) => {
             if issuer != profile.principal {

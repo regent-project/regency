@@ -13,9 +13,14 @@ Every form runs the same binaries with the same configuration keys, and can
 be mixed (for example runners installed from packages in a DMZ, the rest on
 Kubernetes).
 
+Single node, scalable or clustered, and how to move from one to the next:
+[Deployment modes](modes.md). It also covers plugging regency into a
+RabbitMQ or CouchDB you already run, and disaster recovery.
+
 ## Before production
 
-- RabbitMQ (≥ 3 nodes, quorum queues, streams) and CouchDB (≥ 3 nodes): see
+- RabbitMQ (quorum queues, streams) and CouchDB: one node each is
+  supported, three nodes each for no single point of failure; see
   [RabbitMQ and CouchDB](infrastructure.md).
 - TLS material: a CA for internal links, certificates for api and the
   agent gateway, client certificates at security level 3.

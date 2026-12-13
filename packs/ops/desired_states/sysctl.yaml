@@ -1,0 +1,101 @@
+# OPS baseline: network and kernel hardening sysctls (values agree with ANSSI-BP-028).
+# Applied at the next boot or by `sysctl --system` (regent-sdk 0.30.0 has no action to run it on change).
+Attributes:
+  - Name: ops-sysctl-net.ipv4.conf.all.rp_filter
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.rp_filter = 1"
+  - Name: ops-sysctl-net.ipv4.conf.default.rp_filter
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.rp_filter = 1"
+  - Name: ops-sysctl-net.ipv4.conf.all.accept_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.accept_redirects = 0"
+  - Name: ops-sysctl-net.ipv4.conf.default.accept_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.accept_redirects = 0"
+  - Name: ops-sysctl-net.ipv4.conf.all.send_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.send_redirects = 0"
+  - Name: ops-sysctl-net.ipv4.conf.default.send_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.send_redirects = 0"
+  - Name: ops-sysctl-net.ipv4.conf.all.accept_source_route
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.all.accept_source_route = 0"
+  - Name: ops-sysctl-net.ipv4.conf.default.accept_source_route
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.conf.default.accept_source_route = 0"
+  - Name: ops-sysctl-net.ipv4.tcp_syncookies
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.tcp_syncookies = 1"
+  - Name: ops-sysctl-net.ipv4.icmp_ignore_bogus_error_responses
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv4.icmp_ignore_bogus_error_responses = 1"
+  - Name: ops-sysctl-kernel.randomize_va_space
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.randomize_va_space = 2"
+  - Name: ops-sysctl-kernel.kptr_restrict
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "kernel.kptr_restrict = 2"
+  - Name: ops-sysctl-fs.protected_symlinks
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "fs.protected_symlinks = 1"
+  - Name: ops-sysctl-fs.protected_hardlinks
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "fs.protected_hardlinks = 1"

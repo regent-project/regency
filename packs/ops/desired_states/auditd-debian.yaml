@@ -1,0 +1,13 @@
+# OPS baseline: Linux audit daemon (Debian, Ubuntu).
+Attributes:
+  - Name: ops-auditd-package
+    Become: !Sudo
+    Detail: !Apt
+      Package: auditd
+      State: Present
+  - Name: ops-auditd-service
+    Become: !Sudo
+    Detail: !Service
+      Name: auditd
+      State: Started
+      Enabled: true

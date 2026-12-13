@@ -1,0 +1,62 @@
+# OPS baseline: OpenSSH server hardening, as a drop-in read before sshd_config's own settings
+# (needs `Include /etc/ssh/sshd_config.d/*.conf` at the top of sshd_config: Debian 11+, Ubuntu 20.04+,
+# RHEL / Rocky / Alma 9, Fedora, Amazon Linux 2023, openSUSE Leap 15.5+). New connections use it at once.
+# Before stacking it: runners must log in with keys, not passwords, and not as root (override or waive
+# ops-sshd-permit-root-login / ops-sshd-password-authentication otherwise).
+Attributes:
+  - Name: ops-sshd-permit-root-login
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "PermitRootLogin no"
+  - Name: ops-sshd-password-authentication
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "PasswordAuthentication no"
+  - Name: ops-sshd-permit-empty-passwords
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "PermitEmptyPasswords no"
+  - Name: ops-sshd-x11-forwarding
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "X11Forwarding no"
+  - Name: ops-sshd-max-auth-tries
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "MaxAuthTries 4"
+  - Name: ops-sshd-login-grace-time
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "LoginGraceTime 30"
+  - Name: ops-sshd-client-alive-interval
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "ClientAliveInterval 300"
+  - Name: ops-sshd-client-alive-count-max
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/ssh/sshd_config.d/10-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "ClientAliveCountMax 2"

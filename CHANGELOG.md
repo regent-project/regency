@@ -22,6 +22,40 @@ only sees their Profile page. **API tokens** get a name, a lifetime, an
 optional **read-only** scope, and show when they were created and last
 used. Sessions last 8 hours by default (was 12).
 
+**Security keys and SCIM.** Users can sign in with a **security key or
+passkey** (WebAuthn) as their second factor, next to authenticator apps,
+once an admin sets the WebAuthn domain in Settings. Identity providers can
+**provision accounts and groups through SCIM 2.0** (`/scim/v2`): a
+deactivated user loses access at once, and provisioned groups count like
+OIDC and LDAP groups.
+
+**Deployment modes.** The book describes three modes (single node,
+scalable, clustered), how to move from one to the next, how to use a
+RabbitMQ or CouchDB you already run, and disaster recovery. A single-node
+RabbitMQ or CouchDB is supported (three nodes remain the way to high
+availability), and `[rabbitmq] vhost` now also names the AMQP virtual host
+when `url` has none (it was only used for streams).
+
+**Compliance.** Regency ships **baseline packs**, desired states to
+assign like any other: an **OPS baseline** (SSH server, sysctls, journal,
+time, auditd, automatic updates) and **ANSSI-BP-028** (minimal,
+intermediary, enhanced), in the repository's `packs/` folder. Assignments
+can **waive** rules (`Exclude:` with a reason), shown as *waived* on the
+host. A **compliance history** per host and assignment is kept for
+`compliance_history_months` (25 by default), shown as 30-day trends, and
+*Administration → Evidence* exports compliance over a period, the
+exceptions and who changed what, as CSV or a printable report, for admins
+and the new **auditors** group.
+
+**HPC and Kubernetes nodes.** New source kinds `slurm`, `pbs` and
+`kubernetes` read node states (slurmrestd or `scontrol` over SSH,
+`pbsnodes` over SSH, the Kubernetes API) and turn them into reserved
+labels of the hosts you already have (`slurm_state`, `slurm_partition`,
+`pbs_state`, `k8s_ready`, `k8s_schedulable`, …), so assignments and runs
+can select idle, drained or cordoned nodes. A source that has not been
+read for a while marks its state labels `stale`. See *HPC and Kubernetes
+nodes* in the book.
+
 **User profiles.** Everyone signed in has a *Profile* page (user menu):
 preferences kept by regency, so they follow you to every browser (theme,
 relative or absolute timestamps, browser time zone or UTC, start page), a
@@ -95,12 +129,48 @@ Paused hosts carry a mark on the map, in the Hosts table and in host
 panels; notification rules can tell when a host is paused and when a
 pause ends.
 
+**Sessions you can see and end.** The web client keeps its session in an
+HttpOnly cookie, out of reach of scripts in the page, with a CSRF check on
+every request. The Profile lists your sessions (browser, address, sign-in
+time, last use) and ends any of them; *Log out* ends the session at the
+server too. Sign-in lockout, the limit on wrong second-factor codes and
+"a code is never accepted twice" now hold across every api replica, not
+per replica.
+
+**Apply in waves.** An Apply of an assignment, or an Apply schedule, can
+run in waves (opt-in; all at once stays the default): a few hosts first
+(canaries chosen by labels), then more, with an optional pause or a
+*Continue* between waves; the rollout stops by itself when a wave fails on
+more hosts than allowed. *Activity → Rollouts* follows them and stops,
+continues or resumes them; the notifier can tell when one stops, waits or
+completes.
+
+**Make regency yours.** The Profile's new *Display* card and choices made
+in place: compact density, ISO or localized dates, which top-bar counters
+show, a sidebar with hidden, reordered and pinned entries (*Customize*),
+the columns of the Hosts, Jobs and Needs attention tables (a column per
+label key, too), rows per page and default sort, a default saved view per
+page, a saved view as start page, and how the Live view opens and what it
+draws. Kept in your profile, so it follows you; display only.
+
+**`regencyctl` is regency's command line**, like `kubectl`: `regencyctl
+login https://regency.example.com` (password and second factor, or an API
+token), then `get` / `describe` hosts, jobs, assignments and more, `run
+assess|apply` (with `--wait` and exit codes for CI, `--waves`), `cancel`,
+`logs -f`, `host pause|resume`, approvals and rollouts, with several
+instances as contexts. **`regencyctl mcp`** lets an AI agent read the fleet,
+assess, and request Applies with its own token, under the same policies and
+audit log.
+
 **Upgrading:** no data migration. Run `regencyctl init` again (it
-creates the notifier's accounts; the recorder creates the new
+creates the notifier's accounts and the `regency.auth` stream, and gives
+api its rights on it; the recorder creates the new
 `regency_collab` database by itself), then restart the recorder (new
-CouchDB views, `_security` of every database for the notifier). Upgrade
+CouchDB views, `_security` of every database for the notifier, and of
+`regency_settings` for the scheduler). Upgrade
 recorder with api: an older recorder parks the new `user.*`, `audit.*`,
-`comment.*`, `view.*`, `subscription.*` and `approval.*` commands instead
+`comment.*`, `view.*`, `subscription.*`, `approval.*` and `rollout.*`
+commands instead
 of applying them (audit entries are then only api's log lines).
 api needs a new secret, `[api] mfa_seal_key` (≥ 32 random bytes, e.g.
 `/etc/regency/secrets/mfa-seal-key`; the all-in-one generates it):
@@ -127,6 +197,16 @@ scheduler and sourcesync: it gives them read access to the jobs databases
 
 ## scheduler
 
+- D58: hosts carry the labels of workload-manager sources (state keys
+  `stale` when a source has not been read for `stale_after_sec`).
+- D59: rollouts in waves: a `run` command or an Apply schedule with a
+  wave plan records a rollout (`RolloutEvent`s on `regency.lifecycle`,
+  routing key `rollout`); the leader of the shard of its origin drives it
+  every 5 s from its jobs (wave ends, failure threshold, pauses, change
+  freeze for runs, hosts re-checked before each wave), and a former
+  leader's wave is published again (same keys). A schedule's fire time is
+  skipped while its previous rollout is active. Reads `regency_settings`
+  (change freeze).
 - D50: schedules *on each change* (`Recurrence::OnChange`): fired once per
   revision of their assignment after it settled
   (`[scheduler] on_change_settle_sec`, 30 s), keys
@@ -146,6 +226,20 @@ scheduler and sourcesync: it gives them read access to the jobs databases
 
 ## recorder
 
+- D53: `user.mfa` changes for security keys; SCIM accounts and groups
+  (`user.scim_group`); SCIM never takes over a local account.
+- D49: daily compliance history (`regency_compliance_YYYYMM`, `day:`
+  documents per host and assignment), dropped after
+  `compliance_history_months`.
+- D58: `catalog.labels` (from sourcesync only): `labels:{source}:{host}`
+  and `collector:{source}` catalog documents, written in bulk.
+- D59: `rollout:{id}` documents in the monthly jobs databases, merged from
+  the scheduler's `RolloutEvent`s (forward-only) and from `rollout.control`
+  commands (binding `rollout.*`).
+- D60: commands `user.session`, `user.session_used`,
+  `user.session_revoke` (`session:{principal}:{id}` documents in
+  `regency_users`, written for their own principal only); the daily
+  cleanup forgets sessions expired for a day.
 - D50: schedules and policies with a `source` (from Git) are written and
   deleted by sourcesync only, and sourcesync writes no other; the
   scheduler's and sourcesync's new read rights are set on the databases'
@@ -179,6 +273,40 @@ scheduler and sourcesync: it gives them read access to the jobs databases
 
 ## api
 
+- D53: WebAuthn second factor (`BeginKeyEnrollment`,
+  `ConfirmKeyEnrollment`, `RemoveSecurityKey`, `LoginMfa.webauthn`,
+  settings `webauthn_rp_id` / `webauthn_origins`); SCIM 2.0 endpoint
+  `/scim/v2` (Cedar action `scim.provision`); SCIM accounts gate OIDC and
+  LDAP sign-ins and add their groups.
+- D49: `ExportEvidence` (CSV / HTML) and `GetComplianceHistory`; Cedar
+  action `evidence.export`, shipped group `auditors`; waivers in
+  `GetEffectiveState` (`waived`), refused on Ansible stacks; setting
+  `compliance_history_months`.
+- D58: collected labels in host summaries, selectors and Cedar; clients
+  cannot write `labels:` / `collector:` items; labels `slurm_*`, `pbs_*`,
+  `k8s_*` refused on host definitions.
+- D57: `Preferences` gains `density`, `date_format`, `sidebar`,
+  `columns`, `tables`, `default_views`, `map`, `masthead_hidden` (fields
+  5–12), checked by `SetPreferences` (known values, label keys, at most
+  50 columns per table, 100 pins, 16 KiB); `start_page` accepts
+  `view:<saved view id>`.
+- D59: `RunNowRequest.waves` (Apply of assignments only),
+  `Schedule.waves` (Apply schedules only), `Accepted.rollout_id`; RPCs
+  `ListRollouts`, `GetRollout` (live counts of the wave in progress) and
+  `ControlRollout` (stop, stop and cancel, continue, resume; Stop for its
+  author or `cancel`, Continue / Resume need `apply.unattended` on the
+  hosts left).
+- D60: `Login` / `LoginMfa` (and `ChangePassword`,
+  `SignOutOtherSessions`) with metadata `regency-session-cookie: 1` answer
+  the session in an HttpOnly `regency_session` cookie
+  (`SameSite=Strict`, `Secure` when api terminates TLS or
+  `tls_offloaded`) and `LoginResponse.csrf`, the value every cookie
+  request carries in `x-regency-csrf`; sessions get an id; new RPCs
+  `ListSessions`, `RevokeSession`, `Logout` (clears the cookie); a session
+  ended on any replica is refused by all (session docs in
+  `regency_users`). Lockout, wrong second-factor codes and used TOTP steps
+  are shared through the stream `regency.auth` (`[api] auth_lookback_sec`,
+  a day).
 - D50: `Schedule.on_change`, `Schedule.source` and `Policy.source`;
   Git-owned schedules and policies are refused for edit and delete
   (`FAILED_PRECONDITION`); saving a Git source with `sync.schedules` needs
@@ -280,6 +408,12 @@ scheduler and sourcesync: it gives them read access to the jobs databases
 
 ## sourcesync
 
+- D49: assignments' `Exclude: [{Rule, Reason}]`.
+- D58: source kinds `slurm`, `pbs`, `kubernetes` (`collector` settings):
+  nodes read every `poll_interval_sec` (default 30 s), matched to hosts
+  (`match`, `wlm_node`), published as `catalog.labels` commands (changes
+  only, everything again every 10 minutes) with the source's status.
+- D59: `Waves` in `schedules/*.yaml` (Apply schedules only).
 - D50: `schedules/<name>.yaml` and `policies/<name>.cedar` of sources whose
   `sync` turns them on (ids `<source>.<name>`; schedules run as the
   source's `run_as`); follows `regency_schedules` and `regency_policies` to
@@ -287,6 +421,9 @@ scheduler and sourcesync: it gives them read access to the jobs databases
 
 ## notifier
 
+- D58: label filters see workload-manager labels.
+- D59: events `rollout_stopped`, `rollout_waiting`, `rollout_completed`
+  (from `rollout:` documents of the jobs databases).
 New service (`regency-notifier`, deb / rpm / MSI, image target `notifier`):
 follows the CouchDB feeds like api and sends each event once (shard
 ownership, `notifier.lock.<count>.shard-N`), grouped per subscription over
@@ -304,12 +441,56 @@ the end; reads the pauses in `regency_schedules`).
 
 ## regencyctl
 
+- D53: `login` asks for a recovery code when the account has only
+  security keys.
+- D42: remote CLI of an instance (gRPC client of api): `login` (password
+  + second factor, LDAP, or `--token-stdin`), `logout`, `whoami`,
+  `context list|use|rename|delete` (`~/.config/regency/config.yaml` +
+  `credentials.yaml` 0600; `REGENCY_SERVER`, `REGENCY_TOKEN`,
+  `REGENCY_TOKEN_FILE`, `REGENCY_CA_FILE`, `REGENCY_CONTEXT`,
+  `REGENCY_TICKET` for CI), `get`, `describe`, `run assess|apply`
+  (`--wait`, `--timeout`, `--waves`, `--ad-hoc`, confirmations), `cancel`,
+  `logs [-f]`, `host pause|resume`, `approve|reject|withdraw`,
+  `rollout continue|stop|stop-and-cancel|resume`, `completion`; `-o
+  table|wide|json|yaml|name`; exit codes for CI. `--config` now only
+  concerns `init` and `rabbitmq-permissions`.
+- D55: `regencyctl mcp`, an MCP server on stdio (tools `whoami`,
+  `list_hosts`, `describe_host`, `list_assignments`, `list_jobs`,
+  `get_run_log`, `run_assess`, `run_apply`).
+- D60: `init` declares the stream `regency.auth` (`[topology]
+  auth_max_age_sec`, a day) and gives api publish and read on it.
+- D40: `init --skip-rabbitmq-accounts` for a RabbitMQ shared with others
+  (its administrator creates the vhost and the service users; init only
+  declares the topology, with a user of that vhost) and
+  `regencyctl rabbitmq-permissions`, printing the `rabbitmqctl
+  set_permissions` line of each service.
 - `[accounts.notifier]`: its RabbitMQ user (shard locks only) and CouchDB
   role `regency_notifier` (reads collab, state, catalog, config,
   settings, jobs).
 
 ## frontend
 
+- D53: *Use a security key* at sign-in; security keys on the Profile;
+  WebAuthn domain and origins in Settings.
+- D49: *Administration → Evidence*; 30-day compliance strip on the host
+  page and the assignment details; *Excluded rules* in the assignment
+  form, *Waived rules* in the host's state; compliance history retention
+  in Settings; group `auditors` on the Users page.
+- D58: Sources page: kinds `slurm`, `pbs`, `kubernetes` with their
+  settings, last read status and *Read now*; host page and map panel show
+  workload-manager labels on their own line, marked when stale.
+- D57: personalization (Profile → Display; *Customize* in the sidebar;
+  *Columns* menus on Hosts, Jobs and Needs attention; *Make default* on
+  saved views and in the map's toolbar; start page = a saved view).
+- Generated API types moved to the new `regency-client` crate (shared with
+  `regencyctl`); no visible change.
+- D59: *In waves* in the map's Apply dialog and on Apply schedules
+  (sizes, failures allowed, pause, canaries); *Activity → Rollouts* page
+  with Stop / Stop and cancel / Continue / Resume; rollout events in the
+  notification rules.
+- D60: the session lives in an HttpOnly cookie when the web client is
+  served by api (the browser keeps only its CSRF value); *Log out* ends it
+  at api; Profile → *Sessions* lists every session with *End*.
 - D50: *On each change* recurrence on the Schedules page; schedules and
   policies from Git shown read-only with their source; the Git source form
   gains *Schedules from schedules/* and *Policies from policies/*.

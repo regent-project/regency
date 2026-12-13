@@ -1,0 +1,30 @@
+# OPS baseline: persistent journal with bounded size and retention (applied when journald restarts).
+Attributes:
+  - Name: ops-journald-section
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/systemd/journald.conf.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "[Journal]"
+  - Name: ops-journald-storage
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/systemd/journald.conf.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "Storage=persistent"
+  - Name: ops-journald-system-max-use
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/systemd/journald.conf.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "SystemMaxUse=1G"
+  - Name: ops-journald-max-retention
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/systemd/journald.conf.d/60-regent-ops.conf
+      State: !Present
+        Create: true
+      Line: !Raw "MaxRetentionSec=3month"

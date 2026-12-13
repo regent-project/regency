@@ -1,0 +1,13 @@
+# OPS baseline: time synchronisation with chrony (RHEL, CentOS Stream, Rocky, Alma, Fedora, Amazon Linux).
+Attributes:
+  - Name: ops-time-chrony-package
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: chrony
+      State: Present
+  - Name: ops-time-chrony-service
+    Become: !Sudo
+    Detail: !Service
+      Name: chronyd
+      State: Started
+      Enabled: true

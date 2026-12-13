@@ -121,6 +121,102 @@ impl CancelPublisher {
     }
 }
 
+/// Appends messages to a stream (D60: `regency.auth`).
+pub struct StreamPublisher {
+    producer: Producer<NoDedup>,
+}
+
+impl StreamPublisher {
+    pub async fn new(environment: &Environment, stream: &str) -> Result<Self, ControlError> {
+        let producer = environment
+            .producer()
+            .build(stream)
+            .await
+            .map_err(|e| ControlError::Stream(e.to_string()))?;
+        Ok(Self { producer })
+    }
+
+    pub async fn send(&self, body: Vec<u8>) -> Result<(), ControlError> {
+        let status = self
+            .producer
+            .send_with_confirm(Message::builder().body(body).build())
+            .await
+            .map_err(|e| ControlError::Stream(e.to_string()))?;
+        if status.confirmed() {
+            Ok(())
+        } else {
+            Err(ControlError::Stream("message not confirmed".to_string()))
+        }
+    }
+}
+
+/// Follow `stream` from `now - lookback` until `cancel`, calling
+/// `on_message` with each message's bytes; resubscribes on errors.
+/// `on_ready(true)` once subscribed.
+pub async fn follow_stream(
+    stream: &'static str,
+    config: RabbitMqConfig,
+    secrets: SecretProvidersPool,
+    lookback: Duration,
+    cancel: CancellationToken,
+    on_ready: impl Fn(bool),
+    mut on_message: impl FnMut(&[u8]),
+) {
+    let mut delay = Duration::from_millis(500);
+    while !cancel.is_cancelled() {
+        let subscribed = async {
+            let environment = environment(&config, &secrets).await?;
+            let start = chrono::Utc::now().timestamp_millis() - lookback.as_millis() as i64;
+            environment
+                .consumer()
+                .offset(OffsetSpecification::Timestamp(start))
+                .build(stream)
+                .await
+                .map_err(|e| ControlError::Stream(e.to_string()))
+        }
+        .await;
+        let mut consumer = match subscribed {
+            Ok(consumer) => consumer,
+            Err(e) => {
+                on_ready(false);
+                warn!(stream, error = %e, retry_in_ms = delay.as_millis() as u64, "cannot follow stream");
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        info!(
+            stream,
+            lookback_sec = lookback.as_secs(),
+            "following stream"
+        );
+        on_ready(true);
+        delay = Duration::from_millis(500);
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return,
+                next = consumer.next() => next,
+            };
+            match next {
+                Some(Ok(delivery)) => {
+                    if let Some(data) = delivery.message().data() {
+                        on_message(data);
+                    }
+                }
+                Some(Err(e)) => warn!(stream, error = %e, "stream delivery error"),
+                None => {
+                    warn!(stream, "stream consumer ended, resubscribing");
+                    on_ready(false);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// What a runner knows about cancels: an expiring set of cancelled job ids,
 /// plus the cancellation tokens of its running tasks.
 #[derive(Clone)]

@@ -367,12 +367,12 @@ pub fn Presence() -> impl IntoView {
                 </a>
             }
         })}
-        <Show when=move || { to_decide.get() > 0 }>
+        <Show when=move || { to_decide.get() > 0 && crate::prefs::masthead_shows("approvals") }>
             <a href="/approvals" class="presence approvals" title="Applies waiting for your approval">
                 {move || format!("{} to approve", to_decide.get())}
             </a>
         </Show>
-        <Show when=move || !running.with(Vec::is_empty)>
+        <Show when=move || !running.with(Vec::is_empty) && crate::prefs::masthead_shows("activity")>
             <a href="/activity" class="presence running">
                 <span class="presence-dot"></span>
                 <span class="presence-text">
@@ -870,6 +870,17 @@ pub fn load_job_comment_counts(session: Session, counts: RwSignal<BTreeMap<Strin
 
 // ---------------------------------------------------------------- saved views
 
+/// D57: the user's default saved view of `page`.
+pub fn default_view(page: &str) -> Option<String> {
+    crate::prefs::read(|p| {
+        p.default_views
+            .iter()
+            .find(|d| d.page == page)
+            .map(|d| d.view_id.clone())
+    })
+    .flatten()
+}
+
 /// Saved views of a page: pick one to open it, save the current filters.
 #[component]
 pub fn SavedViews(
@@ -894,6 +905,37 @@ pub fn SavedViews(
         });
     };
     load();
+    // D57: open the page on the user's default view when it was opened
+    // without a query (read now: the map writes its view in the URL at once)
+    let opened_bare = location.search.get_untracked().is_empty();
+    let defaulted = StoredValue::new(false);
+    let navigate = leptos_router::hooks::use_navigate();
+    Effect::new(move |_| {
+        if defaulted.get_value() || !crate::prefs::loaded() {
+            return;
+        }
+        let Some(default_id) = default_view(page) else {
+            defaulted.set_value(true);
+            return;
+        };
+        let list = views.get();
+        if list.is_empty() {
+            return;
+        }
+        defaulted.set_value(true);
+        if !opened_bare {
+            return;
+        }
+        if let Some(view) = list.iter().find(|v| v.view_id == default_id) {
+            navigate(
+                &crate::prefs::view_href(view),
+                leptos_router::NavigateOptions {
+                    replace: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
     let save = move |_| {
         let title = name.get_untracked();
         if title.trim().is_empty() {
@@ -967,6 +1009,11 @@ pub fn SavedViews(
                             list.into_iter().map(|v| {
                                 let href = if v.query.is_empty() { path.to_string() } else { format!("{path}?{}", v.query) };
                                 let removable = v.clone();
+                                let (default_id, pin_href, pin_name) = (v.view_id.clone(), href.clone(), v.name.clone());
+                                let is_default = {
+                                    let id = v.view_id.clone();
+                                    move || crate::prefs::read(|p| p.default_views.iter().any(|d| d.page == page && d.view_id == id)).unwrap_or(false)
+                                };
                                 let shared = match v.scope.as_str() {
                                     "private" => String::new(),
                                     "everyone" => "everyone".to_string(),
@@ -978,6 +1025,23 @@ pub fn SavedViews(
                                         {(!shared.is_empty()).then(|| view! { <span class="badge unknown small" title="Shared with">{shared}</span> })}
                                         {(!v.mine).then(|| view! { <span class="muted small">{format!(" by {}", who(&v.owner))}</span> })}
                                         <span class="spacer"></span>
+                                        <button class="link small" class:active=is_default.clone()
+                                            title="Open this page on this view when it has no filters (kept in your profile)"
+                                            on:click=move |_| {
+                                                let id = default_id.clone();
+                                                crate::prefs::change(session, move |p| {
+                                                    let was = p.default_views.iter().any(|d| d.page == page && d.view_id == id);
+                                                    p.default_views.retain(|d| d.page != page);
+                                                    if !was {
+                                                        p.default_views.push(api::DefaultView { page: page.to_string(), view_id: id });
+                                                    }
+                                                });
+                                            }>{
+                                                let is_default = is_default.clone();
+                                                move || if is_default() { "★ Default" } else { "Make default" }
+                                            }</button>
+                                        <button class="link small" title="Pin to the sidebar"
+                                            on:click=move |_| crate::sidebar::pin(session, pin_href.clone(), pin_name.clone())>"Pin"</button>
                                         {v.mine.then(|| view! { <button class="link small" on:click=move |_| delete(removable.clone())>"Delete"</button> })}
                                     </div>
                                 }
@@ -1010,7 +1074,7 @@ pub fn SavedViews(
 
 // ---------------------------------------------------------------- notifications
 
-const EVENTS: [(&str, &str); 9] = [
+const EVENTS: [(&str, &str); 12] = [
     ("job_failed", "A job failed"),
     ("host_non_compliant", "A host became non-compliant"),
     ("host_failed", "A host failed (error)"),
@@ -1020,6 +1084,9 @@ const EVENTS: [(&str, &str); 9] = [
     ("approval_requested", "An Apply awaits approval"),
     ("host_paused", "Apply was paused on a host"),
     ("pause_expired", "A host's pause expired"),
+    ("rollout_stopped", "A rollout stopped"),
+    ("rollout_waiting", "A rollout waits for Continue"),
+    ("rollout_completed", "A rollout completed"),
 ];
 
 fn split_list(text: &str) -> Vec<String> {

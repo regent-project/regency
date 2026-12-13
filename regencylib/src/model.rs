@@ -34,6 +34,8 @@ pub const JOBS_PREFIX: &str = "regency_jobs_";
 pub const OUTCOMES_PREFIX: &str = "regency_reports_";
 /// Audit log (D37), monthly like jobs and reports.
 pub const AUDIT_PREFIX: &str = "regency_audit_";
+/// D49: daily compliance history, kept `compliance_history_months`.
+pub const COMPLIANCE_PREFIX: &str = "regency_compliance_";
 
 /// Databases that are never rotated.
 pub const STATIC_DATABASES: [&str; 7] = [
@@ -1055,6 +1057,10 @@ impl SettingsDoc {
                     serde_json::Value::from(DEFAULT_AUDIT_RETENTION_MONTHS),
                 ),
                 (
+                    crate::evidence::HISTORY_MONTHS_KEY.to_string(),
+                    serde_json::Value::from(crate::evidence::DEFAULT_HISTORY_MONTHS),
+                ),
+                (
                     RUN_LOG_MAX_BYTES_KEY.to_string(),
                     serde_json::Value::from(DEFAULT_RUN_LOG_MAX_BYTES),
                 ),
@@ -1088,6 +1094,14 @@ impl SettingsDoc {
     pub fn audit_retention_months(&self) -> Option<i64> {
         match self.values.get(AUDIT_RETENTION_MONTHS_KEY) {
             None => Some(DEFAULT_AUDIT_RETENTION_MONTHS),
+            Some(value) => value.as_i64(),
+        }
+    }
+
+    /// D49: like [`audit_retention_months`](Self::audit_retention_months).
+    pub fn compliance_history_months(&self) -> Option<i64> {
+        match self.values.get(crate::evidence::HISTORY_MONTHS_KEY) {
+            None => Some(crate::evidence::DEFAULT_HISTORY_MONTHS),
             Some(value) => value.as_i64(),
         }
     }
@@ -1275,6 +1289,9 @@ pub struct Schedule {
     /// D50: the Git source defining it (read-only in regency, D11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// D59: each fire time applies its hosts in waves (Apply only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waves: Option<crate::rollout::WavePlan>,
 }
 
 fn yes() -> bool {
@@ -1295,6 +1312,12 @@ impl Schedule {
         if self.author.is_empty() {
             return Err("author is required".to_string());
         }
+        if let Some(plan) = &self.waves {
+            if self.mode != Mode::Apply {
+                return Err("waves are for Apply schedules only".to_string());
+            }
+            plan.validate()?;
+        }
         Ok(())
     }
 }
@@ -1307,6 +1330,18 @@ pub enum SourceKind {
     Git,
     Api,
     Frontend,
+    /// D58: workload managers, collected by sourcesync; they only label
+    /// hosts defined elsewhere.
+    Slurm,
+    Pbs,
+    Kubernetes,
+}
+
+impl SourceKind {
+    /// D58: a source collecting labels from a workload manager.
+    pub fn collects(self) -> bool {
+        matches!(self, Self::Slurm | Self::Pbs | Self::Kubernetes)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1329,6 +1364,88 @@ pub struct SourceDef {
     /// D50: what a Git source may define besides the catalog.
     #[serde(default, skip_serializing_if = "SourceSync::is_off")]
     pub sync: SourceSync,
+    /// D58: how a `slurm`, `pbs` or `kubernetes` source is read
+    /// (`credentials`: slurmrestd JWT or Kubernetes bearer token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<Collector>,
+}
+
+/// D58: reading a workload manager.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Collector {
+    /// slurmrestd (`https://slurm.example.org:6820`) or the Kubernetes API
+    /// server; Slurm without it is read over SSH (`ssh_host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// slurmrestd's API version (`v0.0.41` when empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    /// slurmrestd's `X-SLURM-USER-NAME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// CA of `endpoint` (system roots otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+    /// Slurm login node or PBS server reached over SSH (regent-sdk
+    /// connection, secrets as references, D9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<ManagedHostBuilder>,
+    #[serde(default, rename = "match")]
+    pub name_match: NameMatch,
+    #[serde(default)]
+    pub states: StateKeys,
+    /// Kubernetes: node labels copied as `k8s_<key>` (`zone =
+    /// "topology.kubernetes.io/zone"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copy_labels: BTreeMap<String, String>,
+    /// `slurm_cluster` / `pbs_server` / `k8s_cluster` (the source id when
+    /// empty, or the cluster name Slurm reports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_name: Option<String>,
+    /// Polling interval of Slurm and PBS (default 30 s, at least 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_sec: Option<u64>,
+    /// State keys read `stale` once the source is unread for this long
+    /// (default 5 × the interval, at least 120 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after_sec: Option<u64>,
+}
+
+impl Collector {
+    pub const DEFAULT_POLL_SEC: u64 = 30;
+    pub const MIN_POLL_SEC: u64 = 10;
+
+    pub fn poll_sec(&self) -> u64 {
+        self.poll_interval_sec
+            .unwrap_or(Self::DEFAULT_POLL_SEC)
+            .max(Self::MIN_POLL_SEC)
+    }
+
+    pub fn stale_after_sec(&self) -> u64 {
+        self.stale_after_sec.unwrap_or(5 * self.poll_sec()).max(120)
+    }
+}
+
+/// D58: how node names find host ids.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NameMatch {
+    /// node name = host id
+    #[default]
+    Exact,
+    /// both compared up to their first dot
+    Short,
+}
+
+/// D58: which states become `slurm_state` / `pbs_state` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StateKeys {
+    #[default]
+    All,
+    /// Only the flags (drain, maint, …) and `down` / `error`: no write at
+    /// every job start and end.
+    Flags,
 }
 
 /// D50: a Git source's `schedules/` and `policies/` folders, off unless an
@@ -1435,6 +1552,10 @@ pub struct HostDef {
     /// `engine`.
     #[serde(default = "embedded", skip_serializing_if = "is_embedded")]
     pub engine: EngineKind,
+    /// D58: the workload-manager sources labelling it (merged in memory by
+    /// [`crate::wlm::hostdefs`], never stored), in the built-in `source`.
+    #[serde(skip)]
+    pub collected_sources: Vec<String>,
 }
 
 pub fn embedded() -> EngineKind {
@@ -1612,6 +1733,16 @@ pub struct AssignmentDef {
     pub priority: i32,
     /// `{source_id}/{name}` of each desired state, base first (D27).
     pub desired_states: Vec<String>,
+    /// D49: attributes of the final state neither assessed nor applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<Waiver>,
+}
+
+/// D49: an attribute (by `Name`) left out of an assignment, with why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiver {
+    pub rule: String,
+    pub reason: String,
 }
 
 /// Stored form, also reading a stack written as one `desired_state`
@@ -1628,6 +1759,8 @@ struct AssignmentDoc {
     desired_states: Vec<String>,
     #[serde(default)]
     desired_state: Option<String>,
+    #[serde(default)]
+    exclude: Vec<Waiver>,
 }
 
 impl From<AssignmentDoc> for AssignmentDef {
@@ -1644,6 +1777,7 @@ impl From<AssignmentDoc> for AssignmentDef {
             selector: doc.selector,
             priority: doc.priority,
             desired_states,
+            exclude: doc.exclude,
         }
     }
 }
@@ -1686,6 +1820,20 @@ impl AssignmentDef {
                 return Err(format!("desired state {state} is twice in the stack"));
             }
         }
+        for (i, waiver) in self.exclude.iter().enumerate() {
+            if waiver.rule.trim().is_empty() {
+                return Err("an excluded rule needs the attribute's Name".to_string());
+            }
+            if waiver.reason.trim().is_empty() {
+                return Err(format!(
+                    "excluded rule {}: a reason is required",
+                    waiver.rule
+                ));
+            }
+            if self.exclude[..i].iter().any(|w| w.rule == waiver.rule) {
+                return Err(format!("rule {} is excluded twice", waiver.rule));
+            }
+        }
         Ok(())
     }
 }
@@ -1722,6 +1870,49 @@ pub enum CatalogBody {
     DesiredState(DesiredStateDef),
     Assignment(AssignmentDef),
     SourceRevision(SourceRevision),
+    /// D58: labels a workload manager gives one host.
+    Labels(CollectedLabels),
+    /// D58: the last read of a workload-manager source.
+    CollectorStatus(CollectorStatus),
+}
+
+/// D58: `labels:{source_id}:{host_id}`, written by recorder from
+/// `catalog.labels` only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectedLabels {
+    pub source_id: String,
+    pub host_id: String,
+    /// Reserved keys (`slurm_state`, …) → their values.
+    pub labels: BTreeMap<String, Vec<String>>,
+    /// When the node last changed (Unix seconds).
+    pub observed_at: i64,
+}
+
+/// D58: `collector:{source_id}`, written by recorder from `catalog.labels`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectorStatus {
+    pub source_id: String,
+    /// Last successful read (Unix seconds); 0 = never.
+    pub read_at: i64,
+    pub nodes: u32,
+    pub matched: u32,
+    /// Node names matching no host (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched: Vec<String>,
+    /// Node names matching several hosts: no labels (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clashes: Vec<String>,
+    /// The last read's error, if it failed (`read_at` keeps the last success).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub fn collected_labels_doc_id(source_id: &str, host_id: &str) -> String {
+    format!("labels:{source_id}:{host_id}")
+}
+
+pub fn collector_status_doc_id(source_id: &str) -> String {
+    format!("collector:{source_id}")
 }
 
 /// D33: the commit a Git source was last synced at (the item's `revision`),
@@ -1771,6 +1962,21 @@ impl CatalogItem {
             }
             CatalogBody::Assignment(d) => d.validate(),
             CatalogBody::SourceRevision(d) => name_ok("source id", &d.source_id),
+            CatalogBody::Labels(d) => {
+                name_ok("host id", &d.host_id)?;
+                match d
+                    .labels
+                    .keys()
+                    .find(|k| !crate::labels::valid_key(k) || !crate::labels::is_collected(k))
+                {
+                    Some(key) => Err(format!(
+                        "collected label {key:?} must start with {}",
+                        crate::labels::COLLECTED_PREFIXES.join(", ")
+                    )),
+                    None => Ok(()),
+                }
+            }
+            CatalogBody::CollectorStatus(d) => name_ok("source id", &d.source_id),
             CatalogBody::Hostdef(d) => {
                 name_ok("host id", &d.host_id)?;
                 if d.builder.id != d.host_id {
@@ -1789,6 +1995,8 @@ impl CatalogItem {
             CatalogBody::DesiredState(d) => &d.source_id,
             CatalogBody::Assignment(d) => &d.source_id,
             CatalogBody::SourceRevision(d) => &d.source_id,
+            CatalogBody::Labels(d) => &d.source_id,
+            CatalogBody::CollectorStatus(d) => &d.source_id,
         }
     }
 
@@ -1800,6 +2008,8 @@ impl CatalogItem {
             CatalogBody::DesiredState(d) => format!("desired_state:{}:{}", d.source_id, d.name),
             CatalogBody::Assignment(d) => format!("assignment:{}:{}", d.source_id, d.name),
             CatalogBody::SourceRevision(d) => source_revision_doc_id(&d.source_id),
+            CatalogBody::Labels(d) => collected_labels_doc_id(&d.source_id, &d.host_id),
+            CatalogBody::CollectorStatus(d) => collector_status_doc_id(&d.source_id),
         }
     }
 }
@@ -1895,9 +2105,55 @@ pub struct UserDoc {
     /// D54: a service account's kind, set by admins (`None`: integration).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<crate::identity::ActorKind>,
+    /// D53: provisioned by an identity provider through SCIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scim: Option<ScimLink>,
+}
+
+/// D53: what SCIM knows of an account it provisioned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScimLink {
+    /// The SCIM resource id (regency's, stable).
+    pub id: String,
+    /// The identity provider's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// D53: a group pushed by an identity provider (`scim_group:{id}` in
+/// `regency_users`); its members get its name as an external group (mapped
+/// by `group_mappings`, D39).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScimGroupDoc {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    /// SCIM ids of the member accounts.
+    #[serde(default)]
+    pub members: BTreeSet<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub fn scim_group_doc_id(id: &str) -> String {
+    format!("scim_group:{id}")
 }
 
 impl UserDoc {
+    /// D53: an account of an identity provider (SCIM, no password): it
+    /// signs in through OIDC or LDAP, and SCIM's `active` gates that.
+    pub fn scim_managed(&self) -> bool {
+        self.scim.is_some() && self.password_hash.is_none() && self.account == AccountKind::User
+    }
+
     /// D54: users are `human`.
     pub fn actor(&self) -> crate::identity::ActorKind {
         match self.account {
@@ -1941,17 +2197,47 @@ impl PendingStep {
     }
 }
 
-/// D37: a local user's TOTP factor (RFC 6238) and recovery codes.
+/// D37: a local user's second factors (a TOTP app, D53 security keys and
+/// passkeys) and recovery codes. Present = the account has a second factor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MfaDoc {
     /// The TOTP secret, encrypted by api (AES-256-GCM, `api.mfa_seal_key`,
-    /// D52): never in clear on RabbitMQ or in CouchDB.
+    /// D52): never in clear on RabbitMQ or in CouchDB. Empty = no TOTP app.
+    #[serde(default)]
     pub totp_secret: String,
     /// Unix seconds.
     pub enabled_at: i64,
     /// SHA-256 (hex) of the unused recovery codes.
     #[serde(default)]
     pub recovery_codes: Vec<String>,
+    /// D53: WebAuthn credentials (public keys, nothing secret).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<SecurityKeyDoc>,
+}
+
+impl MfaDoc {
+    pub fn has_totp(&self) -> bool {
+        !self.totp_secret.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.has_totp() && self.keys.is_empty()
+    }
+}
+
+/// D53: a WebAuthn credential of a local user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityKeyDoc {
+    /// Credential id, base64url.
+    pub id: String,
+    /// Given by the user ("YubiKey 5", "laptop passkey").
+    pub name: String,
+    /// webauthn-rs `SecurityKey` (public key, signature counter).
+    pub credential: serde_json::Value,
+    /// Unix seconds.
+    pub added_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<i64>,
 }
 
 /// D37: what a `user.mfa` command changes.
@@ -1973,14 +2259,85 @@ pub enum MfaChange {
         from: String,
         to: String,
     },
+    /// D53: the TOTP app only (security keys stay).
+    RemoveTotp,
+    /// D53: `recovery_codes` start the account's codes when it had no
+    /// second factor yet; otherwise they are ignored.
+    AddKey {
+        key: SecurityKeyDoc,
+        recovery_codes: Vec<String>,
+    },
+    RemoveKey {
+        id: String,
+    },
+    /// D53: the credential after a sign-in (signature counter); ignored
+    /// when the key was removed meanwhile.
+    KeyUsed {
+        id: String,
+        credential: serde_json::Value,
+        at: i64,
+    },
 }
 
 impl MfaChange {
     /// The account's factor after the change; `Err` when it does not apply.
     pub fn apply(&self, current: Option<&MfaDoc>) -> Result<Option<MfaDoc>, String> {
         match self {
-            MfaChange::Enable(mfa) => Ok(Some(mfa.clone())),
+            MfaChange::Enable(mfa) => {
+                let mut mfa = mfa.clone();
+                if let Some(current) = current {
+                    for key in &current.keys {
+                        if !mfa.keys.iter().any(|k| k.id == key.id) {
+                            mfa.keys.push(key.clone());
+                        }
+                    }
+                }
+                Ok(Some(mfa))
+            }
             MfaChange::Disable => Ok(None),
+            MfaChange::RemoveTotp => {
+                let mut mfa = current.cloned().ok_or("no second factor")?;
+                mfa.totp_secret.clear();
+                Ok((!mfa.is_empty()).then_some(mfa))
+            }
+            MfaChange::AddKey {
+                key,
+                recovery_codes,
+            } => {
+                let mut mfa = match current {
+                    Some(mfa) => mfa.clone(),
+                    None if recovery_codes.is_empty() => {
+                        return Err("a first second factor comes with recovery codes".to_string());
+                    }
+                    None => MfaDoc {
+                        totp_secret: String::new(),
+                        enabled_at: key.added_at,
+                        recovery_codes: recovery_codes.clone(),
+                        keys: Vec::new(),
+                    },
+                };
+                if mfa.keys.iter().any(|k| k.id == key.id) {
+                    return Err("this security key is already registered".to_string());
+                }
+                mfa.keys.push(key.clone());
+                Ok(Some(mfa))
+            }
+            MfaChange::RemoveKey { id } => {
+                let mut mfa = current.cloned().ok_or("no second factor")?;
+                let before = mfa.keys.len();
+                mfa.keys.retain(|k| k.id != *id);
+                if mfa.keys.len() == before {
+                    return Err("no such security key".to_string());
+                }
+                Ok((!mfa.is_empty()).then_some(mfa))
+            }
+            MfaChange::KeyUsed { id, credential, at } => Ok(current.cloned().map(|mut mfa| {
+                if let Some(key) = mfa.keys.iter_mut().find(|k| k.id == *id) {
+                    key.credential = credential.clone();
+                    key.last_used = Some(key.last_used.map_or(*at, |last| last.max(*at)));
+                }
+                mfa
+            })),
             MfaChange::UseRecoveryCode { code_hash } => {
                 let mut mfa = current.cloned().ok_or("no second factor to recover")?;
                 let before = mfa.recovery_codes.len();
@@ -2086,6 +2443,8 @@ pub fn user_doc_id(name: &str) -> String {
 /// D36: a principal's own preferences, `profile:{principal}` in
 /// `regency_users` (any principal, OIDC ones included). Empty values mean
 /// the default; values a reader does not know read as the default too.
+/// D57: the display personalization (density, sidebar, columns, …).
+/// Display only: nothing here grants or hides access.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     /// `system`, `light`, `dark`
@@ -2097,9 +2456,101 @@ pub struct Preferences {
     /// `local`, `utc`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub timezone: String,
-    /// `map`, `attention`, `hosts`, `jobs`
+    /// `map`, `attention`, `hosts`, `jobs`, or `view:<saved view id>`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub start_page: String,
+    /// `comfortable`, `compact`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub density: String,
+    /// Absolute dates as `iso` (8601) or in the browser's `locale`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub date_format: String,
+    #[serde(default, skip_serializing_if = "SidebarPrefs::is_empty")]
+    pub sidebar: SidebarPrefs,
+    /// Table (`hosts`, `jobs`, `attention`) → its columns in order;
+    /// `label:<key>` is a column of that label's values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub columns: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tables: BTreeMap<String, TablePrefs>,
+    /// Page → saved view id opened when the page has no query.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_views: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "MapPrefs::is_empty")]
+    pub map: MapPrefs,
+    /// Masthead counters not shown (`fleet`, `attention`, `approvals`,
+    /// `jobs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masthead_hidden: Vec<String>,
+}
+
+/// D57: sidebar entries by route (`/hosts`) or, for `pinned`, any URL path
+/// with its query (a saved view).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarPrefs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+    /// Routes in the wanted order; entries not listed keep their place
+    /// after the listed ones of their section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<Pinned>,
+}
+
+impl SidebarPrefs {
+    pub fn is_empty(&self) -> bool {
+        self.hidden.is_empty() && self.order.is_empty() && self.pinned.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pinned {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TablePrefs {
+    /// 0 = the table's default.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub page_size: u32,
+    /// Column id, `-` first for descending (`-last_seen`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sort: String,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// D57: what the map opens with (D35, D31) and what it draws.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapPrefs {
+    /// `assignments`, `labels`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_keys: Vec<String>,
+    /// `grouped`, `per_host`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub links: String,
+    /// `on`, `off` (off anyway with `prefers-reduced-motion`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow: String,
+    /// `near`, `default`, `far`: host names shown from a closer or farther
+    /// zoom than today's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub names: String,
+    /// Badges not drawn: `engine`, `comments`, `pause`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_badges: Vec<String>,
+}
+
+impl MapPrefs {
+    pub fn is_empty(&self) -> bool {
+        self == &MapPrefs::default()
+    }
 }
 
 impl Preferences {
@@ -2107,13 +2558,34 @@ impl Preferences {
     pub const TIMESTAMPS: &[&str] = &["relative", "absolute"];
     pub const TIMEZONES: &[&str] = &["local", "utc"];
     pub const START_PAGES: &[&str] = &["map", "attention", "hosts", "jobs"];
+    pub const DENSITIES: &[&str] = &["comfortable", "compact"];
+    pub const DATE_FORMATS: &[&str] = &["iso", "locale"];
+    pub const MAP_DISPLAYS: &[&str] = &["assignments", "labels"];
+    pub const MAP_LINKS: &[&str] = &["grouped", "per_host"];
+    pub const MAP_FLOW: &[&str] = &["on", "off"];
+    pub const MAP_NAMES: &[&str] = &["near", "default", "far"];
+    pub const MAX_COLUMNS: usize = 50;
+    pub const MAX_PINNED: usize = 100;
+    pub const MAX_PAGE_SIZE: u32 = 1000;
+    pub const MAX_BYTES: usize = 16 * 1024;
 
     pub fn validate(&self) -> Result<(), String> {
-        let fields: [(&str, &str, &[&str]); 4] = [
+        let start_page = match self.start_page.strip_prefix("view:") {
+            Some(id) if !id.is_empty() => "",
+            Some(_) => "view:",
+            None => self.start_page.as_str(),
+        };
+        let fields: [(&str, &str, &[&str]); 10] = [
             ("theme", &self.theme, Self::THEMES),
             ("timestamps", &self.timestamps, Self::TIMESTAMPS),
             ("timezone", &self.timezone, Self::TIMEZONES),
-            ("start_page", &self.start_page, Self::START_PAGES),
+            ("start_page", start_page, Self::START_PAGES),
+            ("density", &self.density, Self::DENSITIES),
+            ("date_format", &self.date_format, Self::DATE_FORMATS),
+            ("map.display", &self.map.display, Self::MAP_DISPLAYS),
+            ("map.links", &self.map.links, Self::MAP_LINKS),
+            ("map.flow", &self.map.flow, Self::MAP_FLOW),
+            ("map.names", &self.map.names, Self::MAP_NAMES),
         ];
         for (name, value, allowed) in fields {
             if !value.is_empty() && !allowed.contains(&value) {
@@ -2122,6 +2594,66 @@ impl Preferences {
                     allowed.join(", ")
                 ));
             }
+        }
+        for (table, columns) in &self.columns {
+            if columns.len() > Self::MAX_COLUMNS {
+                return Err(format!(
+                    "columns of {table}: at most {} columns",
+                    Self::MAX_COLUMNS
+                ));
+            }
+            for column in columns {
+                if let Some(key) = column.strip_prefix("label:")
+                    && !crate::labels::valid_key(key)
+                {
+                    return Err(format!("columns of {table}: {key:?} is not a label key"));
+                }
+            }
+        }
+        if let Some(key) = self
+            .map
+            .label_keys
+            .iter()
+            .find(|k| !crate::labels::valid_key(k))
+        {
+            return Err(format!("map.label_keys: {key:?} is not a label key"));
+        }
+        if self.sidebar.pinned.len() > Self::MAX_PINNED {
+            return Err(format!(
+                "sidebar: at most {} pinned entries",
+                Self::MAX_PINNED
+            ));
+        }
+        if let Some(pin) = self
+            .sidebar
+            .pinned
+            .iter()
+            .find(|p| !p.path.starts_with('/'))
+        {
+            return Err(format!(
+                "sidebar: pinned {:?} must be a path starting with /",
+                pin.path
+            ));
+        }
+        if let Some((table, prefs)) = self
+            .tables
+            .iter()
+            .find(|(_, p)| p.page_size > Self::MAX_PAGE_SIZE)
+        {
+            return Err(format!(
+                "tables.{table}.page_size {} is over {}",
+                prefs.page_size,
+                Self::MAX_PAGE_SIZE
+            ));
+        }
+        let size = serde_json::to_vec(self)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if size > Self::MAX_BYTES {
+            return Err(format!(
+                "preferences take {size} bytes, at most {}",
+                Self::MAX_BYTES
+            ));
         }
         Ok(())
     }
@@ -2138,6 +2670,35 @@ pub struct ProfileDoc {
 pub fn profile_doc_id(principal: &str) -> String {
     format!("profile:{principal}")
 }
+
+/// D60: a web or CLI session issued by api (`session:{principal}:{id}` in
+/// `regency_users`), listed on its owner's Profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDoc {
+    /// [`crate::policy::Principal::display`].
+    pub principal: String,
+    pub id: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub address: String,
+    /// The client's `user-agent`.
+    #[serde(default)]
+    pub agent: String,
+    /// Hour of the latest use seen (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+}
+
+pub fn session_doc_id(principal: &str, id: &str) -> String {
+    format!("session:{principal}:{id}")
+}
+
+/// D60: session documents expired for this long are removed by recorder.
+pub const SESSION_FORGOTTEN_AFTER_SEC: i64 = 86_400;
 
 /// A Cedar policy in `regency_policies` (`policy:{id}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2166,11 +2727,75 @@ mod tests {
     }
 
     #[test]
+    fn security_keys_and_totp_make_one_second_factor() {
+        let key = |id: &str| SecurityKeyDoc {
+            id: id.to_string(),
+            name: id.to_string(),
+            credential: serde_json::json!({"counter": 0}),
+            added_at: 10,
+            last_used: None,
+        };
+        let first = MfaChange::AddKey {
+            key: key("k1"),
+            recovery_codes: Vec::new(),
+        };
+        assert!(first.apply(None).is_err());
+        let first = MfaChange::AddKey {
+            key: key("k1"),
+            recovery_codes: vec!["r".to_string()],
+        };
+        let factor = first.apply(None).unwrap().unwrap();
+        assert!(!factor.has_totp());
+        assert_eq!(factor.recovery_codes, ["r"]);
+        assert!(first.apply(Some(&factor)).is_err());
+        let second = MfaChange::AddKey {
+            key: key("k2"),
+            recovery_codes: vec!["ignored".to_string()],
+        };
+        let factor = second.apply(Some(&factor)).unwrap().unwrap();
+        assert_eq!(factor.keys.len(), 2);
+        assert_eq!(factor.recovery_codes, ["r"]);
+        let totp = MfaChange::Enable(MfaDoc {
+            totp_secret: "v2:k1:s".to_string(),
+            enabled_at: 20,
+            recovery_codes: vec!["new".to_string()],
+            keys: Vec::new(),
+        });
+        let factor = totp.apply(Some(&factor)).unwrap().unwrap();
+        assert!(factor.has_totp());
+        assert_eq!(factor.keys.len(), 2, "enrolling a TOTP app keeps the keys");
+        let used = MfaChange::KeyUsed {
+            id: "k2".to_string(),
+            credential: serde_json::json!({"counter": 7}),
+            at: 30,
+        };
+        let factor = used.apply(Some(&factor)).unwrap().unwrap();
+        assert_eq!(factor.keys[1].last_used, Some(30));
+        assert_eq!(factor.keys[1].credential["counter"], 7);
+        let factor = MfaChange::RemoveTotp.apply(Some(&factor)).unwrap().unwrap();
+        let factor = MfaChange::RemoveKey {
+            id: "k1".to_string(),
+        }
+        .apply(Some(&factor))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            MfaChange::RemoveKey {
+                id: "k2".to_string()
+            }
+            .apply(Some(&factor)),
+            Ok(None),
+            "the last factor removed = no second factor"
+        );
+    }
+
+    #[test]
     fn a_reseal_never_overwrites_a_new_enrolment() {
         let factor = MfaDoc {
             totp_secret: "v1:old".to_string(),
             enabled_at: 1,
             recovery_codes: vec!["a".to_string()],
+            keys: Vec::new(),
         };
         let reseal = MfaChange::Reseal {
             from: "v1:old".to_string(),
@@ -2196,6 +2821,7 @@ mod tests {
             totp_secret: "v1:sealed".to_string(),
             enabled_at: 1,
             recovery_codes: vec!["a".to_string(), "b".to_string()],
+            keys: Vec::new(),
         };
         let used = MfaChange::UseRecoveryCode {
             code_hash: "a".to_string(),
@@ -2229,8 +2855,49 @@ mod tests {
         preferences.timezone = "Europe/Paris".to_string();
         assert!(preferences.validate().unwrap_err().starts_with("timezone"));
         let newer: Preferences =
-            serde_json::from_str(r#"{"theme":"dark","density":"compact"}"#).unwrap();
+            serde_json::from_str(r#"{"theme":"dark","dashboards":["x"]}"#).unwrap();
         assert_eq!(newer.theme, "dark");
+    }
+
+    #[test]
+    fn display_preferences_are_checked() {
+        let mut preferences = Preferences {
+            start_page: "view:abc".to_string(),
+            density: "compact".to_string(),
+            ..Preferences::default()
+        };
+        preferences.columns.insert(
+            "hosts".to_string(),
+            vec!["id".to_string(), "label:env".to_string()],
+        );
+        assert!(preferences.validate().is_ok());
+        assert_eq!(serde_json::to_string(&MapPrefs::default()).unwrap(), "{}");
+        preferences.start_page = "view:".to_string();
+        assert!(
+            preferences
+                .validate()
+                .unwrap_err()
+                .starts_with("start_page")
+        );
+        preferences.start_page = String::new();
+        preferences
+            .columns
+            .insert("jobs".to_string(), vec!["label:1bad".to_string()]);
+        assert!(
+            preferences
+                .validate()
+                .unwrap_err()
+                .starts_with("columns of jobs")
+        );
+        preferences.columns.remove("jobs");
+        preferences.sidebar.pinned.push(Pinned {
+            label: "x".to_string(),
+            path: "https://evil".to_string(),
+        });
+        assert!(preferences.validate().unwrap_err().starts_with("sidebar"));
+        preferences.sidebar.pinned.clear();
+        preferences.map.label_keys = vec!["x".repeat(20_000)];
+        assert!(preferences.validate().is_err());
     }
 
     fn event(state: JobState, t: i64) -> JobDoc {

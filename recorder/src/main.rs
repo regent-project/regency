@@ -283,6 +283,17 @@ async fn on_report(context: &Context, delivery: Delivery) -> Handled {
 }
 
 async fn on_lifecycle(context: &Context, delivery: Delivery) -> Handled {
+    // D59: rollout events share the exchange (routing key `rollout`)
+    if delivery.routing_key.as_str() == regencylib::rollout::ROUTING_KEY {
+        let event = match regencylib::rollout::RolloutEvent::from_bytes(&delivery.data) {
+            Ok(event) => event,
+            Err(e) => return poison(context, Q_LIFECYCLE_RECORDER, e),
+        };
+        let span = info_span!("rollout", rollout_id = %event.rollout_id());
+        return write(context, "rollout", || context.writer.rollout(&event))
+            .instrument(span)
+            .await;
+    }
     let event = match LifecycleEvent::from_bytes(&delivery.data) {
         Ok(event) => event,
         Err(e) => return poison(context, Q_LIFECYCLE_RECORDER, e),

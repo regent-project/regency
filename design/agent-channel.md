@@ -278,3 +278,21 @@ and its own loop are serialized by that lock.
 6. Frontend: route shown on the host page, `HostUnreachable`,
    "regops upgrade needed"; book; tests (stream resume, last state kept,
    skew, task and REPL through the gateway, lost channel, duplicates).
+
+## Implementation notes (SDK, 2026-12-13)
+
+Step 1 of the order of work is in the regent-sdk checkout (0.31.0, for the
+user's review). Fields the design left as a summary:
+
+- `RunTask { key, mode ("Assess" | "Apply"), assignment, revision,
+  engine_state_json, created_at (Unix ms), ad_hoc, repl, live,
+  run_log_max_bytes }`; `RunRaw { key, command, cwd, timeout_ms,
+  output_max_bytes, rows, cols }`; `Cancel { key }`.
+- `Accepted { key, already_done }`, `Refused { key, reason (NOT_ALLOWED,
+  BUSY, NOT_UNDERSTOOD, INVALID), message }`, `Done { key }`,
+  `RawOutput { key, seq, data }`.
+- `Pause.until = 0` means until resumed.
+- Besides `StateNotUnderstood`, the SDK gains `RegentError::HostUnreachable`
+  so the runner's "host not connected" report is a plain SDK error.
+- Tested by `tests/grpc_reporting.rs` (stream resume, a task and its
+  answers on the channel, in process).

@@ -1,15 +1,16 @@
 //! Retention (D8): drop whole monthly databases older than
 //! `retention_months` (jobs, reports), after resetting the host states that
 //! refer to them, and audit databases older than `audit_retention_months`
-//! (D44);
+//! (D44), and compliance history older than `compliance_history_months`
+//! (D49);
 //! pre-create next month's databases. Every replica runs it (idempotent: 404
 //! on drop, 412 on create), no election.
 
 use chrono::{DateTime, Utc};
 use regencylib::couch::{Couch, CouchError};
 use regencylib::model::{
-    AUDIT_PREFIX, DB_SETTINGS, DB_STATE, HostDoc, JOBS_PREFIX, OUTCOMES_PREFIX, SETTINGS_DOC_ID,
-    SettingsDoc, Stored, month_offset,
+    AUDIT_PREFIX, COMPLIANCE_PREFIX, DB_SETTINGS, DB_STATE, HostDoc, JOBS_PREFIX, OUTCOMES_PREFIX,
+    SETTINGS_DOC_ID, SettingsDoc, Stored, month_offset,
 };
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
@@ -74,6 +75,7 @@ pub async fn run_once(writer: &Writer) -> Result<(), CouchError> {
         .map(|stored| stored.doc)
         .unwrap_or_default();
     forget_instances(couch, now).await?;
+    forget_sessions(couch, now).await?;
     let databases = couch.all_dbs().await?;
     // D44: the audit log has its own retention
     let audit_retention = settings.audit_retention_months();
@@ -87,6 +89,23 @@ pub async fn run_once(writer: &Writer) -> Result<(), CouchError> {
                 db,
                 month,
                 retention = audit_retention,
+                "database dropped by retention"
+            );
+        }
+        writer.forget(&db);
+    }
+    // D49: so does the compliance history
+    let history = settings.compliance_history_months();
+    if history.is_none_or(|r| r < 1) {
+        warn!(retention = ?history, "compliance_history_months unreadable or < 1: no history month dropped");
+    }
+    for month in months_to_drop(&databases, &[COMPLIANCE_PREFIX], now, history) {
+        let db = format!("{COMPLIANCE_PREFIX}{month}");
+        if couch.delete_db(&db).await? {
+            info!(
+                db,
+                month,
+                retention = history,
                 "database dropped by retention"
             );
         }
@@ -131,6 +150,27 @@ async fn forget_instances(couch: &Couch, now: DateTime<Utc>) -> Result<(), Couch
             couch.delete(DB_STATE, &stored.id, rev).await?;
             info!(doc_id = %stored.id, "instance forgotten (unseen for 7 days)");
         }
+    }
+    Ok(())
+}
+
+/// D60: remove session docs expired for a day.
+async fn forget_sessions(couch: &Couch, now: DateTime<Utc>) -> Result<(), CouchError> {
+    use regencylib::model::{DB_USERS, SESSION_FORGOTTEN_AFTER_SEC, SessionDoc};
+    let mut forgotten = 0;
+    for stored in couch
+        .all_docs_prefix::<SessionDoc>(DB_USERS, "session:")
+        .await?
+    {
+        if stored.doc.expires_at + SESSION_FORGOTTEN_AFTER_SEC < now.timestamp()
+            && let Some(rev) = &stored.rev
+        {
+            couch.delete(DB_USERS, &stored.id, rev).await?;
+            forgotten += 1;
+        }
+    }
+    if forgotten > 0 {
+        info!(forgotten, "expired sessions forgotten");
     }
     Ok(())
 }

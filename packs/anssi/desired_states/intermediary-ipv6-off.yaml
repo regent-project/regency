@@ -1,0 +1,128 @@
+# ANSSI-BP-028 v2.0, R13 (intermediary): IPv6 disabled. Stack it only on hosts that do not use IPv6.
+Attributes:
+  - Name: anssi-R13-net.ipv6.conf.all.router_solicitations
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.router_solicitations = 0"
+  - Name: anssi-R13-net.ipv6.conf.all.accept_ra_rtr_pref
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.accept_ra_rtr_pref = 0"
+  - Name: anssi-R13-net.ipv6.conf.all.accept_ra_pinfo
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.accept_ra_pinfo = 0"
+  - Name: anssi-R13-net.ipv6.conf.all.accept_ra_defrtr
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.accept_ra_defrtr = 0"
+  - Name: anssi-R13-net.ipv6.conf.all.autoconf
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.autoconf = 0"
+  - Name: anssi-R13-net.ipv6.conf.all.accept_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.accept_redirects = 0"
+  - Name: anssi-R13-net.ipv6.conf.all.accept_source_route
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.accept_source_route = 0"
+  - Name: anssi-R13-net.ipv6.conf.all.max_addresses
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.max_addresses = 1"
+  - Name: anssi-R13-net.ipv6.conf.all.disable_ipv6
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.all.disable_ipv6 = 1"
+  - Name: anssi-R13-net.ipv6.conf.default.router_solicitations
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.router_solicitations = 0"
+  - Name: anssi-R13-net.ipv6.conf.default.accept_ra_rtr_pref
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.accept_ra_rtr_pref = 0"
+  - Name: anssi-R13-net.ipv6.conf.default.accept_ra_pinfo
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.accept_ra_pinfo = 0"
+  - Name: anssi-R13-net.ipv6.conf.default.accept_ra_defrtr
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.accept_ra_defrtr = 0"
+  - Name: anssi-R13-net.ipv6.conf.default.autoconf
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.autoconf = 0"
+  - Name: anssi-R13-net.ipv6.conf.default.accept_redirects
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.accept_redirects = 0"
+  - Name: anssi-R13-net.ipv6.conf.default.accept_source_route
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.accept_source_route = 0"
+  - Name: anssi-R13-net.ipv6.conf.default.max_addresses
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.max_addresses = 1"
+  - Name: anssi-R13-net.ipv6.conf.default.disable_ipv6
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/sysctl.d/61-regent-anssi-ipv6.conf
+      State: !Present
+        Create: true
+      Line: !Raw "net.ipv6.conf.default.disable_ipv6 = 1"

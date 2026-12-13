@@ -49,6 +49,36 @@ pub fn check(config: &Config) -> Result<(), String> {
     v.into_result("internal", level)
 }
 
+fn account_user(config: &Config, service: &str) -> String {
+    config
+        .accounts
+        .get(service)
+        .and_then(|a| a.username.clone())
+        .unwrap_or_else(|| format!("regency-{service}"))
+}
+
+/// One `rabbitmqctl set_permissions` line per RabbitMQ service account.
+pub fn permission_commands(config: &Config) -> Vec<String> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    config
+        .accounts
+        .iter()
+        .filter(|(_, account)| account.rabbitmq_password.is_some())
+        .filter_map(|(service, _)| {
+            let permissions = for_service(service)?;
+            let name = account_user(config, service);
+            Some(format!(
+                "rabbitmqctl set_permissions -p {} {} {} {} {}",
+                quote(&config.rabbitmq.vhost),
+                quote(&name),
+                quote(&permissions.configure),
+                quote(&permissions.write),
+                quote(&permissions.read)
+            ))
+        })
+        .collect()
+}
+
 pub struct Init<'a> {
     pub config: &'a Config,
     pub secrets: SecretProvidersPool,
@@ -56,16 +86,44 @@ pub struct Init<'a> {
 
 impl Init<'_> {
     fn username(&self, service: &str) -> String {
-        self.config
-            .accounts
-            .get(service)
-            .and_then(|a| a.username.clone())
-            .unwrap_or_else(|| format!("regency-{service}"))
+        account_user(self.config, service)
     }
 
     // ------------------------------------------------------------ RabbitMQ
 
-    pub async fn rabbitmq(&self) -> anyhow::Result<()> {
+    pub async fn rabbitmq(&self, accounts: bool) -> anyhow::Result<()> {
+        let config = self.config;
+        if accounts {
+            self.rabbitmq_accounts().await?;
+        }
+
+        // topology, so that no message is unroutable before services start
+        let connection =
+            regencylib::amqp::connect(&config.rabbitmq, &self.secrets, "regencyctl").await?;
+        let channel = connection.create_channel().await?;
+        topology::declare_exchanges(&channel).await?;
+        topology::declare_dead(&channel).await?;
+        topology::declare_outcomes_recorder(&channel, &config.topology).await?;
+        topology::declare_lifecycle_recorder(&channel, &config.topology).await?;
+        topology::declare_commands_recorder(&channel, &config.topology).await?;
+        topology::declare_commands_scheduler(&channel, &config.topology).await?;
+        topology::declare_control_stream(&channel, &config.topology).await?;
+        topology::declare_live_stream(&channel, &config.topology).await?;
+        topology::declare_auth_stream(&channel, &config.topology).await?;
+        for pool in &config.pools {
+            topology::declare_pool(&channel, &config.topology, pool).await?;
+            info!(
+                pool,
+                partitions = config.topology.apply_partitions,
+                "pool queues ready"
+            );
+        }
+        regencylib::amqp::close(&connection, 200, "done").await;
+        info!("RabbitMQ topology ready");
+        Ok(())
+    }
+
+    async fn rabbitmq_accounts(&self) -> anyhow::Result<()> {
         let config = self.config;
         let user = config
             .rabbitmq
@@ -127,29 +185,6 @@ impl Init<'_> {
             .await?;
             info!(user = %name, service, "RabbitMQ user and permissions ready");
         }
-
-        // topology, so that no message is unroutable before services start
-        let connection =
-            regencylib::amqp::connect(&config.rabbitmq, &self.secrets, "regencyctl").await?;
-        let channel = connection.create_channel().await?;
-        topology::declare_exchanges(&channel).await?;
-        topology::declare_dead(&channel).await?;
-        topology::declare_outcomes_recorder(&channel, &config.topology).await?;
-        topology::declare_lifecycle_recorder(&channel, &config.topology).await?;
-        topology::declare_commands_recorder(&channel, &config.topology).await?;
-        topology::declare_commands_scheduler(&channel, &config.topology).await?;
-        topology::declare_control_stream(&channel, &config.topology).await?;
-        topology::declare_live_stream(&channel, &config.topology).await?;
-        for pool in &config.pools {
-            topology::declare_pool(&channel, &config.topology, pool).await?;
-            info!(
-                pool,
-                partitions = config.topology.apply_partitions,
-                "pool queues ready"
-            );
-        }
-        regencylib::amqp::close(&connection, 200, "done").await;
-        info!("RabbitMQ topology ready");
         Ok(())
     }
 
@@ -268,6 +303,7 @@ impl Init<'_> {
                 password_history: Vec::new(),
                 must_change_password: false,
                 kind: None,
+                scim: None,
             };
             match couch
                 .put(DB_USERS, &Stored::new(user_doc_id(&bootstrap.name), user))

@@ -30,6 +30,17 @@ service Regency {
   // answers a new session token for this one.
   rpc ChangePassword(ChangePasswordRequest) returns (LoginResponse);
   rpc SignOutOtherSessions(SignOutOtherSessionsRequest) returns (LoginResponse);
+  // D60: the caller's own sessions (web and CLI sign-ins with a password or
+  // a directory), ending one, and signing out (ends this session, clears
+  // the web client's cookie).
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  // D59: rollouts (Apply in waves), newest first; one with its current
+  // wave's live counts; Stop / Stop and cancel / Continue / Resume.
+  rpc ListRollouts(ListRolloutsRequest) returns (ListRolloutsResponse);
+  rpc GetRollout(GetRolloutRequest) returns (Rollout);
+  rpc ControlRollout(ControlRolloutRequest) returns (Accepted);
+  rpc RevokeSession(RevokeSessionRequest) returns (Accepted);
+  rpc Logout(LogoutRequest) returns (Accepted);
   // D37: second factor (TOTP + recovery codes) of local users. A Login of an
   // account with one answers `mfa_required` and a ticket for LoginMfa.
   rpc LoginMfa(LoginMfaRequest) returns (LoginResponse);
@@ -39,6 +50,13 @@ service Regency {
   rpc DisableMfa(DisableMfaRequest) returns (Accepted);
   // An admin removes a user's second factor (action user.upsert).
   rpc ResetUserMfa(ResetUserMfaRequest) returns (Accepted);
+  // D53: WebAuthn security keys and passkeys as second factors, next to
+  // TOTP (settings webauthn_rp_id / webauthn_origins). Options and
+  // credentials are the WebAuthn JSON forms (parse*FromJSON / toJSON()).
+  rpc BeginKeyEnrollment(BeginKeyEnrollmentRequest) returns (BeginKeyEnrollmentResponse);
+  // recovery codes only when the key is the account's first second factor
+  rpc ConfirmKeyEnrollment(ConfirmKeyEnrollmentRequest) returns (RecoveryCodes);
+  rpc RemoveSecurityKey(RemoveSecurityKeyRequest) returns (Accepted);
   // D37: the audit log, newest first (action audit.read).
   rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
 
@@ -56,6 +74,10 @@ service Regency {
   rpc ListSchedules(ListSchedulesRequest) returns (ListSchedulesResponse);
   // D45: hosts where Apply is paused now (those the caller may read)
   rpc ListPauses(ListPausesRequest) returns (ListPausesResponse);
+  // D49: compliance evidence over a period (action evidence.export)
+  rpc ExportEvidence(ExportEvidenceRequest) returns (ExportEvidenceResponse);
+  // D49: daily compliance of a host or an assignment (read on it)
+  rpc GetComplianceHistory(GetComplianceHistoryRequest) returns (GetComplianceHistoryResponse);
   rpc ListCatalog(ListCatalogRequest) returns (ListCatalogResponse);
   rpc GetEffectiveState(GetEffectiveStateRequest) returns (GetEffectiveStateResponse);
   // D27: the final state of a stack of desired states (an assignment being
@@ -139,6 +161,8 @@ message Accepted {
   // D38: an Apply during a change freeze waits for someone's approval
   // (ListApprovals) instead of running
   bool pending_approval = 2;
+  // D59: a run in waves: its rollout (id = the command id)
+  string rollout_id = 3;
 }
 
 // D16 host selector: union of ids, the hosts of assignments (`source/name`,
@@ -174,12 +198,55 @@ message LoginResponse {
   // D39: the session may only finish setting the account up:
   // change_password or set_up_second_factor (empty = none)
   string pending_step = 5;
+  // D60: when the request carried `regency-session-cookie: 1`, the session
+  // is in an HttpOnly cookie (token empty) and every request must carry
+  // this value in the `x-regency-csrf` header
+  string csrf = 6;
+  // D53: with mfa_required, the account's security keys can answer: the
+  // WebAuthn request options (JSON, `{"publicKey": …}`); empty = none
+  string webauthn_options = 7;
+  // with mfa_required, an authenticator app code is possible
+  bool totp = 8;
 }
 
 message LoginMfaRequest {
   string ticket = 1;
   // a TOTP code (6 digits) or a recovery code
   string code = 2;
+  // D53: instead of a code, the assertion of a security key (JSON)
+  string webauthn = 3;
+}
+
+message BeginKeyEnrollmentRequest {}
+
+message BeginKeyEnrollmentResponse {
+  // WebAuthn creation options (JSON, `{"publicKey": …}`)
+  string options = 1;
+  // to send back with the credential (10 min)
+  string enrollment = 2;
+}
+
+message ConfirmKeyEnrollmentRequest {
+  string command_id = 1;
+  string enrollment = 2;
+  // the new credential (JSON)
+  string credential = 3;
+  // shown on the Profile, e.g. "YubiKey 5"
+  string name = 4;
+  string current_password = 5;
+}
+
+message RemoveSecurityKeyRequest {
+  string command_id = 1;
+  string id = 2;
+  string current_password = 3;
+}
+
+message SecurityKeyInfo {
+  string id = 1;
+  string name = 2;
+  int64 added_at = 3;   // Unix seconds
+  int64 last_used = 4;  // 0 = never
 }
 
 message BeginMfaEnrollmentRequest {}
@@ -276,7 +343,55 @@ message Preferences {
   string theme = 1;
   string timestamps = 2;
   string timezone = 3;
+  // map, attention, hosts, jobs, or view:<saved view id> (D57)
   string start_page = 4;
+  // D57, display only; empty = default
+  string density = 5;
+  string date_format = 6;
+  SidebarPrefs sidebar = 7;
+  repeated TableColumns columns = 8;
+  repeated TablePrefs tables = 9;
+  repeated DefaultView default_views = 10;
+  MapPrefs map = 11;
+  repeated string masthead_hidden = 12;
+}
+
+message SidebarPrefs {
+  repeated string hidden = 1;
+  repeated string order = 2;
+  repeated PinnedEntry pinned = 3;
+}
+
+message PinnedEntry {
+  string label = 1;
+  string path = 2;
+}
+
+message TableColumns {
+  string table = 1;
+  // column ids in order; label:<key> = that label's values
+  repeated string columns = 2;
+}
+
+message TablePrefs {
+  string table = 1;
+  uint32 page_size = 2;
+  // column id, "-" first for descending
+  string sort = 3;
+}
+
+message DefaultView {
+  string page = 1;
+  string view_id = 2;
+}
+
+message MapPrefs {
+  string display = 1;
+  repeated string label_keys = 2;
+  string links = 3;
+  string flow = 4;
+  string names = 5;
+  repeated string hidden_badges = 6;
 }
 
 message Profile {
@@ -302,6 +417,11 @@ message Profile {
   int64 password_changed_at = 14;  // Unix seconds, 0 = unknown
   int64 password_expires_at = 15;  // Unix seconds, 0 = never
   bool mfa_required = 16;
+  // D53
+  bool totp_enabled = 17;
+  repeated SecurityKeyInfo security_keys = 18;
+  // security keys can be registered (webauthn_rp_id set)
+  bool webauthn_available = 19;
 }
 
 message SetPreferencesRequest {
@@ -316,6 +436,31 @@ message ChangePasswordRequest {
 }
 
 message SignOutOtherSessionsRequest {
+  string command_id = 1;
+}
+
+message ListSessionsRequest {}
+
+message Session {
+  string id = 1;
+  int64 created_at = 2;  // Unix seconds
+  int64 expires_at = 3;
+  string address = 4;
+  string agent = 5;      // the client's user-agent
+  int64 last_used = 6;   // to the hour, 0 = not recorded yet
+  bool current = 7;      // the caller's own
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+}
+
+message RevokeSessionRequest {
+  string command_id = 1;
+  string session_id = 2;
+}
+
+message LogoutRequest {
   string command_id = 1;
 }
 
@@ -589,6 +734,7 @@ message Schedule {
   string author = 9;          // set by api
   string rev = 10;            // CouchDB revision (read only)
   string source = 13;         // D50: defined by this Git source (read-only)
+  WavePlan waves = 14;        // D59: Apply in waves (unset = all at once)
 }
 
 message CronRecurrence {
@@ -703,6 +849,15 @@ message GetEffectiveStateResponse {
   // D33: an Ansible host: one run per assignment (state_json is empty)
   repeated AnsibleComposition ansible = 9;
   repeated string incompatible_assignments = 10;
+  repeated WaivedRule waived = 11;      // D49: attributes the assignments leave out
+}
+
+// D49: an attribute an assignment excludes (neither assessed nor applied).
+message WaivedRule {
+  string rule = 1;        // the attribute's Name
+  string reason = 2;
+  string assignment = 3;  // source/name
+  string origin = 4;      // desired state it came from; empty = no such attribute
 }
 
 message GetSettingsRequest {}
@@ -780,6 +935,8 @@ message RunNowRequest {
   // "host paused: …") unless the caller confirms it (needs host.pause on
   // them); it then runs there anyway
   bool confirm_paused = 9;
+  // D59: apply the hosts in waves (Apply only; unset = all at once)
+  WavePlan waves = 10;
 }
 
 message CancelJobRequest {
@@ -1242,4 +1399,95 @@ message DecideApprovalRequest {
   string approval_id = 2;
   string decision = 3;  // approve, reject, withdraw
   string note = 4;
+}
+
+// ------------------------------------------------------------ D59 waves
+
+message WavePlan {
+  repeated string sizes = 1;      // "5" or "25%"; the last one repeats
+  string max_failures = 2;        // per wave, "0" (default) or "10%"
+  uint64 pause_sec = 3;           // between waves (0 = none)
+  bool pause_manual = 4;          // wait for Continue between waves
+  bool non_compliant_is_ok = 5;   // default: still non-compliant = failed
+  uint64 wave_timeout_sec = 6;    // 0 = 1 h
+  string first = 7;               // label selector of the hosts going first
+}
+
+message Wave {
+  repeated string hosts = 1;
+  int64 started_at = 2;           // Unix ms
+  int64 ended_at = 3;             // 0 = running
+  uint32 ok = 4;
+  uint32 failed = 5;
+  uint32 skipped = 6;
+  uint32 running = 7;
+  map<string, string> skipped_hosts = 8;  // host → why
+}
+
+message Rollout {
+  string rollout_id = 1;
+  string origin = 2;              // command id or schedule id
+  string author = 3;
+  int64 created_at = 4;           // Unix ms
+  WavePlan plan = 5;
+  string state = 6;               // RUNNING, PAUSED, WAITING, STOPPED, COMPLETED
+  string reason = 7;
+  int64 paused_until = 8;         // Unix ms, 0 = none
+  repeated Wave waves = 9;
+  uint32 planned_waves = 10;
+  uint32 hosts = 11;
+  string schedule_id = 12;        // empty for a run
+  repeated string next_hosts = 13;
+  repeated string assignments = 14;
+}
+
+message ListRolloutsRequest {
+  bool active_only = 1;
+  string origin = 2;              // empty = all
+}
+
+message ListRolloutsResponse {
+  repeated Rollout rollouts = 1;
+}
+
+message GetRolloutRequest {
+  string rollout_id = 1;
+}
+
+message ControlRolloutRequest {
+  string command_id = 1;
+  string rollout_id = 2;
+  string action = 3;              // stop, stop_and_cancel, continue, resume
+}
+
+// D49
+message ExportEvidenceRequest {
+  string from = 1;              // YYYY-MM-DD (UTC), included
+  string to = 2;                // YYYY-MM-DD (UTC), included
+  HostSelector selector = 3;    // empty = every host the caller may read
+  string format = 4;            // csv (default) or html
+}
+
+message ExportEvidenceResponse {
+  string content = 1;
+  string content_type = 2;
+  string filename = 3;
+  bool partial = 4;             // a read limit was reached (see notes in the content)
+  uint32 pairs = 5;             // (host, assignment) pairs in it
+}
+
+message GetComplianceHistoryRequest {
+  string host_id = 1;           // one of host_id, assignment
+  string assignment = 2;        // source/name
+  uint32 days = 3;              // default 30, at most 400; ends today (UTC)
+}
+
+message ComplianceDayCount {
+  string day = 1;               // YYYY-MM-DD
+  uint32 good = 2;              // pairs that ended the day compliant / remediated
+  uint32 bad = 3;               // pairs that ended it non-compliant / failed
+}
+
+message GetComplianceHistoryResponse {
+  repeated ComplianceDayCount days = 1;  // oldest first
 }

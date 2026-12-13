@@ -24,6 +24,51 @@ pub fn is_transient(error: &CouchError) -> bool {
     }
 }
 
+/// D59: read-modify-write of `rollout:{id}` in the month's jobs database;
+/// `change` answers the doc to write (`None`: nothing to write). Returns
+/// whether something was written.
+pub async fn update_rollout(
+    couch: &Couch,
+    month: &str,
+    rollout_id: &str,
+    change: impl Fn(
+        Option<regencylib::rollout::RolloutDoc>,
+    ) -> Result<Option<regencylib::rollout::RolloutDoc>, CouchError>,
+) -> Result<bool, CouchError> {
+    use regencylib::rollout::{RolloutDoc, rollout_doc_id};
+    let db = jobs_db(month);
+    let id = rollout_doc_id(rollout_id);
+    loop {
+        let stored = couch.get::<RolloutDoc>(&db, &id).await?;
+        let rev = stored.as_ref().and_then(|s| s.rev.clone());
+        let before = stored
+            .as_ref()
+            .map(|s| serde_json::to_value(&s.doc))
+            .transpose()?;
+        let Some(mut doc) = change(stored.map(|s| s.doc))? else {
+            return Ok(false);
+        };
+        if before.as_ref() == Some(&serde_json::to_value(&doc)?) {
+            return Ok(false);
+        }
+        doc.updated_at = Some(Utc::now());
+        match couch
+            .put(
+                &db,
+                &Stored {
+                    rev,
+                    ..Stored::new(id.clone(), doc)
+                },
+            )
+            .await
+        {
+            Ok(_) => return Ok(true),
+            Err(CouchError::Conflict(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub struct Writer {
     pub couch: Couch,
     known: Mutex<HashSet<String>>,
@@ -167,6 +212,46 @@ impl Writer {
         self.couch
             .merge_upsert(DB_STATE, &host_doc_id(&doc.host_id), &host, HostDoc::merge)
             .await?;
+        if !doc.ad_hoc {
+            self.compliance_day(&doc).await?;
+        }
+        Ok(())
+    }
+
+    /// D49: the check, in the history kept beyond `retention_months`.
+    async fn compliance_day(&self, doc: &ReportDoc) -> Result<(), CouchError> {
+        use regencylib::evidence::{Check, ComplianceDay, compliance_db, month_of_day};
+        let day = ComplianceDay::new(
+            &doc.host_id,
+            doc.assignment.as_deref().unwrap_or_default(),
+            doc.state_revision.clone(),
+            Check {
+                job_id: doc.job_id.clone(),
+                at: doc.finished_at,
+                mode: doc.mode,
+                compliance: doc.state.compliance.clone(),
+                items: u32::try_from(doc.state.items.len()).unwrap_or(u32::MAX),
+            },
+        );
+        let db = compliance_db(&month_of_day(&day.day));
+        self.ensure_db(&db).await?;
+        self.couch
+            .merge_upsert(&db, &day.doc_id(), &day, ComplianceDay::merge)
+            .await?;
+        Ok(())
+    }
+
+    async fn ensure_db(&self, db: &str) -> Result<(), CouchError> {
+        if self.known.lock().expect("known lock").contains(db) {
+            return Ok(());
+        }
+        if regencylib::databases::ensure(&self.couch, db).await? {
+            info!(db, "database created");
+        }
+        self.known
+            .lock()
+            .expect("known lock")
+            .insert(db.to_string());
         Ok(())
     }
 
@@ -248,6 +333,35 @@ impl Writer {
             )
             .await?;
         self.written.with_label_values(&["instance"]).inc();
+        Ok(())
+    }
+
+    /// D59: a rollout event → merged `rollout:` doc (an event before its
+    /// rollout's start is retried).
+    pub async fn rollout(
+        &self,
+        event: &regencylib::rollout::RolloutEvent,
+    ) -> Result<(), CouchError> {
+        use regencylib::rollout::RolloutEvent;
+        let month = month_of(event.created_at());
+        self.ensure_month(&month).await?;
+        let written = update_rollout(&self.couch, &month, event.rollout_id(), |stored| {
+            match (stored, event) {
+                (None, RolloutEvent::Started(doc)) => Ok(Some((**doc).clone())),
+                (None, _) => Err(CouchError::Conflict(format!(
+                    "rollout {} not started yet",
+                    event.rollout_id()
+                ))),
+                (Some(mut doc), _) => {
+                    doc.apply(event);
+                    Ok(Some(doc))
+                }
+            }
+        })
+        .await?;
+        if written {
+            self.written.with_label_values(&["rollout"]).inc();
+        }
         Ok(())
     }
 

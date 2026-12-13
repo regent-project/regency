@@ -239,6 +239,9 @@ concurrent runs — even if a runner crashes mid-task.
 
 Every form runs the same binaries with the same configuration — mix and
 match (e.g., runners on bare metal in a DMZ, control plane on Kubernetes).
+Start on a single node and grow to a cluster, or plug into the RabbitMQ and
+CouchDB you already run: see
+[deployment modes](book/src/deployment/modes.md).
 
 ## Documentation
 

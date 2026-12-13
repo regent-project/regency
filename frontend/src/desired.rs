@@ -391,6 +391,7 @@ pub fn HostStateExplorer(
                 confirm_concurrent: false,
                 confirm_paused: false,
                 reason: String::new(),
+                waves: None,
             };
             let text = match crate::team::run_now(session, request).await {
                 Ok(_) => format!("{} accepted", job_label(job as i32)),
@@ -450,7 +451,33 @@ pub fn HostStateExplorer(
             <DesiredStateView state=state last_run=run_ok />
         </Show>
         {move || ansible().into_iter().map(|composition| view! { <AnsibleView composition /> }).collect::<Vec<_>>()}
+        {move || waived_view(effective.with(|e| e.as_ref().map(|e| e.waived.clone()).unwrap_or_default()))}
     }
+}
+
+/// D49: the rules the host's assignments leave out, with their reasons.
+fn waived_view(waived: Vec<api::WaivedRule>) -> Option<impl IntoView> {
+    (!waived.is_empty()).then(|| {
+        let rows = waived
+            .into_iter()
+            .map(|w| {
+                let from = if w.origin.is_empty() {
+                    view! { <span class="warn" title="No attribute of the assignment's states has this Name: the waiver waives nothing">"no such attribute"</span> }.into_any()
+                } else {
+                    view! { <span class="muted small">{format!("from {}", w.origin)}</span> }.into_any()
+                };
+                view! {
+                    <tr><td><code>{w.rule}</code> " " <span class="badge muted">"waived"</span></td>
+                        <td>{w.reason}</td><td class="muted small">{w.assignment}</td><td>{from}</td></tr>
+                }
+            })
+            .collect::<Vec<_>>();
+        view! {
+            <h4 title="Excluded by their assignment: neither assessed nor applied on this host">"Waived rules"</h4>
+            <table class="vars"><thead><tr><th>"Rule"</th><th>"Reason"</th><th>"Assignment"</th><th></th></tr></thead>
+                <tbody>{rows}</tbody></table>
+        }
+    })
 }
 
 /// D33: the final state of an Ansible stack: its roles in run order and its

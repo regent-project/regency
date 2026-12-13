@@ -82,6 +82,7 @@ async fn backend_authenticates_authorizes_and_streams() {
                     password_history: Vec::new(),
                     must_change_password: false,
                     kind: None,
+                    scim: None,
                 },
             ),
         )
@@ -97,6 +98,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             poll_interval_sec: 300,
             credentials: None,
             sync: Default::default(),
+            collector: None,
         }),
         CatalogBody::Hostdef(HostDef {
             source_id: source.clone(),
@@ -105,6 +107,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             labels: BTreeMap::from([("env".to_string(), env.clone())]),
             pool: None,
             engine: regent_sdk::engine::EngineKind::Embedded,
+            collected_sources: Vec::new(),
         }),
         CatalogBody::DesiredState(DesiredStateDef {
             source_id: source.clone(),
@@ -119,6 +122,7 @@ async fn backend_authenticates_authorizes_and_streams() {
                 .unwrap(),
             priority: 0,
             desired_states: vec![format!("{source}/base")],
+            exclude: Vec::new(),
         }),
     ];
     for body in items {
@@ -144,6 +148,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             selector: role_selector.clone(),
             priority,
             desired_states: vec![format!("{source}/base")],
+            exclude: Vec::new(),
         });
         let item = CatalogItem {
             body,
@@ -207,9 +212,14 @@ async fn backend_authenticates_authorizes_and_streams() {
     topology::declare_live_stream(&channel, &Default::default())
         .await
         .unwrap();
+    topology::declare_auth_stream(&channel, &Default::default())
+        .await
+        .unwrap();
     let queue = unique("test.api.");
     // D37: audit entries apart from the commands checked one by one
     let audit_queue = unique("test.api.audit.");
+    // D60: session records, apart too
+    let session_queue = unique("test.api.sessions.");
     for (name, keys) in [
         (
             &queue,
@@ -220,13 +230,22 @@ async fn backend_authenticates_authorizes_and_streams() {
                 "settings.*",
                 "host.*",
                 "catalog.*",
-                "user.*",
+                "user.upsert",
+                "user.delete",
+                "user.credentials",
+                "user.profile",
+                "user.mfa",
+                "user.token_used",
                 "policy.*",
                 "config.*",
                 "approval.*",
             ][..],
         ),
         (&audit_queue, &["audit.*"][..]),
+        (
+            &session_queue,
+            &["user.session", "user.session_used", "user.session_revoke"][..],
+        ),
     ] {
         channel
             .queue_declare(
@@ -512,6 +531,7 @@ external = 1
             selector: role_selector.clone(),
             priority: 5,
             desired_states: vec![format!("{source}/base")],
+            exclude: Vec::new(),
         }),
         revision: "1".into(),
     };
@@ -1212,6 +1232,7 @@ external = 1
                     password_history: Vec::new(),
                     must_change_password: true,
                     kind: None,
+                    scim: None,
                 },
             ),
         )
@@ -1291,6 +1312,218 @@ external = 1
         client.login(login.clone()).await.unwrap_err().code(),
         tonic::Code::ResourceExhausted,
         "locked even with the right password"
+    );
+
+    // D60: a web session in an HttpOnly cookie, its CSRF header, the
+    // session list, ending a session, signing out
+    let carol = unique("carol");
+    couch
+        .put(
+            DB_USERS,
+            &Stored::new(
+                user_doc_id(&carol),
+                UserDoc {
+                    name: carol.clone(),
+                    account: AccountKind::User,
+                    password_hash: Some(regencylib::passwords::hash("carol-password-123").unwrap()),
+                    tokens: vec![],
+                    groups: BTreeSet::from(["operators".to_string()]),
+                    disabled: false,
+                    bootstrap: false,
+                    sessions_after: None,
+                    mfa: None,
+                    password_changed_at: None,
+                    password_history: Vec::new(),
+                    must_change_password: false,
+                    kind: None,
+                    scim: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut login = api::LoginRequest::new();
+    login.set_username(carol.as_str());
+    login.set_password("carol-password-123");
+    let mut answered = None;
+    for _ in 0..50 {
+        let mut request = tonic::Request::new(login.clone());
+        request
+            .metadata_mut()
+            .insert("regency-session-cookie", "1".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("user-agent", "test-browser/1.0".parse().unwrap());
+        if let Ok(response) = client.login(request).await {
+            answered = Some(response);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let answered = answered.expect("carol signs in");
+    let set_cookie = answered
+        .metadata()
+        .get("set-cookie")
+        .expect("a session cookie")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+    let answered = answered.into_inner();
+    assert!(
+        answered.token().to_string().is_empty(),
+        "no token for scripts to read"
+    );
+    let csrf = answered.csrf().to_string();
+    assert!(!csrf.is_empty());
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let with_cookie = |csrf: Option<&str>| {
+        let mut request = tonic::Request::new(api::WhoAmIRequest::new());
+        request
+            .metadata_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        if let Some(csrf) = csrf {
+            request
+                .metadata_mut()
+                .insert("x-regency-csrf", csrf.parse().unwrap());
+        }
+        request
+    };
+    assert_eq!(
+        client.who_am_i(with_cookie(None)).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated,
+        "a cookie without its CSRF header is refused"
+    );
+    assert_eq!(
+        client
+            .who_am_i(with_cookie(Some("not-the-value")))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let me = client
+        .who_am_i(with_cookie(Some(&csrf)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(me.principal().to_string().contains(&carol));
+
+    let mut sessions = channel
+        .basic_consume(
+            session_queue.as_str().into(),
+            "".into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    let recorded = loop {
+        let delivery = tokio::time::timeout(Duration::from_secs(10), sessions.next())
+            .await
+            .expect("session record")
+            .unwrap()
+            .unwrap();
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        if let CommandBody::UserSession(session) = Command::from_bytes(&delivery.data).unwrap().body
+            && session.principal.contains(&carol)
+        {
+            break session;
+        }
+    };
+    assert_eq!(recorded.agent, "test-browser/1.0");
+    // as recorder would write it
+    let session_id = regencylib::model::session_doc_id(&recorded.principal, &recorded.id);
+    couch
+        .put(DB_USERS, &Stored::new(session_id.clone(), recorded.clone()))
+        .await
+        .unwrap();
+    let mut listed = None;
+    for _ in 0..50 {
+        let mut request = tonic::Request::new(api::ListSessionsRequest::new());
+        request
+            .metadata_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-regency-csrf", csrf.parse().unwrap());
+        let list = client.list_sessions(request).await.unwrap().into_inner();
+        if !list.sessions().is_empty() {
+            listed = Some(list);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let listed = listed.expect("the session is listed");
+    assert_eq!(listed.sessions().len(), 1);
+    assert!(listed.sessions().get(0).unwrap().current());
+
+    let mut revoke = api::RevokeSessionRequest::new();
+    revoke.set_command_id(unique("c"));
+    revoke.set_session_id(recorded.id.as_str());
+    let mut request = tonic::Request::new(revoke);
+    request
+        .metadata_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-regency-csrf", csrf.parse().unwrap());
+    client.revoke_session(request).await.unwrap();
+    let revoked = loop {
+        let delivery = tokio::time::timeout(Duration::from_secs(10), sessions.next())
+            .await
+            .expect("session revocation")
+            .unwrap()
+            .unwrap();
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        if let CommandBody::UserSessionRevoke {
+            principal: _,
+            session_id,
+        } = Command::from_bytes(&delivery.data).unwrap().body
+        {
+            break session_id;
+        }
+    };
+    assert_eq!(revoked, recorded.id);
+    let mut ended = recorded.clone();
+    ended.revoked_at = Some(chrono::Utc::now().timestamp());
+    let stored = couch
+        .get::<regencylib::model::SessionDoc>(DB_USERS, &session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    couch
+        .put(
+            DB_USERS,
+            &Stored {
+                rev: stored.rev,
+                ..Stored::new(session_id.clone(), ended)
+            },
+        )
+        .await
+        .unwrap();
+    let mut refused = false;
+    for _ in 0..50 {
+        if client.who_am_i(with_cookie(Some(&csrf))).await.is_err() {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(refused, "an ended session is refused");
+    let mut logout = tonic::Request::new(api::LogoutRequest::new());
+    logout
+        .metadata_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    let cleared = client.logout(logout).await.unwrap();
+    assert!(
+        cleared
+            .metadata()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
     );
 
     // gRPC-Web over HTTP/1.1 (browsers, D14)

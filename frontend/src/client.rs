@@ -3,9 +3,7 @@
 use tonic::Request;
 use tonic_web_wasm_client::Client;
 
-pub mod api {
-    tonic::include_proto!("regency.v1");
-}
+pub use regency_client::api;
 
 pub type Regency = api::regency_client::RegencyClient<Client>;
 
@@ -47,10 +45,63 @@ pub fn client() -> Regency {
     api::regency_client::RegencyClient::new(Client::new(api_url()))
 }
 
-/// A request carrying the session token.
+/// D60: what is kept of a cookie session: its CSRF value, prefixed.
+const CSRF_PREFIX: &str = "csrf:";
+
+/// D60: the web client is served by api itself, so its session can live
+/// in an HttpOnly cookie (else, e.g. a `regency-api` meta pointing
+/// elsewhere, the token is kept as before).
+pub fn same_origin() -> bool {
+    web_sys::window()
+        .and_then(|w| w.location().origin().ok())
+        .is_some_and(|origin| origin == api_url())
+}
+
+/// A sign-in request: asks for a cookie session when possible.
+pub fn sign_in_request<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    if same_origin() {
+        request
+            .metadata_mut()
+            .insert("regency-session-cookie", "1".parse().expect("ascii"));
+    }
+    request
+}
+
+/// What to keep of a new session: the CSRF value of a cookie session, or
+/// the token.
+pub fn credential(response: &api::LoginResponse) -> String {
+    if response.csrf.is_empty() {
+        response.token.clone()
+    } else {
+        format!("{CSRF_PREFIX}{}", response.csrf)
+    }
+}
+
+/// D60: end this session at api (and its cookie), then forget it here.
+pub fn sign_out(session: crate::Session) {
+    let token = session.token();
+    leptos::task::spawn_local(async move {
+        let request = api::LogoutRequest {
+            command_id: command_id("logout"),
+        };
+        let _ = client().logout(authed(request, &token)).await;
+    });
+    save_token(None);
+    leptos::prelude::Set::set(&session.token, None);
+}
+
+/// A request carrying the session (cookie + CSRF header, or token).
 pub fn authed<T>(message: T, token: &str) -> Request<T> {
     let mut request = Request::new(message);
-    if let Ok(value) = format!("Bearer {token}").parse() {
+    if let Some(csrf) = token.strip_prefix(CSRF_PREFIX) {
+        if let Ok(value) = csrf.parse() {
+            request.metadata_mut().insert("x-regency-csrf", value);
+        }
+        request
+            .metadata_mut()
+            .insert("regency-session-cookie", "1".parse().expect("ascii"));
+    } else if let Ok(value) = format!("Bearer {token}").parse() {
         request.metadata_mut().insert("authorization", value);
     }
     // D44: the change reference goes with every request; api keeps it with
@@ -122,6 +173,18 @@ pub fn format_ms(ms: i64) -> String {
     }
     let date = js_sys::Date::new(&wasm_bindgen_value(ms as f64));
     let pad = |v: u32| format!("{v:02}");
+    match crate::prefs::date_format().as_str() {
+        "iso" => return iso_date(&date, crate::prefs::utc()),
+        "locale" => {
+            let options = js_sys::Object::new();
+            if crate::prefs::utc() {
+                let _ = js_sys::Reflect::set(&options, &"timeZone".into(), &"UTC".into());
+                let _ = js_sys::Reflect::set(&options, &"timeZoneName".into(), &"short".into());
+            }
+            return String::from(date.to_locale_string("default", &options));
+        }
+        _ => {}
+    }
     if crate::prefs::utc() {
         return format!(
             "{}-{}-{} {}:{}:{} UTC",
@@ -141,6 +204,36 @@ pub fn format_ms(ms: i64) -> String {
         pad(date.get_hours()),
         pad(date.get_minutes()),
         pad(date.get_seconds())
+    )
+}
+
+/// ISO 8601 with the offset of the browser's time zone, or `Z` in UTC.
+fn iso_date(date: &js_sys::Date, utc: bool) -> String {
+    let pad = |v: u32| format!("{v:02}");
+    if utc {
+        return format!(
+            "{}-{}-{}T{}:{}:{}Z",
+            date.get_utc_full_year(),
+            pad(date.get_utc_month() + 1),
+            pad(date.get_utc_date()),
+            pad(date.get_utc_hours()),
+            pad(date.get_utc_minutes()),
+            pad(date.get_utc_seconds())
+        );
+    }
+    let offset = -(date.get_timezone_offset() as i32);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let offset = offset.unsigned_abs();
+    format!(
+        "{}-{}-{}T{}:{}:{}{sign}{}:{}",
+        date.get_full_year(),
+        pad(date.get_month() + 1),
+        pad(date.get_date()),
+        pad(date.get_hours()),
+        pad(date.get_minutes()),
+        pad(date.get_seconds()),
+        pad(offset / 60),
+        pad(offset % 60)
     )
 }
 

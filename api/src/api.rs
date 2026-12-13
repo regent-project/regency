@@ -18,8 +18,9 @@ use regencylib::model::{
     AUDIT_PREFIX, AccountKind, AuditEvent, AuditOutcome, CatalogBody, CatalogItem, CatalogState,
     DB_ORDERS, DB_SETTINGS, HostPause, JOBS_PREFIX, JobDoc, MfaChange, MfaDoc, OUTCOME_ATTACHMENT,
     OUTCOMES_PREFIX, PendingStep, PolicyDoc, Preferences, ProfileDoc, RUN_LOG_ATTACHMENT,
-    ReportDoc, SETTINGS_DOC_ID, Schedule, SettingsDoc, SourceDef, SourceKind, TokenHash, UserDoc,
-    assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset, outcomes_db, report_doc_id,
+    ReportDoc, SETTINGS_DOC_ID, Schedule, SecurityKeyDoc, SettingsDoc, SourceDef, SourceKind,
+    TokenHash, UserDoc, assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset,
+    outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
     APPLY_REQUEST, Authorizer, DecisionCache, HOST_PAUSE, Principal, PrincipalKind, Resource,
@@ -43,6 +44,8 @@ use crate::convert::*;
 use crate::teamwork::{ApplyPath, Gate};
 use crate::view::{HostChange, View};
 use regencylib::identity::ActorKind;
+use regencylib::policy::APPLY_UNATTENDED;
+use regencylib::rollout::RolloutDoc;
 
 pub(crate) type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
@@ -59,6 +62,8 @@ pub struct Api {
     pub rabbitmq: RabbitMqConfig,
     pub secrets: SecretProvidersPool,
     pub cancels: tokio::sync::Mutex<Option<CancelPublisher>>,
+    /// D60: session cookies get `Secure` (api is reached over HTTPS).
+    pub secure_cookies: bool,
     pub enrollment_keys: Option<KeyRing>,
     pub rpcs: prometheus::IntCounterVec,
     /// Cancelled when api stops: live views end then, or the graceful
@@ -163,6 +168,18 @@ impl Api {
             self.record_token_use(&caller, account, token_id, hour)
                 .await;
         }
+        if let Some((principal, session_id, hour)) = caller.session_use.clone() {
+            self.publish_quietly(
+                &principal,
+                format!("session-used:{session_id}:{hour}"),
+                CommandBody::UserSessionUsed {
+                    principal: principal.clone(),
+                    session_id,
+                    at: hour,
+                },
+            )
+            .await;
+        }
         Ok(caller)
     }
 
@@ -174,15 +191,21 @@ impl Api {
         token_id: String,
         hour: i64,
     ) {
-        let command = Command::new(
+        self.publish_quietly(
+            &caller.principal.display(),
             format!("token-used:{account}:{token_id}:{hour}"),
-            caller.principal.display(),
             CommandBody::UserTokenUsed {
                 name: account,
                 token_id,
                 at: hour,
             },
-        );
+        )
+        .await;
+    }
+
+    /// Bookkeeping commands (uses, session records): best effort, unaudited.
+    async fn publish_quietly(&self, issuer: &str, command_id: String, body: CommandBody) {
+        let command = Command::new(command_id, issuer, body);
         let Some(publisher) = self.publisher.wait(Duration::from_millis(200)).await else {
             return;
         };
@@ -193,8 +216,62 @@ impl Api {
             .publish_json(EX_COMMANDS, command.routing_key(), &bytes)
             .await
         {
-            warn!(error = %e, "API token use not recorded");
+            warn!(error = %e, kind = command.routing_key(), "not recorded");
         }
+    }
+
+    /// D60: a new session answered (in a cookie when the web client asks
+    /// for one) and recorded for the owner's session list.
+    async fn session_response(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        address: &str,
+        name: &str,
+        session: crate::auth::NewSession,
+        pending: Option<PendingStep>,
+    ) -> Response<api::LoginResponse> {
+        let principal = Principal::user(name, &[]).display();
+        let agent = metadata
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .chars()
+            .take(300)
+            .collect();
+        self.publish_quietly(
+            &principal,
+            format!("session:{}", session.id),
+            CommandBody::UserSession(regencylib::model::SessionDoc {
+                principal: principal.clone(),
+                id: session.id.clone(),
+                created_at: session.issued_at,
+                expires_at: session.expires_at,
+                address: address.to_string(),
+                agent,
+                last_used: None,
+                revoked_at: None,
+            }),
+        )
+        .await;
+        let mut response = api::LoginResponse::new();
+        response.set_expires_at(session.expires_at);
+        response.set_pending_step(pending.map(PendingStep::as_str).unwrap_or_default());
+        let cookie = metadata
+            .get("regency-session-cookie")
+            .is_some_and(|v| v.as_bytes() == b"1");
+        if !cookie {
+            response.set_token(session.token);
+            return Response::new(response);
+        }
+        response.set_csrf(session.csrf);
+        let max_age = session.expires_at - session.issued_at;
+        let header =
+            crate::auth::session_cookie_header(&session.token, max_age, self.secure_cookies);
+        let mut response = Response::new(response);
+        if let Ok(value) = header.parse() {
+            response.metadata_mut().insert("set-cookie", value);
+        }
+        response
     }
 
     pub(crate) fn allow(
@@ -513,6 +590,140 @@ impl Api {
         self.retained_months(OUTCOMES_PREFIX).await
     }
 
+    /// D7: append a cancel to regency.control, then publish CANCELLING.
+    pub(crate) async fn request_cancel(
+        &self,
+        caller: &Caller,
+        job_id: &str,
+        job: &JobDoc,
+    ) -> Result<(), Status> {
+        // D7: append to regency.control, then CANCELLING
+        let mut guard = self.control().await?;
+        let request = CancelRequest::new(job_id, &caller.principal.display());
+        if let Err(e) = guard.as_ref().expect("set above").publish(&request).await {
+            *guard = None;
+            return Err(Status::unavailable(format!(
+                "cancel not recorded, retry: {e}"
+            )));
+        }
+        drop(guard);
+        let event = LifecycleEvent::new(
+            job_id,
+            JobState::Cancelling,
+            job.created_at,
+            &job.origin,
+            &job.host_id,
+            job.mode,
+        )
+        .with_details(format!("by {}", caller.principal.display()));
+        let publisher = self
+            .publisher
+            .wait(self.publish_wait)
+            .await
+            .ok_or_else(|| Status::unavailable("RabbitMQ unavailable"))?;
+        publisher
+            .publish_json(
+                EX_LIFECYCLE,
+                &event.routing_key(),
+                &event.to_bytes().map_err(internal)?,
+            )
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        Ok(())
+    }
+
+    /// D59: rollouts of the current and previous months.
+    async fn rollout_docs(&self) -> Result<Vec<RolloutDoc>, Status> {
+        let mut docs = Vec::new();
+        for month in self.retained_months(JOBS_PREFIX).await?.into_iter().take(2) {
+            let stored = self
+                .view
+                .couch
+                .all_docs_prefix::<RolloutDoc>(&jobs_db(&month), "rollout:")
+                .await
+                .map_err(internal)?;
+            docs.extend(stored.into_iter().map(|s| s.doc));
+        }
+        docs.sort_by_key(|doc| std::cmp::Reverse(doc.created_at));
+        Ok(docs)
+    }
+
+    async fn rollout_doc(&self, rollout_id: &str) -> Result<RolloutDoc, Status> {
+        for month in self.retained_months(JOBS_PREFIX).await? {
+            if let Some(stored) = self
+                .view
+                .couch
+                .get::<RolloutDoc>(
+                    &jobs_db(&month),
+                    &regencylib::rollout::rollout_doc_id(rollout_id),
+                )
+                .await
+                .map_err(internal)?
+            {
+                return Ok(stored.doc);
+            }
+        }
+        Err(Status::not_found(format!("no rollout {rollout_id}")))
+    }
+
+    /// The jobs of a rollout, by host.
+    async fn rollout_jobs(
+        &self,
+        doc: &RolloutDoc,
+    ) -> Result<std::collections::BTreeMap<String, Vec<JobDoc>>, Status> {
+        let stored = self
+            .view
+            .couch
+            .all_docs_prefix::<JobDoc>(
+                &jobs_db(&regencylib::model::month_of(doc.created_at)),
+                &doc.job_prefix,
+            )
+            .await
+            .map_err(internal)?;
+        let mut jobs: std::collections::BTreeMap<String, Vec<JobDoc>> = Default::default();
+        for stored in stored {
+            jobs.entry(stored.doc.host_id.clone())
+                .or_default()
+                .push(stored.doc);
+        }
+        Ok(jobs)
+    }
+
+    /// The counts of the wave in progress.
+    async fn rollout_live(
+        &self,
+        doc: &RolloutDoc,
+    ) -> Result<Option<regencylib::rollout::WaveCounts>, Status> {
+        let Some(wave) = doc.waves.last().filter(|w| w.counts.is_none()) else {
+            return Ok(None);
+        };
+        let jobs = self.rollout_jobs(doc).await?;
+        Ok(Some(regencylib::rollout::wave_counts(
+            doc,
+            wave,
+            &jobs,
+            chrono::Utc::now(),
+        )))
+    }
+
+    /// Whoever may read one of its hosts sees a rollout.
+    fn rollout_readable(
+        &self,
+        caller: &Caller,
+        cache: &mut DecisionCache,
+        authorizer: &Authorizer,
+        doc: &RolloutDoc,
+    ) -> bool {
+        caller.bootstrap
+            || doc.author == caller.principal.display()
+            || doc.hosts.iter().any(|host| {
+                ApiRef {
+                    view: self.view.clone(),
+                }
+                .readable(caller, cache, authorizer, host)
+            })
+    }
+
     pub(crate) async fn find_job(&self, job_id: &str) -> Result<Option<JobDoc>, Status> {
         for month in self.retained_months(JOBS_PREFIX).await? {
             if let Some(stored) = self
@@ -605,6 +816,8 @@ impl Api {
             // D29: in its source
             CatalogBody::Assignment(d) => Resource::Assignment(d.reference()),
             CatalogBody::SourceRevision(d) => Resource::Source(d.source_id.clone()),
+            CatalogBody::Labels(d) => Resource::Source(d.source_id.clone()),
+            CatalogBody::CollectorStatus(d) => Resource::Source(d.source_id.clone()),
         }
     }
 
@@ -628,9 +841,25 @@ impl Api {
             CatalogBody::SourceRevision(_) => Err(Status::invalid_argument(
                 "a source's revision is set by its synchronization only",
             )),
+            CatalogBody::Labels(_) | CatalogBody::CollectorStatus(_) => {
+                Err(Status::invalid_argument(
+                    "collected labels are written by their source's collector only (D58)",
+                ))
+            }
             CatalogBody::Assignment(def) if mixed(&def.desired_states, None) => {
                 Err(Status::failed_precondition(format!(
                     "assignment {}: its desired states are of different engines; a stack has one engine",
+                    def.reference()
+                )))
+            }
+            CatalogBody::Assignment(def)
+                if !def.exclude.is_empty()
+                    && def.desired_states.iter().any(|state| {
+                        assignments.state_engine(state) == Some(EngineKind::Ansible)
+                    }) =>
+            {
+                Err(Status::invalid_argument(format!(
+                    "assignment {}: excluded rules are for Regent states (Ansible content: not yet)",
                     def.reference()
                 )))
             }
@@ -651,7 +880,9 @@ impl Api {
                             | CatalogBody::Hostdef(_)
                             | CatalogBody::DesiredState(_)
                             | CatalogBody::Assignment(_)
-                            | CatalogBody::SourceRevision(_) => false,
+                            | CatalogBody::SourceRevision(_)
+                            | CatalogBody::Labels(_)
+                            | CatalogBody::CollectorStatus(_) => false,
                         });
                     if !git {
                         return Err(Status::failed_precondition(format!(
@@ -695,6 +926,7 @@ impl Api {
     /// goes on with the new token answered.
     async fn end_other_sessions(
         &self,
+        metadata: &tonic::metadata::MetadataMap,
         caller: &Caller,
         command_id: &str,
         password_hash: Option<String>,
@@ -713,11 +945,22 @@ impl Api {
         )
         .await?;
         info!(user = %name, password_changed = changed, "other sessions ended");
-        let (token, expires_at) = self.auth.session_at(&name, now)?;
-        let mut response = api::LoginResponse::new();
-        response.set_token(token);
-        response.set_expires_at(expires_at);
-        Ok(Response::new(response))
+        let session = self.auth.session_at(&name, now)?;
+        // this session goes on under a new id: the old one is ended
+        if let Some(old) = &caller.session {
+            self.publish_quietly(
+                &caller.principal.display(),
+                format!("session-revoke:{old}"),
+                CommandBody::UserSessionRevoke {
+                    principal: caller.principal.display(),
+                    session_id: old.clone(),
+                },
+            )
+            .await;
+        }
+        Ok(self
+            .session_response(metadata, &caller.address, &name, session, None)
+            .await)
     }
 
     /// D37: the caller's own local account, signed in with a password, able
@@ -860,6 +1103,8 @@ impl Api {
 
 /// D12 local passwords.
 const MIN_PASSWORD: usize = 12;
+/// D53: per account.
+const MAX_SECURITY_KEYS: usize = 10;
 
 /// D44: start of the refusal of a command without a ticket (clients ask for
 /// one when they see it).
@@ -888,6 +1133,17 @@ fn audit_detail(body: &CommandBody) -> String {
             MfaChange::UseRecoveryCode { code_hash: _ } => "recovery code used",
             MfaChange::NewRecoveryCodes { code_hashes: _ } => "new recovery codes",
             MfaChange::Reseal { from: _, to: _ } => "second factor sealed with the current key",
+            MfaChange::RemoveTotp => "authenticator app removed",
+            MfaChange::RemoveKey { id: _ } => "security key removed",
+            MfaChange::KeyUsed {
+                id: _,
+                credential: _,
+                at: _,
+            } => "security key used",
+            MfaChange::AddKey {
+                key,
+                recovery_codes: _,
+            } => return format!("security key added: {}", key.name),
         }
         .to_string(),
         CommandBody::UserUpsert(user) => {
@@ -916,12 +1172,139 @@ fn audit_detail(body: &CommandBody) -> String {
 }
 
 fn preferences_message(preferences: &Preferences) -> api::Preferences {
+    let Preferences {
+        theme,
+        timestamps,
+        timezone,
+        start_page,
+        density,
+        date_format,
+        sidebar,
+        columns,
+        tables,
+        default_views,
+        map,
+        masthead_hidden,
+    } = preferences;
     let mut message = api::Preferences::new();
-    message.set_theme(preferences.theme.as_str());
-    message.set_timestamps(preferences.timestamps.as_str());
-    message.set_timezone(preferences.timezone.as_str());
-    message.set_start_page(preferences.start_page.as_str());
+    message.set_theme(theme.as_str());
+    message.set_timestamps(timestamps.as_str());
+    message.set_timezone(timezone.as_str());
+    message.set_start_page(start_page.as_str());
+    message.set_density(density.as_str());
+    message.set_date_format(date_format.as_str());
+    let mut side = api::SidebarPrefs::new();
+    for route in &sidebar.hidden {
+        side.hidden_mut().push(route.as_str());
+    }
+    for route in &sidebar.order {
+        side.order_mut().push(route.as_str());
+    }
+    for pin in &sidebar.pinned {
+        let mut entry = api::PinnedEntry::new();
+        entry.set_label(pin.label.as_str());
+        entry.set_path(pin.path.as_str());
+        side.pinned_mut().push(entry);
+    }
+    message.set_sidebar(side);
+    for (table, ids) in columns {
+        let mut entry = api::TableColumns::new();
+        entry.set_table(table.as_str());
+        for id in ids {
+            entry.columns_mut().push(id.as_str());
+        }
+        message.columns_mut().push(entry);
+    }
+    for (table, prefs) in tables {
+        let mut entry = api::TablePrefs::new();
+        entry.set_table(table.as_str());
+        entry.set_page_size(prefs.page_size);
+        entry.set_sort(prefs.sort.as_str());
+        message.tables_mut().push(entry);
+    }
+    for (page, view) in default_views {
+        let mut entry = api::DefaultView::new();
+        entry.set_page(page.as_str());
+        entry.set_view_id(view.as_str());
+        message.default_views_mut().push(entry);
+    }
+    let mut map_message = api::MapPrefs::new();
+    map_message.set_display(map.display.as_str());
+    for key in &map.label_keys {
+        map_message.label_keys_mut().push(key.as_str());
+    }
+    map_message.set_links(map.links.as_str());
+    map_message.set_flow(map.flow.as_str());
+    map_message.set_names(map.names.as_str());
+    for badge in &map.hidden_badges {
+        map_message.hidden_badges_mut().push(badge.as_str());
+    }
+    message.set_map(map_message);
+    for counter in masthead_hidden {
+        message.masthead_hidden_mut().push(counter.as_str());
+    }
     message
+}
+
+fn preferences_of(message: api::PreferencesView<'_>) -> Preferences {
+    let strings = |list: protobuf::RepeatedView<'_, protobuf::ProtoString>| {
+        list.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    let sidebar = message.sidebar();
+    let map = message.map();
+    Preferences {
+        theme: message.theme().to_string(),
+        timestamps: message.timestamps().to_string(),
+        timezone: message.timezone().to_string(),
+        start_page: message.start_page().to_string(),
+        density: message.density().to_string(),
+        date_format: message.date_format().to_string(),
+        sidebar: regencylib::model::SidebarPrefs {
+            hidden: strings(sidebar.hidden()),
+            order: strings(sidebar.order()),
+            pinned: sidebar
+                .pinned()
+                .iter()
+                .map(|p| regencylib::model::Pinned {
+                    label: p.label().to_string(),
+                    path: p.path().to_string(),
+                })
+                .collect(),
+        },
+        columns: message
+            .columns()
+            .iter()
+            .map(|c| (c.table().to_string(), strings(c.columns())))
+            .collect(),
+        tables: message
+            .tables()
+            .iter()
+            .map(|t| {
+                (
+                    t.table().to_string(),
+                    regencylib::model::TablePrefs {
+                        page_size: t.page_size(),
+                        sort: t.sort().to_string(),
+                    },
+                )
+            })
+            .collect(),
+        default_views: message
+            .default_views()
+            .iter()
+            .filter(|v| !v.view_id().is_empty())
+            .map(|v| (v.page().to_string(), v.view_id().to_string()))
+            .collect(),
+        map: regencylib::model::MapPrefs {
+            display: map.display().to_string(),
+            label_keys: strings(map.label_keys()),
+            links: map.links().to_string(),
+            flow: map.flow().to_string(),
+            names: map.names().to_string(),
+            hidden_badges: strings(map.hidden_badges()),
+        },
+        masthead_hidden: strings(message.masthead_hidden()),
+    }
 }
 
 /// D37: ListAuditEvents' filters; empty = any.
@@ -1256,7 +1639,7 @@ impl Regency for Api {
                 .login(&username, &message.password().to_string())
                 .await;
             let (result, detail) = match &outcome {
-                Ok(LoginOutcome::Session(_, _, pending)) => (
+                Ok(LoginOutcome::Session(_, pending)) => (
                     AuditOutcome::Ok,
                     pending
                         .map(|p| format!("pending step {}", p.as_str()))
@@ -1278,19 +1661,19 @@ impl Regency for Api {
                 address: &address,
                 command_id: "",
             });
-            let mut response = api::LoginResponse::new();
             match outcome? {
-                LoginOutcome::Session(token, expires_at, pending) => {
-                    response.set_token(token);
-                    response.set_expires_at(expires_at);
-                    response.set_pending_step(pending.map(PendingStep::as_str).unwrap_or_default());
-                }
+                LoginOutcome::Session(session, pending) => Ok(self
+                    .session_response(request.metadata(), &address, &username, session, pending)
+                    .await),
                 LoginOutcome::SecondFactor(ticket) => {
+                    let mut response = api::LoginResponse::new();
                     response.set_mfa_required(true);
-                    response.set_mfa_ticket(ticket);
+                    response.set_mfa_ticket(ticket.ticket);
+                    response.set_webauthn_options(ticket.webauthn_options.unwrap_or_default());
+                    response.set_totp(ticket.totp);
+                    Ok(Response::new(response))
                 }
             }
-            Ok(Response::new(response))
         }
         .instrument(rpc_span("Login"))
         .await
@@ -1348,6 +1731,19 @@ impl Regency for Api {
             profile.set_mfa_available(self.mfa_user(&caller).is_ok() || factor.is_some());
             profile.set_mfa_enabled(factor.is_some());
             profile.set_recovery_codes_left(factor.map_or(0, |f| f.recovery_codes.len() as u32));
+            // D53
+            profile.set_totp_enabled(factor.is_some_and(MfaDoc::has_totp));
+            for key in factor.map(|f| f.keys.as_slice()).unwrap_or_default() {
+                let mut info = api::SecurityKeyInfo::new();
+                info.set_id(key.id.as_str());
+                info.set_name(key.name.as_str());
+                info.set_added_at(key.added_at);
+                info.set_last_used(key.last_used.unwrap_or(0));
+                profile.security_keys_mut().push(info);
+            }
+            profile.set_webauthn_available(
+                self.mfa_user(&caller).is_ok() && crate::webauthn::available(&self.view.identity()),
+            );
             // D39
             let identity = self.view.identity();
             profile.set_pending_step(caller.pending.map(PendingStep::as_str).unwrap_or_default());
@@ -1376,13 +1772,7 @@ impl Regency for Api {
         async {
             let caller = self.caller(&request).await?;
             let message = request.get_ref();
-            let wanted = message.preferences();
-            let preferences = Preferences {
-                theme: wanted.theme().to_string(),
-                timestamps: wanted.timestamps().to_string(),
-                timezone: wanted.timezone().to_string(),
-                start_page: wanted.start_page().to_string(),
-            };
+            let preferences = preferences_of(message.preferences());
             preferences.validate().map_err(Status::invalid_argument)?;
             let profile = ProfileDoc {
                 principal: caller.principal.display(),
@@ -1460,8 +1850,13 @@ impl Regency for Api {
                 .await
                 .map_err(internal)?
                 .map_err(internal)?;
-            self.end_other_sessions(&caller, &message.command_id().to_string(), Some(hash))
-                .await
+            self.end_other_sessions(
+                request.metadata(),
+                &caller,
+                &message.command_id().to_string(),
+                Some(hash),
+            )
+            .await
         }
         .instrument(rpc_span("ChangePassword"))
         .await
@@ -1480,12 +1875,120 @@ impl Regency for Api {
                     "only local users signed in with a password have sessions here",
                 ));
             }
-            self.end_other_sessions(&caller, &request.get_ref().command_id().to_string(), None)
-                .await
+            self.end_other_sessions(
+                request.metadata(),
+                &caller,
+                &request.get_ref().command_id().to_string(),
+                None,
+            )
+            .await
         }
         .instrument(rpc_span("SignOutOtherSessions"))
         .await
         .pipe(|r| self.done("SignOutOtherSessions", started, r))
+    }
+
+    async fn list_sessions(
+        &self,
+        request: Request<api::ListSessionsRequest>,
+    ) -> Result<Response<api::ListSessionsResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller_setting_up(&request).await?;
+            let mut response = api::ListSessionsResponse::new();
+            let now = chrono::Utc::now().timestamp();
+            for session in self.view.sessions_of(&caller.principal.display(), now) {
+                let mut item = api::Session::new();
+                item.set_current(caller.session.as_deref() == Some(session.id.as_str()));
+                item.set_id(session.id);
+                item.set_created_at(session.created_at);
+                item.set_expires_at(session.expires_at);
+                item.set_address(session.address);
+                item.set_agent(session.agent);
+                item.set_last_used(session.last_used.unwrap_or_default());
+                response.sessions_mut().push(item);
+            }
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("ListSessions"))
+        .await
+        .pipe(|r| self.done("ListSessions", started, r))
+    }
+
+    async fn revoke_session(
+        &self,
+        request: Request<api::RevokeSessionRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller_setting_up(&request).await?;
+            let message = request.get_ref();
+            let session_id = message.session_id().to_string();
+            require(&session_id, "session_id")?;
+            let principal = caller.principal.display();
+            let now = chrono::Utc::now().timestamp();
+            if !self
+                .view
+                .sessions_of(&principal, now)
+                .iter()
+                .any(|s| s.id == session_id)
+            {
+                return Err(Status::not_found("no such session of yours"));
+            }
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::UserSessionRevoke {
+                    principal,
+                    session_id,
+                },
+            )
+            .await
+        }
+        .instrument(rpc_span("RevokeSession"))
+        .await
+        .pipe(|r| self.done("RevokeSession", started, r))
+    }
+
+    async fn logout(
+        &self,
+        request: Request<api::LogoutRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let clear = crate::auth::session_cookie_header("", 0, self.secure_cookies);
+            let mut response = match self.caller_setting_up(&request).await {
+                Ok(caller) => match caller.session.clone() {
+                    Some(session_id) => {
+                        let command_id = request.get_ref().command_id().to_string();
+                        let command_id = if command_id.is_empty() {
+                            format!("logout:{session_id}")
+                        } else {
+                            command_id
+                        };
+                        self.publish_command(
+                            &caller,
+                            &command_id,
+                            CommandBody::UserSessionRevoke {
+                                principal: caller.principal.display(),
+                                session_id,
+                            },
+                        )
+                        .await?
+                    }
+                    None => Response::new(api::Accepted::new()),
+                },
+                // an ended session still gets its cookie cleared
+                Err(_) => Response::new(api::Accepted::new()),
+            };
+            if let Ok(value) = clear.parse() {
+                response.metadata_mut().insert("set-cookie", value);
+            }
+            Ok(response)
+        }
+        .instrument(rpc_span("Logout"))
+        .await
+        .pipe(|r| self.done("Logout", started, r))
     }
 
     async fn login_mfa(
@@ -1496,13 +1999,18 @@ impl Regency for Api {
         async {
             let message = request.get_ref();
             let address = crate::audit::address(&request);
-            let name = self.auth.ticket_account(&message.ticket().to_string())?;
+            let (name, challenge) = self.auth.ticket_account(&message.ticket().to_string())?;
             let mut caller = Caller::new(Principal::user(&name, &[]), Via::Session);
             caller.address = address.clone();
-            let factor = match self
-                .auth
-                .check_second_factor(&name, &message.code().to_string())
-            {
+            let assertion = message.webauthn().to_string();
+            let checked = if assertion.is_empty() {
+                self.auth
+                    .check_second_factor(&name, &message.code().to_string())
+            } else {
+                self.auth
+                    .check_security_key(&name, challenge.as_deref(), &assertion)
+            };
+            let factor = match checked {
                 Ok(factor) => factor,
                 Err(status) => {
                     self.audit.record(Entry {
@@ -1532,6 +2040,31 @@ impl Regency for Api {
                 )
                 .await?;
             }
+            // D53: best effort (signature counter, last use)
+            if let Some((id, credential)) = &factor.key_used {
+                let at = chrono::Utc::now().timestamp();
+                let command_id = format!(
+                    "mfa-key-used:{name}:{}",
+                    &crate::mfa::recovery_hash(&format!("{id}:{at}"))[..16]
+                );
+                if let Err(status) = self
+                    .publish_command(
+                        &caller,
+                        &command_id,
+                        CommandBody::UserMfa {
+                            name: factor.name.clone(),
+                            change: MfaChange::KeyUsed {
+                                id: id.clone(),
+                                credential: credential.clone(),
+                                at,
+                            },
+                        },
+                    )
+                    .await
+                {
+                    warn!(user = %name, error = %status.message(), "security key use not recorded");
+                }
+            }
             // D52: best effort, the next code tries again
             if let Some((from, to)) = factor.reseal {
                 let command_id = format!(
@@ -1552,7 +2085,7 @@ impl Regency for Api {
                     warn!(user = %name, error = %status.message(), "second factor not resealed");
                 }
             }
-            let (token, expires_at) = self.auth.session(&name)?;
+            let session = self.auth.session(&name)?;
             self.audit.record(Entry {
                 principal: caller.principal.display(),
                 via: "password",
@@ -1561,6 +2094,8 @@ impl Regency for Api {
                 outcome: AuditOutcome::Ok,
                 detail: if factor.recovery_code.is_some() {
                     "recovery code".to_string()
+                } else if factor.key_used.is_some() {
+                    "security key".to_string()
                 } else {
                     "authenticator code".to_string()
                 },
@@ -1568,16 +2103,10 @@ impl Regency for Api {
                 command_id: "",
             });
             info!(user = %name, "login");
-            let mut response = api::LoginResponse::new();
-            response.set_token(token);
-            response.set_expires_at(expires_at);
-            response.set_pending_step(
-                self.auth
-                    .pending_step(&name)
-                    .map(PendingStep::as_str)
-                    .unwrap_or_default(),
-            );
-            Ok(Response::new(response))
+            let pending = self.auth.pending_step(&name);
+            Ok(self
+                .session_response(request.metadata(), &address, &name, session, pending)
+                .await)
         }
         .instrument(rpc_span("LoginMfa"))
         .await
@@ -1592,9 +2121,9 @@ impl Regency for Api {
         async {
             let caller = self.caller_setting_up(&request).await?;
             let user = self.mfa_user(&caller)?;
-            if user.mfa.is_some() {
+            if user.mfa.as_ref().is_some_and(MfaDoc::has_totp) {
                 return Err(Status::failed_precondition(
-                    "a second factor is already set up: remove it first",
+                    "an authenticator app is already set up: remove it first",
                 ));
             }
             let enrollment = self.auth.begin_enrollment(&user.name)?;
@@ -1621,9 +2150,9 @@ impl Regency for Api {
         async {
             let caller = self.caller_setting_up(&request).await?;
             let user = self.mfa_user(&caller)?;
-            if user.mfa.is_some() {
+            if user.mfa.as_ref().is_some_and(MfaDoc::has_totp) {
                 return Err(Status::failed_precondition(
-                    "a second factor is already set up: remove it first",
+                    "an authenticator app is already set up: remove it first",
                 ));
             }
             let message = request.get_ref();
@@ -1640,6 +2169,7 @@ impl Regency for Api {
                     totp_secret: sealed,
                     enabled_at,
                     recovery_codes: hashes,
+                    keys: Vec::new(),
                 })
             })
             .await
@@ -1683,9 +2213,16 @@ impl Regency for Api {
         async {
             let caller = self.caller(&request).await?;
             let user = self.mfa_user(&caller)?;
-            if user.mfa.is_none() {
-                return Err(Status::failed_precondition("no second factor is set up"));
-            }
+            let Some(factor) = user.mfa.as_ref().filter(|f| f.has_totp()) else {
+                return Err(Status::failed_precondition(
+                    "no authenticator app is set up",
+                ));
+            };
+            let change = if factor.keys.is_empty() {
+                MfaChange::Disable
+            } else {
+                MfaChange::RemoveTotp
+            };
             let message = request.get_ref();
             self.confirm_password(&caller, "user.mfa", &message.current_password().to_string())
                 .await?;
@@ -1694,7 +2231,7 @@ impl Regency for Api {
                 &message.command_id().to_string(),
                 CommandBody::UserMfa {
                     name: user.name,
-                    change: MfaChange::Disable,
+                    change,
                 },
             )
             .await
@@ -1702,6 +2239,121 @@ impl Regency for Api {
         .instrument(rpc_span("DisableMfa"))
         .await
         .pipe(|r| self.done("DisableMfa", started, r))
+    }
+
+    async fn begin_key_enrollment(
+        &self,
+        request: Request<api::BeginKeyEnrollmentRequest>,
+    ) -> Result<Response<api::BeginKeyEnrollmentResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller_setting_up(&request).await?;
+            let user = self.mfa_user(&caller)?;
+            let keys = user.mfa.map(|f| f.keys).unwrap_or_default();
+            if keys.len() >= MAX_SECURITY_KEYS {
+                return Err(Status::failed_precondition(format!(
+                    "at most {MAX_SECURITY_KEYS} security keys: remove one first"
+                )));
+            }
+            let enrollment = self.auth.begin_key_enrollment(&user.name, &keys)?;
+            let mut response = api::BeginKeyEnrollmentResponse::new();
+            response.set_options(enrollment.options);
+            response.set_enrollment(enrollment.token);
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("BeginKeyEnrollment"))
+        .await
+        .pipe(|r| self.done("BeginKeyEnrollment", started, r))
+    }
+
+    async fn confirm_key_enrollment(
+        &self,
+        request: Request<api::ConfirmKeyEnrollmentRequest>,
+    ) -> Result<Response<api::RecoveryCodes>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller_setting_up(&request).await?;
+            let user = self.mfa_user(&caller)?;
+            let message = request.get_ref();
+            let name = message.name().to_string().trim().to_string();
+            if name.is_empty() || name.chars().count() > 64 {
+                return Err(Status::invalid_argument(
+                    "name the key (64 characters at most)",
+                ));
+            }
+            self.confirm_password(&caller, "user.mfa", &message.current_password().to_string())
+                .await?;
+            let (id, credential) = self.auth.confirm_key_enrollment(
+                &user.name,
+                &message.enrollment().to_string(),
+                &message.credential().to_string(),
+            )?;
+            let key = SecurityKeyDoc {
+                id,
+                name,
+                credential,
+                added_at: chrono::Utc::now().timestamp(),
+                last_used: None,
+            };
+            let command_id = message.command_id().to_string();
+            if user.mfa.is_some() {
+                self.publish_command(
+                    &caller,
+                    &command_id,
+                    CommandBody::UserMfa {
+                        name: user.name,
+                        change: MfaChange::AddKey {
+                            key,
+                            recovery_codes: Vec::new(),
+                        },
+                    },
+                )
+                .await?;
+                return Ok(Response::new(api::RecoveryCodes::new()));
+            }
+            self.new_recovery_codes(&caller, &command_id, |hashes| MfaChange::AddKey {
+                key,
+                recovery_codes: hashes,
+            })
+            .await
+        }
+        .instrument(rpc_span("ConfirmKeyEnrollment"))
+        .await
+        .pipe(|r| self.done("ConfirmKeyEnrollment", started, r))
+    }
+
+    async fn remove_security_key(
+        &self,
+        request: Request<api::RemoveSecurityKeyRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let user = self.mfa_user(&caller)?;
+            let message = request.get_ref();
+            let id = message.id().to_string();
+            if !user
+                .mfa
+                .as_ref()
+                .is_some_and(|f| f.keys.iter().any(|k| k.id == id))
+            {
+                return Err(Status::not_found("no such security key"));
+            }
+            self.confirm_password(&caller, "user.mfa", &message.current_password().to_string())
+                .await?;
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::UserMfa {
+                    name: user.name,
+                    change: MfaChange::RemoveKey { id },
+                },
+            )
+            .await
+        }
+        .instrument(rpc_span("RemoveSecurityKey"))
+        .await
+        .pipe(|r| self.done("RemoveSecurityKey", started, r))
     }
 
     async fn reset_user_mfa(
@@ -2319,6 +2971,38 @@ impl Regency for Api {
         .pipe(|r| self.done("GetReport", started, r))
     }
 
+    async fn export_evidence(
+        &self,
+        request: Request<api::ExportEvidenceRequest>,
+    ) -> Result<Response<api::ExportEvidenceResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            self.export_evidence_for(&caller, request.get_ref())
+                .await
+                .map(Response::new)
+        }
+        .instrument(rpc_span("ExportEvidence"))
+        .await
+        .pipe(|r| self.done("ExportEvidence", started, r))
+    }
+
+    async fn get_compliance_history(
+        &self,
+        request: Request<api::GetComplianceHistoryRequest>,
+    ) -> Result<Response<api::GetComplianceHistoryResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            self.compliance_history_for(&caller, request.get_ref())
+                .await
+                .map(Response::new)
+        }
+        .instrument(rpc_span("GetComplianceHistory"))
+        .await
+        .pipe(|r| self.done("GetComplianceHistory", started, r))
+    }
+
     async fn list_pauses(
         &self,
         request: Request<api::ListPausesRequest>,
@@ -2468,6 +3152,14 @@ impl Regency for Api {
                     }
                     for w in &composition.warnings {
                         response.warnings_mut().push(warning_message(w));
+                    }
+                    for w in &composition.waived {
+                        let mut message = api::WaivedRule::new();
+                        message.set_rule(w.rule.as_str());
+                        message.set_reason(w.reason.as_str());
+                        message.set_assignment(w.assignment.as_str());
+                        message.set_origin(w.origin.as_str());
+                        response.waived_mut().push(message);
                     }
                 }
                 Effective::Ready {
@@ -2731,6 +3423,20 @@ impl Regency for Api {
             if selector.is_empty() {
                 return Err(Status::invalid_argument("the host selector is empty"));
             }
+            // D59: only an Apply of assignments goes in waves
+            let waves = if message.has_waves() {
+                if job != regent_sdk::task::Mode::Apply {
+                    return Err(Status::invalid_argument("only an Apply goes in waves"));
+                }
+                if !message.ad_hoc_yaml().to_string().trim().is_empty() {
+                    return Err(Status::invalid_argument(
+                        "an ad hoc run does not go in waves",
+                    ));
+                }
+                Some(wave_plan_from(message.waves())?)
+            } else {
+                None
+            };
             // D23: an ad hoc raw state, or each host's effective state
             let yaml = message.ad_hoc_yaml().to_string();
             let ad_hoc = if yaml.trim().is_empty() {
@@ -2866,7 +3572,14 @@ impl Regency for Api {
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: None,
                 ignore_pause: !paused.is_empty(),
+                author_groups: if waves.is_some() {
+                    caller.principal.groups.clone()
+                } else {
+                    Vec::new()
+                },
+                waves,
             };
+            let rollout = run.waves.is_some();
             // D38: concurrent Applies, change freeze
             let hosts: Vec<String> = resolution
                 .targets
@@ -2888,8 +3601,13 @@ impl Regency for Api {
             {
                 Gate::Answered(answer) => Ok(answer),
                 Gate::Run(note) => {
-                    self.publish_command_noted(&caller, &command_id, CommandBody::Run(run), note)
-                        .await
+                    let mut answer = self
+                        .publish_command_noted(&caller, &command_id, CommandBody::Run(run), note)
+                        .await?;
+                    if rollout {
+                        answer.get_mut().set_rollout_id(command_id);
+                    }
+                    Ok(answer)
                 }
             }
         }
@@ -2914,38 +3632,7 @@ impl Regency for Api {
                 .await?
                 .ok_or_else(|| Status::not_found("no such job"))?;
             self.allow(&caller, "cancel", &self.host_resource(&job.host_id))?;
-            // D7: append to regency.control, then CANCELLING
-            let mut guard = self.control().await?;
-            let request = CancelRequest::new(&job_id, &caller.principal.display());
-            if let Err(e) = guard.as_ref().expect("set above").publish(&request).await {
-                *guard = None;
-                return Err(Status::unavailable(format!(
-                    "cancel not recorded, retry: {e}"
-                )));
-            }
-            drop(guard);
-            let event = LifecycleEvent::new(
-                &job_id,
-                JobState::Cancelling,
-                job.created_at,
-                &job.origin,
-                &job.host_id,
-                job.mode,
-            )
-            .with_details(format!("by {}", caller.principal.display()));
-            let publisher = self
-                .publisher
-                .wait(self.publish_wait)
-                .await
-                .ok_or_else(|| Status::unavailable("RabbitMQ unavailable"))?;
-            publisher
-                .publish_json(
-                    EX_LIFECYCLE,
-                    &event.routing_key(),
-                    &event.to_bytes().map_err(internal)?,
-                )
-                .await
-                .map_err(|e| Status::unavailable(e.to_string()))?;
+            self.request_cancel(&caller, &job_id, &job).await?;
             info!(job_id = %job_id, host_id = %job.host_id, "cancellation requested");
             let mut accepted = api::Accepted::new();
             accepted.set_command_id(command_id);
@@ -2954,6 +3641,166 @@ impl Regency for Api {
         .instrument(rpc_span("CancelJob"))
         .await
         .pipe(|r| self.done("CancelJob", started, r))
+    }
+
+    async fn list_rollouts(
+        &self,
+        request: Request<api::ListRolloutsRequest>,
+    ) -> Result<Response<api::ListRolloutsResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let origin = message.origin().to_string();
+            let authorizer = self.view.authorizer();
+            let mut cache = DecisionCache::default();
+            let mut response = api::ListRolloutsResponse::new();
+            for doc in self.rollout_docs().await? {
+                if (message.active_only() && !doc.state.active())
+                    || (!origin.is_empty() && doc.origin != origin)
+                    || !self.rollout_readable(&caller, &mut cache, &authorizer, &doc)
+                {
+                    continue;
+                }
+                let live = if doc.state.active() {
+                    self.rollout_live(&doc).await?
+                } else {
+                    None
+                };
+                response.rollouts_mut().push(rollout_to(&doc, live));
+            }
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("ListRollouts"))
+        .await
+        .pipe(|r| self.done("ListRollouts", started, r))
+    }
+
+    async fn get_rollout(
+        &self,
+        request: Request<api::GetRolloutRequest>,
+    ) -> Result<Response<api::Rollout>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let rollout_id = request.get_ref().rollout_id().to_string();
+            require(&rollout_id, "rollout_id")?;
+            let doc = self.rollout_doc(&rollout_id).await?;
+            let authorizer = self.view.authorizer();
+            if !self.rollout_readable(&caller, &mut DecisionCache::default(), &authorizer, &doc) {
+                return Err(self.refused(&caller, "read", format!("rollout {rollout_id}")));
+            }
+            let live = self.rollout_live(&doc).await?;
+            Ok(Response::new(rollout_to(&doc, live)))
+        }
+        .instrument(rpc_span("GetRollout"))
+        .await
+        .pipe(|r| self.done("GetRollout", started, r))
+    }
+
+    async fn control_rollout(
+        &self,
+        request: Request<api::ControlRolloutRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            use regencylib::rollout::ControlAction;
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let command_id = message.command_id().to_string();
+            let rollout_id = message.rollout_id().to_string();
+            require(&rollout_id, "rollout_id")?;
+            let action = ControlAction::parse(&message.action().to_string()).ok_or_else(|| {
+                Status::invalid_argument("action: stop, stop_and_cancel, continue or resume")
+            })?;
+            let doc = self.rollout_doc(&rollout_id).await?;
+            let authorizer = self.view.authorizer();
+            let mut cache = DecisionCache::default();
+            let api_ref = ApiRef {
+                view: self.view.clone(),
+            };
+            // the hosts left to run, and those of the wave in progress
+            let started_hosts: std::collections::BTreeSet<&String> =
+                doc.waves.iter().flat_map(|w| &w.hosts).collect();
+            let current: Vec<&String> = doc
+                .waves
+                .last()
+                .filter(|w| w.counts.is_none())
+                .map(|w| w.hosts.iter().collect())
+                .unwrap_or_default();
+            match action {
+                // its author, or whoever may cancel on its hosts
+                ControlAction::Stop | ControlAction::StopAndCancel => {
+                    if doc.author != caller.principal.display() {
+                        let denied: Vec<&String> = doc
+                            .hosts
+                            .iter()
+                            .filter(|h| {
+                                !api_ref.allowed_to(&caller, &mut cache, &authorizer, "cancel", h)
+                            })
+                            .collect();
+                        if !denied.is_empty() {
+                            return Err(self.refused(&caller, "cancel", format!("{denied:?}")));
+                        }
+                    }
+                }
+                // whoever may apply unattended on the hosts left
+                ControlAction::Continue | ControlAction::Resume => {
+                    let denied: Vec<&String> = doc
+                        .hosts
+                        .iter()
+                        .filter(|h| !started_hosts.contains(h) || current.contains(h))
+                        .filter(|h| {
+                            !api_ref.allowed_to(
+                                &caller,
+                                &mut cache,
+                                &authorizer,
+                                APPLY_UNATTENDED,
+                                h,
+                            )
+                        })
+                        .collect();
+                    if !denied.is_empty() {
+                        return Err(self.refused(&caller, APPLY_UNATTENDED, format!("{denied:?}")));
+                    }
+                }
+            }
+            let mut probe = doc.clone();
+            probe
+                .control(regencylib::rollout::ControlRecord {
+                    action,
+                    by: caller.principal.display(),
+                    at: chrono::Utc::now(),
+                    waves: doc.waves.len(),
+                })
+                .map_err(Status::failed_precondition)?;
+            let answer = self
+                .publish_command(
+                    &caller,
+                    &command_id,
+                    CommandBody::RolloutControl {
+                        rollout_id: rollout_id.clone(),
+                        created_at: doc.created_at,
+                        action,
+                    },
+                )
+                .await?;
+            if action == ControlAction::StopAndCancel && !current.is_empty() {
+                let jobs = self.rollout_jobs(&doc).await?;
+                for host in current {
+                    for job in jobs.get(host).into_iter().flatten() {
+                        if matches!(job.state, JobState::Pending | JobState::Running) {
+                            self.request_cancel(&caller, &job.job_id, job).await?;
+                        }
+                    }
+                }
+            }
+            info!(rollout_id = %rollout_id, action = action.as_str(), "rollout control accepted");
+            Ok(answer)
+        }
+        .instrument(rpc_span("ControlRollout"))
+        .await
+        .pipe(|r| self.done("ControlRollout", started, r))
     }
 
     async fn upsert_schedule(
@@ -3083,7 +3930,9 @@ impl Regency for Api {
             if let Some(checked) = regencylib::identity::validate(&key, &value) {
                 value = checked.map_err(Status::invalid_argument)?;
             }
-            if (key == "retention_months" || key == regencylib::model::AUDIT_RETENTION_MONTHS_KEY)
+            if (key == "retention_months"
+                || key == regencylib::model::AUDIT_RETENTION_MONTHS_KEY
+                || key == regencylib::evidence::HISTORY_MONTHS_KEY)
                 && value.as_i64().is_none_or(|m| m < 1)
             {
                 return Err(Status::invalid_argument(format!(
@@ -3588,8 +4437,10 @@ impl Regency for Api {
                 } else {
                     message.must_change_password()
                 },
-                mfa: existing.and_then(|u| u.mfa),
+                mfa: existing.as_ref().and_then(|u| u.mfa.clone()),
                 kind,
+                // D53: kept; only SCIM changes it
+                scim: existing.and_then(|u| u.scim),
             };
             self.upsert_user(&caller, &message.command_id().to_string(), user)
                 .await
@@ -3879,6 +4730,8 @@ impl Regency for Api {
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: Some(repl_request),
                 ignore_pause: false,
+                waves: None,
+                author_groups: Vec::new(),
             });
             self.publish_command(&caller, &message.command_id().to_string(), body)
                 .await
@@ -4300,6 +5153,43 @@ impl<T> Pipe for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_round_trip_through_the_api_message() {
+        let mut preferences = Preferences {
+            theme: "dark".to_string(),
+            start_page: "view:v1".to_string(),
+            density: "compact".to_string(),
+            date_format: "iso".to_string(),
+            masthead_hidden: vec!["approvals".to_string()],
+            ..Preferences::default()
+        };
+        preferences.sidebar.hidden.push("/schedules".to_string());
+        preferences.sidebar.order = vec!["/hosts".to_string(), "/".to_string()];
+        preferences.sidebar.pinned.push(regencylib::model::Pinned {
+            label: "Prod web".to_string(),
+            path: "/hosts?q=web".to_string(),
+        });
+        preferences.columns.insert(
+            "hosts".to_string(),
+            vec!["id".to_string(), "label:env".to_string()],
+        );
+        preferences.tables.insert(
+            "jobs".to_string(),
+            regencylib::model::TablePrefs {
+                page_size: 100,
+                sort: "-finished".to_string(),
+            },
+        );
+        preferences
+            .default_views
+            .insert("hosts".to_string(), "v2".to_string());
+        preferences.map.display = "labels".to_string();
+        preferences.map.label_keys = vec!["env".to_string()];
+        preferences.map.hidden_badges = vec!["engine".to_string()];
+        let message = preferences_message(&preferences);
+        assert_eq!(preferences_of(message.as_view()), preferences);
+    }
 
     fn job(id: &str, state: &str) -> JobDoc {
         serde_json::from_value(json!({

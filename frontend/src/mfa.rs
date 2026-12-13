@@ -48,18 +48,33 @@ enum Step {
     Codes(Vec<String>),
     Regenerate,
     Disable,
+    /// D53
+    AddKey,
+    RemoveKey(api::SecurityKeyInfo),
 }
 
 #[component]
-pub fn TwoFactorCard(enabled: bool, codes_left: u32, reload: Callback<()>) -> impl IntoView {
+pub fn TwoFactorCard(
+    enabled: bool,
+    codes_left: u32,
+    /// D53: an authenticator app is set up (`enabled` may come from keys).
+    totp: bool,
+    keys: Vec<api::SecurityKeyInfo>,
+    /// Security keys can be registered (WebAuthn settings made).
+    webauthn: bool,
+    reload: Callback<()>,
+) -> impl IntoView {
     let session = expect_context::<Session>();
     let step = RwSignal::new(Step::Idle);
     let code = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    let key_name = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
+    let keys = StoredValue::new(keys);
     let reset_fields = move || {
         code.set(String::new());
         password.set(String::new());
+        key_name.set(String::new());
     };
     let fail = move |status: tonic::Status| {
         session.check(&status);
@@ -148,6 +163,103 @@ pub fn TwoFactorCard(enabled: bool, codes_left: u32, reload: Callback<()>) -> im
         });
     };
 
+    let add_key = move || {
+        busy.set(true);
+        spawn_local(async move {
+            let begun = match client()
+                .begin_key_enrollment(authed(api::BeginKeyEnrollmentRequest {}, &session.token()))
+                .await
+            {
+                Ok(response) => response.into_inner(),
+                Err(status) => {
+                    fail(status);
+                    busy.set(false);
+                    return;
+                }
+            };
+            let credential =
+                match crate::webauthn::run(crate::webauthn::Ceremony::Register, &begun.options)
+                    .await
+                {
+                    Ok(credential) => credential,
+                    Err(e) => {
+                        ux::toast_error(format!("Security key: {e}"));
+                        busy.set(false);
+                        return;
+                    }
+                };
+            let request = api::ConfirmKeyEnrollmentRequest {
+                command_id: command_id("mfa"),
+                enrollment: begun.enrollment,
+                credential,
+                name: key_name.get_untracked().trim().to_string(),
+                current_password: password.get_untracked(),
+            };
+            match client()
+                .confirm_key_enrollment(authed(request, &session.token()))
+                .await
+            {
+                Ok(response) => {
+                    reset_fields();
+                    ux::toast("Security key added");
+                    let codes = response.into_inner().codes;
+                    if codes.is_empty() {
+                        step.set(Step::Idle);
+                        reload.run(());
+                    } else {
+                        step.set(Step::Codes(codes));
+                    }
+                }
+                Err(status) => fail(status),
+            }
+            busy.set(false);
+        });
+    };
+    let remove_key = move |id: String| {
+        let request = api::RemoveSecurityKeyRequest {
+            command_id: command_id("mfa"),
+            id,
+            current_password: password.get_untracked(),
+        };
+        busy.set(true);
+        spawn_local(async move {
+            match client()
+                .remove_security_key(authed(request, &session.token()))
+                .await
+            {
+                Ok(_) => {
+                    reset_fields();
+                    ux::toast("Security key removed");
+                    step.set(Step::Idle);
+                    reload.run(());
+                }
+                Err(status) => fail(status),
+            }
+            busy.set(false);
+        });
+    };
+    let key_rows = move || {
+        keys.get_value()
+            .into_iter()
+            .map(|key| {
+                let used = if key.last_used > 0 {
+                    format!("last used {}", crate::client::format_ms(key.last_used * 1000))
+                } else {
+                    "never used".to_string()
+                };
+                let added = format!("added {}", crate::client::format_ms(key.added_at * 1000));
+                let target = key.clone();
+                view! {
+                    <li>
+                        <b>{key.name.clone()}</b>
+                        <span class="muted small">{format!(" {added}, {used}")}</span>
+                        <button class="small danger" on:click=move |_| { reset_fields(); step.set(Step::RemoveKey(target.clone())); }>"Remove"</button>
+                    </li>
+                }
+            })
+            .collect_view()
+    };
+
     let password_field = move || {
         view! {
             <label>"Current password"
@@ -168,20 +280,72 @@ pub fn TwoFactorCard(enabled: bool, codes_left: u32, reload: Callback<()>) -> im
                 Step::Idle if enabled => view! {
                     <p>
                         <span class="badge compliant">"On"</span>
-                        " Signing in asks for a code from your authenticator app. "
+                        " Signing in asks for a second factor. "
                         {format!("{codes_left} recovery code{} left.", if codes_left == 1 { "" } else { "s" })}
                     </p>
+                    <h3>"Authenticator app"</h3>
+                    {if totp {
+                        view! {
+                            <p class="muted">"Set up."</p>
+                            <div class="toolbar">
+                                <button class="danger" on:click=move |_| { reset_fields(); step.set(Step::Disable); }>"Remove"</button>
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <div class="toolbar">
+                                <button disabled=move || busy.get() on:click=begin>"Set up"</button>
+                            </div>
+                        }.into_any()
+                    }}
+                    <h3>"Security keys and passkeys"</h3>
+                    <ul class="key-list">{key_rows()}</ul>
+                    {webauthn.then(|| view! {
+                        <div class="toolbar">
+                            <button on:click=move |_| { reset_fields(); step.set(Step::AddKey); }>"Add a security key"</button>
+                        </div>
+                    })}
                     <div class="toolbar">
                         <button on:click=move |_| { reset_fields(); step.set(Step::Regenerate); }>"New recovery codes"</button>
-                        <button class="danger" on:click=move |_| { reset_fields(); step.set(Step::Disable); }>"Turn off"</button>
                     </div>
                 }.into_any(),
                 Step::Idle => view! {
-                    <p class="muted">"Protect your account with a code from an authenticator app (Google Authenticator, Microsoft Authenticator, FreeOTP, 1Password, Bitwarden…) on top of your password."</p>
+                    <p class="muted">"Protect your account with a second factor on top of your password: a code from an authenticator app (Google Authenticator, Microsoft Authenticator, FreeOTP, 1Password, Bitwarden…) or a security key or passkey (YubiKey, Windows Hello, Touch ID, a phone)."</p>
                     <div class="toolbar">
-                        <button class="primary" disabled=move || busy.get() on:click=begin>"Set up"</button>
+                        <button class="primary" disabled=move || busy.get() on:click=begin>"Set up an authenticator app"</button>
+                        {webauthn.then(|| view! {
+                            <button on:click=move |_| { reset_fields(); step.set(Step::AddKey); }>"Add a security key"</button>
+                        })}
                     </div>
                 }.into_any(),
+                Step::AddKey => view! {
+                    <p class="muted">"Name the key, confirm with your password, then follow your browser's prompt (insert or touch the key, or use your device's lock)."</p>
+                    <label>"Name"
+                        <input placeholder="YubiKey 5, laptop passkey…" maxlength="64" prop:value=move || key_name.get()
+                            on:input=move |ev| key_name.set(event_target_value(&ev)) />
+                    </label>
+                    {password_field()}
+                    <div class="toolbar">
+                        <button class="primary"
+                            disabled=move || busy.get() || key_name.get().trim().is_empty() || password.get().is_empty()
+                            on:click=move |_| add_key()>"Register the key"</button>
+                        <button on:click=cancel>"Cancel"</button>
+                    </div>
+                }.into_any(),
+                Step::RemoveKey(key) => {
+                    let id = key.id.clone();
+                    let last = keys.get_value().len() == 1 && !totp;
+                    view! {
+                        <p class="muted">{format!("Remove {}?", key.name)}
+                            {last.then_some(" It is your last second factor: signing in will ask for your password only.")}</p>
+                        {password_field()}
+                        <div class="toolbar">
+                            <button class="primary danger" disabled=move || busy.get() || password.get().is_empty()
+                                on:click=move |_| remove_key(id.clone())>"Remove the key"</button>
+                            <button on:click=cancel>"Cancel"</button>
+                        </div>
+                    }.into_any()
+                }
                 Step::Enrolling(enrollment) => {
                     let token = enrollment.enrollment.clone();
                     let qr = qr_svg(&enrollment.otpauth_uri).unwrap_or_default();
@@ -237,11 +401,15 @@ pub fn TwoFactorCard(enabled: bool, codes_left: u32, reload: Callback<()>) -> im
                     </div>
                 }.into_any(),
                 Step::Disable => view! {
-                    <p class="muted">"Signing in will ask for your password only."</p>
+                    <p class="muted">{if keys.get_value().is_empty() {
+                        "Signing in will ask for your password only."
+                    } else {
+                        "Your security keys stay."
+                    }}</p>
                     {password_field()}
                     <div class="toolbar">
                         <button class="primary danger" disabled=move || busy.get() || password.get().is_empty()
-                            on:click=move |_| disable()>"Turn off two-factor authentication"</button>
+                            on:click=move |_| disable()>"Remove the authenticator app"</button>
                         <button on:click=cancel>"Cancel"</button>
                     </div>
                 }.into_any(),

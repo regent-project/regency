@@ -29,7 +29,7 @@ use crate::hashing::stable_hash;
 use crate::labels::HostLabels;
 use crate::model::{
     AnsibleDesiredState, AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef,
-    SourceDef, SourceKind, ambiguity_message,
+    SourceDef, SourceKind, Waiver, ambiguity_message,
 };
 
 /// One layer of an effective state: a desired state of an assignment's
@@ -72,6 +72,19 @@ pub struct Composition {
     /// One per attribute of `state`.
     pub blame: Vec<Blame>,
     pub warnings: Vec<Warning>,
+    /// D49: attributes left out by the assignment's `exclude`.
+    pub waived: Vec<Waived>,
+}
+
+/// D49: an attribute an assignment leaves out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waived {
+    pub rule: String,
+    pub reason: String,
+    pub assignment: String,
+    /// Desired state the attribute came from; empty when no attribute of
+    /// the stack has that `Name` (a waiver that waives nothing).
+    pub origin: String,
 }
 
 /// The final state of a stack of Ansible desired states (D33): its roles in
@@ -231,7 +244,10 @@ impl Assignments {
                         .or_insert_with(empty)
                         .commit = Some(item.revision.clone());
                 }
-                CatalogBody::Hostdef(_) | CatalogBody::Inventory(_) => {}
+                CatalogBody::Hostdef(_)
+                | CatalogBody::Inventory(_)
+                | CatalogBody::Labels(_)
+                | CatalogBody::CollectorStatus(_) => {}
             }
         }
         this
@@ -333,6 +349,23 @@ impl Assignments {
         }
     }
 
+    /// D49: an assignment's final state, its waivers applied (Regent engine
+    /// only: Ansible content has its own switches, not mapped yet).
+    pub fn compose_assignment(&self, def: &AssignmentDef) -> Result<FinalState, String> {
+        match self.compose_refs(&def.desired_states)? {
+            FinalState::Embedded(composition) => Ok(FinalState::Embedded(waive(
+                composition,
+                &def.reference(),
+                &def.exclude,
+            ))),
+            FinalState::Ansible(_) if !def.exclude.is_empty() => Err(format!(
+                "assignment {}: excluded rules are not supported for Ansible states yet",
+                def.reference()
+            )),
+            ansible => Ok(ansible),
+        }
+    }
+
     /// The last synced commit of an Ansible composition's content source.
     fn content_commit(&self, content: &str) -> Result<&str, String> {
         self.sources
@@ -385,7 +418,7 @@ impl Assignments {
             "{:016x}",
             stable_hash(&self.fingerprint(reference)?.join("\n"))
         );
-        let state = match self.compose_refs(&def.desired_states)? {
+        let state = match self.compose_assignment(def)? {
             FinalState::Embedded(composition) => EngineState::Embedded(composition.state),
             FinalState::Ansible(composition) => {
                 EngineState::Ansible(self.ansible_state(&composition)?)
@@ -474,7 +507,7 @@ impl Assignments {
                 Ok(lines) => fingerprint.extend(lines),
                 Err(reason) => return Effective::Invalid { layers, reason },
             }
-            match self.compose_refs(&def.desired_states) {
+            match self.compose_assignment(def) {
                 Ok(composition) => finals.push((def.reference(), composition)),
                 Err(reason) => {
                     return Effective::Invalid {
@@ -642,7 +675,9 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
     let mut warnings = Vec::new();
     let mut contents: Vec<Option<Value>> = Vec::new();
     let mut conflicts = Vec::new();
+    let mut waived = Vec::new();
     for (assignment, composition) in compositions {
+        waived.extend(composition.waived);
         let earlier = attributes.len();
         let mut position = Vec::with_capacity(composition.state.attributes.len());
         for (attribute, mut why) in composition
@@ -716,6 +751,7 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
         state,
         blame,
         warnings,
+        waived,
     })
 }
 
@@ -779,6 +815,70 @@ pub fn compose(stack: &[(&str, &DesiredState)]) -> Composition {
         state,
         blame: result.into_iter().map(|(_, blame)| blame).collect(),
         warnings,
+        waived: Vec::new(),
+    }
+}
+
+/// D49: leave an assignment's excluded attributes out of its composition.
+/// Warnings pointing at them are dropped, the others renumbered.
+pub fn waive(composition: Composition, assignment: &str, exclude: &[Waiver]) -> Composition {
+    if exclude.is_empty() {
+        return composition;
+    }
+    let Composition {
+        state,
+        blame,
+        warnings,
+        mut waived,
+    } = composition;
+    let mut kept = DesiredState::new();
+    let mut kept_blame = Vec::new();
+    let mut position = Vec::with_capacity(blame.len());
+    let mut found = BTreeSet::new();
+    for (attribute, why) in state.attributes.into_iter().zip(blame) {
+        let name = attribute.name.as_deref().unwrap_or_default();
+        match exclude.iter().find(|w| !name.is_empty() && w.rule == name) {
+            Some(waiver) => {
+                found.insert(waiver.rule.clone());
+                waived.push(Waived {
+                    rule: waiver.rule.clone(),
+                    reason: waiver.reason.clone(),
+                    assignment: assignment.to_string(),
+                    origin: why.origin,
+                });
+                position.push(None);
+            }
+            None => {
+                position.push(Some(kept.attributes.len()));
+                kept.attributes.push(attribute);
+                kept_blame.push(why);
+            }
+        }
+    }
+    for waiver in exclude.iter().filter(|w| !found.contains(&w.rule)) {
+        waived.push(Waived {
+            rule: waiver.rule.clone(),
+            reason: waiver.reason.clone(),
+            assignment: assignment.to_string(),
+            origin: String::new(),
+        });
+    }
+    let warnings = warnings
+        .into_iter()
+        .filter_map(|warning| {
+            let attributes: Option<Vec<usize>> =
+                warning.attributes.iter().map(|&i| position[i]).collect();
+            Some(Warning {
+                message: warning.message,
+                attributes: attributes?,
+            })
+        })
+        .collect();
+    Composition {
+        state: kept,
+        blame: kept_blame,
+        warnings,
+        waived,
     }
 }
 
@@ -1111,6 +1211,7 @@ mod tests {
                     selector: crate::labels::LabelSelector::parse(selector).unwrap(),
                     priority: 0,
                     desired_states: stack.iter().map(|s| format!("s/{s}")).collect(),
+                    exclude: Vec::new(),
                 }),
                 revision: "1".into(),
             });
@@ -1146,6 +1247,57 @@ mod tests {
 
     fn embedded_state(state: &EngineState) -> &DesiredState {
         state.as_embedded().expect("embedded")
+    }
+
+    /// D49: an excluded rule leaves the final state, kept as waived; one
+    /// matching nothing is listed with no origin.
+    #[test]
+    fn waivers_leave_rules_out() {
+        let base = state(&format!(
+            "Attributes:\n{}{}",
+            line(Some("motd"), "generic"),
+            line(Some("banner"), "web")
+        ));
+        let mut items = catalog(vec![("base", "{}", vec!["base"])], vec![("base", base)]);
+        let CatalogBody::Assignment(def) = &mut items[0].body else {
+            panic!("assignment first");
+        };
+        def.exclude = vec![
+            Waiver {
+                rule: "motd".into(),
+                reason: "CAB-12".into(),
+            },
+            Waiver {
+                rule: "typo".into(),
+                reason: "x".into(),
+            },
+        ];
+        let assignments = Assignments::from_catalog(&items);
+        let Effective::Ready {
+            layers: _,
+            state,
+            revision: _,
+        } = assignments.effective(&host(&[]))
+        else {
+            panic!("not ready");
+        };
+        let composition = embedded(&state);
+        assert_eq!(texts(&composition.state), ["web"]);
+        assert_eq!(composition.blame.len(), 1);
+        let waived: Vec<(&str, &str)> = composition
+            .waived
+            .iter()
+            .map(|w| (w.rule.as_str(), w.origin.as_str()))
+            .collect();
+        assert_eq!(waived, [("motd", "s/base"), ("typo", "")]);
+        let (final_state, _) = assignments.final_state("s/base").unwrap();
+        assert_eq!(embedded_state(&final_state).attributes.len(), 1);
+        let mut bad = match &items[0].body {
+            CatalogBody::Assignment(def) => def.clone(),
+            _ => unreachable!(),
+        };
+        bad.exclude[0].reason = " ".into();
+        assert!(bad.validate().is_err());
     }
 
     fn texts(state: &DesiredState) -> Vec<&'static str> {
@@ -1193,6 +1345,7 @@ mod tests {
             state,
             blame,
             warnings: _,
+            waived: _,
         } = embedded(&state);
         assert_eq!(layers.len(), 3);
         assert_eq!(texts(state), ["prod", "always", "pool", "extra"]);
@@ -1257,6 +1410,7 @@ mod tests {
             state,
             blame,
             warnings: _,
+            waived: _,
         } = embedded(state);
         assert_eq!(texts(state), ["generic", "?", "web"]);
         assert_eq!(blame[1].assignment, "s/base");
@@ -1507,6 +1661,7 @@ mod tests {
                 poll_interval_sec: 300,
                 credentials: None,
                 sync: Default::default(),
+                collector: None,
             }),
             revision: "1".into(),
         });

@@ -10,12 +10,15 @@ mod auth;
 mod collab;
 mod config;
 mod convert;
+mod evidence;
 mod ldap;
 mod live;
 mod mfa;
 mod repl;
+mod scim;
 mod teamwork;
 mod view;
+mod webauthn;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,6 +127,7 @@ async fn bootstrap_admin(
             password_history: Vec::new(),
             must_change_password: false,
             kind: None,
+            scim: None,
         }),
     );
     let Some(publisher) = publisher.wait(Duration::from_secs(60)).await else {
@@ -214,6 +218,52 @@ async fn run(
     for directory in &config.ldap {
         directories.push(ldap::Directory::new(directory.clone(), &secrets).await?);
     }
+    // D60: sign-in limits shared by every replica through regency.auth
+    let (limits, mut outgoing) = auth::SharedLimits::new(format!("{SERVICE}/{instance}"));
+    {
+        let (rabbitmq, secrets, cancel) = (
+            config.common.rabbitmq.clone(),
+            secrets.clone(),
+            cancel.clone(),
+        );
+        tokio::spawn(async move {
+            let mut producer: Option<regencylib::control::StreamPublisher> = None;
+            loop {
+                let message = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    message = outgoing.recv() => match message {
+                        Some(message) => message,
+                        None => return,
+                    },
+                };
+                if producer.is_none() {
+                    let connected = async {
+                        let environment =
+                            regencylib::control::environment(&rabbitmq, &secrets).await?;
+                        regencylib::control::StreamPublisher::new(
+                            &environment,
+                            regencylib::topology::STREAM_AUTH,
+                        )
+                        .await
+                    }
+                    .await;
+                    match connected {
+                        Ok(connected) => producer = Some(connected),
+                        Err(e) => {
+                            warn!(error = %e, "sign-in event not shared with the other replicas");
+                            continue;
+                        }
+                    }
+                }
+                if let Some(connected) = &producer
+                    && let Err(e) = connected.send(message.to_bytes()).await
+                {
+                    warn!(error = %e, "sign-in event not shared with the other replicas");
+                    producer = None;
+                }
+            }
+        });
+    }
     let authenticator = Arc::new(auth::Authenticator::new(
         view.clone(),
         KeyRing::single(session_key.as_bytes()),
@@ -223,7 +273,20 @@ async fn run(
         config.common.security.external,
         secret_box,
         directories,
+        limits.clone(),
     ));
+    {
+        let window = authenticator.clone();
+        tokio::spawn(regencylib::control::follow_stream(
+            regencylib::topology::STREAM_AUTH,
+            config.common.rabbitmq.clone(),
+            secrets.clone(),
+            Duration::from_secs(section.auth_lookback_sec),
+            cancel.clone(),
+            |_| {},
+            move |bytes| limits.received(bytes, window.lockout_window_ms()),
+        ));
+    }
     // D24: every replica follows regency.live (best effort: no readiness)
     let live = live::LiveHub::new(section.live_job_entries);
     {
@@ -266,6 +329,7 @@ async fn run(
         rabbitmq: config.common.rabbitmq.clone(),
         secrets: secrets.clone(),
         cancels: tokio::sync::Mutex::new(None),
+        secure_cookies: section.tls_cert.is_some() || section.tls_offloaded,
         enrollment_keys,
         shutdown: cancel.clone(),
         rpcs: counter(
@@ -288,22 +352,26 @@ async fn run(
         });
     // gRPC-Web translation on the API only (it refuses any other HTTP/1.1
     // request, e.g. the web client's files)
-    let mut routes = tonic::service::Routes::new(tower_layer::Layer::layer(
+    let service = Arc::new(service);
+    let routes = tonic::service::Routes::new(tower_layer::Layer::layer(
         &tonic_web::GrpcWebLayer::new(),
-        RegencyServer::new(service),
+        RegencyServer::from_arc(service.clone()),
     ));
+    // D53: SCIM provisioning, plain HTTP + JSON
+    let mut router = routes
+        .into_axum_router()
+        .nest("/scim/v2", scim::router(service));
     if let Some(dir) = &section.frontend_dir {
         // the web client from the same origin (no CORS, one port); unknown
         // paths answer index.html (client-side routes such as /hosts/<id>)
         let index = std::path::Path::new(dir).join("index.html");
         info!(dir = %dir, "serving the web client");
-        routes = tonic::service::Routes::from(
-            routes.into_axum_router().fallback_service(
-                tower_http::services::ServeDir::new(dir)
-                    .fallback(tower_http::services::ServeFile::new(index)),
-            ),
+        router = router.fallback_service(
+            tower_http::services::ServeDir::new(dir)
+                .fallback(tower_http::services::ServeFile::new(index)),
         );
     }
+    let routes = tonic::service::Routes::from(router);
     let server = Server::builder()
         .accept_http1(true)
         .layer(cors)

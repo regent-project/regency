@@ -249,12 +249,18 @@ pub enum EventKind {
     HostPaused,
     /// D45: a host's pause reached its end (Apply runs again).
     PauseExpired,
+    /// D59: a rollout stopped (failures over its threshold, or by someone).
+    RolloutStopped,
+    /// D59: a rollout waits for Continue.
+    RolloutWaiting,
+    /// D59: every wave of a rollout ran.
+    RolloutCompleted,
     /// D39: a test message asked by an admin (never subscribed to).
     Test,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 9] = [
+    pub const ALL: [EventKind; 12] = [
         EventKind::JobFailed,
         EventKind::HostNonCompliant,
         EventKind::HostFailed,
@@ -264,6 +270,9 @@ impl EventKind {
         EventKind::ApprovalRequested,
         EventKind::HostPaused,
         EventKind::PauseExpired,
+        EventKind::RolloutStopped,
+        EventKind::RolloutWaiting,
+        EventKind::RolloutCompleted,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -277,6 +286,9 @@ impl EventKind {
             EventKind::ApprovalRequested => "approval_requested",
             EventKind::HostPaused => "host_paused",
             EventKind::PauseExpired => "pause_expired",
+            EventKind::RolloutStopped => "rollout_stopped",
+            EventKind::RolloutWaiting => "rollout_waiting",
+            EventKind::RolloutCompleted => "rollout_completed",
             EventKind::Test => "test",
         }
     }
@@ -297,6 +309,9 @@ impl EventKind {
             EventKind::ApprovalRequested => "Apply awaiting approval",
             EventKind::HostPaused => "Apply paused on a host",
             EventKind::PauseExpired => "Host pause expired",
+            EventKind::RolloutStopped => "Rollout stopped",
+            EventKind::RolloutWaiting => "Rollout waiting for Continue",
+            EventKind::RolloutCompleted => "Rollout completed",
             EventKind::Test => "Test message",
         }
     }
@@ -304,13 +319,18 @@ impl EventKind {
     /// PagerDuty-like severity.
     pub fn severity(self) -> &'static str {
         match self {
-            EventKind::JobFailed | EventKind::HostFailed | EventKind::HostOffline => "error",
-            EventKind::HostNonCompliant | EventKind::CertPending | EventKind::PauseExpired => {
-                "warning"
-            }
+            EventKind::JobFailed
+            | EventKind::HostFailed
+            | EventKind::HostOffline
+            | EventKind::RolloutStopped => "error",
+            EventKind::HostNonCompliant
+            | EventKind::CertPending
+            | EventKind::PauseExpired
+            | EventKind::RolloutWaiting => "warning",
             EventKind::ApplyStarted
             | EventKind::ApprovalRequested
             | EventKind::HostPaused
+            | EventKind::RolloutCompleted
             | EventKind::Test => "info",
         }
     }
@@ -615,6 +635,8 @@ mod tests {
                 pool: None,
                 repl: None,
                 ignore_pause: false,
+                waves: None,
+                author_groups: Vec::new(),
             },
             summary: String::new(),
             hosts: Vec::new(),

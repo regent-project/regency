@@ -1,0 +1,71 @@
+# ANSSI-BP-028 v2.0, level minimal, debian family: R62 (legacy network services removed), R61 (regular updates).
+Attributes:
+  - Name: anssi-R62-remove-telnet
+    Become: !Sudo
+    Detail: !Apt
+      Package: telnet
+      State: Absent
+  - Name: anssi-R62-remove-rsh-client
+    Become: !Sudo
+    Detail: !Apt
+      Package: rsh-client
+      State: Absent
+  - Name: anssi-R62-remove-rsh-server
+    Become: !Sudo
+    Detail: !Apt
+      Package: rsh-server
+      State: Absent
+  - Name: anssi-R62-remove-talk
+    Become: !Sudo
+    Detail: !Apt
+      Package: talk
+      State: Absent
+  - Name: anssi-R62-remove-talkd
+    Become: !Sudo
+    Detail: !Apt
+      Package: talkd
+      State: Absent
+  - Name: anssi-R62-remove-tftp-hpa
+    Become: !Sudo
+    Detail: !Apt
+      Package: tftp-hpa
+      State: Absent
+  - Name: anssi-R62-remove-tftpd-hpa
+    Become: !Sudo
+    Detail: !Apt
+      Package: tftpd-hpa
+      State: Absent
+  - Name: anssi-R62-remove-xinetd
+    Become: !Sudo
+    Detail: !Apt
+      Package: xinetd
+      State: Absent
+  - Name: anssi-R62-remove-nis
+    Become: !Sudo
+    Detail: !Apt
+      Package: nis
+      State: Absent
+  - Name: anssi-R62-remove-sendmail
+    Become: !Sudo
+    Detail: !Apt
+      Package: sendmail
+      State: Absent
+  - Name: anssi-R61-updates-package
+    Become: !Sudo
+    Detail: !Apt
+      Package: unattended-upgrades
+      State: Present
+  - Name: anssi-R61-updates-package-lists
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/apt/apt.conf.d/20auto-upgrades
+      State: !Present
+        Create: true
+      Line: !Raw "APT::Periodic::Update-Package-Lists \"1\";"
+  - Name: anssi-R61-unattended-upgrade
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/apt/apt.conf.d/20auto-upgrades
+      State: !Present
+        Create: true
+      Line: !Raw "APT::Periodic::Unattended-Upgrade \"1\";"

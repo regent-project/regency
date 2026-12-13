@@ -125,6 +125,36 @@ pub fn assignments_line(host: &api::HostSummary) -> impl IntoView + use<> {
 
 /// D28: an agent-based host's agent, where its desired state comes from and
 /// how that compares with regency (`dt`/`dd` pairs of a host's `dl`).
+/// A host's labels; D58's collected ones (slurm_*, pbs_*, k8s_*) on their
+/// own line, a stale state marked.
+pub fn label_lines(labels: &std::collections::HashMap<String, String>) -> impl IntoView + use<> {
+    let mut pairs: Vec<(&String, &String)> = labels.iter().collect();
+    pairs.sort();
+    let (collected, own): (Vec<_>, Vec<_>) = pairs
+        .into_iter()
+        .partition(|(k, _)| crate::labels::is_collected(k));
+    let text = |pairs: &[(&String, &String)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let stale = collected
+        .iter()
+        .any(|(_, v)| v.as_str() == crate::labels::STALE);
+    let collected_text = text(&collected);
+    view! {
+        <dt>"Labels"</dt><dd>{text(&own)}</dd>
+        {(!collected.is_empty()).then(|| view! {
+            <dt title="Read from the workload manager (Slurm, PBS, Kubernetes); set by regency, not editable">"Workload manager"</dt>
+            <dd>{collected_text}
+                {stale.then(|| view! { <span class="badge warn" title="The workload manager has not been read for a while: its state is unknown">" stale"</span> })}
+            </dd>
+        })}
+    }
+}
+
 pub fn agent_lines(host: &api::HostSummary) -> impl IntoView + use<> {
     let agent_based = !host.agent.is_empty();
     let short = |sha: &str| sha.chars().take(10).collect::<String>();
@@ -227,6 +257,9 @@ pub fn Login() -> impl IntoView {
     let password = RwSignal::new(String::new());
     // D37: the password was accepted, a second factor is asked for
     let ticket = RwSignal::new(None::<String>);
+    // D53: request options when the account has security keys
+    let key_options = RwSignal::new(String::new());
+    let totp = RwSignal::new(false);
     let code = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -234,32 +267,40 @@ pub fn Login() -> impl IntoView {
         if response.mfa_required {
             password.set(String::new());
             code.set(String::new());
+            key_options.set(response.webauthn_options);
+            totp.set(response.totp);
             ticket.set(Some(response.mfa_ticket));
             return;
         }
-        save_token(Some(&response.token));
+        let credential = crate::client::credential(&response);
+        save_token(Some(&credential));
         session.set_pending(&response.pending_step);
-        session.token.set(Some(response.token));
+        session.token.set(Some(credential));
     };
-    let submit = move || {
+    let submit = move |assertion: Option<String>| {
         busy.set(true);
         error.set(None);
         spawn_local(async move {
             let result = match ticket.get_untracked() {
                 Some(ticket) => {
                     client()
-                        .login_mfa(api::LoginMfaRequest {
+                        .login_mfa(crate::client::sign_in_request(api::LoginMfaRequest {
                             ticket,
-                            code: code.get_untracked(),
-                        })
+                            code: if assertion.is_some() {
+                                String::new()
+                            } else {
+                                code.get_untracked()
+                            },
+                            webauthn: assertion.unwrap_or_default(),
+                        }))
                         .await
                 }
                 None => {
                     client()
-                        .login(api::LoginRequest {
+                        .login(crate::client::sign_in_request(api::LoginRequest {
                             username: username.get_untracked(),
                             password: password.get_untracked(),
-                        })
+                        }))
                         .await
                 }
             };
@@ -292,21 +333,48 @@ pub fn Login() -> impl IntoView {
             <button class="primary" type="submit" disabled=move || busy.get()>"Sign in"</button>
         }
     };
+    let use_key = move |_| {
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            let options = key_options.get_untracked();
+            match crate::webauthn::run(crate::webauthn::Ceremony::SignIn, &options).await {
+                Ok(assertion) => submit(Some(assertion)),
+                Err(e) => {
+                    error.set(Some(format!("Security key: {e}")));
+                    busy.set(false);
+                }
+            }
+        });
+    };
     let code_step = move || {
+        let keys = !key_options.get().is_empty();
+        let hint = match (keys, totp.get()) {
+            (true, true) => {
+                "Use your security key, or enter the 6-digit code from your authenticator app or one of your recovery codes."
+            }
+            (true, false) => "Use your security key, or enter one of your recovery codes.",
+            _ => {
+                "Enter the 6-digit code from your authenticator app, or one of your recovery codes."
+            }
+        };
         view! {
             <h1>"Two-factor authentication"</h1>
-            <p class="muted">"Enter the 6-digit code from your authenticator app, or one of your recovery codes."</p>
+            <p class="muted">{hint}</p>
+            {keys.then(|| view! {
+                <button type="button" class="primary" disabled=move || busy.get() on:click=use_key>"Use a security key"</button>
+            })}
             <label>"Code"
                 <input placeholder="123456" autocomplete="one-time-code" inputmode="numeric" autofocus
                     prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev)) />
             </label>
-            <button class="primary" type="submit" disabled=move || busy.get() || code.get().trim().is_empty()>"Verify"</button>
+            <button class:primary=move || key_options.get().is_empty() type="submit" disabled=move || busy.get() || code.get().trim().is_empty()>"Verify"</button>
             <button type="button" on:click=move |_| { ticket.set(None); error.set(None); }>"Back"</button>
         }
     };
     view! {
         <div class="login-page">
-        <form class="login" on:submit=move |ev| { ev.prevent_default(); submit(); }>
+        <form class="login" on:submit=move |ev| { ev.prevent_default(); submit(None); }>
             <div class="login-brand"><img src="/regent-logo.png" alt="" /><span>"regency"</span></div>
             {move || if ticket.get().is_some() { code_step().into_any() } else { password_step().into_any() }}
             <Show when=move || error.get().is_some()>
@@ -652,8 +720,9 @@ pub fn Hosts() -> impl IntoView {
         selector_text.set(String::new());
     };
 
-    // A3: sortable columns
+    // A3: sortable columns; D57: the user's default sort
     let sort = RwSignal::new(crate::ux::Sort::new("host", false));
+    crate::columns::follow_default_sort("hosts", HOST_COLUMNS, sort);
     // every host the filters keep, in the table's order (paged below)
     let visible = Memo::new(move |_| {
         let words = search_words(&search.get());
@@ -689,7 +758,7 @@ pub fn Hosts() -> impl IntoView {
     let limit = RwSignal::new(PAGE);
     Effect::new(move |_| {
         visible.track();
-        limit.set(PAGE);
+        limit.set(crate::columns::page_size("hosts", PAGE));
     });
     // A4: hosts picked for a bulk Assess / Apply
     let picked = RwSignal::new(std::collections::BTreeSet::<String>::new());
@@ -714,6 +783,7 @@ pub fn Hosts() -> impl IntoView {
                     confirm_concurrent: false,
                     confirm_paused: false,
                     reason: String::new(),
+                    waves: None,
                 };
                 match crate::team::run_now(session, request).await {
                     Ok(_) => {
@@ -876,6 +946,15 @@ pub fn Hosts() -> impl IntoView {
             </Show>
             // D38: named filters, the user's or the team's
             <crate::team::SavedViews page="hosts" path="/hosts" />
+            <crate::columns::ColumnsMenu table="hosts" all=HOST_COLUMNS sort=sort default_page=PAGE
+                label_keys=Signal::derive(move || labelled.with(|l| {
+                    l.iter()
+                        .flat_map(|(_, labels)| labels.iter().map(|(k, _)| k.clone()))
+                        .filter(|k| k != "host")
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                })) />
             <span class="spacer"></span>
             <button class="small" title="The hosts shown (filters applied, every page), as CSV" on:click=move |_| export(false)>
                 <crate::icons::Icon name="download" />" CSV"</button>
@@ -896,6 +975,11 @@ pub fn Hosts() -> impl IntoView {
         <Show when=move || error.get().is_some()>
             <p class="error">{move || error.get()}</p>
         </Show>
+        {move || {
+        let columns_now = crate::columns::shown("hosts", HOST_COLUMNS);
+        let head_columns = columns_now.clone();
+        let columns_now = std::sync::Arc::new(columns_now);
+        view! {
         <table class="hosts-table">
             <thead><tr>
                 <th class="pick"><input type="checkbox" title="Select every host shown (all pages)"
@@ -905,12 +989,7 @@ pub fn Hosts() -> impl IntoView {
                         let ids: Vec<String> = visible.with_untracked(|v| v.iter().map(|h| h.host_id.clone()).collect());
                         picked.update(|p| for id in ids { if on { p.insert(id); } else { p.remove(&id); } });
                     } /></th>
-                <crate::ux::SortTh key="host" label="Host" sort=sort />
-                <crate::ux::SortTh key="state" label="State" sort=sort />
-                <th>"Address"</th><th>"Defined by"</th>
-                <crate::ux::SortTh key="report" label="Last report" sort=sort />
-                <crate::ux::SortTh key="seen" label="Last seen" sort=sort />
-                <th>"Labels"</th><th>"Assignments"</th>
+                {head_columns.iter().map(|id| head_cell(HOST_COLUMNS, id, sort)).collect_view()}
             </tr></thead>
             <tbody>
                 <For each=move || {
@@ -923,6 +1002,8 @@ pub fn Hosts() -> impl IntoView {
                 } key=|(h, def)| (h.host_id.clone(), host_state(h).to_string(), h.state_at, h.last_seen, h.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>(), h.assignments.clone(), h.conflicting, def.clone()) let:row>
                     {
                     let (host, (def_sources, addresses)) = row;
+                    let cols = columns_now.clone();
+                    let row_labels = sources.with_untracked(|s| labels_of(&host, s.get(&host.host_id)));
                     let agent = (!host.agent.is_empty()).then(|| host.agent.clone());
                     let undefined = def_sources.is_empty() && agent.is_none();
                     let id = host.host_id.clone();
@@ -938,40 +1019,111 @@ pub fn Hosts() -> impl IntoView {
                                 let id = id.clone();
                                 picked.update(|p| if on { p.insert(id); } else { p.remove(&id); });
                             } /></td>
-                        <td><a href=format!("/hosts/{}", host.host_id)>{host.host_id.clone()}</a>
-                            {host.conflicting.then(|| view! { " " <span class="badge error">"conflicting definitions"</span> })}
-                            {(!host.pending_fingerprints.is_empty()).then(|| view! { " " <span class="badge invalid">"certificate pending"</span> })}
-                            // D38: commented by the team (the latest note on hover)
-                            <crate::team::NoteMark host_id=host.host_id.clone() />
-                        </td>
-                        <td>{badge(host_state(&host).to_string())}
-                            {crate::pause::mark(host.pause.as_ref())}
-                            {(!host.error.is_empty()).then(|| view! { <div class="muted">{host.error.clone()}</div> })}</td>
-                        <td>{addresses.join(", ")}</td>
-                        <td>{def_sources.join(", ")}
-                            {agent.map(|a| view! { " " <span class="badge" title="Reports by itself (agent-based host)">{a}</span> })}
-                            {undefined.then(|| view! { <span class="muted" title="Reports only: no definition tells runners how to reach it">"—"</span> })}
-                        </td>
-                        <td>{crate::ux::when(host.state_at)}</td>
-                        <td>{crate::ux::when(host.last_seen)}</td>
-                        <td>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</td>
-                        <td>{host.assignments.join(", ")}</td>
+                        {cols.iter().map(|column| match column.as_str() {
+                            "host" => view! {
+                                <td><a href=format!("/hosts/{}", host.host_id)>{host.host_id.clone()}</a>
+                                    {host.conflicting.then(|| view! { " " <span class="badge error">"conflicting definitions"</span> })}
+                                    {(!host.pending_fingerprints.is_empty()).then(|| view! { " " <span class="badge invalid">"certificate pending"</span> })}
+                                    // D38: commented by the team (the latest note on hover)
+                                    <crate::team::NoteMark host_id=host.host_id.clone() />
+                                </td>
+                            }.into_any(),
+                            "state" => view! {
+                                <td>{badge(host_state(&host).to_string())}
+                                    {crate::pause::mark(host.pause.as_ref())}
+                                    {(!host.error.is_empty()).then(|| view! { <div class="muted">{host.error.clone()}</div> })}</td>
+                            }.into_any(),
+                            "address" => view! { <td>{addresses.join(", ")}</td> }.into_any(),
+                            "defined_by" => {
+                                let agent = agent.clone();
+                                view! {
+                                    <td>{def_sources.join(", ")}
+                                        {agent.map(|a| view! { " " <span class="badge" title="Reports by itself (agent-based host)">{a}</span> })}
+                                        {undefined.then(|| view! { <span class="muted" title="Reports only: no definition tells runners how to reach it">"—"</span> })}
+                                    </td>
+                                }.into_any()
+                            }
+                            "report" => view! { <td>{crate::ux::when(host.state_at)}</td> }.into_any(),
+                            "seen" => view! { <td>{crate::ux::when(host.last_seen)}</td> }.into_any(),
+                            "labels" => view! { <td>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</td> }.into_any(),
+                            "assignments" => view! { <td>{host.assignments.join(", ")}</td> }.into_any(),
+                            other => {
+                                let values = crate::columns::label_key(other)
+                                    .and_then(|key| row_labels.values_of(key).map(|v| v.iter().cloned().collect::<Vec<_>>().join(", ")))
+                                    .unwrap_or_default();
+                                view! { <td>{values}</td> }.into_any()
+                            }
+                        }).collect_view()}
                     </tr>
                     }
                     }
                 </For>
             </tbody>
         </table>
+        }
+        }}
         {move || {
             let total = visible.with(Vec::len);
             let shown = total.min(limit.get());
-            view! { <crate::attention::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += PAGE)) /> }
+            view! { <crate::attention::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += crate::columns::page_size("hosts", PAGE))) /> }
         }}
     }
 }
 
 /// Rows rendered at a time in long tables (A3), more on request.
 const PAGE: usize = 200;
+
+pub const fn column(
+    id: &'static str,
+    label: &'static str,
+    sort: Option<&'static str>,
+    default: bool,
+) -> crate::columns::Column {
+    crate::columns::Column {
+        id,
+        label,
+        sort,
+        default,
+        fixed: false,
+    }
+}
+
+/// D57: the Hosts table's columns.
+pub const HOST_COLUMNS: &[crate::columns::Column] = &[
+    crate::columns::Column {
+        id: "host",
+        label: "Host",
+        sort: Some("host"),
+        default: true,
+        fixed: true,
+    },
+    column("state", "State", Some("state"), true),
+    column("address", "Address", None, true),
+    column("defined_by", "Defined by", None, true),
+    column("report", "Last report", Some("report"), true),
+    column("seen", "Last seen", Some("seen"), true),
+    column("labels", "Labels", None, true),
+    column("assignments", "Assignments", None, true),
+];
+
+/// A column header: sortable when the column sorts.
+pub fn head_cell(
+    all: &'static [crate::columns::Column],
+    id: &str,
+    sort: RwSignal<crate::ux::Sort>,
+) -> AnyView {
+    match all.iter().find(|c| c.id == id) {
+        Some(crate::columns::Column {
+            id: _,
+            label,
+            sort: Some(key),
+            default: _,
+            fixed: _,
+        }) => view! { <crate::ux::SortTh key=*key label=*label sort=sort /> }.into_any(),
+        Some(column) => view! { <th>{column.label}</th> }.into_any(),
+        None => view! { <th title="Label">{crate::columns::header(all, id)}</th> }.into_any(),
+    }
+}
 
 /// `/hosts?…` with the filters that are set.
 fn hosts_url(params: &[(&str, String)]) -> String {
@@ -1325,12 +1477,14 @@ pub fn HostPage() -> impl IntoView {
                 <dl>
                     <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} " " <span class="muted">{host.error.clone()}</span></dd>
                     <dt>"Assignments"</dt><dd>{assignments_line(&host)}{assignment_states(&host)}</dd>
+                    <dt title="Each day of the last 30: compliant (tall green) or not, against its assignments">"Last 30 days"</dt>
+                    <dd><crate::evidence::ComplianceTrend host_id=host.host_id.clone() /></dd>
                     {engine_lines(&host)}
                     {agent_lines(&host)}
                     <dt>"Last report"</dt><dd>{crate::ux::when(host.state_at)}</dd>
                     <dt>"First seen"</dt><dd>{crate::ux::when(host.first_seen)}</dd>
                     <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
-                    <dt>"Labels"</dt><dd>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</dd>
+                    {label_lines(&host.labels)}
                     <dt>"Certificate"</dt><dd>
                         {if host.pinned_fingerprint.is_empty() { "—".to_string() } else { format!("pinned {}", host.pinned_fingerprint) }}
                         {host.pending_fingerprints.iter().map(|fp| {
@@ -1582,6 +1736,7 @@ pub fn Jobs() -> impl IntoView {
     let state_filter = RwSignal::new(String::new());
     sync_query("/jobs", [("q", search), ("state", state_filter)]);
     let sort = RwSignal::new(crate::ux::Sort::new("created", false));
+    crate::columns::follow_default_sort("jobs", JOB_COLUMNS, sort);
     let states = Memo::new(move |_| {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         jobs.with(|jobs| {
@@ -1623,7 +1778,7 @@ pub fn Jobs() -> impl IntoView {
     Effect::new(move |_| {
         search.track();
         state_filter.track();
-        limit.set(JOBS_PAGE);
+        limit.set(crate::columns::page_size("jobs", JOBS_PAGE));
     });
     let cancel = move |job_id: String| {
         spawn_local(async move {
@@ -1715,19 +1870,20 @@ pub fn Jobs() -> impl IntoView {
             }}</span>
             <span class="spacer"></span>
             <crate::team::SavedViews page="jobs" path="/jobs" />
+            <crate::columns::ColumnsMenu table="jobs" all=JOB_COLUMNS sort=sort default_page=JOBS_PAGE
+                label_keys=Signal::derive(Vec::new) />
             <button class="small" title="The jobs shown (filters applied, every page), as CSV" on:click=move |_| export(false)>
                 <crate::icons::Icon name="download" />" CSV"</button>
             <button class="small" title="The jobs shown (filters applied, every page), as JSON" on:click=move |_| export(true)>
                 <crate::icons::Icon name="download" />" JSON"</button>
         </div>
+        {move || {
+        let job_columns = std::sync::Arc::new(crate::columns::shown("jobs", JOB_COLUMNS));
+        let head_columns = job_columns.clone();
+        view! {
         <table>
             <thead><tr>
-                <crate::ux::SortTh key="created" label="Created" sort=sort />
-                <crate::ux::SortTh key="host" label="Host" sort=sort />
-                <th>"Job"</th>
-                <crate::ux::SortTh key="state" label="State" sort=sort />
-                <th>"Result"</th>
-                <crate::ux::SortTh key="origin" label="Origin" sort=sort />
+                {head_columns.iter().map(|id| head_cell(JOB_COLUMNS, id, sort)).collect_view()}
                 <th></th>
             </tr></thead>
             <tbody>
@@ -1751,14 +1907,20 @@ pub fn Jobs() -> impl IntoView {
                             })
                         };
                         let detail_job = job.clone();
+                        let span = (job_columns.len() + 1).to_string();
                         view! {
                             <tr>
-                                <td>{crate::ux::when(job.created_at)}</td>
-                                <td><a href=format!("/hosts/{}", job.host_id)>{job.host_id.clone()}</a></td>
-                                <td>{job_label(job.mode)}</td>
-                                <td>{badge(job.state.clone())}</td>
-                                <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} " " <span class="muted">{job.error.clone()}</span></td>
-                                <td class="muted">{origin_label(&job.origin)}</td>
+                                {job_columns.iter().map(|column| match column.as_str() {
+                                    "created" => view! { <td>{crate::ux::when(job.created_at)}</td> }.into_any(),
+                                    "host" => view! { <td><a href=format!("/hosts/{}", job.host_id)>{job.host_id.clone()}</a></td> }.into_any(),
+                                    "job" => view! { <td>{job_label(job.mode)}</td> }.into_any(),
+                                    "state" => view! { <td>{badge(job.state.clone())}</td> }.into_any(),
+                                    "result" => view! { <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} " " <span class="muted">{job.error.clone()}</span></td> }.into_any(),
+                                    "origin" => view! { <td class="muted">{origin_label(&job.origin)}</td> }.into_any(),
+                                    "updated" => view! { <td>{crate::ux::when(job.updated_at)}</td> }.into_any(),
+                                    "job_id" => view! { <td class="muted small"><code>{job.job_id.clone()}</code></td> }.into_any(),
+                                    _ => view! { <td></td> }.into_any(),
+                                }).collect_view()}
                                 <td>
                                     {(live || has_report).then(|| view! {
                                         <button aria-expanded=move || is_open.get().to_string() on:click=toggle.clone()>
@@ -1787,7 +1949,7 @@ pub fn Jobs() -> impl IntoView {
                             </tr>
                             <Show when=move || is_open.get()>
                                 <tr class="report-detail">
-                                    <td colspan="7">
+                                    <td colspan=span.clone()>
                                         {
                                             let job = detail_job.clone();
                                             if live {
@@ -1804,16 +1966,36 @@ pub fn Jobs() -> impl IntoView {
                 </For>
             </tbody>
         </table>
+        }
+        }}
         {move || {
             let total = filtered.with(Vec::len);
             let shown = total.min(limit.get());
-            view! { <crate::attention::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += JOBS_PAGE)) /> }
+            view! { <crate::attention::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += crate::columns::page_size("jobs", JOBS_PAGE))) /> }
         }}
     }
 }
 
 /// Jobs rendered at a time (B7), more on request.
 const JOBS_PAGE: usize = 500;
+
+/// D57: the Jobs table's columns.
+pub const JOB_COLUMNS: &[crate::columns::Column] = &[
+    crate::columns::Column {
+        id: "created",
+        label: "Created",
+        sort: Some("created"),
+        default: true,
+        fixed: true,
+    },
+    column("host", "Host", Some("host"), true),
+    column("job", "Job", None, true),
+    column("state", "State", Some("state"), true),
+    column("result", "Result", None, true),
+    column("origin", "Origin", Some("origin"), true),
+    column("updated", "Updated", None, false),
+    column("job_id", "Job id", None, false),
+];
 
 /// A job's origin as shown: a schedule's "Run now" (A10) is named as such.
 pub fn origin_label(origin: &str) -> String {

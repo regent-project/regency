@@ -35,7 +35,7 @@ action "schedule.upsert", "schedule.delete" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Schedule],
 };
-action "settings.set", "config.set", "user.upsert", "user.delete", "audit.read" appliesTo {
+action "settings.set", "config.set", "user.upsert", "user.delete", "audit.read", "evidence.export", "scim.provision" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Settings],
 };

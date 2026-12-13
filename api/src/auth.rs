@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+use regencylib::authlimits::{AuthEvent, AuthLimits, AuthMessage};
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::jwk::JwkSet;
@@ -26,6 +28,7 @@ use crate::config::OidcProvider;
 use crate::ldap::{self, Directory};
 use crate::mfa::{self, SecretBox};
 use crate::view::View;
+use crate::webauthn;
 
 pub use regencylib::passwords::{hash as hash_secret, verify as verify_secret};
 
@@ -46,6 +49,10 @@ pub struct Caller {
     pub token_use: Option<(String, String, i64)>,
     /// D44: change reference (metadata `regency-ticket`).
     pub ticket: Option<String>,
+    /// D60: the session id of a session token.
+    pub session: Option<String>,
+    /// D60: a session whose use is to be recorded (principal, id, hour).
+    pub session_use: Option<(String, String, i64)>,
 }
 
 impl Caller {
@@ -59,6 +66,8 @@ impl Caller {
             pending: None,
             token_use: None,
             ticket: None,
+            session: None,
+            session_use: None,
         }
     }
 }
@@ -96,6 +105,75 @@ struct SessionClaims {
     /// D39: its groups in that directory (mapped at each call).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<String>,
+    /// D60: session id (listed on the Profile, revocable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sid: Option<String>,
+    /// D60: the value a cookie session's requests carry in `x-regency-csrf`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    csrf: Option<String>,
+}
+
+/// D60: the web client's session cookie.
+pub const SESSION_COOKIE: &str = "regency_session";
+/// D60: the header a cookie session's requests must carry.
+pub const CSRF_HEADER: &str = "x-regency-csrf";
+
+/// A session token just issued.
+pub struct NewSession {
+    pub token: String,
+    pub expires_at: i64,
+    pub id: String,
+    pub csrf: String,
+    pub issued_at: i64,
+}
+
+/// D60: sign-in limits counted across api replicas (`regency.auth`).
+pub struct SharedLimits {
+    limits: Mutex<AuthLimits>,
+    origin: String,
+    out: tokio::sync::mpsc::UnboundedSender<AuthMessage>,
+}
+
+impl SharedLimits {
+    pub fn new(origin: String) -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<AuthMessage>) {
+        let (out, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                limits: Mutex::new(AuthLimits::default()),
+                origin,
+                out,
+            }),
+            rx,
+        )
+    }
+
+    /// Counted here at once, then told to the other replicas.
+    fn record(&self, event: AuthEvent, lockout_window_ms: i64) {
+        let at_ms = chrono::Utc::now().timestamp_millis();
+        self.limits
+            .lock()
+            .expect("limits")
+            .apply(at_ms, &event, lockout_window_ms);
+        let _ = self.out.send(AuthMessage {
+            schema_version: regencylib::authlimits::SCHEMA_VERSION,
+            origin: self.origin.clone(),
+            at_ms,
+            event,
+        });
+    }
+
+    /// A message from the stream (this replica's own were counted already).
+    pub fn received(&self, bytes: &[u8], lockout_window_ms: i64) {
+        match AuthMessage::from_bytes(bytes) {
+            Ok(message) if message.origin != self.origin => {
+                let mut limits = self.limits.lock().expect("limits");
+                limits.apply(message.at_ms, &message.event, lockout_window_ms);
+                limits.prune(chrono::Utc::now().timestamp_millis(), lockout_window_ms);
+            }
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "unreadable regency.auth message skipped"),
+        }
+    }
 }
 
 /// D37: a password checked, the second factor still to come.
@@ -104,10 +182,30 @@ const MFA_TICKET_SEC: i64 = 300;
 /// D37: a TOTP secret shown to its user, not yet confirmed.
 const MFA_ENROLL_AUDIENCE: &str = "regency-mfa-enroll";
 const MFA_ENROLL_SEC: i64 = 600;
-/// D37: wrong second factors allowed per account and replica in
-/// [`MFA_WINDOW`].
-const MFA_ATTEMPTS: u32 = 5;
-const MFA_WINDOW: Duration = Duration::from_secs(300);
+
+/// D37/D53: a `Login` ticket; `webauthn` = the security-key challenge
+/// state (`SecurityKeyAuthentication`, JSON) when the account has keys.
+#[derive(Debug, Serialize, Deserialize)]
+struct TicketClaims {
+    sub: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    webauthn: Option<String>,
+}
+
+/// D53: a security key being registered (`SecurityKeyRegistration`, JSON).
+const KEY_ENROLL_AUDIENCE: &str = "regency-key-enroll";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct KeyEnrollClaims {
+    sub: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    state: String,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct EnrollClaims {
@@ -121,10 +219,17 @@ struct EnrollClaims {
 
 /// What a password login gives.
 pub enum LoginOutcome {
-    /// Token, expiry, what the account must still do (D39).
-    Session(String, i64, Option<PendingStep>),
+    /// The session, what the account must still do (D39).
+    Session(NewSession, Option<PendingStep>),
     /// D37: a ticket for `LoginMfa`.
-    SecondFactor(String),
+    SecondFactor(MfaTicket),
+}
+
+pub struct MfaTicket {
+    pub ticket: String,
+    /// D53: WebAuthn request options (JSON) when the account has keys.
+    pub webauthn_options: Option<String>,
+    pub totp: bool,
 }
 
 /// A second factor accepted.
@@ -135,6 +240,14 @@ pub struct SecondFactor {
     /// D52: the stored secret and the same secret sealed with the current
     /// key, when it was sealed with an older one.
     pub reseal: Option<(String, String)>,
+    /// D53: the key used (id) and its credential after the sign-in.
+    pub key_used: Option<(String, serde_json::Value)>,
+}
+
+/// D53: a security key registration in progress.
+pub struct KeyEnrollment {
+    pub options: String,
+    pub token: String,
 }
 
 /// D37: a TOTP enrollment in progress.
@@ -160,16 +273,14 @@ pub struct Authenticator {
     /// D19 external level.
     level: Level,
     secret_box: SecretBox,
-    /// D37: wrong second factors (count, first at) per account.
-    mfa_failures: Mutex<HashMap<String, (u32, Instant)>>,
-    /// D37: last TOTP step accepted per account (no replay on this replica).
-    totp_used: Mutex<HashMap<String, i64>>,
+    /// D37/D39/D60: lockout, wrong second factors, used TOTP steps.
+    limits: Arc<SharedLimits>,
     /// D39
     directories: Vec<Directory>,
-    /// D39: wrong passwords (count, first at) per account name.
-    login_failures: Mutex<HashMap<String, (u64, Instant)>>,
     /// D39: hour of the last recorded use per (account, token id).
     token_uses: Mutex<HashMap<(String, String), i64>>,
+    /// D60: hour of the last recorded use per session id.
+    session_uses: Mutex<HashMap<String, i64>>,
 }
 
 const TOKEN_CACHE: Duration = Duration::from_secs(300);
@@ -186,6 +297,7 @@ impl Authenticator {
         level: Level,
         secret_box: SecretBox,
         directories: Vec<Directory>,
+        limits: Arc<SharedLimits>,
     ) -> Self {
         Self {
             view,
@@ -203,12 +315,16 @@ impl Authenticator {
             verified_tokens: Mutex::new(HashMap::new()),
             level,
             secret_box,
-            mfa_failures: Mutex::new(HashMap::new()),
-            totp_used: Mutex::new(HashMap::new()),
+            limits,
             directories,
-            login_failures: Mutex::new(HashMap::new()),
             token_uses: Mutex::new(HashMap::new()),
+            session_uses: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// D39's `login_lockout_minutes`, in ms.
+    pub fn lockout_window_ms(&self) -> i64 {
+        (self.view.identity().lockout_minutes as i64).max(1) * 60_000
     }
 
     /// D39: external groups → regency groups (settings `group_mappings`).
@@ -216,40 +332,66 @@ impl Authenticator {
         self.view.identity().map_groups(external)
     }
 
-    /// D39: the account name is locked after too many wrong passwords on
-    /// this replica.
+    /// An account's own groups, plus (D53) those of its SCIM groups and of
+    /// its identity provider's `external` groups, mapped.
+    fn account_groups(
+        &self,
+        user: &regencylib::model::UserDoc,
+        external: &[String],
+    ) -> Vec<String> {
+        let mut external = external.to_vec();
+        external.extend(self.view.scim_group_names(user));
+        let mut groups: std::collections::BTreeSet<String> = user.groups.iter().cloned().collect();
+        groups.extend(self.mapped(&external));
+        groups.into_iter().collect()
+    }
+
+    /// D53: groups of a principal of an identity provider (OIDC, LDAP);
+    /// refused when SCIM deactivated its account.
+    fn provider_groups(&self, name: &str, external: &[String]) -> Result<Vec<String>, Status> {
+        match self.view.user(name).filter(|u| u.scim_managed()) {
+            Some(user) if user.disabled => Err(Status::permission_denied(
+                "account disabled by its identity provider",
+            )),
+            Some(user) => Ok(self.account_groups(&user, external)),
+            None => Ok(self.mapped(external)),
+        }
+    }
+
+    /// D39: the account name is locked after too many wrong passwords (on
+    /// any replica, D60).
     fn locked(&self, username: &str) -> Result<(), Status> {
         let settings = self.view.identity();
-        if settings.lockout_failures == 0 {
-            return Ok(());
-        }
-        let window = Duration::from_secs(settings.lockout_minutes * 60);
-        let mut failures = self.login_failures.lock().expect("login failures");
-        let key = username.to_lowercase();
-        match failures.get(&key).copied() {
-            Some((_, since)) if since.elapsed() >= window => {
-                failures.remove(&key);
-                Ok(())
-            }
-            Some((count, since)) if count >= settings.lockout_failures => {
-                let left = window
-                    .saturating_sub(since.elapsed())
-                    .as_secs()
-                    .div_ceil(60);
-                Err(Status::resource_exhausted(format!(
-                    "too many failed sign-ins: try again in {left} min"
-                )))
-            }
-            _ => Ok(()),
+        let left = self.limits.limits.lock().expect("limits").login_locked(
+            username,
+            chrono::Utc::now().timestamp_millis(),
+            settings.lockout_failures,
+            self.lockout_window_ms(),
+        );
+        match left {
+            Some(left) => Err(Status::resource_exhausted(format!(
+                "too many failed sign-ins: try again in {left} min"
+            ))),
+            None => Ok(()),
         }
     }
 
     fn failed(&self, username: &str) {
-        let mut failures = self.login_failures.lock().expect("login failures");
-        let entry = failures
-            .entry(username.to_lowercase())
-            .or_insert((0, Instant::now()));
-        entry.0 += 1;
+        self.limits.record(
+            AuthEvent::LoginFailed {
+                name: username.to_lowercase(),
+            },
+            self.lockout_window_ms(),
+        );
+    }
+
+    fn succeeded(&self, username: &str) {
+        self.limits.record(
+            AuthEvent::LoginSucceeded {
+                name: username.to_lowercase(),
+            },
+            self.lockout_window_ms(),
+        );
     }
 
     fn local_caller(&self, name: &str, via: Via) -> Result<Caller, Status> {
@@ -274,7 +416,7 @@ impl Authenticator {
                 kind,
                 name: name.to_string(),
                 actor: user.actor(),
-                groups: user.groups.into_iter().collect(),
+                groups: self.account_groups(&user, &[]),
             },
             via,
         );
@@ -298,15 +440,14 @@ impl Authenticator {
         }
         self.locked(username)?;
         // D39: users without a local account may be in a directory
-        if self.view.user(username).is_none() && !self.directories.is_empty() {
+        if self.view.user(username).is_none_or(|u| u.scim_managed()) && !self.directories.is_empty()
+        {
             return match ldap::sign_in(&self.directories, username, password).await {
                 ldap::Outcome::Accepted(user) => {
-                    self.login_failures
-                        .lock()
-                        .expect("login failures")
-                        .remove(&username.to_lowercase());
-                    let (token, expires_at) = self.directory_session(&user)?;
-                    Ok(LoginOutcome::Session(token, expires_at, None))
+                    self.succeeded(username);
+                    self.provider_groups(username, &[])?;
+                    let session = self.directory_session(&user)?;
+                    Ok(LoginOutcome::Session(session, None))
                 }
                 ldap::Outcome::Refused => {
                     self.failed(username);
@@ -323,33 +464,30 @@ impl Authenticator {
             warn!(user = username, "login refused");
             return Err(Status::unauthenticated("invalid username or password"));
         }
-        self.login_failures
-            .lock()
-            .expect("login failures")
-            .remove(&username.to_lowercase());
-        if self.view.user(username).is_some_and(|u| u.mfa.is_some()) {
+        self.succeeded(username);
+        if let Some(factor) = self.view.user(username).and_then(|u| u.mfa) {
             let now = chrono::Utc::now().timestamp();
+            let challenge = self.key_challenge(username, &factor.keys);
             let ticket = self
                 .sessions
-                .sign(&SessionClaims {
+                .sign(&TicketClaims {
                     sub: username.to_string(),
                     aud: MFA_AUDIENCE.to_string(),
                     exp: now + MFA_TICKET_SEC,
                     iat: now,
-                    dir: None,
-                    groups: Vec::new(),
+                    webauthn: challenge.as_ref().map(|(_, state)| state.clone()),
                 })
                 .map_err(|e| Status::internal(e.to_string()))?;
             info!(user = username, "password accepted, second factor required");
-            return Ok(LoginOutcome::SecondFactor(ticket));
+            return Ok(LoginOutcome::SecondFactor(MfaTicket {
+                ticket,
+                webauthn_options: challenge.map(|(options, _)| options),
+                totp: factor.has_totp(),
+            }));
         }
-        let (token, expires_at) = self.session(username)?;
+        let session = self.session(username)?;
         info!(user = username, "login");
-        Ok(LoginOutcome::Session(
-            token,
-            expires_at,
-            self.pending_step(username),
-        ))
+        Ok(LoginOutcome::Session(session, self.pending_step(username)))
     }
 
     /// D39: what a local user signed in with a password must still do.
@@ -361,52 +499,219 @@ impl Authenticator {
 
     /// D39: a session of a directory user (no local account): its groups
     /// travel in the token.
-    fn directory_session(&self, user: &ldap::DirectoryUser) -> Result<(String, i64), Status> {
-        let now = chrono::Utc::now().timestamp();
-        let exp = now + self.session_ttl;
-        let token = self
-            .sessions
-            .sign(&SessionClaims {
-                sub: user.name.clone(),
-                aud: SESSION_AUDIENCE.to_string(),
-                exp,
-                iat: now,
-                dir: Some(user.directory.clone()),
-                groups: user.groups.clone(),
-            })
-            .map_err(|e| Status::internal(e.to_string()))?;
-        Ok((token, exp))
+    fn directory_session(&self, user: &ldap::DirectoryUser) -> Result<NewSession, Status> {
+        self.issue(
+            &user.name,
+            chrono::Utc::now().timestamp(),
+            Some(user.directory.clone()),
+            user.groups.clone(),
+        )
     }
 
-    /// D37: the account a `Login` ticket was issued to.
-    pub fn ticket_account(&self, ticket: &str) -> Result<String, Status> {
+    /// D53: request options and challenge state for `name`'s keys; `None`
+    /// without keys or WebAuthn settings (codes still work).
+    fn key_challenge(
+        &self,
+        name: &str,
+        keys: &[regencylib::model::SecurityKeyDoc],
+    ) -> Option<(String, String)> {
+        let credentials = webauthn::credentials(keys);
+        if credentials.is_empty() {
+            return None;
+        }
+        let rp = webauthn::relying_party(&self.view.identity())
+            .inspect_err(|e| warn!(user = name, error = %e.message(), "security keys unusable"))
+            .ok()?;
+        let (options, state) = rp
+            .start_securitykey_authentication(&credentials)
+            .inspect_err(|e| warn!(user = name, error = %e, "no security key challenge"))
+            .ok()?;
+        Some((
+            serde_json::to_string(&options).ok()?,
+            serde_json::to_string(&state).ok()?,
+        ))
+    }
+
+    /// D37: the account a `Login` ticket was issued to, and its D53
+    /// security-key challenge state.
+    pub fn ticket_account(&self, ticket: &str) -> Result<(String, Option<String>), Status> {
         self.sessions
-            .verify::<SessionClaims>(ticket, MFA_AUDIENCE)
-            .map(|claims| claims.sub)
+            .verify::<TicketClaims>(ticket, MFA_AUDIENCE)
+            .map(|claims| (claims.sub, claims.webauthn))
             .map_err(|_| Status::unauthenticated("sign-in expired, enter your password again"))
+    }
+
+    fn mfa_attempt_allowed(&self, name: &str) -> Result<(), Status> {
+        if self
+            .limits
+            .limits
+            .lock()
+            .expect("limits")
+            .mfa_locked(name, chrono::Utc::now().timestamp_millis())
+        {
+            return Err(Status::resource_exhausted(
+                "too many wrong codes: wait a few minutes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// D53: check the assertion of one of `name`'s security keys against
+    /// the ticket's challenge (`state`), answered once only.
+    pub fn check_security_key(
+        &self,
+        name: &str,
+        state: Option<&str>,
+        assertion: &str,
+    ) -> Result<SecondFactor, Status> {
+        let window = self.lockout_window_ms();
+        self.mfa_attempt_allowed(name)?;
+        let refused = |reason: &str| {
+            self.limits.record(
+                AuthEvent::MfaFailed {
+                    name: name.to_string(),
+                },
+                window,
+            );
+            warn!(user = name, reason, "security key refused");
+            Status::unauthenticated("this security key was not accepted")
+        };
+        let state = state.ok_or_else(|| refused("no security key challenge in the ticket"))?;
+        let challenge = webauthn::fingerprint(state);
+        if self
+            .limits
+            .limits
+            .lock()
+            .expect("limits")
+            .challenge_used(name, &challenge)
+        {
+            return Err(refused("challenge already answered"));
+        }
+        let user = self
+            .view
+            .user(name)
+            .filter(|u| u.account == AccountKind::User && !u.disabled)
+            .ok_or_else(|| refused("no such account"))?;
+        let factor = user.mfa.ok_or_else(|| refused("no second factor"))?;
+        let rp =
+            webauthn::relying_party(&self.view.identity()).map_err(|e| refused(e.message()))?;
+        let state = serde_json::from_str(state).map_err(|_| refused("unreadable challenge"))?;
+        let assertion =
+            serde_json::from_str(assertion).map_err(|_| refused("unreadable assertion"))?;
+        let result = rp
+            .finish_securitykey_authentication(&assertion, &state)
+            .map_err(|e| refused(&e.to_string()))?;
+        self.limits.record(
+            AuthEvent::ChallengeUsed {
+                name: name.to_string(),
+                challenge,
+            },
+            window,
+        );
+        let mut key_used = None;
+        for mut credential in webauthn::credentials(&factor.keys) {
+            if credential.update_credential(&result).is_some() {
+                key_used = serde_json::to_value(&credential)
+                    .ok()
+                    .map(|value| (webauthn::credential_id(&credential), value));
+            }
+        }
+        if key_used.is_none() {
+            return Err(refused("the key was removed meanwhile"));
+        }
+        self.limits.record(
+            AuthEvent::MfaSucceeded {
+                name: name.to_string(),
+            },
+            window,
+        );
+        Ok(SecondFactor {
+            name: name.to_string(),
+            recovery_code: None,
+            reseal: None,
+            key_used,
+        })
+    }
+
+    /// D53: creation options for a new key of `name` (its keys excluded)
+    /// and the signed registration state.
+    pub fn begin_key_enrollment(
+        &self,
+        name: &str,
+        keys: &[regencylib::model::SecurityKeyDoc],
+    ) -> Result<KeyEnrollment, Status> {
+        let rp = webauthn::relying_party(&self.view.identity())?;
+        let exclude: Vec<_> = webauthn::credentials(keys)
+            .iter()
+            .map(|key| key.cred_id().clone())
+            .collect();
+        let (options, state) = rp
+            .start_securitykey_registration(
+                webauthn::user_handle(name),
+                name,
+                name,
+                (!exclude.is_empty()).then_some(exclude),
+                None,
+                None,
+            )
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let now = chrono::Utc::now().timestamp();
+        let token = self
+            .sessions
+            .sign(&KeyEnrollClaims {
+                sub: name.to_string(),
+                aud: KEY_ENROLL_AUDIENCE.to_string(),
+                exp: now + MFA_ENROLL_SEC,
+                iat: now,
+                state: serde_json::to_string(&state)
+                    .map_err(|e| Status::internal(e.to_string()))?,
+            })
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(KeyEnrollment {
+            options: serde_json::to_string(&options)
+                .map_err(|e| Status::internal(e.to_string()))?,
+            token,
+        })
+    }
+
+    /// D53: the new key (id, credential) once the browser's answer matches
+    /// the registration started for `name`.
+    pub fn confirm_key_enrollment(
+        &self,
+        name: &str,
+        token: &str,
+        credential: &str,
+    ) -> Result<(String, serde_json::Value), Status> {
+        let expired = || Status::failed_precondition("registration expired: start again");
+        let claims = self
+            .sessions
+            .verify::<KeyEnrollClaims>(token, KEY_ENROLL_AUDIENCE)
+            .ok()
+            .filter(|claims| claims.sub == name)
+            .ok_or_else(expired)?;
+        let state = serde_json::from_str(&claims.state).map_err(|_| expired())?;
+        let credential = serde_json::from_str(credential)
+            .map_err(|e| Status::invalid_argument(format!("unreadable credential: {e}")))?;
+        let rp = webauthn::relying_party(&self.view.identity())?;
+        let key = rp
+            .finish_securitykey_registration(&credential, &state)
+            .map_err(|e| Status::invalid_argument(format!("security key refused: {e}")))?;
+        let value = serde_json::to_value(&key).map_err(|e| Status::internal(e.to_string()))?;
+        Ok((webauthn::credential_id(&key), value))
     }
 
     /// D37: check a TOTP code or a recovery code of `name` (an enabled local
     /// user with a second factor), with a per-account attempt limit.
     pub fn check_second_factor(&self, name: &str, code: &str) -> Result<SecondFactor, Status> {
-        {
-            let mut failures = self.mfa_failures.lock().expect("mfa failures");
-            if let Some((count, since)) = failures.get(name).copied() {
-                if since.elapsed() >= MFA_WINDOW {
-                    failures.remove(name);
-                } else if count >= MFA_ATTEMPTS {
-                    return Err(Status::resource_exhausted(
-                        "too many wrong codes: wait a few minutes",
-                    ));
-                }
-            }
-        }
+        let window = self.lockout_window_ms();
+        self.mfa_attempt_allowed(name)?;
         let refused = |reason: &str| {
-            let mut failures = self.mfa_failures.lock().expect("mfa failures");
-            let entry = failures
-                .entry(name.to_string())
-                .or_insert((0, Instant::now()));
-            entry.0 += 1;
+            self.limits.record(
+                AuthEvent::MfaFailed {
+                    name: name.to_string(),
+                },
+                window,
+            );
             warn!(user = name, reason, "second factor refused");
             Status::unauthenticated("wrong code")
         };
@@ -421,18 +726,31 @@ impl Authenticator {
             .ok_or_else(|| refused("no second factor"))?;
         let mut reseal = None;
         let recovery_code = if mfa::looks_like_totp(code) {
+            if !factor.has_totp() {
+                return Err(refused("no authenticator app"));
+            }
             let secret = self
                 .secret_box
                 .open(&factor.totp_secret)
                 .ok_or_else(|| refused("TOTP secret unreadable (api.mfa_seal_key changed?)"))?;
             let step = mfa::matching_step(&secret, code, chrono::Utc::now().timestamp())
                 .ok_or_else(|| refused("wrong TOTP code"))?;
-            let mut used = self.totp_used.lock().expect("totp used");
-            if used.get(name).is_some_and(|last| step <= *last) {
-                drop(used);
+            let replayed = self
+                .limits
+                .limits
+                .lock()
+                .expect("limits")
+                .totp_replayed(name, step);
+            if replayed {
                 return Err(refused("TOTP code already used"));
             }
-            used.insert(name.to_string(), step);
+            self.limits.record(
+                AuthEvent::TotpUsed {
+                    name: name.to_string(),
+                    step,
+                },
+                window,
+            );
             if self.secret_box.needs_reseal(&factor.totp_secret) {
                 reseal = Some((factor.totp_secret.clone(), self.secret_box.seal(&secret)));
             }
@@ -444,11 +762,17 @@ impl Authenticator {
             }
             Some(hash)
         };
-        self.mfa_failures.lock().expect("mfa failures").remove(name);
+        self.limits.record(
+            AuthEvent::MfaSucceeded {
+                name: name.to_string(),
+            },
+            window,
+        );
         Ok(SecondFactor {
             name: name.to_string(),
             recovery_code,
             reseal,
+            key_used: None,
         })
     }
 
@@ -492,10 +816,13 @@ impl Authenticator {
             mfa::matching_step(&secret, code, chrono::Utc::now().timestamp()).ok_or_else(|| {
                 Status::invalid_argument("wrong code: check the clock of your device")
             })?;
-        self.totp_used
-            .lock()
-            .expect("totp used")
-            .insert(name.to_string(), step);
+        self.limits.record(
+            AuthEvent::TotpUsed {
+                name: name.to_string(),
+                step,
+            },
+            self.lockout_window_ms(),
+        );
         Ok(claims.secret)
     }
 
@@ -521,14 +848,26 @@ impl Authenticator {
     }
 
     /// A new session token of `username`, issued now.
-    pub fn session(&self, username: &str) -> Result<(String, i64), Status> {
+    pub fn session(&self, username: &str) -> Result<NewSession, Status> {
         self.session_at(username, chrono::Utc::now().timestamp())
     }
 
     /// A session token issued at `now` (D36: not before the account's
     /// `sessions_after`, or it would be refused at once).
-    pub fn session_at(&self, username: &str, now: i64) -> Result<(String, i64), Status> {
+    pub fn session_at(&self, username: &str, now: i64) -> Result<NewSession, Status> {
+        self.issue(username, now, None, Vec::new())
+    }
+
+    fn issue(
+        &self,
+        username: &str,
+        now: i64,
+        dir: Option<String>,
+        groups: Vec<String>,
+    ) -> Result<NewSession, Status> {
         let exp = now + self.session_ttl;
+        let id = random_hex(8);
+        let csrf = random_hex(16);
         let token = self
             .sessions
             .sign(&SessionClaims {
@@ -536,11 +875,19 @@ impl Authenticator {
                 aud: SESSION_AUDIENCE.to_string(),
                 exp,
                 iat: now,
-                dir: None,
-                groups: Vec::new(),
+                dir,
+                groups,
+                sid: Some(id.clone()),
+                csrf: Some(csrf.clone()),
             })
             .map_err(|e| Status::internal(e.to_string()))?;
-        Ok((token, exp))
+        Ok(NewSession {
+            token,
+            expires_at: exp,
+            id,
+            csrf,
+            issued_at: now,
+        })
     }
 
     /// Authenticate the `authorization: Bearer …` metadata.
@@ -549,6 +896,23 @@ impl Authenticator {
         metadata: &tonic::metadata::MetadataMap,
     ) -> Result<Caller, Status> {
         let header = metadata.get("authorization").and_then(|v| v.to_str().ok());
+        // D60: the web client's session travels in an HttpOnly cookie, and
+        // each of its requests carries the session's CSRF value
+        if header.is_none()
+            && let Some(token) = session_cookie(metadata)
+        {
+            let claims = self
+                .sessions
+                .verify::<SessionClaims>(&token, SESSION_AUDIENCE)
+                .map_err(|_| Status::unauthenticated("session ended, log in again"))?;
+            let csrf = metadata.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
+            if claims.csrf.is_none() || csrf != claims.csrf.as_deref() {
+                return Err(Status::unauthenticated(
+                    "a session cookie needs its x-regency-csrf header",
+                ));
+            }
+            return self.session_caller(claims);
+        }
         // D19 level 0: callers without credentials act as the bootstrap admin
         let Some(header) = header else {
             if self.level == Level::Open {
@@ -571,21 +935,40 @@ impl Authenticator {
             .sessions
             .verify::<SessionClaims>(token, SESSION_AUDIENCE)
         {
+            return self.session_caller(claims);
+        }
+        self.oidc_token(token).await
+    }
+
+    fn session_caller(&self, claims: SessionClaims) -> Result<Caller, Status> {
+        let ended = || Status::unauthenticated("session ended, log in again");
+        let principal_display = Principal::user(&claims.sub, &[]).display();
+        // D60: ended from the Profile's session list, on any replica
+        if let Some(sid) = &claims.sid
+            && self.view.session_revoked(&principal_display, sid)
+        {
+            return Err(ended());
+        }
+        let mut caller = if claims.dir.is_some() {
             // D39: a directory user; a local account created since wins
-            if claims.dir.is_some() {
-                if self.view.user(&claims.sub).is_some() {
-                    return Err(Status::unauthenticated("session ended, log in again"));
-                }
-                return Ok(Caller::new(
-                    Principal {
-                        kind: PrincipalKind::User,
-                        name: claims.sub.clone(),
-                        groups: self.mapped(&claims.groups),
-                        actor: ActorKind::Human,
-                    },
-                    Via::Session,
-                ));
+            // (D53: SCIM accounts are the directory's own)
+            if self
+                .view
+                .user(&claims.sub)
+                .is_some_and(|u| !u.scim_managed())
+            {
+                return Err(ended());
             }
+            Caller::new(
+                Principal {
+                    kind: PrincipalKind::User,
+                    name: claims.sub.clone(),
+                    groups: self.provider_groups(&claims.sub, &claims.groups)?,
+                    actor: ActorKind::Human,
+                },
+                Via::Session,
+            )
+        } else {
             // D36: sessions issued before a password change or a sign-out
             if self
                 .view
@@ -593,11 +976,21 @@ impl Authenticator {
                 .and_then(|u| u.sessions_after)
                 .is_some_and(|after| claims.iat < after)
             {
-                return Err(Status::unauthenticated("session ended, log in again"));
+                return Err(ended());
             }
-            return self.local_caller(&claims.sub, Via::Session);
+            self.local_caller(&claims.sub, Via::Session)?
+        };
+        if let Some(sid) = claims.sid {
+            let now = chrono::Utc::now().timestamp();
+            let hour = now - now % 3600;
+            let mut uses = self.session_uses.lock().expect("session uses");
+            if uses.get(&sid).is_none_or(|last| *last < hour) {
+                uses.insert(sid.clone(), hour);
+                caller.session_use = Some((principal_display, sid.clone(), hour));
+            }
+            caller.session = Some(sid);
         }
-        self.oidc_token(token).await
+        Ok(caller)
     }
 
     /// `rgt_<account>.<token id>.<secret>`
@@ -748,14 +1141,67 @@ impl Authenticator {
                     .collect()
             })
             .unwrap_or_default();
+        let groups = self.provider_groups(&name, &groups)?;
         Ok(Caller::new(
             Principal {
                 kind: PrincipalKind::User,
                 name,
-                groups: self.mapped(&groups),
+                groups,
                 actor: ActorKind::Human,
             },
             Via::Oidc,
         ))
+    }
+}
+
+/// D60: the session cookie of a request, if any.
+pub fn session_cookie(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+    metadata
+        .get_all("cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|header| header.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// D60: the `set-cookie` value carrying a session (`max_age` 0 clears it).
+pub fn session_cookie_header(token: &str, max_age: i64, secure: bool) -> String {
+    format!(
+        "{SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{}",
+        max_age.max(0),
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buffer = vec![0u8; bytes];
+    rand::rng().fill_bytes(&mut buffer);
+    buffer.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::*;
+
+    #[test]
+    fn the_session_cookie_is_found_among_others_and_set_http_only() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(
+            "cookie",
+            "theme=dark; regency_session=abc.def; x=1".parse().unwrap(),
+        );
+        assert_eq!(session_cookie(&metadata).as_deref(), Some("abc.def"));
+        let mut empty = tonic::metadata::MetadataMap::new();
+        empty.insert("cookie", "regency_session=".parse().unwrap());
+        assert_eq!(session_cookie(&empty), None);
+        assert_eq!(
+            session_cookie_header("t", 60, true),
+            "regency_session=t; Path=/; Max-Age=60; HttpOnly; SameSite=Strict; Secure"
+        );
+        assert!(!session_cookie_header("", 0, false).contains("Secure"));
     }
 }

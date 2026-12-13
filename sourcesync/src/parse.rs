@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use regencylib::labels::LabelSelector;
 use regencylib::model::{
     AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef, HostDef, PolicyDoc,
-    Schedule,
+    Schedule, Waiver,
 };
 use regencylib::policy::Authorizer;
 use regencylib::recurrence::{Recurrence, parse_duration};
@@ -81,6 +81,17 @@ struct AssignmentFile {
     desired_state: Option<String>,
     #[serde(default)]
     priority: i32,
+    /// D49: `- Rule: <attribute Name>` + `Reason:`.
+    #[serde(default)]
+    exclude: Vec<ExcludeEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct ExcludeEntry {
+    rule: String,
+    #[serde(default)]
+    reason: String,
 }
 
 /// A name of this source, or already `<source>/<name>`.
@@ -117,6 +128,14 @@ fn parse_assignment(source_id: &str, name: &str, text: &str) -> Result<Assignmen
             .iter()
             .chain(&file.desired_state)
             .map(|state| qualify(source_id, state))
+            .collect(),
+        exclude: file
+            .exclude
+            .into_iter()
+            .map(|entry| Waiver {
+                rule: entry.rule,
+                reason: entry.reason,
+            })
             .collect(),
     };
     def.validate()?;
@@ -182,6 +201,7 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
             labels: host_labels,
             pool: host_pool.or_else(|| pool.clone()),
             engine: host_engine.or(engine).unwrap_or(EngineKind::Embedded),
+            collected_sources: Vec::new(),
         });
     }
     Ok(defs)
@@ -286,6 +306,9 @@ struct ScheduleFile {
     pool: Option<String>,
     #[serde(default = "enabled")]
     enabled: bool,
+    /// D59
+    #[serde(default)]
+    waves: Option<regencylib::rollout::WavePlan>,
 }
 
 fn assess() -> Mode {
@@ -320,6 +343,12 @@ fn parse_schedule(source_id: &str, name: &str, text: &str) -> Result<Schedule, S
         return Err("`Timezone` goes with `Cron`".to_string());
     }
     recurrence.validate().map_err(|e| e.to_string())?;
+    if let Some(plan) = &file.waves {
+        if file.mode != Mode::Apply {
+            return Err("`Waves` are for `Mode: Apply` only".to_string());
+        }
+        plan.validate()?;
+    }
     Ok(Schedule {
         schedule_id: owned_id(source_id, name),
         recurrence,
@@ -330,6 +359,7 @@ fn parse_schedule(source_id: &str, name: &str, text: &str) -> Result<Schedule, S
         author_groups: Vec::new(),
         enabled: file.enabled,
         source: Some(source_id.to_string()),
+        waves: file.waves,
     })
 }
 
@@ -388,6 +418,44 @@ pub fn parse_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D49: every shipped baseline pack (`packs/<pack>/desired_states`)
+    /// reads as a Regent desired state with the pinned SDK, every attribute
+    /// named, each name once per pack.
+    #[test]
+    fn baseline_packs_parse() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packs");
+        let mut files = 0;
+        for pack in std::fs::read_dir(&root).unwrap() {
+            let pack = pack.unwrap().path();
+            if !pack.is_dir() {
+                continue;
+            }
+            let dir = pack.join("desired_states");
+            let mut names = std::collections::HashMap::new();
+            for file in std::fs::read_dir(&dir).unwrap() {
+                let path = file.unwrap().path();
+                let text = std::fs::read_to_string(&path).unwrap();
+                let state = parse_state(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+                let state = state.as_embedded().expect("Regent engine");
+                assert!(!state.attributes.is_empty(), "{path:?}");
+                for attribute in &state.attributes {
+                    let name = attribute.name.clone().expect("named");
+                    let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+                    if let Some(other) = names.insert(name.clone(), stem.clone()) {
+                        // a rule shared by two family variants of one section
+                        let (a, b) = (other.rsplit_once('-'), stem.rsplit_once('-'));
+                        assert!(
+                            other != stem && a.zip(b).is_some_and(|(a, b)| a.0 == b.0),
+                            "{name} in {other} and {stem}"
+                        );
+                    }
+                }
+                files += 1;
+            }
+        }
+        assert!(files >= 15, "{files} pack files");
+    }
     use std::collections::BTreeSet;
 
     fn file(path: &str, content: &str) -> File {

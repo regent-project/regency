@@ -38,6 +38,13 @@ fn paths(name: &str) -> &'static str {
         }
         "bookmark" => r#"<path d="M6.5 3.5h11v17L12 16l-5.5 4.5z"/>"#,
         "close" => r#"<path d="M6 6l12 12M18 6 6 18"/>"#,
+        "eye" => {
+            r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>"#
+        }
+        "eye-off" => {
+            r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><path d="M4 4l16 16"/>"#
+        }
+        "pin" => r#"<path d="M9 3.5h6l-1 6 3.5 4h-11L10 9.5z"/><path d="M12 13.5v7"/>"#,
         "activity" => r#"<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>"#,
         "stamp" => r#"<path d="M9 3.5h6l-1 7h-4z"/><path d="M4.5 14.5h15v3h-15zM6 20.5h12"/>"#,
         "clock" => r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#,

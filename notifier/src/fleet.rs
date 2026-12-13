@@ -11,6 +11,7 @@ use regencylib::messages::JobState;
 use regencylib::model::{
     AssignmentDef, CatalogBody, CatalogItem, HostDef, HostDoc, HostPause, JobDoc,
 };
+use regencylib::rollout::{RolloutDoc, RolloutState};
 use regencylib::selector::assignments_of;
 use regent_sdk::task::Mode;
 
@@ -100,20 +101,28 @@ impl Fleet {
         self.catalog_dirty = true;
     }
 
+    /// D58: merges collected labels again (their state keys go stale with
+    /// time) when the catalog has some.
+    pub fn refresh_collected(&mut self) {
+        if self
+            .items
+            .values()
+            .any(|i| matches!(i.body, CatalogBody::CollectorStatus(_)))
+        {
+            self.catalog_dirty = true;
+            self.catalog_applied();
+        }
+    }
+
     /// After a batch of catalog changes.
     pub fn catalog_applied(&mut self) {
         if !self.catalog_dirty {
             return;
         }
         self.catalog_dirty = false;
-        self.hostdefs = self
-            .items
-            .values()
-            .filter_map(|i| match &i.body {
-                CatalogBody::Hostdef(d) => Some(d.clone()),
-                _ => None,
-            })
-            .collect();
+        // D58: with the labels workload managers give them
+        self.hostdefs =
+            regencylib::wlm::hostdefs(self.items.values(), chrono::Utc::now().timestamp());
         self.assignment_defs = self
             .items
             .values()
@@ -278,6 +287,44 @@ impl Fleet {
             });
         }
         events
+    }
+
+    /// D59: a rollout reached a state people are told about.
+    pub fn rollout_changed(&mut self, doc: &RolloutDoc) -> Vec<Event> {
+        let kind = match doc.state {
+            RolloutState::Stopped => EventKind::RolloutStopped,
+            RolloutState::Waiting => EventKind::RolloutWaiting,
+            RolloutState::Completed => EventKind::RolloutCompleted,
+            RolloutState::Running | RolloutState::Paused => return Vec::new(),
+        };
+        let key = format!("{}:{}:{}", kind.as_str(), doc.rollout_id, doc.waves.len());
+        if !self.sent_jobs.insert(key.clone()) {
+            return Vec::new();
+        }
+        let planned = doc.planned_waves().len();
+        let reason = if doc.reason.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", doc.reason)
+        };
+        vec![Event {
+            kind,
+            host_id: doc.hosts.first().cloned().unwrap_or_default(),
+            hosts: doc.hosts.clone(),
+            key,
+            shard_key: doc.origin.clone(),
+            at: doc.updated_at.unwrap_or_else(Utc::now),
+            line: format!(
+                "Rollout {} by {} ({} host(s), wave {} of {}) {}{reason}",
+                doc.rollout_id,
+                principal_name(&doc.author),
+                doc.hosts.len(),
+                doc.waves.len(),
+                planned,
+                doc.state.as_str().to_lowercase(),
+            ),
+            job_id: doc.rollout_id.clone(),
+        }]
     }
 
     /// An approval request appeared or changed.
@@ -643,5 +690,32 @@ mod tests {
                 .is_empty()
         );
         assert!(fleet.pause_changed("web-01", None, true).is_empty());
+    }
+
+    #[test]
+    fn a_rollout_is_told_once_per_state_and_wave() {
+        let mut doc: RolloutDoc = serde_json::from_value(serde_json::json!({
+            "type": "rollout",
+            "rollout_id": "c1",
+            "origin": "c1",
+            "author": "User::\"alice\"",
+            "created_at": "2026-12-12T10:00:00Z",
+            "plan": { "Sizes": [1, "50%"] },
+            "hosts": ["web-01", "web-02", "web-03"],
+            "body": { "kind": "schedule", "schedule_id": "s", "revision": "r" },
+            "job_prefix": "job:chg:s:r:",
+            "state": "RUNNING"
+        }))
+        .unwrap();
+        let mut fleet = Fleet::default();
+        assert!(fleet.rollout_changed(&doc).is_empty());
+        doc.state = RolloutState::Stopped;
+        doc.reason = "wave 1 failed on 1 of 1 hosts".to_string();
+        let events = fleet.rollout_changed(&doc);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::RolloutStopped);
+        assert_eq!(events[0].hosts.len(), 3);
+        assert!(events[0].line.contains("alice"), "{}", events[0].line);
+        assert!(fleet.rollout_changed(&doc).is_empty());
     }
 }

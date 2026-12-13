@@ -6,6 +6,7 @@ mod builder;
 mod canvas;
 mod catalog;
 mod client;
+mod columns;
 mod config;
 mod desired;
 mod feeds;
@@ -19,10 +20,12 @@ mod selectorinput;
 mod team;
 mod term;
 mod ux;
+mod waves;
 // D26: the same label selectors as the services (regencylib), for previews
 mod adhoc;
 mod attention;
 mod audit;
+mod evidence;
 #[path = "../../regencylib/src/labels.rs"]
 #[allow(dead_code)] // parts only the services use
 mod labels;
@@ -36,6 +39,8 @@ mod prefs;
 mod repl;
 mod runs;
 mod secrets;
+mod sidebar;
+mod webauthn;
 
 use leptos::prelude::*;
 use leptos_router::components::{A, Redirect, Route, Router, Routes};
@@ -213,8 +218,7 @@ fn UserMenu() -> impl IntoView {
                     }><icons::Icon name="keyboard" />"Keyboard shortcuts"</button>
                     <div class="dropdown-sep"></div>
                     <button role="menuitem" on:click=move |_| {
-                        save_token(None);
-                        session.token.set(None);
+                        crate::client::sign_out(session);
                     }><icons::Icon name="logout" />"Log out"</button>
                 </div>
             </Show>
@@ -304,30 +308,7 @@ fn App() -> impl IntoView {
                     <A href="/" attr:class="sidebar-brand" attr:title="regency">
                         <img src="/regent-logo.png" alt="" /><span class="nav-label">"regency"</span>
                     </A>
-                    <nav>
-                        <div class="nav-section">"Menu"</div>
-                        <NavItem href="/" icon="dashboard" label="Live view" />
-                        <AttentionNav />
-                        <NavItem href="/hosts" icon="server" label="Hosts" />
-                        <NavItem href="/states" icon="clipboard" label="States" />
-                        <NavItem href="/assignments" icon="layers" label="Assignments" />
-                        <div class="nav-section">"Activity"</div>
-                        <NavItem href="/activity" icon="activity" label="Activity" />
-                        <ApprovalsNav />
-                        <NavItem href="/jobs" icon="clock" label="Jobs" />
-                        <NavItem href="/schedules" icon="calendar" label="Schedules" />
-                        <NavItem href="/repl" icon="terminal" label="REPL" />
-                        <div class="nav-section">"Administration"</div>
-                        <NavItem href="/config/sources" icon="branch" label="Sources" />
-                        <NavItem href="/config/services" icon="box" label="Services" />
-                        <NavItem href="/config/users" icon="users" label="Users" />
-                        <NavItem href="/config/policies" icon="key" label="Policies" />
-                        <NavItem href="/config/secrets" icon="lock" label="Secrets" />
-                        <NavItem href="/config/notifications" icon="bell" label="Notifications" />
-                        <NavItem href="/config/audit" icon="audit" label="Audit log" />
-                        <NavItem href="/config/security" icon="shield" label="Security" />
-                        <NavItem href="/config/settings" icon="sliders" label="Settings" />
-                    </nav>
+                    <sidebar::NavMenu />
                     <div class="sidebar-foot">
                         <a href=ux::BOOK_URL target="_blank" rel="noopener" title="The regency book (documentation)">
                             <span class="nav-icon"><icons::Icon name="book" /></span><span class="nav-label">"Help"</span>
@@ -341,11 +322,15 @@ fn App() -> impl IntoView {
                         <icons::Icon name="menu" />
                     </button>
                     <feeds::FeedsRunner />
-                    <FleetStats />
-                    <div class="stats jobs-stats">
-                        <A href="/jobs" attr:class="stats-label" attr:title="All jobs">"Jobs in progress"</A>
-                        <jobchart::JobChart jobs=feeds.jobs compact=true />
-                    </div>
+                    <Show when=move || prefs::masthead_shows("fleet")>
+                        <FleetStats />
+                    </Show>
+                    <Show when=move || prefs::masthead_shows("jobs")>
+                        <div class="stats jobs-stats">
+                            <A href="/jobs" attr:class="stats-label" attr:title="All jobs">"Jobs in progress"</A>
+                            <jobchart::JobChart jobs=feeds.jobs compact=true />
+                        </div>
+                    </Show>
                     <team::TeamRunner />
                     <team::Presence />
                     <span class="spacer"></span>
@@ -377,6 +362,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/activity") view=team::ActivityPage />
                         <Route path=path!("/approvals") view=team::ApprovalsPage />
                         <Route path=path!("/schedules") view=schedules::Schedules />
+                        <Route path=path!("/rollouts") view=waves::RolloutsPage />
                         <Route path=path!("/repl") view=repl::ReplSessions />
                         // host definitions are on the Hosts pages now
                         <Route path=path!("/config") view=|| view! { <Redirect path="/hosts" /> } />
@@ -391,6 +377,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/config/policies") view=admin::PoliciesConfig />
                         <Route path=path!("/config/notifications") view=team::Notifications />
                         <Route path=path!("/config/audit") view=audit::AuditLog />
+                        <Route path=path!("/config/evidence") view=evidence::EvidenceExport />
                         <Route path=path!("/config/secrets") view=secrets::SecretsPage />
                         <Route path=path!("/config/security") view=config::SecurityConfig />
                         <Route path=path!("/config/settings") view=config::SettingsConfig />

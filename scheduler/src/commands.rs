@@ -14,7 +14,12 @@ use tracing::{Instrument, error, info, info_span, warn};
 use crate::dispatch::{Body, Dispatcher, Plan};
 use crate::state::State;
 
-pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) -> Handled {
+pub async fn handle(
+    state: &State,
+    dispatcher: &Dispatcher,
+    rollouts: &crate::rollouts::Active,
+    delivery: Delivery,
+) -> Handled {
     let command = match Command::from_bytes(&delivery.data) {
         Ok(command) => command,
         Err(e) => {
@@ -30,6 +35,67 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
         if let Some(request) = &run.repl {
             return repl(state, dispatcher, &command, run, request).await;
         }
+        // D59: a rollout, driven wave by wave by the owner of its shard
+        if let Some(plan) = &run.waves
+            && run.mode == Mode::Apply
+            && run.ad_hoc.is_none()
+        {
+            return match crate::rollouts::start_run(
+                state, dispatcher, rollouts, &command, run, plan,
+            )
+            .await
+            {
+                Ok(()) => Handled::Ack,
+                Err(e) => {
+                    warn!(error = %e, "rollout not started, retried");
+                    Handled::Requeue
+                }
+            };
+        }
+        match expand_run(
+            state,
+            dispatcher,
+            &command.command_id,
+            command.issued_at,
+            run,
+            None,
+        )
+        .await
+        {
+            Ok(published) => {
+                info!(published, ad_hoc = run.ad_hoc.is_some(), "run expanded");
+                Handled::Ack
+            }
+            Err(RunError::Refused(reason)) => {
+                warn!(reason, "ad hoc run refused");
+                Handled::Ack
+            }
+            Err(RunError::Broker(e)) => {
+                // redelivered: same keys, duplicates dropped downstream
+                warn!(error = %e, "run expansion failed, retried");
+                Handled::Requeue
+            }
+        }
+    }
+    .instrument(span)
+    .await
+}
+
+pub enum RunError {
+    Refused(String),
+    Broker(String),
+}
+
+/// A run's tasks; `only`: the hosts of one wave (D59).
+pub async fn expand_run(
+    state: &State,
+    dispatcher: &Dispatcher,
+    command_id: &str,
+    issued_at: chrono::DateTime<chrono::Utc>,
+    run: &RunCommand,
+    only: Option<&BTreeSet<String>>,
+) -> Result<usize, RunError> {
+    {
         let assignments = state.assignments();
         // D30: a run selecting assignments runs those only; otherwise every
         // assignment of each host
@@ -41,8 +107,7 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
             .map(|state| assignments.ad_hoc_state(state))
         {
             Some(Err(reason)) => {
-                warn!(reason, "ad hoc run refused");
-                return Handled::Ack;
+                return Err(RunError::Refused(reason));
             }
             Some(Ok(state)) => Some(state),
             None => None,
@@ -65,34 +130,29 @@ pub async fn handle(state: &State, dispatcher: &Dispatcher, delivery: Delivery) 
         for host_id in resolution.conflicting.iter().chain(&resolution.unknown) {
             warn!(host_id = %host_id, "host skipped (conflicting definitions or unknown)");
         }
-        let command_id = command.command_id.clone();
-        let key =
-            move |host: &str, assignment: Option<&str>| run_key(&command_id, host, assignment);
+        let targets: Vec<_> = resolution
+            .targets
+            .into_iter()
+            .filter(|t| only.is_none_or(|only| only.contains(&t.host_id)))
+            .collect();
+        let owned_id = command_id.to_string();
+        let key = move |host: &str, assignment: Option<&str>| run_key(&owned_id, host, assignment);
         let plan = Plan {
             mode: run.mode,
             body,
-            created_at: command.issued_at,
-            origin: &command.command_id,
+            created_at: issued_at,
+            origin: command_id,
             ttl: None,
             key: &key,
             progress: &|| {},
             pauses: state.pauses_for(run.mode, run.ignore_pause),
             ignore_pause: run.ignore_pause,
         };
-        match dispatcher.dispatch(&resolution.targets, &plan).await {
-            Ok(published) => {
-                info!(published, ad_hoc = run.ad_hoc.is_some(), "run expanded");
-                Handled::Ack
-            }
-            Err(e) => {
-                // redelivered: same keys, duplicates dropped downstream
-                warn!(error = %e, "run expansion failed, retried");
-                Handled::Requeue
-            }
-        }
+        dispatcher
+            .dispatch(&targets, &plan)
+            .await
+            .map_err(RunError::Broker)
     }
-    .instrument(span)
-    .await
 }
 
 /// D34: a REPL command, one task per selected host (no assignment, no

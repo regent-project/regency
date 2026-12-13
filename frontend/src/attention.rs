@@ -249,7 +249,17 @@ pub fn Attention() -> impl IntoView {
                 .collect::<Vec<_>>()
         })
     };
-    let (limit, set_limit) = signal(200usize);
+    let (limit, set_limit) = signal(ATTENTION_PAGE);
+    Effect::new(move |_| set_limit.set(crate::columns::page_size("attention", ATTENTION_PAGE)));
+    let label_keys = Signal::derive(move || {
+        rows.with(|rows| {
+            rows.iter()
+                .flat_map(|(_, h)| h.labels.keys().cloned())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        })
+    });
     view! {
         <h1>"Needs attention"</h1>
         <p class="muted">"Hosts to act on, worst first. A host is listed once, with every reason."</p>
@@ -274,6 +284,8 @@ pub fn Attention() -> impl IntoView {
                     </button>
                 }
             }).collect_view()}
+            <span class="spacer"></span>
+            <crate::columns::ColumnsMenu table="attention" all=ATTENTION_COLUMNS default_page=ATTENTION_PAGE label_keys=label_keys />
         </div>
         {move || {
             if !ready.get() {
@@ -291,50 +303,87 @@ pub fn Attention() -> impl IntoView {
             let total = list.len();
             let shown_rows: Vec<_> = list.into_iter().take(limit.get()).collect();
             let n = shown_rows.len();
+            let columns = crate::columns::shown("attention", ATTENTION_COLUMNS);
+            let head = columns.iter().map(|id| view! { <th>{crate::columns::header(ATTENTION_COLUMNS, id)}</th> }).collect_view();
             view! {
                 <table class="attention">
-                    <thead><tr><th>"Host"</th><th>"Why"</th><th>"State"</th><th>"Assignments"</th><th>"Last report"</th></tr></thead>
+                    <thead><tr>{head}</tr></thead>
                     <tbody>
                         {shown_rows.into_iter().map(|(reasons, host)| {
                             let href = format!("/hosts/{}", host.host_id);
                             let map = format!("/?host={}", js_sys::encode_uri_component(&host.host_id));
                             view! {
                                 <tr>
-                                    <td><a href=href>{host.host_id.clone()}</a>
-                                        // D38: the team's latest note, before the reasons
-                                        <crate::team::NoteMark host_id=host.host_id.clone() />
-                                        " " <a class="muted small" href=map title="Show it on the Live view">"map"</a></td>
-                                    <td class="reasons">
-                                        {reasons.iter().map(|r| view! {
-                                            <span class=format!("badge {}", r.tone()) title=r.what_to_do()>{r.label()}</span>
-                                        }).collect_view()}
-                                        {(!host.error.is_empty()).then(|| view! { <div class="muted small">{host.error.clone()}</div> })}
-                                        {(!host.assignment_error.is_empty()).then(|| view! { <div class="muted small">{host.assignment_error.clone()}</div> })}
-                                        {(!host.state_drift.is_empty()).then(|| view! { <div class="muted small">{format!("drift: {}", host.state_drift)}</div> })}
-                                    </td>
-                                    <td>{badge(host_state(&host).to_string())}</td>
-                                    <td>
-                                        {if host.assignments.is_empty() {
-                                            view! { <span class="muted">"—"</span> }.into_any()
-                                        } else {
-                                            host.assignments.iter().map(|a| {
-                                                let href = format!("/hosts?assignment={}", js_sys::encode_uri_component(a));
-                                                view! { <a class="assignment-link" href=href title="Hosts of this assignment">{a.clone()}</a> " " }
-                                            }).collect_view().into_any()
-                                        }}
-                                    </td>
-                                    <td>{crate::ux::when(host.state_at)}</td>
+                                    {columns.iter().map(|column| match column.as_str() {
+                                        "host" => view! {
+                                            <td><a href=href.clone()>{host.host_id.clone()}</a>
+                                                // D38: the team's latest note, before the reasons
+                                                <crate::team::NoteMark host_id=host.host_id.clone() />
+                                                " " <a class="muted small" href=map.clone() title="Show it on the Live view">"map"</a></td>
+                                        }.into_any(),
+                                        "why" => view! {
+                                            <td class="reasons">
+                                                {reasons.iter().map(|r| view! {
+                                                    <span class=format!("badge {}", r.tone()) title=r.what_to_do()>{r.label()}</span>
+                                                }).collect_view()}
+                                                {(!host.error.is_empty()).then(|| view! { <div class="muted small">{host.error.clone()}</div> })}
+                                                {(!host.assignment_error.is_empty()).then(|| view! { <div class="muted small">{host.assignment_error.clone()}</div> })}
+                                                {(!host.state_drift.is_empty()).then(|| view! { <div class="muted small">{format!("drift: {}", host.state_drift)}</div> })}
+                                            </td>
+                                        }.into_any(),
+                                        "state" => view! { <td>{badge(host_state(&host).to_string())}</td> }.into_any(),
+                                        "assignments" => view! {
+                                            <td>
+                                                {if host.assignments.is_empty() {
+                                                    view! { <span class="muted">"—"</span> }.into_any()
+                                                } else {
+                                                    host.assignments.iter().map(|a| {
+                                                        let href = format!("/hosts?assignment={}", js_sys::encode_uri_component(a));
+                                                        view! { <a class="assignment-link" href=href title="Hosts of this assignment">{a.clone()}</a> " " }
+                                                    }).collect_view().into_any()
+                                                }}
+                                            </td>
+                                        }.into_any(),
+                                        "report" => view! { <td>{crate::ux::when(host.state_at)}</td> }.into_any(),
+                                        "seen" => view! { <td>{crate::ux::when(host.last_seen)}</td> }.into_any(),
+                                        "labels" => view! { <td>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</td> }.into_any(),
+                                        other => {
+                                            let value = crate::columns::label_key(other)
+                                                .and_then(|k| host.labels.get(k).cloned())
+                                                .unwrap_or_default();
+                                            view! { <td>{value}</td> }.into_any()
+                                        }
+                                    }).collect_view()}
                                 </tr>
                             }
                         }).collect_view()}
                     </tbody>
                 </table>
-                <TableFoot shown=n total=total more=Callback::new(move |()| set_limit.update(|l| *l += 200)) />
+                <TableFoot shown=n total=total more=Callback::new(move |()| set_limit.update(|l| *l += crate::columns::page_size("attention", ATTENTION_PAGE))) />
             }.into_any()
         }}
         <p class="muted small">{move || shown.get().map(|r| humanize(r.key()))}</p>
     }
 }
+
+const ATTENTION_PAGE: usize = 200;
+
+/// D57: the Needs attention table's columns.
+const ATTENTION_COLUMNS: &[crate::columns::Column] = &[
+    crate::columns::Column {
+        id: "host",
+        label: "Host",
+        sort: None,
+        default: true,
+        fixed: true,
+    },
+    crate::pages::column("why", "Why", None, true),
+    crate::pages::column("state", "State", None, true),
+    crate::pages::column("assignments", "Assignments", None, true),
+    crate::pages::column("report", "Last report", None, true),
+    crate::pages::column("seen", "Last seen", None, false),
+    crate::pages::column("labels", "Labels", None, false),
+];
 
 /// Below a table showing part of a list: "Showing N of M" and a button for
 /// more (UX review A3 / B7: nothing is truncated silently).

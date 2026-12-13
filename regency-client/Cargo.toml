@@ -1,0 +1,16 @@
+[package]
+name = "regency-client"
+description = "regency API client types (prost, from api.proto): shared by the web client and regencyctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"

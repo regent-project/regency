@@ -4,16 +4,19 @@
 
 Required:
 
-- RabbitMQ 3.13 or newer (4.x recommended), **3 nodes or more**;
+- RabbitMQ 3.13 or newer (4.x recommended): **one node** works, **3 nodes
+  or more** for high availability;
 - plugins `rabbitmq_management` (used by `regencyctl init`) and
   `rabbitmq_stream`;
-- `cluster_partition_handling = pause_minority`;
+- on a cluster, `cluster_partition_handling = pause_minority`;
 - the stream port reachable by runners and api, and
   `stream.advertised_host` set to a name they resolve.
 
-`regencyctl init` creates the vhost, one user per service with least
-privilege, the exchanges and queues. Re-running it is safe; it also resets
-the service passwords to the configured values.
+`regencyctl init` creates the vhost (`[rabbitmq] vhost`), one user per
+service with least privilege, the exchanges and queues. Re-running it is
+safe; it also resets the service passwords to the configured values. On a
+broker you share with others, see
+[Using a RabbitMQ or CouchDB you already run](modes.md#using-a-rabbitmq-or-couchdb-you-already-run).
 
 For security level 2 and above, enable TLS on AMQP (5671), streams (5551)
 and the management API; at level 3, require client certificates
@@ -24,7 +27,8 @@ and the management API; at level 3, require client certificates
 
 Required:
 
-- CouchDB 3.x, **3 nodes or more** (`n = 3`);
+- CouchDB 3.x: **one node** works, **3 nodes or more** (`n = 3`) for high
+  availability;
 - an admin account for `regencyctl init`.
 
 `init` creates the databases, their security (readers per service) and the

@@ -71,6 +71,7 @@ fn run_now(session: Session, schedule: api::Schedule) {
             confirm_concurrent: false,
             confirm_paused: false,
             reason: String::new(),
+            waves: schedule.waves.clone().filter(|_| apply),
         };
         spawn_local(async move {
             match crate::team::run_now(session, request).await {
@@ -182,7 +183,7 @@ impl ScheduleForm {
 }
 
 /// `90`, `90s`, `15m`, `1h30m`, `1d` → seconds (> 0).
-fn parse_duration(text: &str) -> Result<u64, String> {
+pub fn parse_duration(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let invalid = || format!("interval `{text}`: e.g. 300, 15m, 1h30m, 1d");
     if let Ok(seconds) = text.parse::<u64>() {
@@ -216,7 +217,7 @@ fn parse_duration(text: &str) -> Result<u64, String> {
 }
 
 /// Seconds → `1h30m`, `15m`, `45s`, `1d`.
-fn format_duration(seconds: u64) -> String {
+pub fn format_duration(seconds: u64) -> String {
     if seconds == 0 {
         return "0s".into();
     }
@@ -392,11 +393,23 @@ pub fn Schedules() -> impl IntoView {
     }
 
     let form = RwSignal::new(None::<ScheduleForm>);
+    let waves = RwSignal::new(crate::waves::WavesForm::new());
     let save = move || {
         let Some(current) = form.get_untracked() else {
             return;
         };
-        match current.to_schedule() {
+        let apply = current.mode == api::Mode::Apply as i32;
+        let plan = if apply {
+            waves.get_untracked().to_plan()
+        } else {
+            Ok(None)
+        };
+        match current.to_schedule().and_then(|schedule| {
+            plan.map(|plan| api::Schedule {
+                waves: plan,
+                ..schedule
+            })
+        }) {
             Err(e) => message.set(Some((false, e))),
             Ok(schedule) => upsert(
                 session,
@@ -435,7 +448,10 @@ pub fn Schedules() -> impl IntoView {
         {message_view(message)}
         <div class="toolbar">
             <button class="primary"
-                on:click=move |_| form.set(Some(ScheduleForm::new(assignment_refs().first().cloned().unwrap_or_default())))>
+                on:click=move |_| {
+                    waves.set(crate::waves::WavesForm::new());
+                    form.set(Some(ScheduleForm::new(assignment_refs().first().cloned().unwrap_or_default())));
+                }>
                 "New Schedules"
             </button>
             <button on:click=move |_| reload()>"Refresh list"</button>
@@ -489,6 +505,9 @@ pub fn Schedules() -> impl IntoView {
                             on:input=edit(|f, v| f.timezone = v) />
                     </label>
                 </Show>
+                </Show>
+                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| f.mode == api::Mode::Apply as i32))>
+                    <crate::waves::WavesFields form=waves />
                 </Show>
                 <label>"Runner pool"
                     <input prop:value=read(|f| f.pool.clone()) placeholder="empty: each host's own pool"
@@ -561,7 +580,11 @@ pub fn Schedules() -> impl IntoView {
                                     <button on:click=move |_| set_enabled(toggle.clone(), !enabled)>
                                         {if enabled { "Disable" } else { "Enable" }}
                                     </button>
-                                    <button on:click=move |_| { message.set(None); form.set(Some(ScheduleForm::from_schedule(&to_edit))) }>"Edit"</button>
+                                    <button on:click=move |_| {
+                                        message.set(None);
+                                        waves.set(crate::waves::WavesForm::from_plan(to_edit.waves.as_ref()));
+                                        form.set(Some(ScheduleForm::from_schedule(&to_edit)))
+                                    }>"Edit"</button>
                                     <button on:click=move |_| {
                                         let schedule_id = to_delete.clone();
                                         crate::ux::confirm_then(
@@ -630,6 +653,7 @@ mod tests {
             author: "admin".into(),
             rev: "3-abc".into(),
             source: String::new(),
+            waves: None,
         };
         let form = ScheduleForm::from_schedule(&schedule);
         assert!(form.existing && form.cron);

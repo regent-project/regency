@@ -20,6 +20,20 @@ pub const SOURCE: &str = "source";
 pub const ENGINE: &str = "engine";
 /// Keys a user label cannot use.
 pub const RESERVED: [&str; 3] = [HOST, SOURCE, ENGINE];
+/// D58: prefixes of the labels collected from workload managers (Slurm,
+/// PBS, Kubernetes); users cannot set them.
+pub const COLLECTED_PREFIXES: [&str; 3] = ["slurm_", "pbs_", "k8s_"];
+/// D58: separator of a collected label's values in a flat label map
+/// (`slurm_state=idle,drain`); split again by [`HostLabels::new`].
+pub const VALUES_SEPARATOR: char = ',';
+/// D58: what a collected state key reads once its source is not read any
+/// more (matches neither `idle` nor `drain`).
+pub const STALE: &str = "stale";
+
+/// D58: a key collected from a workload manager.
+pub fn is_collected(key: &str) -> bool {
+    COLLECTED_PREFIXES.iter().any(|p| key.starts_with(p))
+}
 
 /// `[a-zA-Z_][a-zA-Z0-9_]*` (as in Loki/Prometheus).
 pub fn valid_key(key: &str) -> bool {
@@ -40,6 +54,12 @@ pub fn check_user_labels(labels: &BTreeMap<String, String>) -> Result<(), String
         }
         if RESERVED.contains(&key.as_str()) {
             return Err(format!("label {key:?} is built in (set by regency)"));
+        }
+        if is_collected(key) {
+            return Err(format!(
+                "label {key:?}: the prefixes {} are collected from workload managers (D58)",
+                COLLECTED_PREFIXES.join(", ")
+            ));
         }
     }
     Ok(())
@@ -62,7 +82,17 @@ impl HostLabels {
         let mut map: BTreeMap<String, BTreeSet<String>> = labels
             .iter()
             .filter(|(k, _)| !RESERVED.contains(&k.as_str()))
-            .map(|(k, v)| (k.clone(), BTreeSet::from([v.clone()])))
+            .map(|(k, v)| {
+                let values = if is_collected(k) {
+                    v.split(VALUES_SEPARATOR)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                } else {
+                    BTreeSet::from([v.clone()])
+                };
+                (k.clone(), values)
+            })
             .collect();
         map.insert(HOST.to_string(), BTreeSet::from([host_id.to_string()]));
         map.insert(

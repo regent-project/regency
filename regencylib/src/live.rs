@@ -13,9 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use futures::StreamExt;
 use protobuf::{Parse, Serialize};
-use rabbitmq_stream_client::types::{Message, OffsetSpecification};
+use rabbitmq_stream_client::types::Message;
 use rabbitmq_stream_client::{NoDedup, Producer};
 use regent_sdk::hosts::live::{LiveSink, LiveUpdate, RunLog};
 use regent_sdk::proto::ReportLiveRequest;
@@ -326,57 +325,18 @@ pub async fn follow(
     lookback: Duration,
     cancel: CancellationToken,
     on_ready: impl Fn(bool),
-    mut on_batch: impl FnMut(&[u8]),
+    on_batch: impl FnMut(&[u8]),
 ) {
-    let mut delay = Duration::from_millis(500);
-    while !cancel.is_cancelled() {
-        let subscribed = async {
-            let environment = environment(&config, &secrets).await?;
-            let start = chrono::Utc::now().timestamp_millis() - lookback.as_millis() as i64;
-            environment
-                .consumer()
-                .offset(OffsetSpecification::Timestamp(start))
-                .build(STREAM_LIVE)
-                .await
-                .map_err(|e| ControlError::Stream(e.to_string()))
-        }
-        .await;
-        let mut consumer = match subscribed {
-            Ok(consumer) => consumer,
-            Err(e) => {
-                on_ready(false);
-                warn!(error = %e, retry_in_ms = delay.as_millis() as u64, "cannot follow regency.live");
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(Duration::from_secs(30));
-                continue;
-            }
-        };
-        info!(lookback_sec = lookback.as_secs(), "following regency.live");
-        on_ready(true);
-        delay = Duration::from_millis(500);
-        loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return,
-                next = consumer.next() => next,
-            };
-            match next {
-                Some(Ok(delivery)) => {
-                    if let Some(data) = delivery.message().data() {
-                        on_batch(data);
-                    }
-                }
-                Some(Err(e)) => warn!(error = %e, "regency.live delivery error"),
-                None => {
-                    warn!("regency.live consumer ended, resubscribing");
-                    on_ready(false);
-                    break;
-                }
-            }
-        }
-    }
+    crate::control::follow_stream(
+        STREAM_LIVE,
+        config,
+        secrets,
+        lookback,
+        cancel,
+        on_ready,
+        on_batch,
+    )
+    .await
 }
 
 /// The `run_log_max_bytes` setting (D24) and, D34, `repl_output_max_bytes`,

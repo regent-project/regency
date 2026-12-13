@@ -16,6 +16,12 @@ pub const MFA_REQUIRED_KEY: &str = "mfa_required";
 pub const GROUP_MAPPINGS_KEY: &str = "group_mappings";
 pub const KEEP_UNMAPPED_GROUPS_KEY: &str = "keep_unmapped_groups";
 pub const AUTOSIGN_KEY: &str = "autosign_hosts";
+/// D53: WebAuthn relying party (the domain users reach the web client at);
+/// empty = security keys cannot be used.
+pub const WEBAUTHN_RP_ID_KEY: &str = "webauthn_rp_id";
+/// D53: the web client's origins (`https://regency.example.com`), within
+/// the relying party's domain.
+pub const WEBAUTHN_ORIGINS_KEY: &str = "webauthn_origins";
 
 pub const DEFAULT_LOCKOUT_FAILURES: u64 = 10;
 pub const DEFAULT_LOCKOUT_MINUTES: u64 = 15;
@@ -23,7 +29,13 @@ pub const DEFAULT_LOCKOUT_MINUTES: u64 = 15;
 pub const PASSWORD_HISTORY_MAX: usize = 24;
 
 /// Cedar actions a read-only API token may use.
-pub const READ_ACTIONS: [&str; 4] = ["read", "activity.read", "audit.read", "repl.read_raw"];
+pub const READ_ACTIONS: [&str; 5] = [
+    "read",
+    "activity.read",
+    "audit.read",
+    "repl.read_raw",
+    "evidence.export",
+];
 
 /// D54: what kind of actor a principal is, set by admins on service
 /// accounts (users are always `human`); Cedar's `principal.kind`.
@@ -100,6 +112,9 @@ pub struct IdentitySettings {
     /// Host id patterns (`*`, `?`) whose self-signed certificates are
     /// approved without an admin (D13 pinning, security level 1 at most).
     pub autosign: Vec<String>,
+    /// D53
+    pub webauthn_rp_id: String,
+    pub webauthn_origins: Vec<String>,
 }
 
 impl Default for IdentitySettings {
@@ -137,6 +152,17 @@ impl IdentitySettings {
             autosign: doc
                 .values
                 .get(AUTOSIGN_KEY)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            webauthn_rp_id: doc
+                .values
+                .get(WEBAUTHN_RP_ID_KEY)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            webauthn_origins: doc
+                .values
+                .get(WEBAUTHN_ORIGINS_KEY)
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default(),
         }
@@ -234,9 +260,65 @@ pub fn validate(key: &str, value: &Value) -> Option<Result<Value, String>> {
                 }
                 serde_json::to_value(clean).map_err(|e| e.to_string())
             }),
+        WEBAUTHN_RP_ID_KEY => value
+            .as_str()
+            .map(|id| id.trim().to_lowercase())
+            .filter(|id| id.is_empty() || valid_domain(id))
+            .map(Value::from)
+            .ok_or_else(|| {
+                format!("{key} is a domain name without scheme or port (e.g. regency.example.com), or empty")
+            }),
+        WEBAUTHN_ORIGINS_KEY => serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|e| format!("{key} is a list of origins: {e}"))
+            .and_then(|origins| {
+                let mut clean = Vec::new();
+                for origin in origins.iter().map(|o| o.trim().trim_end_matches('/')) {
+                    if origin.is_empty() {
+                        continue;
+                    }
+                    if origin_host(origin).is_none() {
+                        return Err(format!(
+                            "{key}: {origin} is not an origin (https://name[:port], or http://localhost[:port])"
+                        ));
+                    }
+                    clean.push(origin.to_string());
+                }
+                Ok(Value::from(clean))
+            }),
         _ => return None,
     };
     Some(checked)
+}
+
+fn valid_domain(name: &str) -> bool {
+    !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+}
+
+/// The host of a WebAuthn origin: `https://` (any domain) or `http://` for
+/// `localhost` only, an optional port, nothing after it.
+pub fn origin_host(origin: &str) -> Option<&str> {
+    let (secure, rest) = if let Some(rest) = origin.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        (false, origin.strip_prefix("http://")?)
+    };
+    let host = match rest.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        Some(_) => return None,
+        None => rest,
+    };
+    (valid_domain(host) && (secure || host == "localhost")).then_some(host)
+}
+
+/// D53: whether `origin` may use credentials of relying party `rp_id`
+/// (the same domain or a subdomain of it).
+pub fn origin_in_rp(origin: &str, rp_id: &str) -> bool {
+    origin_host(origin).is_some_and(|host| host == rp_id || host.ends_with(&format!(".{rp_id}")))
 }
 
 /// `*` = any run of characters, `?` = one character; the whole text.
@@ -274,6 +356,49 @@ pub fn push_history(history: &[String], current: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webauthn_settings_are_checked() {
+        let ok = |key: &str, value: Value| validate(key, &value).unwrap();
+        assert_eq!(
+            ok(WEBAUTHN_RP_ID_KEY, Value::from(" Regency.Example.com ")).unwrap(),
+            "regency.example.com"
+        );
+        assert!(
+            ok(
+                WEBAUTHN_RP_ID_KEY,
+                Value::from("https://regency.example.com")
+            )
+            .is_err()
+        );
+        assert!(ok(WEBAUTHN_RP_ID_KEY, Value::from("regency.example.com:443")).is_err());
+        assert_eq!(ok(WEBAUTHN_RP_ID_KEY, Value::from("")).unwrap(), "");
+        assert_eq!(
+            ok(
+                WEBAUTHN_ORIGINS_KEY,
+                serde_json::json!(["https://regency.example.com/", "http://localhost:8080"])
+            )
+            .unwrap(),
+            serde_json::json!(["https://regency.example.com", "http://localhost:8080"])
+        );
+        assert!(
+            ok(
+                WEBAUTHN_ORIGINS_KEY,
+                serde_json::json!(["http://regency.example.com"])
+            )
+            .is_err()
+        );
+        assert!(
+            ok(
+                WEBAUTHN_ORIGINS_KEY,
+                serde_json::json!(["https://a.example.com/path"])
+            )
+            .is_err()
+        );
+        assert!(origin_in_rp("https://ops.example.com:8443", "example.com"));
+        assert!(origin_in_rp("https://example.com", "example.com"));
+        assert!(!origin_in_rp("https://badexample.com", "example.com"));
+    }
 
     fn settings(values: Value) -> IdentitySettings {
         let doc: SettingsDoc =

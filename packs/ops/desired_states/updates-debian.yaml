@@ -1,0 +1,21 @@
+# OPS baseline: automatic security updates with unattended-upgrades (Debian, Ubuntu).
+Attributes:
+  - Name: ops-updates-package
+    Become: !Sudo
+    Detail: !Apt
+      Package: unattended-upgrades
+      State: Present
+  - Name: ops-updates-package-lists
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/apt/apt.conf.d/20auto-upgrades
+      State: !Present
+        Create: true
+      Line: !Raw "APT::Periodic::Update-Package-Lists \"1\";"
+  - Name: ops-updates-unattended-upgrade
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/apt/apt.conf.d/20auto-upgrades
+      State: !Present
+        Create: true
+      Line: !Raw "APT::Periodic::Unattended-Upgrade \"1\";"

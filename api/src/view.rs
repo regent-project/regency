@@ -17,7 +17,7 @@ use regencylib::model::{
     DB_SETTINGS, DB_STATE, DB_USERS, HostDef, HostDoc, HostPause, JobDoc, PolicyDoc, Preferences,
     ProfileDoc, SourceHeadDoc, UserDoc, jobs_db, month_offset,
 };
-use regencylib::policy::Authorizer;
+use regencylib::policy::{Authorizer, Principal};
 use regencylib::selector::{DefaultPools, HostSelector, conflicting_hosts, resolve};
 use regencylib::telemetry::Health;
 use tokio::sync::broadcast;
@@ -58,8 +58,12 @@ pub struct View {
     catalog: RwLock<Catalog>,
     catalog_version: AtomicU64,
     users: RwLock<HashMap<String, UserDoc>>,
+    /// D53: by SCIM id
+    scim_groups: RwLock<HashMap<String, regencylib::model::ScimGroupDoc>>,
     /// D36: by principal (`User::"alice"`)
     profiles: RwLock<HashMap<String, Preferences>>,
+    /// D60: by doc id (`session:{principal}:{id}`)
+    sessions: RwLock<HashMap<String, regencylib::model::SessionDoc>>,
     policies: RwLock<HashMap<String, PolicyDoc>>,
     /// D21 instance statuses, by doc id.
     instances: RwLock<std::collections::BTreeMap<String, regencylib::central::InstanceStatus>>,
@@ -101,7 +105,9 @@ impl View {
             catalog: RwLock::default(),
             catalog_version: AtomicU64::new(0),
             users: RwLock::default(),
+            scim_groups: RwLock::default(),
             profiles: RwLock::default(),
+            sessions: RwLock::default(),
             policies: RwLock::default(),
             instances: RwLock::default(),
             authorizer: RwLock::new(Authorizer::new(&[], Some(bootstrap_admin.clone()))),
@@ -142,6 +148,17 @@ impl View {
                 .await;
             });
         }
+        // D58: collected state keys go stale with time, not with a change
+        let (view, stop) = (self.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tick.tick() => view.refresh_collected(),
+                }
+            }
+        });
         // jobs: current and previous month, re-evaluated every minute
         let (view, cancel) = (self.clone(), cancel.clone());
         tokio::spawn(async move {
@@ -246,6 +263,26 @@ impl View {
                 catalog.dirty = true;
             }
             DB_USERS => {
+                if change.id.starts_with("session:") {
+                    let mut sessions = self.sessions.write().expect("sessions");
+                    sessions.remove(&change.id);
+                    if !change.deleted
+                        && let Some(session) = parse::<regencylib::model::SessionDoc>(&change)
+                    {
+                        sessions.insert(change.id.clone(), session);
+                    }
+                    return;
+                }
+                if let Some(id) = change.id.strip_prefix("scim_group:") {
+                    let mut groups = self.scim_groups.write().expect("scim groups");
+                    groups.remove(id);
+                    if !change.deleted
+                        && let Some(group) = parse::<regencylib::model::ScimGroupDoc>(&change)
+                    {
+                        groups.insert(id.to_string(), group);
+                    }
+                    return;
+                }
                 if let Some(principal) = change.id.strip_prefix("profile:") {
                     let mut profiles = self.profiles.write().expect("profiles");
                     profiles.remove(principal);
@@ -317,6 +354,23 @@ impl View {
         }
     }
 
+    /// D58: merges collected labels again when the catalog has some (their
+    /// state keys read `stale` once their source is not read any more).
+    fn refresh_collected(&self) {
+        {
+            let mut catalog = self.catalog.write().expect("catalog");
+            if !catalog
+                .items
+                .values()
+                .any(|i| matches!(i.body, CatalogBody::CollectorStatus(_)))
+            {
+                return;
+            }
+            catalog.dirty = true;
+        }
+        self.batch_applied(DB_CATALOG);
+    }
+
     /// After a batch of changes of `db`: rebuild what derives from it.
     fn batch_applied(&self, db: &str) {
         if db != DB_CATALOG {
@@ -327,14 +381,9 @@ impl View {
             return;
         }
         catalog.dirty = false;
-        catalog.hostdefs = catalog
-            .items
-            .values()
-            .filter_map(|i| match &i.body {
-                CatalogBody::Hostdef(d) => Some(d.clone()),
-                _ => None,
-            })
-            .collect();
+        // D58: with the labels workload managers give them, as of now
+        catalog.hostdefs =
+            regencylib::wlm::hostdefs(catalog.items.values(), chrono::Utc::now().timestamp());
         catalog.assignment_defs = catalog
             .items
             .values()
@@ -387,6 +436,38 @@ impl View {
         self.settings.read().expect("settings").require_ticket()
     }
 
+    /// D60
+    pub fn session_revoked(&self, principal: &str, id: &str) -> bool {
+        self.sessions
+            .read()
+            .expect("sessions")
+            .get(&regencylib::model::session_doc_id(principal, id))
+            .is_some_and(|s| s.revoked_at.is_some())
+    }
+
+    /// D60: the principal's sessions still open, newest first.
+    pub fn sessions_of(&self, principal: &str, now: i64) -> Vec<regencylib::model::SessionDoc> {
+        let after = Principal::parse(principal)
+            .and_then(|p| self.user(&p.name))
+            .and_then(|u| u.sessions_after)
+            .unwrap_or(0);
+        let mut open: Vec<_> = self
+            .sessions
+            .read()
+            .expect("sessions")
+            .values()
+            .filter(|s| {
+                s.principal == principal
+                    && s.revoked_at.is_none()
+                    && s.expires_at > now
+                    && s.created_at >= after
+            })
+            .cloned()
+            .collect();
+        open.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        open
+    }
+
     pub fn user(&self, name: &str) -> Option<UserDoc> {
         self.users.read().expect("users").get(name).cloned()
     }
@@ -398,6 +479,49 @@ impl View {
             .get(principal)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn scim_groups(&self) -> Vec<regencylib::model::ScimGroupDoc> {
+        let mut groups: Vec<_> = self
+            .scim_groups
+            .read()
+            .expect("scim groups")
+            .values()
+            .cloned()
+            .collect();
+        groups.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        groups
+    }
+
+    pub fn scim_group(&self, id: &str) -> Option<regencylib::model::ScimGroupDoc> {
+        self.scim_groups
+            .read()
+            .expect("scim groups")
+            .get(id)
+            .cloned()
+    }
+
+    pub fn user_by_scim_id(&self, id: &str) -> Option<UserDoc> {
+        self.users
+            .read()
+            .expect("users")
+            .values()
+            .find(|u| u.scim.as_ref().is_some_and(|link| link.id == id))
+            .cloned()
+    }
+
+    /// D53: names of the SCIM groups `user` is a member of.
+    pub fn scim_group_names(&self, user: &UserDoc) -> Vec<String> {
+        let Some(link) = &user.scim else {
+            return Vec::new();
+        };
+        self.scim_groups
+            .read()
+            .expect("scim groups")
+            .values()
+            .filter(|g| g.members.contains(&link.id))
+            .map(|g| g.display_name.clone())
+            .collect()
     }
 
     pub fn users(&self) -> Vec<UserDoc> {

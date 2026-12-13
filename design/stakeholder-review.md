@@ -485,6 +485,39 @@ not decisions.
   ground. Blocked by TODO-15 (regops receiving assignments, offline
   tolerance); enrollment at install time is partly covered (D13 enrollment
   tokens, D39 autosign).
+- **Cloud engineer (AWS / GCP / Azure estate)** (added 2026-12-12).
+  Thinks in cloud primitives — IaC (Terraform / Pulumi / Crossplane), cloud
+  APIs, tags, IAM, VPC topology, autoscaling, managed services, cost — and
+  overlaps DevOps on GitOps and SRE on scale/audit. Today regency reaches
+  cloud VMs only as SSH hosts, with cloud secrets integrations (AWS Secrets
+  Manager, GCP Secret Manager in `regent-sdk/src/secrets/remote/`).
+  - **Boundary: provisioning vs configuration.** Terraform & co. own the
+    cloud resources; regency configures what runs on the VMs. Both claim
+    "GitOps for infrastructure", so the split must be stated explicitly —
+    otherwise cloud engineers read regency as a competitor to their IaC.
+    Gap: a "regency vs Terraform" boundary page in the book.
+  - **Gap: cloud inventory → labels.** Cloud tags (`Environment=prod`,
+    `Team=payments`) should become host labels automatically, like
+    Kubernetes node labels; today labels come from Git / API / workload
+    managers only, so selectors cannot track dynamic cloud fleets and the
+    map misrepresents what exists.
+  - **Gap: ephemeral hosts.** Autoscaled VMs churn in minutes; continuous
+    Assess/Apply on them is noise. Either image-baked config (golden AMI +
+    cloud-init) with Assess-only, or explicit lifecycle — enrollment on
+    boot (D13 tokens), decommission and certificate cleanup on termination.
+    Not handled today.
+  - **Conflict with the self-hosted stack:** their default answer to the
+    RabbitMQ + CouchDB quorum clusters is managed services (Amazon MQ,
+    Cloud SQL / CosmosDB…) — the same tension as 2.7, from the
+    managed-services side, and their answer to the sysadmin's "no cluster
+    to babysit" (2.3).
+  - **Immutable vs mutable:** they lean rebuild-don't-patch (golden images),
+    which sits next to Apply-on-running-host and the raw REPL (2.5).
+  - Explicitly out of scope, and say so: provisioning, cloud security groups /
+    VPC, cost visibility — that is the IaC tool's job.
+  - Fit: **hybrid and multi-cloud estates** ("bare-metal, cloud VMs, or a
+    mix", README). Pure-cloud estates are better served by cloud-native
+    tooling (SSM, baked AMIs, cloud Config).
 - **Platform engineer (internal developer platform).** Offers "app teams
   own their hosts' desired states" as a service; Cedar on sources and
   assignments already scopes by team. Gaps: a per-team view of the fleet,
@@ -519,11 +552,13 @@ not decisions.
 
 ### What it changes for the review
 
-Five audiences would move priorities: the security / compliance engineer
+Six audiences would move priorities: the security / compliance engineer
 (baseline content, evidence export), the HPC / GPU engineer (drain-aware
 Apply waves: raises TODO-11), the edge fleet operator (raises TODO-15),
-platform / application teams (per-team scoping, TODO-10), and the MSP
-(multi-tenancy: a decision to record before anyone promises it).
+platform / application teams (per-team scoping, TODO-10), the MSP
+(multi-tenancy: a decision to record before anyone promises it), and the
+cloud engineer (cloud inventory → labels as a new source kind, plus the
+"regency vs Terraform" boundary doc; added 2026-12-12).
 
 ### Market gaps
 

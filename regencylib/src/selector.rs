@@ -99,12 +99,10 @@ impl HostSelector {
 pub fn host_labels(host_id: &str, defs: &[&HostDef]) -> HostLabels {
     let labels: BTreeMap<String, String> = defs.iter().flat_map(|d| d.labels.clone()).collect();
     let engine = defs.first().map_or(EngineKind::Embedded, |d| d.engine);
-    HostLabels::new(
-        host_id,
-        defs.iter().map(|d| d.source_id.as_str()),
-        engine.as_str(),
-        &labels,
-    )
+    let sources = defs.iter().flat_map(|d| {
+        std::iter::once(d.source_id.as_str()).chain(d.collected_sources.iter().map(String::as_str))
+    });
+    HostLabels::new(host_id, sources, engine.as_str(), &labels)
 }
 
 /// The assignments (`{source_id}/{name}`) whose selector matches `labels`.
@@ -266,6 +264,7 @@ mod tests {
                 .collect(),
             pool: None,
             engine: EngineKind::Embedded,
+            collected_sources: Vec::new(),
         }
     }
 
@@ -276,6 +275,7 @@ mod tests {
             selector: LabelSelector::parse(selector).unwrap(),
             priority: 0,
             desired_states: vec!["s/x".into()],
+            exclude: Vec::new(),
         }
     }
 

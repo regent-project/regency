@@ -22,7 +22,7 @@ for manifest in */Cargo.toml; do
     fi
 done
 if ! grep -q "^name = \"regencylib\"" Cargo.lock || ! awk -v v="$version" '
-        /^name = "(api|recorder|agent-gateway|frontend|regencylib|runner|scheduler|sourcesync|notifier|regencyctl|regency-aio)"$/ {n=1; next}
+        /^name = "(api|recorder|agent-gateway|frontend|regencylib|regency-client|runner|scheduler|sourcesync|notifier|regencyctl|regency-aio)"$/ {n=1; next}
         n && /^version/ {if ($3 != "\"" v "\"") bad=1; n=0}
         END {exit bad}' Cargo.lock; then
     echo "Cargo.lock is not at $version: run cargo update -w"; fail=1

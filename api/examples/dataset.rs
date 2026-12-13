@@ -386,6 +386,8 @@ fn doc_id(body: &CatalogBody) -> String {
         CatalogBody::DesiredState(e) => format!("desired_state:{}:{}", e.source_id, e.name),
         CatalogBody::Assignment(a) => format!("assignment:{}:{}", a.source_id, a.name),
         CatalogBody::SourceRevision(r) => format!("source_revision:{}", r.source_id),
+        CatalogBody::Labels(l) => format!("labels:{}:{}", l.source_id, l.host_id),
+        CatalogBody::CollectorStatus(c) => format!("collector:{}", c.source_id),
     }
 }
 
@@ -621,6 +623,7 @@ async fn main() -> anyhow::Result<()> {
         poll_interval_sec: 300,
         credentials: None,
         sync: Default::default(),
+        collector: None,
     })];
     for (name, yaml) in [
         ("baseline", BASELINE),
@@ -644,6 +647,7 @@ async fn main() -> anyhow::Result<()> {
             selector: LabelSelector::parse(selector).map_err(anyhow::Error::msg)?,
             priority: *priority,
             desired_states: states.iter().map(|s| format!("{SOURCE}/{s}")).collect(),
+            exclude: Vec::new(),
         }));
     }
     for host in &hosts {
@@ -654,6 +658,7 @@ async fn main() -> anyhow::Result<()> {
             labels: host.labels.clone(),
             pool: host.pool.filter(|_| !args.single_pool).map(str::to_string),
             engine: host.engine,
+            collected_sources: Vec::new(),
         }));
     }
     if let Some((source, repo)) = &args.ansible {
@@ -929,6 +934,7 @@ async fn ensure_git_source(
             poll_interval_sec: 60,
             credentials: None,
             sync: Default::default(),
+            collector: None,
         }),
         revision: VERSION.into(),
     };

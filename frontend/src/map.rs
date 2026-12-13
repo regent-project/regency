@@ -2439,6 +2439,7 @@ pub fn Map() -> impl IntoView {
         // the flow: ~30 frames a second, none when the user asks for
         // reduced motion
         let mut last_flow = f64::MIN;
+        let mut flow_was_on = true;
         let still = web_sys::window()
             .and_then(|w| {
                 w.match_media("(prefers-reduced-motion: reduce)")
@@ -2471,7 +2472,15 @@ pub fn Map() -> impl IntoView {
                 hosts_canvas.set_width(bw);
                 hosts_canvas.set_height(bh);
             }
-            let flow_canvas = flow_ref.get_untracked().filter(|_| !still);
+            let flow_on = !still && crate::prefs::map_drawing().flow;
+            if !flow_on
+                && flow_was_on
+                && let Some(c) = flow_ref.get_untracked()
+            {
+                c.set_width(c.width());
+            }
+            flow_was_on = flow_on;
+            let flow_canvas = flow_ref.get_untracked().filter(|_| flow_on);
             let mut flow_resized = false;
             if let Some(c) = &flow_canvas
                 && (c.width() != bw || c.height() != bh)
@@ -2634,6 +2643,7 @@ pub fn Map() -> impl IntoView {
     // Assess / Apply from a group card, after confirmation: every host
     // runs its own effective desired state (D23), nothing to choose
     let pending = RwSignal::new(None::<PendingRun>);
+    let waves = RwSignal::new(crate::waves::WavesForm::new());
     let message = RwSignal::new(None::<String>);
     let edit = GraphEdit {
         catalog,
@@ -2715,6 +2725,17 @@ pub fn Map() -> impl IntoView {
         let Some(run) = pending.get_untracked() else {
             return;
         };
+        let plan = if run.job == api::Mode::Apply {
+            match waves.get_untracked().to_plan() {
+                Ok(plan) => plan,
+                Err(e) => {
+                    crate::ux::toast_error(e);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         pending.set(None);
         let id = command_id("run");
         let status =
@@ -2742,6 +2763,7 @@ pub fn Map() -> impl IntoView {
                 confirm_concurrent: false,
                 confirm_paused: false,
                 reason: String::new(),
+                waves: plan,
             };
             let kept_id = request.command_id.clone();
             let result = match crate::team::run_now(session, request).await {
@@ -2957,6 +2979,62 @@ pub fn Map() -> impl IntoView {
         center.set(None);
         fitted.set(None);
     };
+    // D57: a map opened without a query opens as the user's default (unless
+    // a default saved view takes it, crate::team::SavedViews)
+    let opened_bare = leptos_router::hooks::use_location()
+        .search
+        .get_untracked()
+        .is_empty();
+    let defaults_applied = StoredValue::new(!opened_bare);
+    Effect::new(move |_| {
+        if defaults_applied.get_value() || !crate::prefs::loaded() {
+            return;
+        }
+        defaults_applied.set_value(true);
+        if crate::team::default_view("map").is_some() {
+            return;
+        }
+        let Some(prefs) = crate::prefs::read(|p| p.map.clone()).flatten() else {
+            return;
+        };
+        if !prefs.display.is_empty() {
+            let by_labels = prefs.display == "labels";
+            let keys = prefs.label_keys.clone();
+            set_display(Box::new(move |d: &mut Display| {
+                d.by_labels = by_labels;
+                if by_labels {
+                    d.keys = keys;
+                }
+            }));
+        }
+        let links = match prefs.links.as_str() {
+            "per_host" => Some(Links::PerHost),
+            "grouped" => Some(Links::Grouped),
+            _ => None,
+        };
+        if let Some(links) = links
+            && links_mode.get_untracked() != links
+        {
+            opened.set(BTreeSet::new());
+            links_mode.set(links);
+        }
+    });
+    let make_default = move |_| {
+        let (by_labels, keys) = display.with_untracked(|d| (d.by_labels, d.keys.clone()));
+        let links = links_mode.get_untracked();
+        crate::prefs::change(session, move |p| {
+            let mut map = p.map.clone().unwrap_or_default();
+            map.display = if by_labels { "labels" } else { "assignments" }.to_string();
+            map.label_keys = if by_labels { keys } else { Vec::new() };
+            map.links = match links {
+                Links::Grouped => "grouped",
+                Links::PerHost => "per_host",
+            }
+            .to_string();
+            p.map = Some(map);
+        });
+        crate::ux::toast("The map opens like this from now on (Profile → Display to reset)");
+    };
     // D43: the view and the URL follow each other (a saved view or back /
     // forward sets the view; the view changing replaces the URL)
     let query = use_query_map();
@@ -3077,6 +3155,8 @@ pub fn Map() -> impl IntoView {
                         </datalist>
                     </form>
                     <crate::team::SavedViews page="map" path="/" />
+                    <button class="small" title="Open the map with this display, label keys and links (kept in your profile)"
+                        on:click=make_default>"Make default"</button>
                     <select title="Show hosts by assignment (the graph) or in boxes by label values"
                         on:change=move |ev| {
                             let by_labels = event_target_value(&ev) == "labels";
@@ -3790,6 +3870,7 @@ pub fn Map() -> impl IntoView {
                                 GroupTarget::Assignment(_, selector) => view! { <p class="muted">{format!("Selects {}.", describe_selector(selector))}</p> },
                             }}
                             {reach.then(|| view! { <p class="apply-warning">"Apply changes the hosts to match their desired state."</p> })}
+                            {reach.then(|| view! { <crate::waves::WavesFields form=waves /> })}
                             <div class="actions">
                                 <button type="button" on:click=move |_| pending.set(None)>"Cancel"</button>
                                 <button class="primary" class:apply=reach type="submit">{job_label(run.job as i32)}</button>
@@ -3854,7 +3935,7 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
             {(!host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Flag"</dt><dd>"certificate pending"</dd> })}
             <dt>"Last report"</dt><dd>{crate::ux::when(host.state_at)}</dd>
             <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
-            <dt>"Labels"</dt><dd>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</dd>
+            {crate::pages::label_lines(&host.labels)}
         </dl>
         {(!host.error.is_empty()).then(|| view! { <p class="error">{host.error.clone()}</p> })}
     }

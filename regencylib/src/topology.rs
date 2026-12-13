@@ -31,12 +31,15 @@ pub const Q_DEAD_PARKED: &str = "regency.dead.parked";
 pub const STREAM_CONTROL: &str = "regency.control";
 /// Live view of running jobs (D24): batches of regent-sdk `LiveUpdate`s.
 pub const STREAM_LIVE: &str = "regency.live";
+/// D60: sign-in events shared by every api replica (lockout, wrong second
+/// factors, used TOTP steps).
+pub const STREAM_AUTH: &str = "regency.auth";
 
 pub const DEAD_KEY_TASK: &str = "task";
 pub const DEAD_KEY_PARKED: &str = "parked";
 
 /// Command kinds handled by recorder (D10).
-pub const RECORDER_COMMAND_KEYS: [&str; 12] = [
+pub const RECORDER_COMMAND_KEYS: [&str; 13] = [
     "schedule.*",
     "settings.*",
     "host.*",
@@ -51,6 +54,8 @@ pub const RECORDER_COMMAND_KEYS: [&str; 12] = [
     "view.*",
     "subscription.*",
     "approval.*",
+    // D59
+    "rollout.*",
 ];
 
 /// Tunables of the topology.
@@ -75,6 +80,10 @@ pub struct TopologyConfig {
     /// `regency.live` size bound, bytes (D24).
     #[serde(default = "default_live_max_bytes")]
     pub live_max_bytes: u64,
+    /// `regency.auth` retention, seconds (D60; api replicas read it back
+    /// that far at start).
+    #[serde(default = "default_auth_max_age")]
+    pub auth_max_age_sec: u64,
 }
 
 fn default_partitions() -> u32 {
@@ -95,6 +104,9 @@ fn default_live_max_age() -> u64 {
 fn default_live_max_bytes() -> u64 {
     2_000_000_000
 }
+fn default_auth_max_age() -> u64 {
+    86_400
+}
 
 impl Default for TopologyConfig {
     fn default() -> Self {
@@ -105,6 +117,7 @@ impl Default for TopologyConfig {
             control_max_age_sec: default_control_max_age(),
             live_max_age_sec: default_live_max_age(),
             live_max_bytes: default_live_max_bytes(),
+            auth_max_age_sec: default_auth_max_age(),
         }
     }
 }
@@ -363,6 +376,28 @@ pub async fn declare_control_stream(
                     "x-max-age",
                     string(&format!("{}s", config.control_max_age_sec)),
                 ),
+            ]),
+        )
+        .await
+        .map(|_| ())
+}
+
+/// The replicated stream `regency.auth` (D60): small events, a day kept.
+pub async fn declare_auth_stream(channel: &Channel, config: &TopologyConfig) -> lapin::Result<()> {
+    channel
+        .queue_declare(
+            s(STREAM_AUTH),
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            table(&[
+                ("x-queue-type", string("stream")),
+                (
+                    "x-max-age",
+                    string(&format!("{}s", config.auth_max_age_sec)),
+                ),
+                ("x-stream-max-segment-size-bytes", long(10_000_000)),
             ]),
         )
         .await

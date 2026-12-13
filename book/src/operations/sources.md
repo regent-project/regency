@@ -76,7 +76,12 @@ DesiredStates:                # base first, the last wins
   - nginx
   - nginx-prod                # or other-source/name
 # DesiredState: nginx        # shorthand for a single state
+Exclude:                      # rules waived on these hosts (optional)
+  - Rule: nginx-server-tokens
+    Reason: kept for the load balancer's health check, CHG-1234
 ```
+
+See [Compliance](../operations/compliance.md#waivers) for waivers.
 
 An assignment with the same `Priority` and name as another source's
 cannot be ordered against it: it is reported as an error and not synced

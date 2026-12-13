@@ -4,8 +4,11 @@
 //! repository against the catalog and publishes `catalog.upsert` /
 //! `catalog.delete` commands (recorder writes them). D50: with the source's
 //! `sync` on, also its `schedules/` and `policies/` (`schedule.*`,
-//! `policy.*`), followed in their databases to diff them.
+//! `policy.*`), followed in their databases to diff them. D58: it also
+//! reads its `slurm` / `pbs` / `kubernetes` sources (`collect`) and
+//! publishes the labels they give hosts (`catalog.labels`).
 
+mod collect;
 mod git;
 mod parse;
 
@@ -103,6 +106,41 @@ impl Catalog {
             .collect()
     }
 
+    /// D58: sources read from a workload manager.
+    fn collecting_sources(&self) -> Vec<SourceDef> {
+        self.0
+            .read()
+            .expect("catalog")
+            .values()
+            .filter_map(|i| match &i.body {
+                CatalogBody::Source(s) if s.kind.collects() => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// D58: every defined host with the node name it asks for
+    /// (`wlm_node`), and a source's stored last read.
+    fn hosts_and_read_at(&self, source_id: &str) -> (Vec<(String, Option<String>)>, i64) {
+        let items = self.0.read().expect("catalog");
+        let mut hosts: std::collections::BTreeMap<String, Option<String>> = Default::default();
+        let mut read_at = 0;
+        for item in items.values() {
+            match &item.body {
+                CatalogBody::Hostdef(d) => {
+                    let node = d.labels.get(regencylib::wlm::NODE_LABEL).cloned();
+                    let entry = hosts.entry(d.host_id.clone()).or_default();
+                    if entry.is_none() {
+                        *entry = node;
+                    }
+                }
+                CatalogBody::CollectorStatus(s) if s.source_id == source_id => read_at = s.read_at,
+                _ => {}
+            }
+        }
+        (hosts.into_iter().collect(), read_at)
+    }
+
     /// Assignments of every other source (D29 ambiguity check).
     fn assignments_except(&self, source_id: &str) -> Vec<regencylib::model::AssignmentDef> {
         self.0
@@ -125,7 +163,10 @@ impl Catalog {
                 i.source_id() == source_id
                     && !matches!(
                         i.body,
-                        CatalogBody::Source(_) | CatalogBody::SourceRevision(_)
+                        CatalogBody::Source(_)
+                            | CatalogBody::SourceRevision(_)
+                            | CatalogBody::Labels(_)
+                            | CatalogBody::CollectorStatus(_)
                     )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -530,6 +571,10 @@ async fn run(
             &["result"],
         ),
     });
+    let collectors = Arc::new(collect::Collectors::new(
+        secrets.clone(),
+        config.common.security.external,
+    ));
     let refresh: Arc<Mutex<HashSet<String>>> = Arc::default();
     let spec = ShardSpec {
         lock_prefix: "sourcesync.lock".to_string(),
@@ -612,6 +657,46 @@ async fn run(
                     next.insert(
                         source.source_id.clone(),
                         Instant::now() + Duration::from_secs(source.poll_interval_sec.max(10)),
+                    );
+                }
+                // D58: workload managers, at their own interval
+                for source in catalog.collecting_sources() {
+                    if !owned.contains(&bucket(&source.source_id, spec.count)) {
+                        if next.remove(&source.source_id).is_some() {
+                            collectors.forget(&source.source_id);
+                        }
+                        continue;
+                    }
+                    let forced = refresh.lock().expect("refresh").remove(&source.source_id);
+                    if !forced
+                        && next
+                            .get(&source.source_id)
+                            .is_some_and(|at| Instant::now() < *at)
+                    {
+                        continue;
+                    }
+                    let (hosts, read_at) = catalog.hosts_and_read_at(&source.source_id);
+                    let span =
+                        info_span!("collect", source_id = %source.source_id, kind = ?source.kind);
+                    match collectors
+                        .collect(&publisher, &source, &hosts, read_at)
+                        .instrument(span)
+                        .await
+                    {
+                        Ok(()) => syncer.syncs.with_label_values(&["collected"]).inc(),
+                        Err(e) => {
+                            warn!(source_id = %source.source_id, error = %e, "workload manager not read");
+                            syncer.syncs.with_label_values(&["failed"]).inc();
+                        }
+                    }
+                    watchdog.tick();
+                    let every = source.collector.as_ref().map_or(
+                        regencylib::model::Collector::DEFAULT_POLL_SEC,
+                        regencylib::model::Collector::poll_sec,
+                    );
+                    next.insert(
+                        source.source_id.clone(),
+                        Instant::now() + Duration::from_secs(every),
                     );
                 }
                 tokio::select! {

@@ -1,0 +1,13 @@
+# OPS baseline: Linux audit daemon (RHEL, CentOS Stream, Rocky, Alma, Fedora, Amazon Linux).
+Attributes:
+  - Name: ops-auditd-package
+    Become: !Sudo
+    Detail: !YumDnf
+      Package: audit
+      State: Present
+  - Name: ops-auditd-service
+    Become: !Sudo
+    Detail: !Service
+      Name: auditd
+      State: Started
+      Enabled: true

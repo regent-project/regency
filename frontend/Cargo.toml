@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 leptos = { version = "0.8", features = ["csr"] }
 leptos_router = "0.8"
+regency-client = { path = "../regency-client" }
 prost = "0.14"
 tonic = { version = "0.14", default-features = false, features = ["codegen"] }
 tonic-prost = "0.14"
@@ -29,9 +30,6 @@ vt100 = "0.16"
 # D37: QR code of a TOTP enrollment
 qrcodegen = "1.8"
 console_error_panic_hook = "0.1"
-
-[build-dependencies]
-tonic-prost-build = "0.14"
 
 # Packages (D20): web client files for api's frontend_dir. Build the files
 # first (trunk build --release), then: cargo deb -p frontend --no-build /

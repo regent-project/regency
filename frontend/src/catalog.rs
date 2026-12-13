@@ -747,7 +747,42 @@ pub(crate) struct AssignmentForm {
     priority: String,
     /// Base first, last wins (D27).
     desired_states: Vec<String>,
+    /// D49: `<attribute Name>: <reason>`, one per line.
+    exclude: String,
     existing: bool,
+}
+
+/// D49: an assignment's `exclude` list as the form's lines.
+fn exclude_text(item: &Value) -> String {
+    item["exclude"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|w| format!("{}: {}", str_of(w, "rule"), str_of(w, "reason")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn exclude_of(text: &str) -> Result<Vec<Value>, String> {
+    let mut out: Vec<Value> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (rule, reason) = line
+            .split_once(':')
+            .map(|(r, why)| (r.trim(), why.trim()))
+            .unwrap_or((line, ""));
+        if reason.is_empty() {
+            return Err(format!(
+                "excluded rule {rule}: write `{rule}: <reason>` (a reason is required)"
+            ));
+        }
+        if out.iter().any(|w| w["rule"] == rule) {
+            return Err(format!("rule {rule} is excluded twice"));
+        }
+        out.push(json!({ "rule": rule, "reason": reason }));
+    }
+    Ok(out)
 }
 
 /// `<source>/<name>`, both parts non-empty.
@@ -801,6 +836,7 @@ impl AssignmentForm {
             selector: str_of(item, "selector"),
             priority: priority_of(item).to_string(),
             desired_states: crate::desired::stack_of(item),
+            exclude: exclude_text(item),
             existing: true,
         }
     }
@@ -830,14 +866,19 @@ impl AssignmentForm {
                 return Err(format!("desired state {state}: invalid or twice"));
             }
         }
-        Ok(json!({
+        let mut item = json!({
             "type": "assignment",
             "source_id": self.source_id,
             "name": name,
             "selector": selector.to_string(),
             "priority": priority,
             "desired_states": self.desired_states,
-        }))
+        });
+        let exclude = exclude_of(&self.exclude)?;
+        if !exclude.is_empty() {
+            item["exclude"] = Value::Array(exclude);
+        }
+        Ok(item)
     }
 
     /// Another source's assignment with the same priority and name (D29:
@@ -1187,6 +1228,16 @@ pub(crate) fn AssignmentEditor(
             <div class="field-head"><span class="field-label">"Stack (base first, the last wins)"</span></div>
         }
     };
+    // D49: waivers
+    let exclude = move || {
+        view! {
+            <label title="Attributes (by Name) of the final state neither assessed nor applied on this assignment's hosts, each with its reason; shown as waived and listed in the evidence export">"Excluded rules (waivers)"
+                <textarea rows="3" placeholder="sshd-permit-root: legacy backup host, CAB-1234"
+                    prop:value=move || form.get().map(|f| f.exclude).unwrap_or_default()
+                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.exclude = v }); }></textarea>
+            </label>
+        }
+    };
     view! {
         <Show when=move || form.with(Option::is_some)>
             <div class="card assignment-editor" class:compact=compact>
@@ -1210,6 +1261,7 @@ pub(crate) fn AssignmentEditor(
                             {stack_head}
                             {stack_editor(form, state_refs)}
                             {final_state}
+                            {exclude}
                         </div>
                     }.into_any()
                 } else {
@@ -1224,6 +1276,8 @@ pub(crate) fn AssignmentEditor(
                             <div class="cell right">{stack_editor(form, state_refs)}</div>
                             <div class="cell">{matching}</div>
                             <div class="cell right">{final_state}</div>
+                            <div class="cell"></div>
+                            <div class="cell right">{exclude}</div>
                         </div>
                     }.into_any()
                 }}
@@ -1326,6 +1380,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
             let stack = crate::desired::stack_of(&entry.item);
             let selector = str_of(&entry.item, "selector");
             let priority = priority_of(&entry.item);
+            let waivers = exclude_text(&entry.item);
             let rows_view = stack.iter().enumerate().map(|(i, s)| view! {
                 <li><span class="index">{i + 1}</span> <span class="stack-ref">{s.clone()}</span>
                     {(i == 0).then(|| view! { <span class="muted small">" base"</span> })}</li>
@@ -1337,6 +1392,12 @@ pub fn AssignmentsConfig() -> impl IntoView {
                         <p>"Hosts " <code>{selector.clone()}</code> " · priority " <b>{priority}</b></p>
                         <div class="field-label">"Desired states (base first, the last wins)"</div>
                         <ol class="stack-list">{rows_view}</ol>
+                        {(!waivers.is_empty()).then(|| view! {
+                            <div class="field-label" title="Neither assessed nor applied (D49)">"Excluded rules"</div>
+                            <pre class="small">{waivers.clone()}</pre>
+                        })}
+                        <div class="field-label" title="Each day of the last 30: the share of its hosts that ended it compliant">"Last 30 days"</div>
+                        <crate::evidence::ComplianceTrend assignment=reference.clone() />
                         <div class="toolbar"><button on:click=move |_| details.set(None)>"Close"</button></div>
                     </div>
                     <FinalState
@@ -1432,6 +1493,7 @@ fn run_now(session: Session, message: Message, selector: api::HostSelector, job:
             confirm_concurrent: false,
             confirm_paused: false,
             reason: String::new(),
+            waves: None,
         };
         let result = crate::team::run_now(session, request)
             .await
@@ -1486,6 +1548,7 @@ mod tests {
             selector: r#"{ role =~ "web|api",env="prod" }"#.into(),
             priority: "10".into(),
             desired_states: vec!["infra/base".into(), "infra/nginx".into()],
+            exclude: "motd: CAB-1, kept for the legal team".into(),
             existing: false,
         };
         let item = form.to_item().unwrap();
@@ -1496,8 +1559,13 @@ mod tests {
             item["selector"], r#"{role=~"web|api", env="prod"}"#,
             "canonical form"
         );
+        assert_eq!(
+            item["exclude"],
+            json!([{"rule": "motd", "reason": "CAB-1, kept for the legal team"}])
+        );
         let back = AssignmentForm::from_item(&item);
         assert_eq!(back.desired_states, form.desired_states);
+        assert_eq!(back.exclude, form.exclude);
         assert_eq!(back.priority, "10");
         assert!(back.existing);
         // one state, no priority
@@ -1515,6 +1583,8 @@ mod tests {
         assert!(bad(|f| f.priority = "high".into()));
         assert!(bad(|f| f.desired_states.clear()));
         assert!(bad(|f| f.desired_states.push("infra/base".into())));
+        assert!(bad(|f| f.exclude = "motd".into()));
+        assert!(bad(|f| f.exclude = "a: x\na: y".into()));
         // same priority and name in another source: ambiguous
         let row = |source: &str, priority: i32| AssignmentRow {
             reference: format!("{source}/web"),

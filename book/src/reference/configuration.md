@@ -13,7 +13,7 @@ Templates with every key: `packaging/config/<service>.toml` in the repository.
 | `[security] external` | 3 | level of what the service exposes or reaches |
 | `[rabbitmq] url` *(local)* | `amqp://localhost:5672` | `amqp://` or `amqps://`, without credentials |
 | `[rabbitmq] stream_host`, `stream_port` *(local)* | `localhost`, 5552 | stream endpoint (`regency.control`) |
-| `[rabbitmq] vhost` *(local)* | `/` | |
+| `[rabbitmq] vhost` *(local)* | `/` | the AMQP vhost when `url` has no path, and the stream vhost |
 | `[rabbitmq] username`, `password` *(local)* | — | the service account (password: secret reference) |
 | `[rabbitmq] heartbeat_sec` *(local)* | 10 | AMQP heartbeat |
 | `[rabbitmq] ca_file`, `cert_file`, `key` *(local)* | — | TLS trust anchor, client certificate and key (level 2/3) |
@@ -78,6 +78,7 @@ Templates with every key: `packaging/config/<service>.toml` in the repository.
 | `[api] cors_origins` | `["*"]` | browsers allowed when the web client is served elsewhere |
 | `[api] frontend_dir` | — | serve the web client's files from this directory |
 | `[api] publish_wait_sec` | 5 | wait for RabbitMQ before answering UNAVAILABLE |
+| `[api] auth_lookback_sec` | 86400 | on start, read `regency.auth` (sign-in failures and used codes seen by the other replicas) back this far |
 | `[[oidc]] issuer`, `audience`, `username_claim`, `groups_claim` | | OIDC providers |
 | `[[ldap]] name`, `url`, `starttls`, `ca_file` | —, required, false, — | LDAP directories, tried in order; `ldaps://` or `starttls` from level 2, refused at level 3 |
 | `[[ldap]] bind_dn`, `bind_password` | — | service account searching for users (anonymous search without it) |
@@ -112,6 +113,7 @@ Templates with every key: `packaging/config/<service>.toml` in the repository.
 |---|---|---|
 | `[topology] apply_partitions` | 256 | Apply partitions per pool (part of queue names) |
 | `[topology] delivery_limit` | 5 | deliveries before dead-lettering |
+| `[topology] auth_max_age_sec` | 86400 | retention of the `regency.auth` stream (sign-in limits shared by api replicas) |
 | `[topology] task_consumer_timeout_ms` | 14400000 | longest realistic task |
 | `[topology] control_max_age_sec` | 172800 | retention of the cancellation stream |
 

@@ -199,20 +199,30 @@ async fn run(mut central: regencylib::central::Resolved<Config>) -> anyhow::Resu
         );
     }
     {
-        let (fleet, batch) = (fleet.clone(), fleet.clone());
+        let (follower, batch, ticking) = (fleet.clone(), fleet.clone(), fleet.clone());
         spawn_follow(
             &couch,
             DB_CATALOG,
             &cancel,
             &health,
             move |change, _| {
-                fleet
+                follower
                     .lock()
                     .expect("fleet")
                     .set_catalog_item(&change.id, parse(&change))
             },
             move || batch.lock().expect("fleet").catalog_applied(),
         );
+        let (fleet, stop) = (ticking, cancel.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tick.tick() => fleet.lock().expect("fleet").refresh_collected(),
+                }
+            }
+        });
     }
     {
         let (fleet, tx) = (fleet.clone(), events_tx.clone());
@@ -284,6 +294,13 @@ async fn run(mut central: regencylib::central::Resolved<Config>) -> anyhow::Resu
                                     && let Some(job) = parse::<JobDoc>(&change)
                                 {
                                     let events = fleet.lock().expect("fleet").job_changed(&job);
+                                    emit(&tx, events);
+                                }
+                                if change.id.starts_with("rollout:")
+                                    && let Some(doc) =
+                                        parse::<regencylib::rollout::RolloutDoc>(&change)
+                                {
+                                    let events = fleet.lock().expect("fleet").rollout_changed(&doc);
                                     emit(&tx, events);
                                 }
                             },
