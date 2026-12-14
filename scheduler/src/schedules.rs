@@ -11,11 +11,11 @@ use regencylib::messages::{change_key, change_key_prefix, recurring_key};
 use regencylib::model::{Schedule, jobs_db, month_offset};
 use regencylib::policy::{Principal, Resource, job_action};
 use regencylib::recurrence::{Recurrence, Slot};
-use regencylib::selector::{HostSelector, resolve};
+use regencylib::selector::{HostSelector, resolve_with_agents};
 use regencylib::shard::Watchdog;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::dispatch::{Body, Dispatcher, Plan};
 use crate::state::State;
@@ -270,9 +270,10 @@ pub fn schedule_targets(
     let (hostdefs, all_assignments) = state.hosts();
     // D29: the hosts its selector matches; D30: each runs this assignment
     // only
-    let resolution = resolve(
+    let resolution = resolve_with_agents(
         &HostSelector::assignment(assignment.reference()),
         &hostdefs,
+        &state.agents(),
         &all_assignments,
         &dispatcher.pools,
         schedule.pool.as_deref(),
@@ -280,6 +281,10 @@ pub fn schedule_targets(
     for host_id in &resolution.conflicting {
         warn!(host_id = %host_id, "host skipped: conflicting definitions (D11)");
         skips.skip("conflicting_host");
+    }
+    for host_id in &resolution.unreachable {
+        debug!(host_id = %host_id, "host skipped: agent-based, no channel accepting tasks (D51)");
+        skips.skip("unreachable_agent");
     }
     for host_id in &resolution.unknown {
         warn!(host_id = %host_id, "host skipped: not in the catalog");

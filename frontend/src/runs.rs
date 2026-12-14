@@ -333,7 +333,7 @@ pub fn RunPanel(
                                 <td>{match result {
                                     Some(result) => badge(result).into_any(),
                                     None => badge(state).into_any(),
-                                }}</td>
+                                }} {crate::pages::failed_actions_mark(&job.failed_actions)}</td>
                             </tr>
                         }
                     }).collect::<Vec<_>>()}

@@ -165,18 +165,30 @@ pub struct Alt {
     pub description: Option<String>,
 }
 
-/// An attribute's JSON Schema (with its `$defs`).
+/// An attribute's JSON Schema (with its `$defs`), and an action's (D46).
 pub struct Schema {
     root: Value,
+    action: Option<Value>,
 }
 
 impl Schema {
     pub fn new(root: Value) -> Self {
-        Self { root }
+        Self { root, action: None }
+    }
+
+    /// D46: `action` (api's `action_schema_json`) lets the builder add
+    /// actions too.
+    pub fn with_action(mut self, action: Option<Value>) -> Self {
+        self.action = action.filter(|a| a.get("$ref").is_some());
+        self
     }
 
     pub fn root(&self) -> &Value {
         &self.root
+    }
+
+    pub fn action_root(&self) -> Option<&Value> {
+        self.action.as_ref()
     }
 
     pub fn resolve<'a>(&'a self, schema: &'a Value) -> &'a Value {
@@ -186,7 +198,8 @@ impl Schema {
                 break;
             };
             let name = reference.trim_start_matches("#/$defs/");
-            match self.root.get("$defs").and_then(|d| d.get(name)) {
+            let defined = |root: &'a Value| root.get("$defs").and_then(|d| d.get(name));
+            match defined(&self.root).or_else(|| self.action.as_ref().and_then(defined)) {
                 Some(target) => current = target,
                 None => break,
             }
@@ -572,7 +585,13 @@ struct Ctx {
     data: RwSignal<Value>,
 }
 
-/// The builder: a list of attributes (`data`, serde's JSON form).
+/// A step of the list is an action (D46) rather than an attribute.
+fn is_action(step: Option<&Value>) -> bool {
+    step.is_some_and(|s| s.get("Action").is_some())
+}
+
+/// The builder: a list of attributes and actions (`data`, serde's JSON
+/// form).
 #[component]
 pub fn AttributeBuilder(schema: Arc<Schema>, data: RwSignal<Value>) -> impl IntoView {
     let ctx = Ctx {
@@ -580,18 +599,28 @@ pub fn AttributeBuilder(schema: Arc<Schema>, data: RwSignal<Value>) -> impl Into
         data,
     };
     let count = Memo::new(move |_| data.with(|d| d.as_array().map_or(0, Vec::len)));
+    let push = move |fresh: Value| {
+        data.update(|d| {
+            if !d.is_array() {
+                *d = json!([]);
+            }
+            d.as_array_mut().expect("array").push(fresh);
+        });
+    };
     let add = {
         let schema = schema.clone();
-        move |_| {
-            let fresh = schema.blank_for(schema.root());
-            data.update(|d| {
-                if !d.is_array() {
-                    *d = json!([]);
-                }
-                d.as_array_mut().expect("array").push(fresh.clone());
-            });
-        }
+        move |_| push(schema.blank_for(schema.root()))
     };
+    let add_action = schema.action_root().cloned().map(|root| {
+        let schema = schema.clone();
+        move |_| {
+            let mut fresh = schema.blank_for(&root);
+            if fresh.get("Action").is_none() {
+                fresh["Action"] = Value::Null;
+            }
+            push(fresh)
+        }
+    });
     view! {
         <div class="builder">
             {move || {
@@ -600,6 +629,11 @@ pub fn AttributeBuilder(schema: Arc<Schema>, data: RwSignal<Value>) -> impl Into
                     .collect::<Vec<_>>()
             }}
             <button type="button" class="b-add" on:click=add>"+ Add attribute"</button>
+            {add_action.map(|add_action| view! {
+                <button type="button" class="b-add"
+                    title="A side effect run when an earlier attribute changes (reload, restart…); it never changes compliance"
+                    on:click=add_action>"+ Add action"</button>
+            })}
         </div>
     }
 }
@@ -607,14 +641,20 @@ pub fn AttributeBuilder(schema: Arc<Schema>, data: RwSignal<Value>) -> impl Into
 fn attribute_card(ctx: Ctx, index: usize, count: usize) -> AnyView {
     let data = ctx.data;
     let path: Path = vec![Seg::Index(index)];
+    let action = data.with_untracked(|d| is_action(d.get(index)));
     let title = Memo::new(move |_| {
         data.with(|d| {
             let attribute = d.get(index);
             let kind = attribute
-                .and_then(|a| a.get("Detail"))
+                .and_then(|a| a.get(if action { "Action" } else { "Detail" }))
                 .and_then(Value::as_object)
                 .and_then(|o| o.keys().next().cloned())
-                .unwrap_or_else(|| "attribute".into());
+                .unwrap_or_else(|| if action { "action" } else { "attribute" }.into());
+            let kind = if action {
+                format!("action · {kind}")
+            } else {
+                kind
+            };
             let name = attribute
                 .and_then(|a| a.get("Name"))
                 .and_then(Value::as_str)
@@ -624,10 +664,13 @@ fn attribute_card(ctx: Ctx, index: usize, count: usize) -> AnyView {
             format!("{} · {kind}{name}", index + 1)
         })
     });
-    let root = ctx.schema.root().clone();
+    let root = match ctx.schema.action_root() {
+        Some(action_root) if action => action_root.clone(),
+        _ => ctx.schema.root().clone(),
+    };
     let body = field(ctx.clone(), root, path.clone(), String::new(), true);
     view! {
-        <fieldset class="b-attribute">
+        <fieldset class="b-attribute" class:b-action=action>
             <legend>
                 <span>{move || title.get()}</span>
                 {(count > 1).then(|| view! {

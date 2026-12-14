@@ -21,8 +21,11 @@ A **source** is where catalog items come from:
   assignments/
     base.yaml
     web.yaml
+  schedules/            # optional, see below
+  policies/             # optional, see below
   roles/                # Ansible roles (optional, see Automation engines)
   requirements.yml      # collections and Galaxy roles they need
+  inventory/            # an Ansible inventory, if the source names it
 ```
 
 A hosts file is a regent-sdk inventory file (the format `reg` reads), with

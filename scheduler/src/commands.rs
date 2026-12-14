@@ -7,7 +7,7 @@ use lapin::message::Delivery;
 use regencylib::amqp::Handled;
 use regencylib::messages::{Command, CommandBody, RunCommand, run_key};
 use regencylib::repl::{ReplAction, ReplRequest};
-use regencylib::selector::resolve;
+use regencylib::selector::resolve_with_agents;
 use regent_sdk::task::Mode;
 use tracing::{Instrument, error, info, info_span, warn};
 
@@ -120,15 +120,19 @@ pub async fn expand_run(
             },
         };
         let (hostdefs, assignments) = state.hosts();
-        let resolution = resolve(
+        let resolution = resolve_with_agents(
             &run.selector,
             &hostdefs,
+            &state.agents(),
             &assignments,
             &dispatcher.pools,
             run.pool.as_deref(),
         );
         for host_id in resolution.conflicting.iter().chain(&resolution.unknown) {
             warn!(host_id = %host_id, "host skipped (conflicting definitions or unknown)");
+        }
+        for host_id in &resolution.unreachable {
+            warn!(host_id = %host_id, "host skipped: agent-based, no channel accepting tasks (D51)");
         }
         let targets: Vec<_> = resolution
             .targets
@@ -165,9 +169,10 @@ async fn repl(
     request: &ReplRequest,
 ) -> Handled {
     let (hostdefs, assignments) = state.hosts();
-    let resolution = resolve(
+    let resolution = resolve_with_agents(
         &run.selector,
         &hostdefs,
+        &state.agents(),
         &assignments,
         &dispatcher.pools,
         run.pool.as_deref(),

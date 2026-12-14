@@ -16,7 +16,7 @@ An **desired state** describes what a host should look like. It is a list of
 | package | apt, yum/dnf, pacman, repositories |
 | utilities | line in file, templates (Tera), ping, debug |
 | network | iptables, DNS, DHCP |
-| shell | commands |
+| shell | guarded commands (`Exec`: `Unless` / `Creates`) |
 | containers, GPU, observability, AI | Docker/Podman/Apptainer, NVIDIA drivers, Fluent Bit, OpenTelemetry Collector, Grafana Alloy, Ollama… |
 
 Desired states are written in YAML (or built in Rust). YAML uses tags for
@@ -37,6 +37,40 @@ Attributes:
       State: !Present
         Position: !InsertAfter EOF
 ```
+
+## Actions
+
+Next to attributes, a desired state holds **actions**: commands with no
+check, run because something changed (like Puppet's `refreshonly` exec,
+Ansible's handlers or Salt's `onchanges`). Rule of thumb: what later steps
+depend on is state (an attribute); what reacts to a change (reload,
+restart, cache flush) is an action.
+
+```yaml
+Attributes:
+  - Name: nginx config
+    Become: !Sudo
+    Detail: !LineInFile
+      FilePath: /etc/nginx/conf.d/app.conf
+      Line: !Raw "client_max_body_size 20m;"
+      State: !Present
+        Position: !InsertAfter EOF
+  - Name: reload nginx
+    Become: !Sudo
+    OnChange: [nginx config]     # the default trigger: earlier attributes remediated in this run
+    Action: !Command
+      Cmd: systemctl reload nginx
+```
+
+- An action runs only on Apply, when one of its `OnChange` attributes was
+  remediated in the same run (`Always: true` runs it on every Apply;
+  `RunOnAssess: true` lets it run in Assess too).
+- Its result never changes the host's compliance and the run always goes
+  on; a failed action is shown on the job and the host (*failed actions*)
+  and can be notified, unless it has `IgnoreErrors: true`.
+- A command that must be checked belongs in the `Exec` attribute
+  (`Cmd` with `Unless: <check command>` or `Creates: <path>`): assessed,
+  and a failure counts like any remediation failure.
 
 ## Assess and Apply
 

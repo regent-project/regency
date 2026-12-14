@@ -239,6 +239,8 @@ struct SourceForm {
     repo: String,
     branch: String,
     path: String,
+    /// D48: the repository's Ansible inventory (Git sources).
+    ansible_inventory: String,
     poll: String,
     secret: String,
     provider: String,
@@ -275,6 +277,7 @@ impl SourceForm {
             repo: str_of(item, "repo"),
             branch: str_of(item, "branch"),
             path: str_of(item, "path"),
+            ansible_inventory: str_of(item, "ansible_inventory"),
             poll: item["poll_interval_sec"]
                 .as_u64()
                 .map(|p| p.to_string())
@@ -385,7 +388,11 @@ impl SourceForm {
                 return Err("a Git source needs a repository URL".into());
             }
             item["repo"] = json!(self.repo.trim());
-            for (key, value) in [("branch", &self.branch), ("path", &self.path)] {
+            for (key, value) in [
+                ("branch", &self.branch),
+                ("path", &self.path),
+                ("ansible_inventory", &self.ansible_inventory),
+            ] {
                 if !value.trim().is_empty() {
                     item[key] = json!(value.trim());
                 }
@@ -500,6 +507,7 @@ pub fn SourcesConfig() -> impl IntoView {
                     {input("Repository", |f| f.repo.clone(), |f, v| f.repo = v, "https://git.example.com/ops/infra.git")}
                     {input("Branch", |f| f.branch.clone(), |f, v| f.branch = v, "main")}
                     {input("Path", |f| f.path.clone(), |f, v| f.path = v, "regency/")}
+                    {input("Ansible inventory (file or folder in the path; its groups become the label group)", |f| f.ansible_inventory.clone(), |f, v| f.ansible_inventory = v, "inventory/")}
                     {input("Poll interval (s)", |f| f.poll.clone(), |f, v| f.poll = v, "300")}
                     {input("Credentials: secret reference", |f| f.secret.clone(), |f, v| f.secret = v, "git_token")}
                     {input("Credentials: provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}

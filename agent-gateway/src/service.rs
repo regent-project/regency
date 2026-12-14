@@ -17,7 +17,9 @@ use regent_sdk::proto::{
 };
 use regent_sdk::task::RegentTaskReport;
 use tonic::{Request, Response, Status};
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
+
+type Stream<T> = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> + Send>>;
 
 use crate::ca::BuiltInCa;
 use crate::identity::{Identity, Trust, Verifiers};
@@ -37,6 +39,9 @@ pub struct ReportingService {
     pub live: regencylib::live::LiveLink,
     pub instance: String,
     pub reports: prometheus::IntCounterVec,
+    /// D51: agents' desired states and their channels.
+    pub fleet: Arc<crate::fleet::Fleet>,
+    pub agents: Arc<crate::channel::Agents>,
 }
 
 impl ReportingService {
@@ -163,13 +168,37 @@ impl ReportingService {
         } else {
             Vec::new()
         };
+        // D51: a task sent through the agent channel is recorded as a
+        // runner records it; an agent's own pass carries its assignment
+        let task = self
+            .agents
+            .task_header(&identity.host_id, result.idempotency_key());
+        let reporter = message.has_reporter().then(|| message.reporter());
+        let (created_at, origin) = match &task {
+            Some(header) => (header.created_at, header.origin.clone()),
+            None => (
+                result.started_at(),
+                regencylib::agent::origin_of_key(result.idempotency_key())
+                    .unwrap_or(ORIGIN_REGOPS)
+                    .to_string(),
+            ),
+        };
         let mut envelope = report_envelope(
             result_bytes,
             reporter_bytes,
-            result.started_at(),
-            ORIGIN_REGOPS,
+            created_at,
+            &origin,
             &format!("agent-gateway/{}", self.instance),
         );
+        match (&task, reporter) {
+            (Some(header), _) => regencylib::messages::set_checked(&mut envelope, header),
+            (None, Some(reporter)) if !reporter.assignment().is_empty() => {
+                envelope.set_assignment(reporter.assignment().to_string().as_str());
+                envelope.set_state_revision(reporter.assignment_revision().to_string().as_str());
+            }
+            (None, _) if origin != ORIGIN_REGOPS => envelope.set_ad_hoc(true),
+            (None, _) => {}
+        }
         // D24: the pass's log, cropped to regency's setting
         if message.has_run_log() {
             match regencylib::live::crop_run_log(
@@ -244,6 +273,177 @@ impl ReportingService {
         Ok(Response::new(response))
     }
 
+    /// D51: the host's desired state, at once (unless it already has it),
+    /// then at every change, until the host hangs up.
+    async fn watch(
+        &self,
+        request: Request<regent_sdk::proto::WatchDesiredStateRequest>,
+    ) -> Result<Response<Stream<regent_sdk::proto::DesiredStateUpdate>>, Status> {
+        let identity = self.authenticate(&request).await?;
+        tracing::Span::current().record("host_id", identity.host_id.as_str());
+        let message = request.into_inner();
+        let live = message
+            .has_reporter()
+            .then(|| {
+                regencylib::model::AgentReport::from_reporter(
+                    &message.reporter().to_owned(),
+                    regent_sdk::engine::EngineKind::Embedded,
+                    chrono::Utc::now(),
+                )
+            })
+            .flatten()
+            .map(|(mut report, _)| {
+                // the engine is the stored one (D33), not a default
+                report.engine = self
+                    .fleet
+                    .agent_engine(&identity.host_id)
+                    .unwrap_or(report.engine);
+                report
+            });
+        let mut last = message.effective_revision().to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (fleet, trust, host_id) = (
+            self.fleet.clone(),
+            self.trust.clone(),
+            identity.host_id.clone(),
+        );
+        info!(host_id = %host_id, "desired state watched");
+        tokio::spawn(async move {
+            let mut version = fleet.subscribe();
+            let mut refused = String::new();
+            loop {
+                if fleet.loaded() {
+                    match fleet.state_of(&host_id, live.as_ref(), trust.run_log_max_bytes()) {
+                        Ok(update) if update.effective_revision != last => {
+                            match update.to_proto() {
+                                Ok(proto) => {
+                                    if tx.send(Ok(proto)).await.is_err() {
+                                        break;
+                                    }
+                                    debug!(host_id = %host_id, revision = %update.effective_revision, assignments = update.assignments.len(), "desired state sent");
+                                    last = update.effective_revision;
+                                }
+                                Err(e) => {
+                                    warn!(host_id = %host_id, error = %e, "cannot encode a desired state")
+                                }
+                            }
+                            refused.clear();
+                        }
+                        Ok(_) => refused.clear(),
+                        Err(reason) => {
+                            // D29: the host keeps its last state until fixed
+                            if reason != refused {
+                                warn!(host_id = %host_id, reason, "no desired state sent: invalid assignments");
+                                refused = reason;
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    changed = version.changed() => if changed.is_err() { break },
+                    // a pause may expire with nothing changing
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                // many changes in a row (a sync): one update
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                version.borrow_and_update();
+            }
+            debug!(host_id = %host_id, "desired state watch ended");
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
+
+    /// D51: the host's agent channel; the first message is its `Hello`.
+    async fn open_channel(
+        &self,
+        request: Request<tonic::Streaming<regent_sdk::proto::AgentMessage>>,
+    ) -> Result<Response<Stream<regent_sdk::proto::GatewayMessage>>, Status> {
+        let identity = self.authenticate(&request).await?;
+        tracing::Span::current().record("host_id", identity.host_id.as_str());
+        let host_id = identity.host_id.clone();
+        let mut incoming = request.into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(30), incoming.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("no Hello"))??;
+        let hello = match first {
+            Some(message) if message.has_hello() => message.hello().to_owned(),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "the first message must be a Hello",
+                ));
+            }
+        };
+        let channel = regencylib::model::AgentChannel {
+            host_id: host_id.clone(),
+            accepts_tasks: hello.accepts_tasks(),
+            accepts_raw: hello.accepts_raw(),
+            at: chrono::Utc::now(),
+        };
+        if self
+            .fleet
+            .channel(&host_id)
+            .is_none_or(|known| !known.same_as(&channel))
+        {
+            self.announce_channel(&channel).await;
+        }
+        let (id, rx) = self.agents.connect(&host_id, &hello).await?;
+        info!(host_id = %host_id, accepts_tasks = channel.accepts_tasks, accepts_raw = channel.accepts_raw, "agent channel open");
+        let agents = self.agents.clone();
+        tokio::spawn(
+            async move {
+                loop {
+                    match incoming.message().await {
+                        Ok(Some(message)) => agents.answer(&host_id, &message).await,
+                        Ok(None) => break,
+                        Err(e) => {
+                            debug!(error = %e, "agent channel error");
+                            break;
+                        }
+                    }
+                }
+                agents.disconnect(&host_id, id).await;
+                info!(host_id = %host_id, "agent channel closed");
+            }
+            .in_current_span(),
+        );
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
+
+    /// `host.agent_channel` (D51), best effort: the next opening retries.
+    async fn announce_channel(&self, channel: &regencylib::model::AgentChannel) {
+        let command = Command::new(
+            format!(
+                "channel:{}:{}:{}",
+                channel.host_id,
+                u8::from(channel.accepts_tasks),
+                u8::from(channel.accepts_raw)
+            ),
+            "service:agent-gateway",
+            CommandBody::HostAgentChannel(channel.clone()),
+        );
+        let result = async {
+            let publisher = self
+                .publisher
+                .wait(self.publish_wait)
+                .await
+                .ok_or("RabbitMQ unavailable")?;
+            let bytes = command.to_bytes().map_err(|e| e.to_string())?;
+            publisher
+                .publish_json(EX_COMMANDS, command.routing_key(), &bytes)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(e) = result {
+            warn!(host_id = %channel.host_id, error = %e, "cannot record the agent channel");
+        }
+    }
+
     fn ca(&self) -> Result<(&BuiltInCa, &KeyRing), Status> {
         match (&self.ca, &self.enrollment_keys) {
             (Some(ca), Some(keys)) => Ok((ca, keys)),
@@ -270,6 +470,31 @@ fn log_result<T>(rpc: &str, started: Instant, result: &Result<T, Status>) {
 
 #[tonic::async_trait]
 impl Reporting for ReportingService {
+    type WatchDesiredStateStream = Stream<regent_sdk::proto::DesiredStateUpdate>;
+    type ChannelStream = Stream<regent_sdk::proto::GatewayMessage>;
+
+    async fn watch_desired_state(
+        &self,
+        request: Request<regent_sdk::proto::WatchDesiredStateRequest>,
+    ) -> Result<Response<Self::WatchDesiredStateStream>, Status> {
+        let started = Instant::now();
+        let span = info_span!("watch_desired_state", rpc = "WatchDesiredState", peer = ?request.remote_addr(), host_id = tracing::field::Empty);
+        let result = self.watch(request).instrument(span).await;
+        log_result("WatchDesiredState", started, &result);
+        result
+    }
+
+    async fn channel(
+        &self,
+        request: Request<tonic::Streaming<regent_sdk::proto::AgentMessage>>,
+    ) -> Result<Response<Self::ChannelStream>, Status> {
+        let started = Instant::now();
+        let span = info_span!("channel", rpc = "Channel", peer = ?request.remote_addr(), host_id = tracing::field::Empty);
+        let result = self.open_channel(request).instrument(span).await;
+        log_result("Channel", started, &result);
+        result
+    }
+
     async fn report_run(
         &self,
         request: Request<ReportRunRequest>,

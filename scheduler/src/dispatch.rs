@@ -328,6 +328,7 @@ impl Dispatcher {
                         engine: EngineKind::Embedded,
                         repl: Some(info.clone()),
                         ignore_pause: false,
+                        route: target.route,
                     },
                     host: target.builder.clone(),
                     line: repl::line_in(line, info.cwd.as_deref()),
@@ -350,8 +351,9 @@ impl Dispatcher {
                     self.published.with_label_values(&["refused"]).inc();
                     return Ok(false);
                 }
-                let envelope =
-                    TaskEnvelope::new(task, created_at, info.session_id.clone()).repl(info.clone());
+                let envelope = TaskEnvelope::new(task, created_at, info.session_id.clone())
+                    .repl(info.clone())
+                    .routed(target.route);
                 let payload = envelope.to_bytes().map_err(|e| e.to_string())?;
                 (envelope.header, payload)
             }
@@ -399,7 +401,8 @@ impl Dispatcher {
         }
         let envelope = TaskEnvelope::new(task, plan.created_at, plan.origin)
             .checking(checked)
-            .ignoring_pause(plan.ignore_pause);
+            .ignoring_pause(plan.ignore_pause)
+            .routed(target.route);
         if let Some(pause) = plan.pauses.get(&target.host_id) {
             let mut event = LifecycleEvent::for_task(&envelope.header, JobState::Cancelled);
             event.details = Some(format!("skipped: {}", pause.describe()));

@@ -75,9 +75,9 @@ A job's report tells you:
 | compliant | Assess: nothing to change |
 | not compliant | Assess: the listed remediations are needed |
 | remediated | Apply: remediations applied and verified |
-| failed | Apply: some remediation failed (see the actions) |
-| cancelled | stopped by a cancellation; the actions done so far are listed |
+| failed | Apply: some remediation failed (see its changes) |
+| cancelled | stopped by a cancellation; the changes made so far are listed |
 | error | the task could not run: connection, host busy, refused by a security level, inline credentials… |
 
-The full report (every attribute, remediation and action) is on the host
+The full report (every attribute, remediation, change and action) is on the host
 page, under **History → Details**.

@@ -127,6 +127,24 @@ impl Converter {
                 }
                 "step_finished"
             }
+            // D46: an action (same index space as attributes)
+            LiveEvent::ActionStarted {
+                index: i,
+                name,
+                operation,
+            } => {
+                self.names.insert(*i, name.clone());
+                self.current = Some(*i);
+                index = Some(*i);
+                entry.set_text(serde_json::to_string(operation).unwrap_or_default());
+                "action_started"
+            }
+            LiveEvent::ActionFinished { index: i, outcome } => {
+                index = Some(*i);
+                entry.set_verdict(outcome.as_str());
+                entry.set_text(serde_json::to_string(outcome).unwrap_or_default());
+                "action_finished"
+            }
             LiveEvent::Cancelled => "cancelled",
             LiveEvent::Dropped { updates } => {
                 entry.set_count(*updates);

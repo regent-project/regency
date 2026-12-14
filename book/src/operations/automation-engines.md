@@ -61,6 +61,47 @@ The same role in two of them must get the same vars, or the runs would undo
 each other: the host is then flagged (conflicting assignments) and gets no
 task until it is fixed.
 
+### Playbooks
+
+An Ansible desired state may also be a **playbook** of the source, run as
+it is (its plays, `hosts:`, handlers and tags), limited to the task's host:
+
+```yaml
+# desired_states/site.yaml
+!Ansible
+Playbook: site.yml
+Vars:            # extra vars (-e): above every other var, as in Ansible
+  release: 42
+```
+
+A playbook runs alone: an assignment holding it stacks no other state. Two
+assignments of a host running the same playbook with different vars
+conflict, like roles.
+
+### Inventory, groups, `group_vars`
+
+Name the repository's inventory on the source (*Ansible inventory*, a file
+or a folder in its path, e.g. `inventory/`). Regency then:
+
+- reads its groups (static YAML or INI inventories, `children` and host
+  ranges such as `web[01:20]` included; dynamic inventory scripts and
+  plugins are not run) and gives each host **defined in that source**
+  (`hosts/`) the built-in label **`group`**, with every group it belongs
+  to: `{group="webservers"}` selects them in an assignment. The host id
+  must be its inventory hostname. Users cannot set `group` themselves;
+- passes the inventory to every Ansible run of the source's content, so the
+  host's groups and the `group_vars/` / `host_vars/` next to the inventory
+  apply with Ansible's own precedence (below an assignment's vars and a
+  playbook's extra vars). Connection settings come from regency, not from
+  the inventory.
+
+### Vault
+
+Runners decrypt Ansible Vault content with `[ansible] vault_password` (a
+secret reference, e.g. `{ SecRef = "ansible-vault", Provider = "files" }`);
+regops with its `[Ansible] vault_password`. The password is never written
+in a task, a log or a report.
+
 ## Assess and Apply
 
 - **Assess** runs the play in check mode (`--check --diff`): tasks that

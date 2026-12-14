@@ -7,7 +7,9 @@
 //! is terminated here, the client certificate is the identity).
 
 mod ca;
+mod channel;
 mod config;
+mod fleet;
 mod identity;
 mod service;
 mod trust;
@@ -143,7 +145,10 @@ async fn run(
     // dependencies
     let couch = Couch::from_config(&config.common.couchdb, &secrets).await?;
     let trust = Arc::new(trust::TrustState::default());
-    trust.spawn_followers(couch, health.clone(), cancel.clone());
+    trust.spawn_followers(couch.clone(), health.clone(), cancel.clone());
+    // D51: agents' desired states
+    let fleet = Arc::new(fleet::Fleet::default());
+    fleet.spawn_followers(couch, health.clone(), cancel.clone());
     let publisher = PublisherLink::spawn(
         config.common.rabbitmq.clone(),
         secrets.clone(),
@@ -152,6 +157,15 @@ async fn run(
         cancel.clone(),
     );
 
+    let publish_wait = Duration::from_secs(config.agent_gateway.publish_wait_sec);
+    // D51: work for agent channels, routed here by the hosts' bindings
+    let agents = channel::Agents::new(&instance, publisher.clone(), publish_wait);
+    agents.spawn(
+        config.common.rabbitmq.clone(),
+        secrets.clone(),
+        format!("{SERVICE}/{instance}/agents"),
+        cancel.clone(),
+    );
     let service = service::ReportingService {
         verifiers,
         trust,
@@ -162,7 +176,7 @@ async fn run(
         // patterns, refused like it from level 2
         autosign_allowed: config.common.security.external < Level::Encrypted,
         publisher,
-        publish_wait: Duration::from_secs(config.agent_gateway.publish_wait_sec),
+        publish_wait,
         // D24: live views of agent-based hosts, forwarded to regency.live
         live: regencylib::live::LiveLink::spawn(
             config.common.rabbitmq.clone(),
@@ -176,6 +190,8 @@ async fn run(
             "Reports received from agent-based hosts, by result",
             &["result"],
         ),
+        fleet,
+        agents,
     };
 
     // TLS: any client certificate at the handshake, trust decided per request

@@ -373,6 +373,10 @@ pub struct HostState {
     pub items: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// D46: actions that ran and failed, their errors not ignored: the run
+    /// "completed with failed actions" (compliance unchanged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_actions: Vec<String>,
 }
 
 impl HostState {
@@ -381,6 +385,7 @@ impl HostState {
             compliance: "unknown".to_string(),
             items: Vec::new(),
             error: None,
+            failed_actions: Vec::new(),
         }
     }
 
@@ -390,6 +395,7 @@ impl HostState {
                 compliance: "error".to_string(),
                 items: Vec::new(),
                 error: Some(error.to_string()),
+                failed_actions: Vec::new(),
             },
             Ok(status) => {
                 let compliance = if status.is_cancelled() {
@@ -435,6 +441,11 @@ impl HostState {
                     compliance: compliance.to_string(),
                     items,
                     error: None,
+                    failed_actions: status
+                        .failed_actions()
+                        .into_iter()
+                        .map(|action| action.name.clone())
+                        .collect(),
                 }
             }
         }
@@ -545,6 +556,7 @@ impl HostState {
             compliance: compliance.to_string(),
             items: Vec::new(),
             error,
+            failed_actions: Vec::new(),
         }
     }
 }
@@ -693,6 +705,41 @@ pub struct HostDoc {
     /// that checked one assignment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub assignments: BTreeMap<String, AssignmentState>,
+    /// D51: what the host's agent channel accepts, as of its last opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<AgentChannel>,
+}
+
+/// D51: an agent-based host's channel, announced by the agent gateway when
+/// the host opens it (`host.agent_channel`). Newest `at` wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChannel {
+    pub host_id: String,
+    /// Regency may send it tasks (runs, schedules, Regent / Ansible REPL).
+    pub accepts_tasks: bool,
+    /// Regency may send it raw REPL commands.
+    pub accepts_raw: bool,
+    pub at: DateTime<Utc>,
+}
+
+impl AgentChannel {
+    pub fn newest(a: &Option<Self>, b: &Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(
+                if (b.at, b.accepts_tasks, b.accepts_raw) > (a.at, a.accepts_tasks, a.accepts_raw) {
+                    b.clone()
+                } else {
+                    a.clone()
+                },
+            ),
+            (a, b) => a.clone().or_else(|| b.clone()),
+        }
+    }
+
+    /// Same capabilities (`at` aside): no need to announce it again.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.accepts_tasks == other.accepts_tasks && self.accepts_raw == other.accepts_raw
+    }
 }
 
 /// D30: key of [`HostDoc::assignments`] holding the host's newest check of
@@ -836,6 +883,7 @@ impl HostDoc {
             certs: CertPins::default(),
             agent: None,
             assignments: BTreeMap::new(),
+            channel: None,
         }
     }
 
@@ -961,6 +1009,7 @@ impl HostDoc {
                 }
                 merged
             },
+            channel: AgentChannel::newest(&self.channel, &other.channel),
         }
     }
 
@@ -1368,6 +1417,11 @@ pub struct SourceDef {
     /// (`credentials`: slurmrestd JWT or Kubernetes bearer token).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collector: Option<Collector>,
+    /// D48: the repository's Ansible inventory (file or folder, relative to
+    /// `path`), Git sources only: its groups become the hosts' `group`
+    /// label, and Ansible runs use it (`group_vars` / `host_vars`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ansible_inventory: Option<String>,
 }
 
 /// D58: reading a workload manager.
@@ -1552,10 +1606,22 @@ pub struct HostDef {
     /// `engine`.
     #[serde(default = "embedded", skip_serializing_if = "is_embedded")]
     pub engine: EngineKind,
+    /// D48: its groups in its source's Ansible inventory (set by sourcesync
+    /// only), exposed as the built-in multi-valued label `group`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// D58: the workload-manager sources labelling it (merged in memory by
     /// [`crate::wlm::hostdefs`], never stored), in the built-in `source`.
     #[serde(skip)]
     pub collected_sources: Vec<String>,
+}
+
+/// A path inside a repository: relative, never leaving it.
+pub fn relative_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path.split('/').all(|part| part != "..")
 }
 
 pub fn embedded() -> EngineKind {
@@ -1588,7 +1654,13 @@ pub enum CatalogState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct AnsibleDesiredState {
+    /// A role of the stack; empty for a playbook (D48).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role: String,
+    /// D48: a playbook of the Git source, run as it is (alone in its
+    /// assignment's stack; `vars` are then its extra vars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook: Option<String>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub vars: serde_json::Map<String, serde_json::Value>,
     /// Git source holding the role (`roles/`, `requirements.yml`). Required
@@ -1600,8 +1672,21 @@ pub struct AnsibleDesiredState {
 
 impl AnsibleDesiredState {
     pub fn validate(&self) -> Result<(), String> {
-        if self.role.trim().is_empty() {
-            return Err("an Ansible desired state needs a role".to_string());
+        match (self.role.trim().is_empty(), &self.playbook) {
+            (true, None) => {
+                return Err("an Ansible desired state needs a role or a playbook".to_string());
+            }
+            (false, Some(_)) => {
+                return Err(
+                    "an Ansible desired state has a role or a playbook, not both".to_string(),
+                );
+            }
+            (true, Some(playbook)) if !relative_path(playbook) => {
+                return Err(format!(
+                    "Playbook {playbook:?}: a path inside the source, without '..'"
+                ));
+            }
+            _ => {}
         }
         if let Some(content) = &self.content
             && (content.is_empty() || content.contains(['/', ':']))
@@ -1701,7 +1786,7 @@ impl<'de> Deserialize<'de> for CatalogState {
                     "Embedded" => CatalogState::Embedded(map.next_value()?),
                     "Ansible" => CatalogState::Ansible(map.next_value()?),
                     "Attributes" => CatalogState::Embedded(DesiredState {
-                        attributes: map.next_value()?,
+                        steps: map.next_value()?,
                     }),
                     other => return Err(de::Error::unknown_variant(other, VARIANTS)),
                 };
@@ -1948,7 +2033,18 @@ impl CatalogItem {
             }
         };
         match &self.body {
-            CatalogBody::Source(d) => name_ok("source id", &d.source_id),
+            CatalogBody::Source(d) => {
+                name_ok("source id", &d.source_id)?;
+                match &d.ansible_inventory {
+                    Some(_) if d.kind != SourceKind::Git => {
+                        Err("an Ansible inventory is read from a Git source only".to_string())
+                    }
+                    Some(path) if !relative_path(path) => Err(format!(
+                        "Ansible inventory {path:?}: a path inside the source, without '..'"
+                    )),
+                    _ => Ok(()),
+                }
+            }
             CatalogBody::Inventory(_) => Err(
                 "inventories are gone (D29): an assignment selects its hosts with a label selector"
                     .to_string(),
@@ -1981,6 +2077,13 @@ impl CatalogItem {
                 name_ok("host id", &d.host_id)?;
                 if d.builder.id != d.host_id {
                     return Err("hostdef: builder id and host_id differ".to_string());
+                }
+                if let Some(group) = d
+                    .groups
+                    .iter()
+                    .find(|g| g.is_empty() || g.contains(crate::labels::VALUES_SEPARATOR))
+                {
+                    return Err(format!("Ansible group {group:?}: empty or with a ','"));
                 }
                 crate::labels::check_user_labels(&d.labels)
             }
@@ -2943,6 +3046,7 @@ mod tests {
                 compliance: compliance.to_string(),
                 items: vec![],
                 error: None,
+                failed_actions: Vec::new(),
             };
             doc.state_at = Some(at(t));
             doc.last_assess = Some(ReportRef {
@@ -3112,6 +3216,7 @@ mod d30_tests {
                     compliance: compliance.into(),
                     items: Vec::new(),
                     error: None,
+                    failed_actions: Vec::new(),
                 },
                 at,
                 revision: Some(format!("{assignment}@{t}")),

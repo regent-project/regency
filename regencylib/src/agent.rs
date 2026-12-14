@@ -1,0 +1,312 @@
+//! D51: agent-based hosts that take their desired state from regency and
+//! take work through their agent channel (`regent.v1.Reporting`'s
+//! `WatchDesiredState` and `Channel`, opened by the host).
+//!
+//! Between runners and the agent gateway, work and answers travel on
+//! RabbitMQ (`regency.agents` routed by host id, `regency.agents.replies` by
+//! runner instance) as the SDK's own protobuf messages
+//! (`GatewayMessage`, `AgentMessage`), with the AMQP headers below.
+
+use chrono::{DateTime, Utc};
+use regent_sdk::engine::EngineState;
+use regent_sdk::proto::{AgentMessage, DesiredStateUpdate, GatewayMessage};
+
+use crate::assignment::{Assignments, Effective};
+use crate::hashing::stable_hash;
+use crate::labels::HostLabels;
+use crate::messages::TaskHeader;
+use crate::model::HostPause;
+
+/// AMQP header: the host a message is for (runner → gateway) or from.
+pub const HEADER_HOST: &str = "host_id";
+/// AMQP header on a `RunTask` (runner → gateway): the task's [`TaskHeader`]
+/// (JSON), so the agent gateway can fill the report envelope of the task's
+/// report as a runner would (origin, creation time, assignment, REPL).
+pub const HEADER_TASK: &str = "task_header";
+
+/// One host's desired state as regency sends it (D51 §1).
+#[derive(Debug, Clone)]
+pub struct HostStateUpdate {
+    /// Hash of everything below: the host is up to date when it holds it.
+    pub effective_revision: String,
+    /// (assignment, revision, final state), by assignment.
+    pub assignments: Vec<(String, String, EngineState)>,
+    pub pause: Option<HostPause>,
+    pub run_log_max_bytes: u64,
+}
+
+impl HostStateUpdate {
+    /// What `labels` select, or why nothing is sent (D29: the host keeps its
+    /// last state until its assignments are fixed).
+    pub fn of(
+        assignments: &Assignments,
+        labels: &HostLabels,
+        pause: Option<HostPause>,
+        run_log_max_bytes: u64,
+    ) -> Result<Self, String> {
+        Self::of_with(assignments, labels, pause, run_log_max_bytes, |reference| {
+            assignments.final_state(reference)
+        })
+    }
+
+    /// [`Self::of`] with final states from `final_state` (a cache: they are
+    /// the same for every host, D30).
+    pub fn of_with(
+        assignments: &Assignments,
+        labels: &HostLabels,
+        pause: Option<HostPause>,
+        run_log_max_bytes: u64,
+        final_state: impl Fn(&str) -> Result<(EngineState, String), String>,
+    ) -> Result<Self, String> {
+        let effective = assignments.effective(labels);
+        let references = match &effective {
+            Effective::Ready {
+                layers: _,
+                state: _,
+                revision: _,
+            } => effective.assignments(),
+            Effective::Unassigned => Vec::new(),
+            Effective::Invalid { layers: _, reason } => return Err(reason.clone()),
+        };
+        let mut states = Vec::new();
+        for reference in references {
+            let (state, revision) = final_state(&reference)?;
+            states.push((reference, revision, state));
+        }
+        let pause = pause.filter(|p| p.is_active(Utc::now()));
+        let mut fingerprint: Vec<String> = states
+            .iter()
+            .map(|(reference, revision, _)| format!("{reference}@{revision}"))
+            .collect();
+        if let Some(pause) = &pause {
+            fingerprint.push(format!(
+                "pause:{}:{}:{}",
+                pause.reason,
+                pause.by,
+                pause.until.map_or(0, |u| u.timestamp())
+            ));
+        }
+        fingerprint.push(format!("run_log:{run_log_max_bytes}"));
+        Ok(Self {
+            effective_revision: format!("{:016x}", stable_hash(&fingerprint.join("\n"))),
+            assignments: states,
+            pause,
+            run_log_max_bytes,
+        })
+    }
+
+    pub fn to_proto(&self) -> Result<DesiredStateUpdate, String> {
+        let mut update = DesiredStateUpdate::new();
+        update.set_effective_revision(self.effective_revision.as_str());
+        for (reference, revision, state) in &self.assignments {
+            let mut assignment = regent_sdk::proto::AssignmentState::new();
+            assignment.set_assignment(reference.as_str());
+            assignment.set_revision(revision.as_str());
+            assignment
+                .set_engine_state_json(serde_json::to_string(state).map_err(|e| e.to_string())?);
+            update.assignments_mut().push(assignment);
+        }
+        if let Some(pause) = &self.pause {
+            let mut proto = regent_sdk::proto::Pause::new();
+            proto.set_reason(pause.reason.as_str());
+            proto.set_by(pause.by.as_str());
+            proto.set_until(pause.until.map_or(0, |u| u.timestamp()));
+            update.set_pause(proto);
+        }
+        update.set_run_log_max_bytes(self.run_log_max_bytes);
+        Ok(update)
+    }
+}
+
+/// The `RunTask` of a task for an agent-based host.
+pub fn run_task(
+    header: &TaskHeader,
+    state: &EngineState,
+    live: bool,
+    run_log_max_bytes: u64,
+) -> Result<GatewayMessage, String> {
+    let mut task = regent_sdk::proto::RunTask::new();
+    task.set_key(header.job_id.as_str());
+    task.set_mode(match header.mode {
+        regent_sdk::task::Mode::Assess => "Assess",
+        regent_sdk::task::Mode::Apply => "Apply",
+    });
+    if let Some(assignment) = &header.assignment {
+        task.set_assignment(assignment.as_str());
+    }
+    if let Some(revision) = &header.state_revision {
+        task.set_revision(revision.as_str());
+    }
+    task.set_engine_state_json(serde_json::to_string(state).map_err(|e| e.to_string())?);
+    task.set_created_at(header.created_at.timestamp_millis());
+    task.set_ad_hoc(header.ad_hoc);
+    task.set_repl(header.repl.is_some());
+    task.set_live(live);
+    task.set_run_log_max_bytes(run_log_max_bytes);
+    let mut message = GatewayMessage::new();
+    message.set_run_task(task);
+    Ok(message)
+}
+
+pub fn cancel(key: &str) -> GatewayMessage {
+    let mut cancel = regent_sdk::proto::Cancel::new();
+    cancel.set_key(key);
+    let mut message = GatewayMessage::new();
+    message.set_cancel(cancel);
+    message
+}
+
+/// The work key an agent's answer is about (`None` for a `Hello`).
+pub fn answer_key(message: &AgentMessage) -> Option<String> {
+    if message.has_accepted() {
+        Some(message.accepted().key().to_string())
+    } else if message.has_refused() {
+        Some(message.refused().key().to_string())
+    } else if message.has_done() {
+        Some(message.done().key().to_string())
+    } else if message.has_raw_output() {
+        Some(message.raw_output().key().to_string())
+    } else {
+        None
+    }
+}
+
+/// The work key of a message for an agent.
+pub fn work_key(message: &GatewayMessage) -> Option<String> {
+    if message.has_run_task() {
+        Some(message.run_task().key().to_string())
+    } else if message.has_run_raw() {
+        Some(message.run_raw().key().to_string())
+    } else if message.has_cancel() {
+        Some(message.cancel().key().to_string())
+    } else {
+        None
+    }
+}
+
+/// The agent gateway's answer for work whose host left it (its binding was
+/// still there): the runner records it like an unroutable task.
+pub fn not_connected(key: &str) -> AgentMessage {
+    let mut refused = regent_sdk::proto::Refused::new();
+    refused.set_key(key);
+    refused.set_reason(regent_sdk::proto::refused::Reason::Unspecified);
+    refused.set_message(NOT_CONNECTED);
+    let mut message = AgentMessage::new();
+    message.set_refused(refused);
+    message
+}
+
+pub const NOT_CONNECTED: &str = "the host is not connected to the agent gateway";
+
+pub fn encode<M: protobuf::Serialize>(message: &M) -> Result<Vec<u8>, String> {
+    message.serialize().map_err(|e| format!("{e:?}"))
+}
+
+/// AMQP properties of a message for (or from) `host_id`; `reply_to`: the
+/// runner instance to answer; `task`: the task's header (a `RunTask`).
+pub fn properties(
+    host_id: &str,
+    reply_to: Option<&str>,
+    task: Option<&TaskHeader>,
+) -> Result<lapin::BasicProperties, String> {
+    use lapin::types::{AMQPValue, FieldTable, LongString, ShortString};
+    let mut headers = FieldTable::default();
+    headers.insert(
+        ShortString::from(HEADER_HOST),
+        AMQPValue::LongString(LongString::from(host_id.as_bytes().to_vec())),
+    );
+    if let Some(task) = task {
+        let json = serde_json::to_vec(task).map_err(|e| e.to_string())?;
+        headers.insert(
+            ShortString::from(HEADER_TASK),
+            AMQPValue::LongString(LongString::from(json)),
+        );
+    }
+    let mut properties = lapin::BasicProperties::default()
+        .with_content_type(ShortString::from("application/x-protobuf"))
+        .with_headers(headers);
+    if let Some(reply_to) = reply_to {
+        properties = properties.with_reply_to(ShortString::from(reply_to));
+    }
+    Ok(properties)
+}
+
+/// A header of [`properties`].
+pub fn header(properties: &lapin::BasicProperties, name: &str) -> Option<Vec<u8>> {
+    match properties.headers().as_ref()?.inner().get(name)? {
+        lapin::types::AMQPValue::LongString(value) => Some(value.as_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+/// Origin (D10) of a job from its key (`run:{command}:…`,
+/// `rec:{schedule}:…`, `chg:{schedule}:…`, `repl:{session}:…`), for a report
+/// whose task header the agent gateway does not hold (another replica sent
+/// the task); `None` for an agent's own pass.
+pub fn origin_of_key(key: &str) -> Option<&str> {
+    let (prefix, rest) = key.split_once(':')?;
+    match prefix {
+        "run" | "rec" | "chg" | "repl" => rest.split(':').next(),
+        _ => None,
+    }
+}
+
+/// Job creation time of a `RunTask` (Unix ms).
+pub fn created_at(ms: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(ms).filter(|_| ms > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{Route, SCHEMA_VERSION};
+    use regent_sdk::task::Mode;
+
+    #[test]
+    fn a_task_travels_as_its_state_and_ids() {
+        let header = TaskHeader {
+            schema_version: SCHEMA_VERSION,
+            sdk_version: regent_sdk::VERSION.to_string(),
+            job_id: "run:c1:web-01:git/web".to_string(),
+            host_id: "web-01".to_string(),
+            mode: Mode::Apply,
+            created_at: Utc::now(),
+            origin: "c1".to_string(),
+            state_revision: Some("r1".to_string()),
+            ad_hoc: false,
+            assignment: Some("git/web".to_string()),
+            engine: regent_sdk::engine::EngineKind::Embedded,
+            repl: None,
+            ignore_pause: false,
+            route: Route::Agent,
+        };
+        let state = EngineState::Embedded(regent_sdk::DesiredState::new());
+        let message = run_task(&header, &state, true, 1024).unwrap();
+        assert_eq!(work_key(&message).as_deref(), Some("run:c1:web-01:git/web"));
+        let task = message.run_task();
+        assert_eq!(task.mode(), "Apply");
+        assert_eq!(task.assignment(), "git/web");
+        assert_eq!(task.revision(), "r1");
+        assert!(task.live());
+        let back: EngineState =
+            serde_json::from_str(&task.engine_state_json().to_string()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&state).unwrap()
+        );
+        assert_eq!(
+            created_at(task.created_at()).map(|t| t.timestamp_millis()),
+            Some(header.created_at.timestamp_millis())
+        );
+        assert_eq!(work_key(&cancel("k")).as_deref(), Some("k"));
+    }
+
+    #[test]
+    fn origins_come_from_job_keys() {
+        assert_eq!(origin_of_key("run:c1:web-01:git/web"), Some("c1"));
+        assert_eq!(origin_of_key("rec:s1:3-abc:1700:web-01"), Some("s1"));
+        assert_eq!(origin_of_key("chg:s1:r:web-01"), Some("s1"));
+        assert_eq!(origin_of_key("repl:sess:c:web-01"), Some("sess"));
+        assert_eq!(origin_of_key("4f1c-random"), None);
+    }
+}

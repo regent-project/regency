@@ -10,6 +10,7 @@
 
 mod collect;
 mod git;
+mod inventory;
 mod parse;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -316,12 +317,25 @@ impl Syncer {
         let dir = self.workdir.join(&source.source_id);
         let started = Instant::now();
         let (fetch_repo, fetch_branch) = (repo.clone(), branch.clone());
+        let inventory = source.ansible_inventory.clone();
         let (sha, files) = tokio::task::spawn_blocking(move || {
-            git::fetch(&fetch_repo, &fetch_branch, &path, &dir, token)
+            git::fetch(
+                &fetch_repo,
+                &fetch_branch,
+                &path,
+                inventory.as_deref(),
+                &dir,
+                token,
+            )
         })
         .await
         .map_err(|e| e.to_string())??;
-        let (mut items, mut errors) = parse::parse(&source.source_id, &sha, &files);
+        let (mut items, mut errors) = parse::parse(
+            &source.source_id,
+            &sha,
+            &files,
+            source.ansible_inventory.as_deref(),
+        );
         let (schedules, policies, owned_errors) = parse::parse_owned(&source.source_id, &files);
         errors.extend(owned_errors);
         let owned_plan = self.owned.plan(source, schedules, policies, &mut errors);

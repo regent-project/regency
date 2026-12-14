@@ -20,6 +20,11 @@ pub const EX_COMMANDS: &str = "regency.commands";
 pub const EX_DEAD: &str = "regency.dead";
 /// Instance status (D21).
 pub const EX_STATUS: &str = "regency.status";
+/// D51: work for agent-based hosts, routed by host id to the agent gateway
+/// replica holding the host's channel (its queue is bound to the host id).
+pub const EX_AGENTS: &str = "regency.agents";
+/// D51: the hosts' answers, routed by runner instance.
+pub const EX_AGENT_REPLIES: &str = "regency.agents.replies";
 
 pub const Q_OUTCOMES_RECORDER: &str = "regency.reports.recorder";
 pub const Q_LIFECYCLE_RECORDER: &str = "regency.lifecycle.recorder";
@@ -176,6 +181,8 @@ pub async fn declare_exchanges(channel: &Channel) -> lapin::Result<()> {
         EX_COMMANDS,
         EX_DEAD,
         EX_STATUS,
+        EX_AGENTS,
+        EX_AGENT_REPLIES,
     ] {
         exchange(channel, name, ExchangeKind::Topic).await?;
     }
@@ -426,4 +433,62 @@ pub async fn declare_live_stream(channel: &Channel, config: &TopologyConfig) -> 
         )
         .await
         .map(|_| ())
+}
+
+/// D51: the delivery queue of an agent gateway replica, bound to the ids of
+/// the hosts whose channel it holds ([`bind_agent`]). Exclusive: the
+/// bindings vanish with the replica's connection, so a host is never routed
+/// to a dead replica.
+pub fn agent_gateway_queue(instance: &str) -> String {
+    format!("agent-gateway.{instance}")
+}
+
+/// D51: the replies queue of a runner instance.
+pub fn runner_replies_queue(instance: &str) -> String {
+    format!("runner.replies.{instance}")
+}
+
+async fn exclusive(channel: &Channel, name: &str) -> lapin::Result<()> {
+    channel
+        .queue_declare(
+            s(name),
+            QueueDeclareOptions {
+                exclusive: true,
+                auto_delete: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .map(|_| ())
+}
+
+pub async fn declare_agent_gateway_queue(
+    channel: &Channel,
+    instance: &str,
+) -> lapin::Result<String> {
+    declare_exchanges(channel).await?;
+    let queue = agent_gateway_queue(instance);
+    exclusive(channel, &queue).await?;
+    Ok(queue)
+}
+
+/// Route `host_id`'s work to `queue` (routing key = the host id; host ids
+/// hold no `*` or `#`, so the binding matches that id only).
+pub async fn bind_agent(channel: &Channel, queue: &str, host_id: &str) -> lapin::Result<()> {
+    bind(channel, queue, EX_AGENTS, host_id).await
+}
+
+pub async fn unbind_agent(channel: &Channel, queue: &str, host_id: &str) -> lapin::Result<()> {
+    channel
+        .queue_unbind(s(queue), s(EX_AGENTS), s(host_id), FieldTable::default())
+        .await
+}
+
+pub async fn declare_runner_replies(channel: &Channel, instance: &str) -> lapin::Result<String> {
+    declare_exchanges(channel).await?;
+    let queue = runner_replies_queue(instance);
+    exclusive(channel, &queue).await?;
+    bind(channel, &queue, EX_AGENT_REPLIES, instance).await?;
+    Ok(queue)
 }

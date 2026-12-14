@@ -296,3 +296,50 @@ user's review). Fields the design left as a summary:
   so the runner's "host not connected" report is a plain SDK error.
 - Tested by `tests/grpc_reporting.rs` (stream resume, a task and its
   answers on the channel, in process).
+
+## Implementation notes (regency 0.13.0, regops 0.20.0, 2026-12-14)
+
+Steps 2–6, against the published regent-sdk 0.31.0:
+
+- **Routing state.** On a `Hello`, the agent gateway publishes a
+  `host.agent_channel` command (only when what the agent accepts changed);
+  recorder stores it as `HostDoc.channel` (`accepts_tasks`, `accepts_raw`,
+  `at`). The scheduler follows `regency_state` and routes a task to the
+  agent (`TaskHeader.route = Agent`) when the host has no host definition
+  with a connection and its agent accepts tasks
+  (`selector::resolve_with_agents`); others are `unreachable` (logged,
+  counted as skipped). api shows it as `HostSummary.agent_channel` (36).
+- **Runner ⇄ gateway.** Runner → `regency.agents` (key = host id,
+  `mandatory`: unroutable = `HostUnreachable` report), properties
+  `reply_to` = runner instance, headers `host_id` and `task_header` (the
+  `TaskHeader` JSON). Answers come back on `regency.agents.replies`, routed
+  by instance to the runner's exclusive `runner.replies.<instance>`. A
+  gateway replica that lost the host answers `Refused` with
+  `regencylib::agent::NOT_CONNECTED`, recorded as `HostUnreachable`.
+  Agent tasks of Apply partitions use their own slots
+  (`[runner] agent_concurrency`), so waiting on agents never holds the SSH
+  slots; `agent_wait_sec` bounds the wait (then requeued).
+- **Task headers in the gateway** are kept in memory per replica (24 h): a
+  report reaching another replica falls back to the origin read from the key
+  (`run:` / `rec:` / `chg:` / `repl:`) and the reporter's assignment.
+- **State stream.** The gateway follows `regency_catalog`, the pauses
+  (`regency_schedules`) and the host docs (`agent-gateway/src/fleet.rs`); an
+  update's effective revision hashes every assignment@revision, the pause
+  and the run log limit; debounced 500 ms, re-checked every 30 s.
+- **regops** (`src/agent.rs`): `[Regency] state_source = "Regency"`,
+  `state_file` (default `/var/lib/regops/state.json`, atomic writes),
+  `accept_tasks`, `task_concurrency` (4). While paused, Apply passes run as
+  Assess. An assignment it cannot decode keeps its previous state and is
+  reported as `StateNotUnderstood` (key
+  `state:{host}:{assignment}:{revision}`).
+- **SDK gap: raw REPL output has no end message.** `RawOutput` carries the
+  bytes, but nothing carries a raw command's exit code, time-out or
+  "terminal refused" (`RawResult`). Until the SDK adds one (e.g. a
+  `RawDone { key, exit_code, timed_out, terminal_refused, truncated }`),
+  raw REPL commands are refused for agent-based hosts on both sides (the
+  runner records `HostUnreachable`, regops refuses `RunRaw` with
+  `NOT_ALLOWED`); `accept_raw` is read but not honoured.
+- Tested by `agent-gateway/tests/agent_gateway.rs` (state stream, channel
+  announcement, a task forwarded and answered, header kept on its report,
+  unbound once closed), `runner/tests/runner.rs` (unroutable agent task) and
+  regops' `the_state_and_the_tasks_come_from_regency`. Not run on the lab.

@@ -348,7 +348,9 @@ pub fn collected(source_id: &str, host_id: &str, labels: &Labels, at: i64) -> Co
 /// merged in (flat: values joined by `,`, split again by
 /// [`crate::labels::HostLabels::new`]), and their sources added to
 /// `collected_sources`. State keys of a source unread for longer than its
-/// `stale_after_sec` read `stale` (`now`: Unix seconds).
+/// `stale_after_sec` read `stale` (`now`: Unix seconds). D48: the Ansible
+/// groups of every definition of a host make its `group` label, on each of
+/// them.
 pub fn hostdefs<'a>(items: impl IntoIterator<Item = &'a CatalogItem>, now: i64) -> Vec<HostDef> {
     let mut defs = Vec::new();
     let mut stale_after: BTreeMap<&str, u64> = BTreeMap::new();
@@ -371,6 +373,7 @@ pub fn hostdefs<'a>(items: impl IntoIterator<Item = &'a CatalogItem>, now: i64) 
             _ => {}
         }
     }
+    merge_groups(&mut defs);
     if collected.is_empty() {
         return defs;
     }
@@ -403,6 +406,28 @@ pub fn hostdefs<'a>(items: impl IntoIterator<Item = &'a CatalogItem>, now: i64) 
         }
     }
     defs
+}
+
+fn merge_groups(defs: &mut [HostDef]) {
+    let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for def in defs.iter() {
+        if !def.groups.is_empty() {
+            groups
+                .entry(def.host_id.clone())
+                .or_default()
+                .extend(def.groups.iter().cloned());
+        }
+    }
+    for def in defs.iter_mut() {
+        def.labels.remove(crate::labels::GROUP);
+        if let Some(groups) = groups.get(&def.host_id) {
+            let joined: Vec<&str> = groups.iter().map(String::as_str).collect();
+            def.labels.insert(
+                crate::labels::GROUP.to_string(),
+                joined.join(&VALUES_SEPARATOR.to_string()),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -588,6 +613,7 @@ mod tests {
             credentials: None,
             sync: Default::default(),
             collector: Some(Collector::default()),
+            ansible_inventory: None,
         };
         let mut labels = Labels::new();
         labels.insert(

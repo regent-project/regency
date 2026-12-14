@@ -20,6 +20,9 @@ pub const SOURCE: &str = "source";
 pub const ENGINE: &str = "engine";
 /// Keys a user label cannot use.
 pub const RESERVED: [&str; 3] = [HOST, SOURCE, ENGINE];
+/// D48: the host's groups in its source's Ansible inventory (several
+/// values; set by sourcesync, merged by [`crate::wlm::hostdefs`]).
+pub const GROUP: &str = "group";
 /// D58: prefixes of the labels collected from workload managers (Slurm,
 /// PBS, Kubernetes); users cannot set them.
 pub const COLLECTED_PREFIXES: [&str; 3] = ["slurm_", "pbs_", "k8s_"];
@@ -33,6 +36,12 @@ pub const STALE: &str = "stale";
 /// D58: a key collected from a workload manager.
 pub fn is_collected(key: &str) -> bool {
     COLLECTED_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// Keys whose value in a flat label map holds several values, joined by
+/// [`VALUES_SEPARATOR`] (D48, D58).
+pub fn is_multi_valued(key: &str) -> bool {
+    key == GROUP || is_collected(key)
 }
 
 /// `[a-zA-Z_][a-zA-Z0-9_]*` (as in Loki/Prometheus).
@@ -52,7 +61,7 @@ pub fn check_user_labels(labels: &BTreeMap<String, String>) -> Result<(), String
                 "label {key:?}: keys are letters, digits and '_', not starting with a digit"
             ));
         }
-        if RESERVED.contains(&key.as_str()) {
+        if RESERVED.contains(&key.as_str()) || key == GROUP {
             return Err(format!("label {key:?} is built in (set by regency)"));
         }
         if is_collected(key) {
@@ -83,7 +92,7 @@ impl HostLabels {
             .iter()
             .filter(|(k, _)| !RESERVED.contains(&k.as_str()))
             .map(|(k, v)| {
-                let values = if is_collected(k) {
+                let values = if is_multi_valued(k) {
                     v.split(VALUES_SEPARATOR)
                         .filter(|v| !v.is_empty())
                         .map(str::to_string)

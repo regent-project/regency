@@ -10,7 +10,8 @@ use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::labels::{HostLabels, LabelSelector};
-use crate::model::{AssignmentDef, HostDef};
+use crate::messages::Route;
+use crate::model::{AgentChannel, AgentReport, AssignmentDef, HostDef};
 
 /// Union of four criteria: explicit host ids, the hosts of assignments
 /// (`{source_id}/{name}`, i.e. the hosts their selectors match), hosts
@@ -105,6 +106,42 @@ pub fn host_labels(host_id: &str, defs: &[&HostDef]) -> HostLabels {
     HostLabels::new(host_id, sources, engine.as_str(), &labels)
 }
 
+/// D28: an agent-based host's own labels (its agent's, overridden by its
+/// definitions' on the same key) and its labels with the built-in ones
+/// (`source` gains the agent's name; its engine is its definitions', else
+/// its agent's, D33).
+pub fn agent_labels(
+    host_id: &str,
+    defs: &[&HostDef],
+    report: &AgentReport,
+) -> (BTreeMap<String, String>, HostLabels) {
+    let mut own = report.labels.clone();
+    own.extend(defs.iter().flat_map(|d| d.labels.clone()));
+    let sources = defs
+        .iter()
+        .flat_map(|d| {
+            std::iter::once(d.source_id.as_str())
+                .chain(d.collected_sources.iter().map(String::as_str))
+        })
+        .chain([report.agent.as_str()]);
+    let engine = defs.first().map_or(report.engine, |d| d.engine);
+    let labels = HostLabels::new(host_id, sources, engine.as_str(), &own);
+    (own, labels)
+}
+
+/// D51: what regency knows of an agent-based host (its host doc).
+#[derive(Debug, Clone)]
+pub struct AgentHost {
+    pub report: AgentReport,
+    pub channel: Option<AgentChannel>,
+}
+
+impl AgentHost {
+    fn accepts_tasks(&self) -> bool {
+        self.channel.as_ref().is_some_and(|c| c.accepts_tasks)
+    }
+}
+
 /// The assignments (`{source_id}/{name}`) whose selector matches `labels`.
 pub fn assignments_of<'a>(
     labels: &HostLabels,
@@ -131,6 +168,8 @@ pub struct ResolvedHost {
     pub labels: HostLabels,
     /// The assignments selecting it (`{source_id}/{name}`).
     pub assignments: BTreeSet<String>,
+    /// D51: through its agent channel when it has no connection of its own.
+    pub route: Route,
 }
 
 /// Report of a resolution.
@@ -141,6 +180,9 @@ pub struct Resolution {
     pub conflicting: Vec<String>,
     /// Selected by id but defined nowhere: skipped.
     pub unknown: Vec<String>,
+    /// D51: selected agent-based hosts that cannot be reached (no
+    /// connection, no agent channel accepting tasks): skipped.
+    pub unreachable: Vec<String>,
 }
 
 pub const DEFAULT_POOL: &str = "default";
@@ -197,9 +239,33 @@ pub fn resolve(
     pools: &DefaultPools,
     pool_override: Option<&str>,
 ) -> Resolution {
+    resolve_with_agents(
+        selector,
+        hostdefs,
+        &BTreeMap::new(),
+        assignments,
+        pools,
+        pool_override,
+    )
+}
+
+/// [`resolve`], agent-based hosts included (D28 labels, D51 route): a host
+/// whose definitions have no connection (or that has none) is reached
+/// through its agent channel when it accepts tasks.
+pub fn resolve_with_agents(
+    selector: &HostSelector,
+    hostdefs: &[HostDef],
+    agents: &BTreeMap<String, AgentHost>,
+    assignments: &[AssignmentDef],
+    pools: &DefaultPools,
+    pool_override: Option<&str>,
+) -> Resolution {
     let mut by_host: BTreeMap<&str, Vec<&HostDef>> = BTreeMap::new();
     for def in hostdefs {
         by_host.entry(def.host_id.as_str()).or_default().push(def);
+    }
+    for host_id in agents.keys() {
+        by_host.entry(host_id.as_str()).or_default();
     }
 
     let mut resolution = Resolution::default();
@@ -209,10 +275,43 @@ pub fn resolve(
         }
     }
     for (host_id, defs) in by_host {
-        let labels = host_labels(host_id, &defs);
+        let agent = agents.get(host_id);
+        let labels = match agent {
+            Some(agent) => agent_labels(host_id, &defs, &agent.report).1,
+            None => host_labels(host_id, &defs),
+        };
         let host_assignments = assignments_of(&labels, assignments);
         if !selector.matches(host_id, &host_assignments, &labels) {
             continue;
+        }
+        let connected = defs.iter().any(|d| d.builder.connection.is_some());
+        if !connected {
+            match agent.filter(|agent| agent.accepts_tasks()) {
+                Some(agent) => {
+                    let engine = defs.first().map_or(agent.report.engine, |d| d.engine);
+                    let named = defs.iter().find_map(|d| d.pool.clone());
+                    let pool = pool_override
+                        .map(str::to_string)
+                        .or_else(|| named.clone())
+                        .unwrap_or_else(|| pools.of(engine).to_string());
+                    resolution.targets.push(ResolvedHost {
+                        host_id: host_id.to_string(),
+                        builder: ManagedHostBuilder::new(host_id, host_id, None),
+                        default_pool: pool_override.is_none() && named.is_none(),
+                        pool,
+                        engine,
+                        labels,
+                        assignments: host_assignments,
+                        route: Route::Agent,
+                    });
+                    continue;
+                }
+                None if defs.is_empty() || agent.is_some() => {
+                    resolution.unreachable.push(host_id.to_string());
+                    continue;
+                }
+                None => {}
+            }
         }
         // identical effective definitions merge; different ones conflict
         let mut variants: Vec<(ManagedHostBuilder, String, EngineKind)> =
@@ -235,6 +334,7 @@ pub fn resolve(
             engine,
             labels,
             assignments: host_assignments,
+            route: Route::Direct,
         });
     }
     resolution
@@ -264,6 +364,7 @@ mod tests {
                 .collect(),
             pool: None,
             engine: EngineKind::Embedded,
+            groups: Vec::new(),
             collected_sources: Vec::new(),
         }
     }
@@ -403,5 +504,72 @@ mod tests {
         assert_eq!(resolution.conflicting, ["a"]);
         assert!(resolution.targets.is_empty());
         assert_eq!(conflicting_hosts(&different), ["a"]);
+    }
+
+    fn agent(labels: &[(&str, &str)], accepts_tasks: Option<bool>) -> AgentHost {
+        let at = chrono::Utc::now();
+        AgentHost {
+            report: AgentReport {
+                agent: "regops".into(),
+                agent_version: "0.20.0".into(),
+                at,
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                repo: String::new(),
+                branch: String::new(),
+                path: String::new(),
+                revision: String::new(),
+                desired_state: None,
+                engine: EngineKind::Embedded,
+            },
+            channel: accepts_tasks.map(|accepts_tasks| AgentChannel {
+                host_id: String::new(),
+                accepts_tasks,
+                accepts_raw: false,
+                at,
+            }),
+        }
+    }
+
+    #[test]
+    fn agent_based_hosts_are_reached_through_their_channel() {
+        let web = assignment("s", "web", r#"{role="web"}"#);
+        let mut agents = BTreeMap::new();
+        agents.insert("a1".to_string(), agent(&[("role", "web")], Some(true)));
+        agents.insert("a2".to_string(), agent(&[("role", "web")], Some(false)));
+        agents.insert("a3".to_string(), agent(&[("role", "web")], None));
+        agents.insert("a4".to_string(), agent(&[("role", "db")], Some(true)));
+        // a definition with a connection wins: reached directly
+        agents.insert("d1".to_string(), agent(&[("role", "web")], Some(true)));
+        let mut d1 = def("s", "d1", &[], "10.0.0.1");
+        d1.builder.connection = Some(regent_sdk::hosts::transports::Connection::Localhost(
+            regent_sdk::hosts::transports::TargetUser::current_user(),
+        ));
+        let resolution = resolve_with_agents(
+            &HostSelector::assignment("s/web"),
+            &[d1],
+            &agents,
+            &[web],
+            &DefaultPools::default(),
+            None,
+        );
+        let routes: Vec<(&str, Route)> = resolution
+            .targets
+            .iter()
+            .map(|t| (t.host_id.as_str(), t.route))
+            .collect();
+        assert_eq!(routes, [("a1", Route::Agent), ("d1", Route::Direct)]);
+        assert_eq!(resolution.unreachable, ["a2", "a3"]);
+        let a1 = &resolution.targets[0];
+        assert_eq!(a1.pool, DEFAULT_POOL);
+        assert!(a1.default_pool);
+        assert!(a1.builder.connection.is_none());
+        assert!(
+            a1.labels
+                .values_of("source")
+                .is_some_and(|v| v.contains("regops"))
+        );
     }
 }

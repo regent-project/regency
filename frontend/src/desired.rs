@@ -176,9 +176,59 @@ pub fn job_label(job: i32) -> &'static str {
     }
 }
 
-/// Attribute type (the `Detail` variant) and its user-defined name.
+/// D46: a step of a desired state that is an action (no check, never
+/// compliance), not an attribute.
+pub fn is_action(step: &Value) -> bool {
+    step.get("Action").is_some()
+}
+
+/// D46: when an action runs, in words.
+pub fn action_trigger(action: &Value) -> String {
+    let mut text = if action["Always"].as_bool() == Some(true) {
+        "runs every time".to_string()
+    } else {
+        match action["OnChange"]
+            .as_array()
+            .filter(|names| !names.is_empty())
+        {
+            Some(names) => format!(
+                "runs when {} changed",
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => "runs when an earlier attribute changed".to_string(),
+        }
+    };
+    if action["RunOnAssess"].as_bool() == Some(true) {
+        text.push_str(", Assess included");
+    }
+    if action["IgnoreErrors"].as_bool() == Some(true) {
+        text.push_str(", errors ignored");
+    }
+    text
+}
+
+/// D46: some action of the state runs during an Assess (`RunOnAssess`).
+pub fn assess_runs_commands(steps: &[Value]) -> bool {
+    steps.iter().any(|step| {
+        is_action(step)
+            && step["Always"].as_bool() == Some(true)
+            && step["RunOnAssess"].as_bool() == Some(true)
+    })
+}
+
+/// Attribute type (the `Detail` variant, or an action's `Action`) and its
+/// user-defined name.
 pub fn attribute_title(attribute: &Value) -> (String, Option<String>) {
-    let kind = match &attribute["Detail"] {
+    let detail = if is_action(attribute) {
+        &attribute["Action"]
+    } else {
+        &attribute["Detail"]
+    };
+    let kind = match detail {
         Value::Object(map) => map.keys().next().cloned(),
         Value::String(s) => Some(s.clone()),
         _ => None,
@@ -585,8 +635,15 @@ pub fn DesiredStateView(
                                 .and_then(|run| run.attribute(i, name.as_deref().unwrap_or(&kind)))
                         })
                     });
-                    let class = ran.as_ref().map(|(report, _)| format!("run-{report}"));
-                    let detail = match &attribute["Detail"] {
+                    let action = is_action(attribute);
+                    let class = ran
+                        .as_ref()
+                        .map(|(report, _)| format!("run-{report}"))
+                        .into_iter()
+                        .chain(action.then(|| "step-action".to_string()))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let detail = match &attribute[if action { "Action" } else { "Detail" }] {
                         Value::Object(map) if map.len() == 1 => {
                             map.values().next().cloned().unwrap_or_default()
                         }
@@ -600,6 +657,9 @@ pub fn DesiredStateView(
                     }
                     if let Some(timeout) = attribute["Timeout"].as_str() {
                         extra.push(format!("timeout: {timeout}"));
+                    }
+                    if action {
+                        extra.push(action_trigger(attribute));
                     }
                     let pill = ran.as_ref().map(|(report, _)| view! {
                         <span class=format!("run-pill run-{report}") title="Report in the last job">{report_label(report)}</span>
@@ -616,6 +676,7 @@ pub fn DesiredStateView(
                             <details prop:open=move || open.get()>
                                 <summary>
                                     <span class="index">{i + 1}</span>
+                                    {action.then(|| view! { <span class="step-kind" title="An action: no check, it runs when triggered and never changes compliance">"action"</span> })}
                                     <span class="attr-type">{kind}</span>
                                     <span class="attr-name">{name.unwrap_or_default()}</span>
                                     {pill}
@@ -683,6 +744,26 @@ pub fn DesiredStateView(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_say_when_they_run() {
+        let reload = json!({"Name": "reload", "Action": {"Service": {"Name": "nginx", "Do": "Reload"}},
+            "OnChange": ["nginx config"]});
+        assert!(is_action(&reload));
+        assert_eq!(
+            attribute_title(&reload),
+            ("Service".to_string(), Some("reload".to_string()))
+        );
+        assert_eq!(action_trigger(&reload), "runs when nginx config changed");
+        let probe = json!({"Action": {"Command": {"Cmd": "true"}}, "Always": true,
+            "RunOnAssess": true, "IgnoreErrors": true});
+        assert_eq!(
+            action_trigger(&probe),
+            "runs every time, Assess included, errors ignored"
+        );
+        assert!(assess_runs_commands(&[reload.clone(), probe]));
+        assert!(!assess_runs_commands(&[reload]));
+    }
     use serde_json::json;
 
     #[test]

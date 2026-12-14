@@ -305,6 +305,8 @@ struct StateForm {
     /// D33: an Ansible role and its vars instead of attributes.
     ansible: bool,
     role: String,
+    /// D48: a playbook of the Git source instead of a role.
+    playbook: String,
     /// Vars as YAML (a mapping).
     vars: String,
     /// Git source holding the role (API/frontend states).
@@ -315,8 +317,11 @@ struct StateForm {
 /// not valid.
 fn ansible_state(form: &StateForm) -> Result<Value, String> {
     let role = form.role.trim();
-    if role.is_empty() {
-        return Err("a role is required".into());
+    let playbook = form.playbook.trim();
+    match (role.is_empty(), playbook.is_empty()) {
+        (true, true) => return Err("a role or a playbook is required".into()),
+        (false, false) => return Err("a role or a playbook, not both".into()),
+        _ => {}
     }
     if form.content.is_empty() {
         return Err("pick the Git source holding the role".into());
@@ -329,20 +334,39 @@ fn ansible_state(form: &StateForm) -> Result<Value, String> {
     if !vars.is_object() {
         return Err("vars must be a mapping (key: value)".into());
     }
-    Ok(json!({ "Ansible": { "Role": role, "Vars": vars, "Content": form.content } }))
+    Ok(if playbook.is_empty() {
+        json!({ "Ansible": { "Role": role, "Vars": vars, "Content": form.content } })
+    } else {
+        json!({ "Ansible": { "Playbook": playbook, "Vars": vars, "Content": form.content } })
+    })
 }
 
 /// What a desired state holds, for the table (D33: an Ansible role).
 fn state_summary(item: &Value) -> String {
     match item["state"].get("Ansible") {
-        Some(ansible) => format!("Ansible role {}", ansible["Role"].as_str().unwrap_or("?")),
-        None => format!(
-            "{} attribute(s)",
-            item["state"]["Attributes"]
+        Some(ansible) => match ansible["Playbook"].as_str() {
+            Some(playbook) => format!("Ansible playbook {playbook}"),
+            None => format!("Ansible role {}", ansible["Role"].as_str().unwrap_or("?")),
+        },
+        None => {
+            let steps = item["state"]["Attributes"]
                 .as_array()
-                .map(Vec::len)
-                .unwrap_or(0)
-        ),
+                .cloned()
+                .unwrap_or_default();
+            let actions = steps
+                .iter()
+                .filter(|s| crate::desired::is_action(s))
+                .count();
+            let mut text = format!("{} attribute(s)", steps.len() - actions);
+            if actions > 0 {
+                text.push_str(&format!(", {actions} action(s)"));
+            }
+            // D46: its Assess is not read-only
+            if crate::desired::assess_runs_commands(&steps) {
+                text.push_str(" · Assess runs commands");
+            }
+            text
+        }
     }
 }
 
@@ -435,6 +459,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
             read_only,
             ansible: false,
             role: String::new(),
+            playbook: String::new(),
             vars: String::new(),
             content: String::new(),
         };
@@ -448,6 +473,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
             form.set(Some(StateForm {
                 ansible: true,
                 role: str_of(ansible, "Role"),
+                playbook: str_of(ansible, "Playbook"),
                 vars,
                 // a Git source's states use its own roles
                 content: ansible["Content"]
@@ -617,7 +643,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                     </label>
                 </div>
                 <Show when=is_ansible fallback=move || view! {
-                    <label>"Attributes (regent-sdk YAML: a list of attributes, or a whole desired state)"
+                    <label>"Attributes and actions (regent-sdk YAML: a list, or a whole desired state)"
                         <textarea class="yaml" rows="18" spellcheck="false" placeholder=STATE_PLACEHOLDER
                             prop:readonly=read_only
                             prop:value=move || form.get().map(|f| f.yaml).unwrap_or_default()
@@ -632,6 +658,11 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                             <input placeholder="nginx" prop:readonly=read_only
                                 prop:value=move || form.get().map(|f| f.role).unwrap_or_default()
                                 on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.role = v }); } />
+                        </label>
+                        <label title="Or a playbook of the Git source, run as it is on each host (alone in its assignment; the vars are its extra vars)">"or Playbook"
+                            <input placeholder="site.yml" prop:readonly=read_only
+                                prop:value=move || form.get().map(|f| f.playbook).unwrap_or_default()
+                                on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.playbook = v }); } />
                         </label>
                         <label title="The Git source whose roles/ (and requirements.yml) hold the role; runs use its last synced commit">"Roles from"
                             <select prop:disabled=move || read_only() || is_git_state()
@@ -659,7 +690,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                 </Show>
                 <Show when=move || !read_only() && is_ansible()>
                     <p class="b-check">{move || match form.get().map(|f| ansible_state(&f)) {
-                        Some(Ok(_)) => view! { <span class="notice">"✓ valid Ansible role"</span> }.into_any(),
+                        Some(Ok(_)) => view! { <span class="notice">"✓ valid Ansible state"</span> }.into_any(),
                         Some(Err(problem)) => view! { <span class="error">{problem}</span> }.into_any(),
                         None => ().into_any(),
                     }}</p>

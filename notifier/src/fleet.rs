@@ -270,6 +270,26 @@ impl Fleet {
                 job_id: job.job_id.clone(),
             });
         }
+        // D46: compliance unchanged, but an action failed
+        if let Some(failed) = job.result.as_ref().map(|r| &r.failed_actions)
+            && !failed.is_empty()
+            && self.sent_jobs.insert(format!("actions:{}", job.job_id))
+        {
+            events.push(Event {
+                kind: EventKind::ActionFailed,
+                host_id: job.host_id.clone(),
+                hosts: vec![job.host_id.clone()],
+                key: format!("action_failed:{}", job.job_id),
+                shard_key: job.host_id.clone(),
+                at: Utc::now(),
+                line: format!(
+                    "{}: job completed with failed actions ({})",
+                    job.host_id,
+                    failed.join(", ")
+                ),
+                job_id: job.job_id.clone(),
+            });
+        }
         if job.mode == Mode::Apply && job.state == JobState::Running {
             // one per origin and host here; subscriptions dedupe per origin
             events.push(Event {
@@ -552,6 +572,7 @@ mod tests {
             compliance: compliance.to_string(),
             items: Vec::new(),
             error: None,
+            failed_actions: Vec::new(),
         };
         doc.state_at = Some(Utc::now());
         doc
@@ -642,6 +663,22 @@ mod tests {
         .unwrap();
         assert_eq!(fleet.job_changed(&job)[0].kind, EventKind::JobFailed);
         assert!(fleet.job_changed(&job).is_empty());
+        let actions: JobDoc = serde_json::from_value(serde_json::json!({
+            "type": "job", "job_id": "k", "host_id": "a", "mode": "Apply",
+            "origin": "o", "created_at": "2026-12-07T00:00:00Z",
+            "state": "COMPLETED", "states": {},
+            "result": {"compliance": "remediated", "failed_actions": ["reload nginx"]}
+        }))
+        .unwrap();
+        let events = fleet.job_changed(&actions);
+        assert_eq!(events.len(), 1, "compliance unchanged: no job failure");
+        assert_eq!(events[0].kind, EventKind::ActionFailed);
+        assert!(
+            events[0].line.contains("reload nginx"),
+            "{}",
+            events[0].line
+        );
+        assert!(fleet.job_changed(&actions).is_empty(), "once");
         let mut agent = host("b", "compliant");
         agent.last_seen = Utc::now() - chrono::Duration::hours(2);
         agent.agent = Some(

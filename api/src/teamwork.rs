@@ -15,7 +15,7 @@ use regencylib::messages::{Command, CommandBody, RunCommand};
 use regencylib::model::{AuditOutcome, DB_SETTINGS, SETTINGS_DOC_ID, SettingsDoc};
 use regencylib::policy::Resource;
 use regencylib::proto as api;
-use regencylib::selector::{DefaultPools, resolve};
+use regencylib::selector::{DefaultPools, resolve_with_agents};
 use regencylib::topology::EX_COMMANDS;
 use regent_sdk::task::Mode;
 use tokio::sync::{broadcast, mpsc};
@@ -772,9 +772,10 @@ impl Api {
     /// of them.
     fn may_approve(&self, caller: &Caller, run: &RunCommand) -> (Vec<String>, bool) {
         let (hostdefs, assignment_defs) = self.view.hostdefs();
-        let resolution = resolve(
+        let resolution = resolve_with_agents(
             &run.selector,
             &hostdefs,
+            &self.view.agents(),
             &assignment_defs,
             &DefaultPools::default(),
             None,

@@ -7,8 +7,8 @@
 //! |---|---|
 //! | `regency_recorder` | admin of every regency database (only writer, D8); creating and dropping monthly databases needs CouchDB **server admin** (a CouchDB limitation) |
 //! | `regency_api` | reads settings, users, policies, catalog, state, jobs, reports, audit (D37) |
-//! | `regency_scheduler` | reads schedules, policies, catalog |
-//! | `regency_agent_gateway` | reads settings (deny list), state (pins) |
+//! | `regency_scheduler` | reads schedules, policies, catalog, state (agent channels, D51) |
+//! | `regency_agent_gateway` | reads settings (deny list), state (pins, agents' labels), catalog and schedules (pauses): agents' desired states (D51) |
 //! | `regency_sourcesync` | reads catalog |
 //! | `regency_runner` | reads config, settings (run log limit, D24) |
 //! | `regency_notifier` | reads collab (subscriptions), schedules (pauses, D45), state, catalog, settings, jobs (D38) |
@@ -42,11 +42,26 @@ pub fn reader_roles(db: &str) -> Vec<&'static str> {
             ROLE_NOTIFIER,
             ROLE_SCHEDULER,
         ],
-        DB_ORDERS => vec![ROLE_SCHEDULER, ROLE_API, ROLE_NOTIFIER, ROLE_SOURCESYNC],
+        // agent gateway: host pauses sent to agents (D51)
+        DB_ORDERS => vec![
+            ROLE_SCHEDULER,
+            ROLE_API,
+            ROLE_NOTIFIER,
+            ROLE_SOURCESYNC,
+            ROLE_AGENT_GATEWAY,
+        ],
         DB_USERS => vec![ROLE_API],
         DB_POLICIES => vec![ROLE_API, ROLE_SCHEDULER, ROLE_SOURCESYNC],
-        DB_CATALOG => vec![ROLE_SCHEDULER, ROLE_API, ROLE_SOURCESYNC, ROLE_NOTIFIER],
-        DB_STATE => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_NOTIFIER],
+        // agent gateway: agents' desired states (D23, D51)
+        DB_CATALOG => vec![
+            ROLE_SCHEDULER,
+            ROLE_API,
+            ROLE_SOURCESYNC,
+            ROLE_NOTIFIER,
+            ROLE_AGENT_GATEWAY,
+        ],
+        // scheduler: agent-based hosts and their channel (D51)
+        DB_STATE => vec![ROLE_API, ROLE_AGENT_GATEWAY, ROLE_NOTIFIER, ROLE_SCHEDULER],
         DB_COLLAB => vec![ROLE_API, ROLE_NOTIFIER],
         DB_CONFIG => vec![
             ROLE_API,

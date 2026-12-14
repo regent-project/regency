@@ -15,6 +15,7 @@ regencylib = { workspace = true }
 # D33: the runner runs Ansible when ansible-core is installed (Unix)
 regent-sdk = { workspace = true, features = ["ansible"] }
 lapin = { workspace = true }
+protobuf = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }

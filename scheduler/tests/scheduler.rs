@@ -70,6 +70,7 @@ async fn scheduler_fires_schedules_and_runs() {
         credentials: None,
         sync: Default::default(),
         collector: None,
+        ansible_inventory: None,
     }));
     let hostdef = item(CatalogBody::Hostdef(HostDef {
         source_id: source.clone(),
@@ -82,6 +83,7 @@ async fn scheduler_fires_schedules_and_runs() {
         labels: BTreeMap::from([("role".to_string(), "web".to_string())]),
         pool: Some(pool.clone()),
         engine: regent_sdk::engine::EngineKind::Embedded,
+        groups: Vec::new(),
         collected_sources: Vec::new(),
     }));
     let state = item(CatalogBody::DesiredState(DesiredStateDef {
@@ -350,6 +352,7 @@ apply_partitions = 2
         compliance: "remediated".to_string(),
         items: Vec::new(),
         error: None,
+        failed_actions: Vec::new(),
     });
     put(&couch, &jobs, &job_doc_id(&job_id), &job).await;
     let second_wave = tasks_of(&mut tasks, &rollout_id, 30).await;

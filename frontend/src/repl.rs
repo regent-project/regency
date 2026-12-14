@@ -1307,12 +1307,16 @@ fn RegentForm(
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     spawn_scoped(async move {
-        if let Ok(response) = client()
+        let Ok(response) = client()
             .get_attribute_schema(authed(api::GetAttributeSchemaRequest {}, &session.token()))
             .await
-            && let Ok(root) = serde_json::from_str::<Value>(&response.into_inner().schema_json)
-        {
-            let loaded = Schema::new(root);
+        else {
+            return;
+        };
+        let response = response.into_inner();
+        if let Ok(root) = serde_json::from_str::<Value>(&response.schema_json) {
+            let action = serde_json::from_str::<Value>(&response.action_schema_json).ok();
+            let loaded = Schema::new(root).with_action(action);
             let _ = data.try_set(Value::Array(vec![loaded.blank_for(loaded.root())]));
             let _ = schema.try_set(Some(Arc::new(loaded)));
         }

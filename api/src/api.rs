@@ -27,7 +27,7 @@ use regencylib::policy::{
     TEMPLATES, job_action,
 };
 use regencylib::proto as api;
-use regencylib::selector::{DefaultPools, HostSelector, resolve};
+use regencylib::selector::{DefaultPools, HostSelector, resolve_with_agents};
 use regencylib::tokens::{KeyRing, issue_enrollment};
 use regencylib::topology::{EX_COMMANDS, EX_LIFECYCLE};
 use regencylib::validate::reject_inline_secrets;
@@ -3248,8 +3248,11 @@ impl Regency for Api {
             let schema = SCHEMA.get_or_init(|| {
                 serde_json::to_string(&regent_sdk::schema::attribute()).unwrap_or_default()
             });
+            static ACTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let action = ACTION.get_or_init(crate::convert::action_schema);
             let mut response = api::GetAttributeSchemaResponse::new();
             response.set_schema_json(schema.as_str());
+            response.set_action_schema_json(action.as_str());
             response.set_sdk_version(regent_sdk::VERSION);
             Ok(Response::new(response))
         }
@@ -3456,7 +3459,7 @@ impl Regency for Api {
                     ))
                 })?;
                 match &state {
-                    CatalogState::Embedded(state) if state.attributes.is_empty() => {
+                    CatalogState::Embedded(state) if state.steps.is_empty() => {
                         return Err(Status::invalid_argument("no attribute to run"));
                     }
                     CatalogState::Embedded(_) => {}
@@ -3472,9 +3475,10 @@ impl Regency for Api {
             };
             // D16: Cedar checks the resolved hosts
             let (hostdefs, assignment_defs) = self.view.hostdefs();
-            let resolution = resolve(
+            let resolution = resolve_with_agents(
                 &selector,
                 &hostdefs,
+                &self.view.agents(),
                 &assignment_defs,
                 &DefaultPools::default(),
                 None,
@@ -3516,7 +3520,7 @@ impl Regency for Api {
                         let resource = resources
                             .get(&t.host_id)
                             .cloned()
-                            .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[]));
+                            .unwrap_or_else(|| self.view.host_resource(&t.host_id));
                         !caller.bootstrap
                             && !actions
                                 .iter()
@@ -3847,9 +3851,10 @@ impl Regency for Api {
                     assignments: BTreeSet::from([schedule.assignment.clone()]),
                     ..HostSelector::default()
                 };
-                let resolution = resolve(
+                let resolution = resolve_with_agents(
                     &selector,
                     &hostdefs,
+                    &self.view.agents(),
                     &assignment_defs,
                     &DefaultPools::default(),
                     None,
@@ -3866,7 +3871,7 @@ impl Regency for Api {
                             &resources
                                 .get(&t.host_id)
                                 .cloned()
-                                .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[])),
+                                .unwrap_or_else(|| self.view.host_resource(&t.host_id)),
                         )
                     })
                     .map(|t| t.host_id.as_str())
@@ -4284,6 +4289,13 @@ impl Regency for Api {
                 .map_err(|e| Status::invalid_argument(format!("item_json: {e}")))?;
             reject_inline_secrets(&item).map_err(Status::invalid_argument)?;
             item.validate().map_err(Status::invalid_argument)?;
+            if let CatalogBody::Hostdef(def) = &item.body
+                && !def.groups.is_empty()
+            {
+                return Err(Status::invalid_argument(
+                    "Ansible groups come from a Git source's Ansible inventory (D48)",
+                ));
+            }
             self.check_engines(&item)?;
             // D29: two assignments with the same priority and name cannot be
             // ordered: the user changes one first
@@ -4659,9 +4671,10 @@ impl Regency for Api {
                 reject_inline_secrets(state).map_err(Status::invalid_argument)?;
             }
             let (hostdefs, assignment_defs) = self.view.hostdefs();
-            let resolution = resolve(
+            let resolution = resolve_with_agents(
                 &selector,
                 &hostdefs,
+                &self.view.agents(),
                 &assignment_defs,
                 &DefaultPools::default(),
                 None,
@@ -4714,7 +4727,7 @@ impl Regency for Api {
                                 &resources
                                     .get(&t.host_id)
                                     .cloned()
-                                    .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[])),
+                                    .unwrap_or_else(|| self.view.host_resource(&t.host_id)),
                             )
                         })
                 })

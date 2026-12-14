@@ -48,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
             credentials: None,
             sync: Default::default(),
             collector: None,
+            ansible_inventory: None,
         }),
         CatalogBody::Hostdef(HostDef {
             source_id: "smoke".into(),
@@ -60,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
             labels: [("env".to_string(), "dev".to_string())].into(),
             pool: None,
             engine: regent_sdk::engine::EngineKind::Embedded,
+            groups: Vec::new(),
             collected_sources: Vec::new(),
         }),
         CatalogBody::DesiredState(DesiredStateDef {

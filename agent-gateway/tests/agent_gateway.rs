@@ -194,7 +194,12 @@ external = 1
     let couch = regencylib::couch::Couch::from_config(&infra.couchdb, &infra.secrets)
         .await
         .unwrap();
-    for db in [regencylib::model::DB_STATE, regencylib::model::DB_SETTINGS] {
+    for db in [
+        regencylib::model::DB_STATE,
+        regencylib::model::DB_SETTINGS,
+        regencylib::model::DB_CATALOG,
+        regencylib::model::DB_ORDERS,
+    ] {
         couch.create_db(db).await.unwrap();
     }
 
@@ -203,6 +208,10 @@ external = 1
         .await
         .unwrap();
     let channel = connection.create_channel().await.unwrap();
+    channel
+        .confirm_select(lapin::options::ConfirmSelectOptions::default())
+        .await
+        .unwrap();
     declare_exchanges(&channel).await.unwrap();
     regencylib::topology::declare_live_stream(&channel, &Default::default())
         .await
@@ -389,6 +398,227 @@ external = 1
     let mut impostor = client(port, &pki.ca_pem, self_signed(&edge_id)).await;
     let refused = impostor.report_run(report(&edge_id)).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+
+    // D51: the state stream answers at once (no assignment selects web-01)
+    let mut watch = web01
+        .watch_desired_state(regent_sdk::proto::WatchDesiredStateRequest::new())
+        .await
+        .expect("watch accepted")
+        .into_inner();
+    let update = tokio::time::timeout(Duration::from_secs(30), watch.next())
+        .await
+        .expect("a first update")
+        .unwrap()
+        .unwrap();
+    assert!(!update.effective_revision().is_empty());
+    assert_eq!(update.assignments().len(), 0);
+    drop(watch);
+
+    // D51: a runner's task reaches the host through its channel, and the
+    // agent's answers come back to that runner
+    let runner = unique("runner-");
+    let replies_queue = unique("test.agent-replies.");
+    channel
+        .queue_declare(
+            replies_queue.as_str().into(),
+            QueueDeclareOptions {
+                exclusive: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    channel
+        .queue_bind(
+            replies_queue.as_str().into(),
+            regencylib::topology::EX_AGENT_REPLIES.into(),
+            runner.as_str().into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    let mut replies = channel
+        .basic_consume(
+            replies_queue.as_str().into(),
+            "".into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    let (to_gateway, outgoing) = tokio::sync::mpsc::channel::<regent_sdk::proto::AgentMessage>(8);
+    let mut hello = regent_sdk::proto::Hello::new();
+    hello.set_accepts_tasks(true);
+    hello.set_concurrency(1);
+    let mut first = regent_sdk::proto::AgentMessage::new();
+    first.set_hello(hello);
+    to_gateway.send(first).await.unwrap();
+    let mut from_gateway = web01
+        .channel(tokio_stream::wrappers::ReceiverStream::new(outgoing))
+        .await
+        .expect("channel open")
+        .into_inner();
+    let announced = loop {
+        let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        if let CommandBody::HostAgentChannel(announced) =
+            Command::from_bytes(&delivery.data).unwrap().body
+        {
+            break announced;
+        }
+    };
+    assert_eq!(announced.host_id, "web-01");
+    assert!(announced.accepts_tasks && !announced.accepts_raw);
+    let key = unique("run:test:web-01:");
+    let header = regencylib::messages::TaskHeader {
+        schema_version: 1,
+        sdk_version: regent_sdk::VERSION.to_string(),
+        job_id: key.clone(),
+        host_id: "web-01".to_string(),
+        mode: Mode::Assess,
+        created_at: chrono::Utc::now(),
+        origin: "header-origin".to_string(),
+        state_revision: None,
+        ad_hoc: true,
+        assignment: None,
+        engine: regent_sdk::engine::EngineKind::Embedded,
+        repl: None,
+        ignore_pause: false,
+        route: regencylib::messages::Route::Agent,
+    };
+    let task = regencylib::agent::run_task(
+        &header,
+        &regent_sdk::engine::EngineState::Embedded(regent_sdk::state::DesiredState::new()),
+        false,
+        0,
+    )
+    .unwrap();
+    // the gateway binds the host's id once the channel is open
+    let mut forwarded = None;
+    for _ in 0..50 {
+        let confirm = channel
+            .basic_publish(
+                regencylib::topology::EX_AGENTS.into(),
+                "web-01".into(),
+                lapin::options::BasicPublishOptions {
+                    mandatory: true,
+                    ..Default::default()
+                },
+                &regencylib::agent::encode(&task).unwrap(),
+                regencylib::agent::properties("web-01", Some(&runner), Some(&header)).unwrap(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        if confirm.take_message().is_none() {
+            forwarded = tokio::time::timeout(Duration::from_secs(10), from_gateway.next())
+                .await
+                .ok()
+                .flatten();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let forwarded = forwarded.expect("task forwarded").unwrap();
+    assert!(forwarded.has_run_task());
+    assert_eq!(forwarded.run_task().key().to_string(), key);
+    assert_eq!(forwarded.run_task().mode().to_string(), "Assess");
+    let next_reply = async |replies: &mut lapin::Consumer| {
+        let delivery = tokio::time::timeout(Duration::from_secs(10), replies.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        let message: regent_sdk::proto::AgentMessage =
+            protobuf::Parse::parse(&delivery.data).unwrap();
+        message
+    };
+    let mut accepted = regent_sdk::proto::Accepted::new();
+    accepted.set_key(key.as_str());
+    let mut answer = regent_sdk::proto::AgentMessage::new();
+    answer.set_accepted(accepted);
+    to_gateway.send(answer).await.unwrap();
+    let reply = next_reply(&mut replies).await;
+    assert!(reply.has_accepted());
+    assert_eq!(
+        regencylib::agent::answer_key(&reply).as_deref(),
+        Some(key.as_str())
+    );
+    // regops pushes the task's report before its Done: the report keeps the
+    // runner's header (origin)
+    let now = chrono::Utc::now();
+    let mut request = ReportRunRequest::new();
+    request.set_report(
+        RegentTaskReport::from(
+            key.clone(),
+            "web-01".to_string(),
+            Mode::Assess,
+            now,
+            now,
+            Ok(ManagedHostStatus::compliant()),
+        )
+        .to_proto(),
+    );
+    web01.report_run(request).await.expect("accepted");
+    let origin = loop {
+        let delivery = tokio::time::timeout(Duration::from_secs(10), reports.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        let decoded = decode_report(&delivery.data).unwrap();
+        if decoded.result.idempotency_key() == key {
+            break decoded.origin;
+        }
+    };
+    assert_eq!(origin, "header-origin");
+    let mut done = regent_sdk::proto::Done::new();
+    done.set_key(key.as_str());
+    let mut answer = regent_sdk::proto::AgentMessage::new();
+    answer.set_done(done);
+    to_gateway.send(answer).await.unwrap();
+    let reply = next_reply(&mut replies).await;
+    assert!(reply.has_done());
+    assert_eq!(
+        regencylib::agent::answer_key(&reply).as_deref(),
+        Some(key.as_str())
+    );
+    // once the channel is closed, work for the host is unroutable
+    drop(to_gateway);
+    drop(from_gateway);
+    let mut unroutable = false;
+    for _ in 0..50 {
+        let confirm = channel
+            .basic_publish(
+                regencylib::topology::EX_AGENTS.into(),
+                "web-01".into(),
+                lapin::options::BasicPublishOptions {
+                    mandatory: true,
+                    ..Default::default()
+                },
+                &regencylib::agent::encode(&regencylib::agent::cancel(&key)).unwrap(),
+                regencylib::agent::properties("web-01", None, None).unwrap(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        if confirm.take_message().is_some() {
+            unroutable = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(unroutable, "binding removed when the channel closed");
 
     // readiness (the caches may need one long-poll round)
     for _ in 0..50 {

@@ -88,6 +88,26 @@ pub struct TaskHeader {
     /// issuer).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_pause: bool,
+    /// D51: how the runner reaches the host.
+    #[serde(default, skip_serializing_if = "Route::is_direct")]
+    pub route: Route,
+}
+
+/// D51: how a runner reaches a task's host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    /// Itself, over SSH / SSHOQ / localhost.
+    #[default]
+    Direct,
+    /// Through the agent gateway holding the host's agent channel.
+    Agent,
+}
+
+impl Route {
+    pub fn is_direct(&self) -> bool {
+        *self == Route::Direct
+    }
 }
 
 impl TaskHeader {
@@ -137,6 +157,7 @@ impl TaskEnvelope {
                 engine: task.engine(),
                 repl: None,
                 ignore_pause: false,
+                route: Route::Direct,
             },
             task,
         }
@@ -159,6 +180,12 @@ impl TaskEnvelope {
 
     /// What the task checks (D23, D30): an assignment's final state at its
     /// revision, or an ad hoc attribute (`None`).
+    /// D51: reach the host through its agent channel.
+    pub fn routed(mut self, route: Route) -> Self {
+        self.header.route = route;
+        self
+    }
+
     pub fn checking(mut self, checked: Option<(String, String)>) -> Self {
         self.header.ad_hoc = checked.is_none();
         let (assignment, revision) = checked.unzip();
@@ -691,6 +718,9 @@ pub enum CommandBody {
         /// Trust-on-first-use: pin at once.
         auto_approve: bool,
     },
+    /// D51: a host opened its agent channel (from the agent gateway).
+    #[serde(rename = "host.agent_channel")]
+    HostAgentChannel(crate::model::AgentChannel),
     #[serde(rename = "host.approve_cert")]
     HostApproveCert {
         host_id: String,
@@ -838,6 +868,7 @@ impl CommandBody {
             CommandBody::HostDelete { .. } => "host.delete",
             CommandBody::HostCertPending { .. } => "host.cert_pending",
             CommandBody::HostApproveCert { .. } => "host.approve_cert",
+            CommandBody::HostAgentChannel(_) => "host.agent_channel",
             CommandBody::HostPause(_) => "host.pause",
             CommandBody::HostResume { host_id: _ } => "host.resume",
             CommandBody::CatalogUpsert(_) => "catalog.upsert",
@@ -943,6 +974,7 @@ impl CommandBody {
                 host_id,
                 fingerprint: _,
             } => host_id.clone(),
+            CommandBody::HostAgentChannel(channel) => channel.host_id.clone(),
             CommandBody::HostPause(pause) => pause.host_id.clone(),
             CommandBody::HostResume { host_id } => host_id.clone(),
             CommandBody::CatalogUpsert(item) => item.doc_id(),

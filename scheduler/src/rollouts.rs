@@ -16,7 +16,7 @@ use regencylib::recurrence::Slot;
 use regencylib::rollout::{
     self, Next, RolloutBody, RolloutDoc, RolloutEvent, RolloutState, WavePlan, WaveRecord,
 };
-use regencylib::selector::{ResolvedHost, resolve};
+use regencylib::selector::{ResolvedHost, resolve_with_agents};
 use regencylib::shard::Watchdog;
 use regencylib::topology::EX_LIFECYCLE;
 use tokio::sync::watch;
@@ -149,9 +149,10 @@ pub async fn start_run(
         return Ok(());
     }
     let (hostdefs, assignments) = state.hosts();
-    let resolution = resolve(
+    let resolution = resolve_with_agents(
         &run.selector,
         &hostdefs,
+        &state.agents(),
         &assignments,
         &dispatcher.pools,
         run.pool.as_deref(),
@@ -557,9 +558,10 @@ fn still_eligible(
             run,
         } => {
             let (hostdefs, assignments) = state.hosts();
-            let resolution = resolve(
+            let resolution = resolve_with_agents(
                 &run.selector,
                 &hostdefs,
+                &state.agents(),
                 &assignments,
                 &dispatcher.pools,
                 run.pool.as_deref(),

@@ -35,12 +35,20 @@ fn live_task(host: &str, key: &str) -> TaskEnvelope {
         Some(Connection::Localhost(TargetUser::current_user())),
     );
     let state = DesiredState::from_raw_yaml(
-        "Attributes:\n  - Name: hello\n    Become: !None\n    Detail: !Command\n      Cmd: \"echo 'hello from regency'\"\n",
+        "Attributes:\n  - Name: hello\n    Always: true\n    Action: !Command\n      Cmd: \"echo 'hello from regency'\"\n",
     )
     .unwrap();
-    // Apply: an assessment does not run a command, its remediation does
+    // Apply: an Assess does not run an action
     let task = RegentTask::from(builder, state, Mode::Apply).with_idempotency_key(key);
     TaskEnvelope::new(task, chrono::Utc::now(), "c-test")
+}
+
+/// D51: a task for an agent-based host, reached through its agent's channel.
+fn agent_task(host: &str, key: &str) -> TaskEnvelope {
+    let builder = ManagedHostBuilder::new(host, host, None);
+    let task =
+        RegentTask::from(builder, DesiredState::new(), Mode::Assess).with_idempotency_key(key);
+    TaskEnvelope::new(task, chrono::Utc::now(), "c-test").routed(Route::Agent)
 }
 
 // multi-thread: rabbitmq-stream-client stalls on a current-thread runtime
@@ -218,6 +226,8 @@ apply_partitions = {PARTITIONS}
     let ssh_key = unique("run:c:");
     let other_sdk_key = unique("run:c:");
     let live_key = unique("run:c:");
+    let agent_key = unique("run:c:");
+    let agent_host = unique("agent-");
     let live_host = unique("h");
     let live_route = topology::apply_key(&pool, PARTITIONS, bucket(&live_host, PARTITIONS));
     let host = unique("h");
@@ -252,6 +262,7 @@ apply_partitions = {PARTITIONS}
         ),
         (ssh_task(&ssh_key), &assess_route),
         (live_task(&live_host, &live_key), &live_route),
+        (agent_task(&agent_host, &agent_key), &assess_route),
     ] {
         publisher
             .publish_json(EX_TASKS, route, &envelope.to_bytes().unwrap())
@@ -284,6 +295,7 @@ apply_partitions = {PARTITIONS}
         &ssh_key,
         &other_sdk_key,
         &live_key,
+        &agent_key,
     ];
     let mut results = HashMap::new();
     while !expected.iter().all(|key| results.contains_key(*key)) {
@@ -336,6 +348,15 @@ apply_partitions = {PARTITIONS}
     assert!(refusal.contains("security level"), "{refusal}");
     let refusal = results[&other_sdk_key].result.error().unwrap().to_string();
     assert!(refusal.contains("regent-sdk 0.0.1"), "{refusal}");
+    // D51: no agent gateway holds that host's channel
+    assert!(
+        matches!(
+            results[&agent_key].result.error(),
+            Some(regent_sdk::RegentError::HostUnreachable(_))
+        ),
+        "{:?}",
+        results[&agent_key].result.error()
+    );
 
     // D24: the run's log travels with its report…
     let log = regent_sdk::hosts::live::RunLog::from_proto_bytes(
@@ -405,7 +426,7 @@ apply_partitions = {PARTITIONS}
         .await;
 }
 
-/// An Apply that takes about a second (its remediation sleeps).
+/// An Apply that takes about a second (its action sleeps).
 fn slow_apply(host: &str, key: &str) -> TaskEnvelope {
     let builder = ManagedHostBuilder::new(
         host,
@@ -413,7 +434,7 @@ fn slow_apply(host: &str, key: &str) -> TaskEnvelope {
         Some(Connection::Localhost(TargetUser::current_user())),
     );
     let state = DesiredState::from_raw_yaml(
-        "Attributes:\n  - Name: nap\n    Become: !None\n    Detail: !Command\n      Cmd: \"sleep 1\"\n",
+        "Attributes:\n  - Name: nap\n    Always: true\n    Action: !Command\n      Cmd: \"sleep 1\"\n",
     )
     .unwrap();
     let task = RegentTask::from(builder, state, Mode::Apply).with_idempotency_key(key);

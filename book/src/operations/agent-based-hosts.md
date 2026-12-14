@@ -60,8 +60,44 @@ repository.
 **Drift.** When an assignment selects the host, regency compares the state
 it applied with its [effective desired state](assignments.md) and
 shows what differs (missing, different and extra attributes) on its panel
-and page: a warning, not a colour. Until regops can pull its state from
-regency, keep its repository in line with its assignments.
+and page: a warning, not a colour. Hosts whose state comes from regency
+(below) apply their assignments' states themselves and have no drift.
+
+## Desired state and tasks from regency
+
+regops 0.20.0 and later can take its desired state from regency instead of
+Git, and run the jobs regency sends it: useful for hosts regency cannot
+reach (only outbound 443 open, behind NAT, in another network zone).
+
+```toml
+[Regency]
+# ...as above, plus:
+state_source = "Regency"   # default "Git"
+accept_tasks = true        # run Assess / Apply jobs and ad hoc runs sent by regency
+task_concurrency = 4
+```
+
+- **State.** The agent keeps a stream open to the agent gateway, which
+  sends the host's state for each [assignment](assignments.md) selecting it
+  (by its labels), at connection and whenever it changes (a new commit, an
+  edit, a pause). The agent stores the last state on disk
+  (`/var/lib/regops/state.json`) and keeps applying it when regency is
+  unreachable. It runs one pass per assignment, so each assignment's
+  colour on the map is the host's own. While the host is
+  [paused](hosts.md), its passes only assess.
+- **Jobs.** With `accept_tasks`, jobs started from regency (the map's
+  Assess / Apply, schedules, ad hoc runs, REPL *Regent* and *Ansible*
+  modes) reach the host through the same connection: runners hand them to
+  the agent gateway instead of connecting over SSH. A host with no
+  connection to an agent gateway fails at once (*host unreachable*,
+  recorded, not retried). The host panel shows what its agent accepts
+  (*Channel*).
+- REPL *Raw* commands do not reach agent-based hosts yet.
+- A state the agent cannot read (sent by a newer regency) is kept as it was
+  and recorded as a failed job: upgrade regops.
+
+A host defined in the catalog with a connection is still reached over SSH;
+the channel is used only for hosts without one.
 
 ## Identities: three modes
 

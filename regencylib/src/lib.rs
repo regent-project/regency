@@ -11,6 +11,7 @@
 //! - [`policy`]: Cedar authorization (D12);
 //! - [`collab`]: comments, saved views, subscriptions, approvals (D38).
 
+pub mod agent;
 pub mod amqp;
 pub mod assignment;
 pub mod authlimits;

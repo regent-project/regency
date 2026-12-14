@@ -624,6 +624,7 @@ async fn main() -> anyhow::Result<()> {
         credentials: None,
         sync: Default::default(),
         collector: None,
+        ansible_inventory: None,
     })];
     for (name, yaml) in [
         ("baseline", BASELINE),
@@ -658,6 +659,7 @@ async fn main() -> anyhow::Result<()> {
             labels: host.labels.clone(),
             pool: host.pool.filter(|_| !args.single_pool).map(str::to_string),
             engine: host.engine,
+            groups: Vec::new(),
             collected_sources: Vec::new(),
         }));
     }
@@ -935,6 +937,7 @@ async fn ensure_git_source(
             credentials: None,
             sync: Default::default(),
             collector: None,
+            ansible_inventory: None,
         }),
         revision: VERSION.into(),
     };

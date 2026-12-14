@@ -27,6 +27,8 @@ struct Inner {
     policies: HashMap<String, PolicyDoc>,
     /// D59: the change freeze in force, if any.
     freeze: Option<regencylib::collab::ChangeFreeze>,
+    /// D51: agent-based hosts (host docs' agent part and channel).
+    agents: std::collections::BTreeMap<String, regencylib::selector::AgentHost>,
 }
 
 #[derive(Clone)]
@@ -72,6 +74,7 @@ impl State {
             (DB_CATALOG, "catalog"),
             (DB_POLICIES, "policies"),
             (regencylib::model::DB_SETTINGS, "settings"),
+            (regencylib::model::DB_STATE, "agents"),
         ] {
             health.register(check);
             let (state, couch, health, cancel) =
@@ -146,6 +149,26 @@ impl State {
                     });
                 }
             }
+            regencylib::model::DB_STATE => {
+                let Some(host_id) = change.id.strip_prefix("host:") else {
+                    return;
+                };
+                let doc = change.doc.as_ref().filter(|_| !change.deleted);
+                let field = |name: &str| doc.and_then(|d| d.get(name)).cloned();
+                let report = field("agent").and_then(|v| serde_json::from_value(v).ok());
+                let channel = field("channel").and_then(|v| serde_json::from_value(v).ok());
+                match report {
+                    Some(report) => {
+                        inner.agents.insert(
+                            host_id.to_string(),
+                            regencylib::selector::AgentHost { report, channel },
+                        );
+                    }
+                    None => {
+                        inner.agents.remove(host_id);
+                    }
+                }
+            }
             DB_POLICIES => {
                 inner.policies.remove(&change.id);
                 if !change.deleted
@@ -211,6 +234,11 @@ impl State {
             }
         }
         (hostdefs, assignments)
+    }
+
+    /// D51: agent-based hosts.
+    pub fn agents(&self) -> std::collections::BTreeMap<String, regencylib::selector::AgentHost> {
+        self.inner.read().expect("state lock").agents.clone()
     }
 
     /// Assignments and desired states at their latest revision (D11, D23).

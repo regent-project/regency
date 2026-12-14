@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agent-gateway"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -240,7 +240,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -2997,7 +2997,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7518b930f6aeb75e871d32ce873c2ae46e35cef19b5a0b039d4337f651d897cd"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -5217,7 +5217,7 @@ dependencies = [
 
 [[package]]
 name = "notifier"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6607,7 +6607,7 @@ dependencies = [
 
 [[package]]
 name = "recorder"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6655,7 +6655,7 @@ dependencies = [
 
 [[package]]
 name = "regency-aio"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "clap",
@@ -6674,7 +6674,7 @@ dependencies = [
 
 [[package]]
 name = "regency-client"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "prost",
  "serde",
@@ -6685,7 +6685,7 @@ dependencies = [
 
 [[package]]
 name = "regencyctl"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6710,7 +6710,7 @@ dependencies = [
 
 [[package]]
 name = "regencylib"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -6752,9 +6752,9 @@ dependencies = [
 
 [[package]]
 name = "regent-sdk"
-version = "0.30.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0872e020161d0353a016357aa7db8e6a154984319ee04d976f82e390fae5637e"
+checksum = "b9a498a6586a700ab2be74fbe550d03e2642d5e863897a20b95b2c752a1645a4"
 dependencies = [
  "bytes",
  "chrono",
@@ -6972,7 +6972,7 @@ dependencies = [
 
 [[package]]
 name = "runner"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6980,6 +6980,7 @@ dependencies = [
  "futures",
  "lapin",
  "prometheus",
+ "protobuf 4.36.1-release",
  "regencylib",
  "regent-sdk",
  "reqwest",
@@ -7278,7 +7279,7 @@ dependencies = [
 
 [[package]]
 name = "scheduler"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7870,7 +7871,7 @@ dependencies = [
 
 [[package]]
 name = "sourcesync"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",

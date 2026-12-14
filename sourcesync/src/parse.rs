@@ -42,6 +42,16 @@ use regent_sdk::hosts::transports::Connection;
 use regent_sdk::task::Mode;
 use yaml_serde::Value;
 
+/// Folders holding regency's own files.
+const REGENCY_FOLDERS: [&str; 6] = [
+    "hosts",
+    "inventories",
+    "desired_states",
+    "assignments",
+    "schedules",
+    "policies",
+];
+
 /// A file of the tree: path relative to the source's `path`, content.
 pub struct File {
     pub path: String,
@@ -201,6 +211,7 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
             labels: host_labels,
             pool: host_pool.or_else(|| pool.clone()),
             engine: host_engine.or(engine).unwrap_or(EngineKind::Embedded),
+            groups: Vec::new(),
             collected_sources: Vec::new(),
         });
     }
@@ -210,7 +221,14 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
 /// Catalog items of a source (without the source doc itself), or the
 /// per-file errors. `revision` is set to `sha` (the caller keeps the old
 /// revision for unchanged items).
-pub fn parse(source_id: &str, sha: &str, files: &[File]) -> (Vec<CatalogItem>, Vec<String>) {
+/// D48: `ansible_inventory` (the source's setting) gives the hosts defined
+/// here their Ansible groups.
+pub fn parse(
+    source_id: &str,
+    sha: &str,
+    files: &[File],
+    ansible_inventory: Option<&str>,
+) -> (Vec<CatalogItem>, Vec<String>) {
     let mut items = Vec::new();
     let mut errors = Vec::new();
     let mut hosts: BTreeMap<String, (HostDef, String)> = BTreeMap::new();
@@ -267,6 +285,27 @@ pub fn parse(source_id: &str, sha: &str, files: &[File]) -> (Vec<CatalogItem>, V
                     }
                 }
                 Err(e) => errors.push(format!("{}: {e}", file.path)),
+            }
+        }
+    }
+    if let Some(inventory) = ansible_inventory.map(|i| i.trim_matches('/')) {
+        let folder = format!("{inventory}/");
+        let first = inventory.split('/').next().unwrap_or_default();
+        if REGENCY_FOLDERS.contains(&first) && files.iter().any(|f| f.path.starts_with(&folder)) {
+            errors.push(format!(
+                "Ansible inventory {inventory}: a regency folder ({}), not read as an inventory",
+                REGENCY_FOLDERS.join(", ")
+            ));
+        } else {
+            match crate::inventory::host_groups(inventory, files) {
+                Ok(groups) => {
+                    for (def, _) in hosts.values_mut() {
+                        if let Some(groups) = groups.get(&def.host_id) {
+                            def.groups = groups.iter().cloned().collect();
+                        }
+                    }
+                }
+                Err(e) => errors.extend(e),
             }
         }
     }
@@ -438,8 +477,8 @@ mod tests {
                 let text = std::fs::read_to_string(&path).unwrap();
                 let state = parse_state(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"));
                 let state = state.as_embedded().expect("Regent engine");
-                assert!(!state.attributes.is_empty(), "{path:?}");
-                for attribute in &state.attributes {
+                assert!(state.attributes().next().is_some(), "{path:?}");
+                for attribute in state.attributes() {
                     let name = attribute.name.clone().expect("named");
                     let stem = path.file_stem().unwrap().to_string_lossy().to_string();
                     if let Some(other) = names.insert(name.clone(), stem.clone()) {
@@ -539,7 +578,7 @@ Hosts:
             file("README.md", "ignored"),
             file("hosts/nested/x.yaml", "ignored"),
         ];
-        let (items, errors) = parse("git1", "abc", &files);
+        let (items, errors) = parse("git1", "abc", &files, None);
         assert!(errors.is_empty(), "{errors:?}");
         let ids: BTreeSet<String> = items.iter().map(CatalogItem::doc_id).collect();
         assert_eq!(
@@ -611,7 +650,7 @@ Hosts:
                 "DesiredStates: []\nSelector: '{}'\n",
             ),
         ];
-        let (items, errors) = parse("git1", "abc", &files);
+        let (items, errors) = parse("git1", "abc", &files, None);
         assert!(
             items.is_empty(),
             "{:?}",
@@ -655,7 +694,7 @@ Hosts:
             ),
             file("desired_states/norole.yaml", "!Ansible\nVars: {}\n"),
         ];
-        let (items, errors) = parse("git1", "abc", &files);
+        let (items, errors) = parse("git1", "abc", &files, None);
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(
             errors
@@ -680,5 +719,60 @@ Hosts:
             .unwrap();
         assert_eq!(web.role, "nginx");
         assert_eq!(web.vars["port"], 8080);
+    }
+
+    #[test]
+    fn ansible_inventory_groups_and_playbooks() {
+        let files = [
+            file(
+                "hosts/all.yaml",
+                "Engine: Ansible\nHosts:\n  - Id: web1\n    Endpoint: web1:22\n  - Id: db1\n    Endpoint: db1:22\n",
+            ),
+            file(
+                "ansible/inventory/hosts",
+                "[web]\nweb1\n[prod:children]\nweb\n[db]\ndb1\nghost\n",
+            ),
+            file(
+                "desired_states/site.yaml",
+                "!Ansible\nPlaybook: site.yml\nVars: { release: 3 }\n",
+            ),
+            file(
+                "desired_states/both.yaml",
+                "!Ansible\nRole: nginx\nPlaybook: site.yml\n",
+            ),
+        ];
+        let (items, errors) = parse("git1", "abc", &files, Some("ansible/inventory"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("not both"), "{errors:?}");
+        let groups: BTreeMap<String, Vec<String>> = items
+            .iter()
+            .filter_map(|i| match &i.body {
+                CatalogBody::Hostdef(d) => Some((d.host_id.clone(), d.groups.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups["web1"], ["prod", "web"]);
+        assert_eq!(groups["db1"], ["db"]);
+        assert!(!groups.contains_key("ghost"));
+        let site = items
+            .iter()
+            .find_map(|i| match &i.body {
+                CatalogBody::DesiredState(d) if d.name == "site" => d.state.as_ansible().cloned(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(site.playbook.as_deref(), Some("site.yml"));
+        assert_eq!(site.vars["release"], 3);
+
+        let (_, errors) = parse(
+            "git1",
+            "abc",
+            &[file("hosts/x", "[web]\nweb1\n")],
+            Some("hosts"),
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("regency folder")),
+            "{errors:?}"
+        );
     }
 }

@@ -53,6 +53,11 @@ pub struct AnsibleSection {
     /// Size limit of a task's diff in a report.
     #[serde(default = "default_diff_max_bytes")]
     pub diff_max_bytes: usize,
+    /// Ansible Vault password of the Git sources' encrypted files and
+    /// strings (D48; D9: a reference only). Handed to `ansible-playbook`
+    /// through its environment, never in a task, a log or a report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_password: Option<regent_sdk::secrets::SecretReference>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,6 +97,7 @@ impl Default for AnsibleSection {
             keyring: None,
             cancel_grace_sec: default_cancel_grace(),
             diff_max_bytes: default_diff_max_bytes(),
+            vault_password: None,
         }
     }
 }
@@ -123,6 +129,7 @@ impl AnsibleSection {
                 },
                 cancel_grace: Duration::from_secs(self.cancel_grace_sec),
                 diff_max_bytes: self.diff_max_bytes,
+                vault_password: self.vault_password.clone(),
             },
         }
     }
@@ -176,6 +183,15 @@ pub struct RunnerSection {
     /// their slots. 0 reads as 1.
     #[serde(default = "default_concurrency")]
     pub repl_concurrency: u16,
+    /// D51: Apply runs of agent-based hosts waiting for their agent at once
+    /// (the work happens on the hosts; apart from `apply_concurrency`).
+    /// 0 reads as 1.
+    #[serde(default = "default_agent_concurrency")]
+    pub agent_concurrency: u16,
+    /// D51: longest wait for an agent's answers before its task is handed
+    /// back (keep it below the task queues' `consumer_timeout`).
+    #[serde(default = "default_agent_wait")]
+    pub agent_wait_sec: u64,
     /// D7 look-back on `regency.control`: longest task TTL + consumer_timeout.
     #[serde(default = "default_lookback")]
     pub control_lookback_sec: u64,
@@ -205,6 +221,12 @@ fn default_pool() -> String {
 fn default_concurrency() -> u16 {
     16
 }
+fn default_agent_concurrency() -> u16 {
+    256
+}
+fn default_agent_wait() -> u64 {
+    1800
+}
 fn default_apply_prefetch() -> u16 {
     4
 }
@@ -229,6 +251,8 @@ impl Default for RunnerSection {
             apply_prefetch: default_apply_prefetch(),
             apply_concurrency: default_concurrency(),
             repl_concurrency: default_concurrency(),
+            agent_concurrency: default_agent_concurrency(),
+            agent_wait_sec: default_agent_wait(),
             control_lookback_sec: default_lookback(),
             shutdown_grace_sec: default_grace(),
             lock_retry_sec: default_lock_retry(),

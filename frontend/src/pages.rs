@@ -125,10 +125,17 @@ pub fn assignments_line(host: &api::HostSummary) -> impl IntoView + use<> {
 
 /// D28: an agent-based host's agent, where its desired state comes from and
 /// how that compares with regency (`dt`/`dd` pairs of a host's `dl`).
-/// A host's labels; D58's collected ones (slurm_*, pbs_*, k8s_*) on their
-/// own line, a stale state marked.
+/// A host's labels; D58's collected ones (slurm_*, pbs_*, k8s_*) and D48's
+/// Ansible groups on their own lines, a stale state marked.
 pub fn label_lines(labels: &std::collections::HashMap<String, String>) -> impl IntoView + use<> {
-    let mut pairs: Vec<(&String, &String)> = labels.iter().collect();
+    let groups = labels
+        .get(crate::labels::GROUP)
+        .map(|g| g.replace(crate::labels::VALUES_SEPARATOR, ", "))
+        .unwrap_or_default();
+    let mut pairs: Vec<(&String, &String)> = labels
+        .iter()
+        .filter(|(k, _)| k.as_str() != crate::labels::GROUP)
+        .collect();
     pairs.sort();
     let (collected, own): (Vec<_>, Vec<_>) = pairs
         .into_iter()
@@ -146,6 +153,10 @@ pub fn label_lines(labels: &std::collections::HashMap<String, String>) -> impl I
     let collected_text = text(&collected);
     view! {
         <dt>"Labels"</dt><dd>{text(&own)}</dd>
+        {(!groups.is_empty()).then(|| view! {
+            <dt title="Its groups in its source's Ansible inventory, as the label group; set by regency, not editable">"Ansible groups"</dt>
+            <dd>{groups}</dd>
+        })}
         {(!collected.is_empty()).then(|| view! {
             <dt title="Read from the workload manager (Slurm, PBS, Kubernetes); set by regency, not editable">"Workload manager"</dt>
             <dd>{collected_text}
@@ -189,9 +200,15 @@ pub fn agent_lines(host: &api::HostSummary) -> impl IntoView + use<> {
     let revision = short(&host.agent_revision);
     let drift = host.state_drift.clone();
     let agent = format!("{} {}", host.agent, host.agent_version);
+    let channel = match host.agent_channel.as_str() {
+        "" => "—".to_string(),
+        "none" => "connected, accepts no task".to_string(),
+        accepts => format!("accepts {accepts}"),
+    };
     agent_based.then(|| {
         view! {
             <dt>"Agent-based"</dt><dd>{agent}</dd>
+            <dt>"Channel"</dt><dd title="Tasks reach this host through its agent's connection to the agent gateway">{channel}</dd>
             <dt>"Its state"</dt><dd>{if source.is_empty() { "—".to_string() } else { source }}</dd>
             <dt>"Commit"</dt><dd>
                 {if revision.is_empty() { "—".to_string() } else { revision }} " "
@@ -238,6 +255,17 @@ pub fn engine_lines(host: &api::HostSummary) -> impl IntoView + use<> {
 pub fn badge(state: String) -> impl IntoView {
     let class = format!("badge {state}");
     view! { <span class=class>{humanize(&state)}</span> }
+}
+
+/// D46: a job "completed with failed actions" (its compliance is unchanged).
+pub fn failed_actions_mark(names: &[String]) -> Option<impl IntoView + use<>> {
+    (!names.is_empty()).then(|| {
+        let title = format!(
+            "Completed with failed actions: {} (compliance unchanged)",
+            names.join(", ")
+        );
+        view! { <span class="badge failed-actions" title=title>"actions failed"</span> }
+    })
 }
 
 /// A state as shown in a pill: `NOT_COMPLIANT` / `non_compliant` → `Not compliant`.
@@ -1475,7 +1503,7 @@ pub fn HostPage() -> impl IntoView {
             let approve = approve.clone();
             view! {
                 <dl>
-                    <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} " " <span class="muted">{host.error.clone()}</span></dd>
+                    <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} {failed_actions_mark(&host.failed_actions)} " " <span class="muted">{host.error.clone()}</span></dd>
                     <dt>"Assignments"</dt><dd>{assignments_line(&host)}{assignment_states(&host)}</dd>
                     <dt title="Each day of the last 30: compliant (tall green) or not, against its assignments">"Last 30 days"</dt>
                     <dd><crate::evidence::ComplianceTrend host_id=host.host_id.clone() /></dd>
@@ -1540,7 +1568,7 @@ pub fn HostPage() -> impl IntoView {
                             <tr class:expanded=open>
                                 <td>{crate::ux::when(report.finished_at)}</td>
                                 <td>{job_label(report.mode)} {report.ad_hoc.then(|| view! { <span class="tag" title="Ad hoc attribute: kept in history, does not set the host's state">"ad hoc"</span> })}</td>
-                                <td>{badge(report.compliance.clone())} " " <span class="muted">{report.error.clone()}</span></td>
+                                <td>{badge(report.compliance.clone())} {failed_actions_mark(&report.failed_actions)} " " <span class="muted">{report.error.clone()}</span></td>
                                 <td class="muted">{report.origin.clone()}</td>
                                 <td><button aria-expanded=move || open.get().to_string() on:click=move |_| toggle(job_id.clone(), month.clone())>
                                     {move || if open.get() { "Hide" } else { "Details" }}</button>
@@ -1915,7 +1943,7 @@ pub fn Jobs() -> impl IntoView {
                                     "host" => view! { <td><a href=format!("/hosts/{}", job.host_id)>{job.host_id.clone()}</a></td> }.into_any(),
                                     "job" => view! { <td>{job_label(job.mode)}</td> }.into_any(),
                                     "state" => view! { <td>{badge(job.state.clone())}</td> }.into_any(),
-                                    "result" => view! { <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} " " <span class="muted">{job.error.clone()}</span></td> }.into_any(),
+                                    "result" => view! { <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} {failed_actions_mark(&job.failed_actions)} " " <span class="muted">{job.error.clone()}</span></td> }.into_any(),
                                     "origin" => view! { <td class="muted">{origin_label(&job.origin)}</td> }.into_any(),
                                     "updated" => view! { <td>{crate::ux::when(job.updated_at)}</td> }.into_any(),
                                     "job_id" => view! { <td class="muted small"><code>{job.job_id.clone()}</code></td> }.into_any(),

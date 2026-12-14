@@ -6,17 +6,19 @@ use std::time::{Duration, Instant};
 
 use lapin::BasicProperties;
 use lapin::message::Delivery;
+use regencylib::amqp::AmqpError;
 use regencylib::amqp::{Handled, Publisher};
 use regencylib::control::{Cancels, Pauses};
 use regencylib::live::RawForwarder;
 use regencylib::live::{LiveLink, RunLogLimit};
+use regencylib::messages::Route;
 use regencylib::messages::{
     JobState, LifecycleEvent, MessageError, TaskEnvelope, TaskHeader, encode_report,
     raw_report_envelope, report_envelope, report_routing_key, set_checked, set_run_log,
 };
 use regencylib::repl;
 use regencylib::repl::RawTaskEnvelope;
-use regencylib::topology::{EX_LIFECYCLE, EX_OUTCOMES};
+use regencylib::topology::{EX_AGENTS, EX_LIFECYCLE, EX_OUTCOMES};
 use regencylib::validate::reject_inline_secrets;
 use regent_sdk::engine::EngineSettings;
 use regent_sdk::hosts::live::RunLog;
@@ -53,6 +55,11 @@ pub struct Executor {
     host_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// D33: regent-sdk's engine settings, given to every task.
     pub engine_settings: EngineSettings,
+    /// D51: tasks of agent-based hosts waiting for their agent's answers.
+    pub agents: Arc<crate::agents::Waiters>,
+    /// D51: longest wait for an agent's answer before the task is handed
+    /// back (the host answers a redelivery from its memory).
+    pub agent_wait: Duration,
 }
 
 impl Executor {
@@ -70,6 +77,8 @@ impl Executor {
         live: Option<LiveLink>,
         run_log_limit: RunLogLimit,
         engine_settings: EngineSettings,
+        agents: Arc<crate::agents::Waiters>,
+        agent_wait: Duration,
     ) -> Self {
         Self {
             publisher,
@@ -85,6 +94,8 @@ impl Executor {
             run_log_limit,
             host_locks: Mutex::new(HashMap::new()),
             engine_settings,
+            agents,
+            agent_wait,
         }
     }
 
@@ -188,9 +199,15 @@ impl Executor {
         }
         // D9: never run a task carrying inline credentials; D19: nor one whose
         // host connection is weaker than this runner's external level
-        let refusal = reject_inline_secrets(&envelope.task).and_then(|()| {
-            regencylib::security::check_host(self.host_level, envelope.task.managed_host_builder())
-        });
+        // (an agent-based host is reached over its agent's mTLS channel)
+        let refusal =
+            reject_inline_secrets(&envelope.task).and_then(|()| match envelope.header.route {
+                Route::Direct => regencylib::security::check_host(
+                    self.host_level,
+                    envelope.task.managed_host_builder(),
+                ),
+                Route::Agent => Ok(()),
+            });
         if let Err(reason) = refusal {
             warn!(reason, "task refused");
             let now = chrono::Utc::now();
@@ -245,6 +262,9 @@ impl Executor {
         let Some(_running) = self.cancels.start(&key, token.clone()) else {
             return self.skip_cancelled(&envelope.header, job).await;
         };
+        if envelope.header.route == Route::Agent {
+            return self.run_on_agent(&envelope, token, job).await;
+        }
         if let Err(e) = self
             .lifecycle(
                 &envelope.header,
@@ -316,6 +336,153 @@ impl Executor {
             &summary.compliance,
         )
         .await
+    }
+
+    /// D51: the task of an agent-based host, run by its agent. The agent
+    /// gateway publishes its report (through the agent's spool), so `Done`
+    /// is the ack (D4); a host not connected fails at once.
+    async fn run_on_agent(
+        &self,
+        envelope: &TaskEnvelope,
+        token: CancellationToken,
+        job: &'static str,
+    ) -> Handled {
+        let header = &envelope.header;
+        let key = header.job_id.clone();
+        let unreachable = |reason: String| {
+            let now = chrono::Utc::now();
+            RegentTaskReport::from(
+                key.clone(),
+                header.host_id.clone(),
+                header.mode,
+                now,
+                now,
+                Err(RegentError::HostUnreachable(reason)),
+            )
+        };
+        let message = match regencylib::agent::run_task(
+            header,
+            envelope.task.state(),
+            self.live.is_some(),
+            self.run_log_limit.get(),
+        ) {
+            Ok(message) => message,
+            Err(e) => {
+                error!(error = %e, "task not encodable for its agent, dead-lettered");
+                return Handled::Reject;
+            }
+        };
+        let mut answers = self.agents.register(&key);
+        let _registered = Unregister(&self.agents, &key);
+        let sent = async {
+            let bytes = regencylib::agent::encode(&message)?;
+            let properties =
+                regencylib::agent::properties(&header.host_id, Some(&self.instance), Some(header))?;
+            self.publisher
+                .publish(EX_AGENTS, &header.host_id, &bytes, properties)
+                .await
+                .map_err(|e| match e {
+                    AmqpError::Unroutable {
+                        exchange: _,
+                        routing_key: _,
+                    } => UNROUTABLE.to_string(),
+                    other => other.to_string(),
+                })
+        };
+        match sent.await {
+            Ok(()) => {}
+            Err(e) if e == UNROUTABLE => {
+                info!("agent-based host not connected");
+                let result = unreachable(regencylib::agent::NOT_CONNECTED.to_string());
+                return self.finish(header, &result, None, job, "unreachable").await;
+            }
+            Err(e) => {
+                warn!(error = %e, "cannot send the task to its agent, handing it back");
+                return Handled::Requeue;
+            }
+        }
+        info!("task sent to its agent");
+        self.metrics.running.inc();
+        let _running = Running(&self.metrics.running);
+        let deadline = tokio::time::sleep(self.agent_wait);
+        tokio::pin!(deadline);
+        let mut cancel_sent = false;
+        loop {
+            let answer = tokio::select! {
+                answer = answers.recv() => answer,
+                _ = token.cancelled(), if !cancel_sent => {
+                    if !self.cancels.is_cancelled(&key) {
+                        // runner stopping: the agent goes on, a redelivery
+                        // finds the host's memory of the key
+                        return Handled::Requeue;
+                    }
+                    cancel_sent = true;
+                    self.send_cancel(&header.host_id, &key).await;
+                    continue;
+                }
+                _ = self.stop_tasks.cancelled() => return Handled::Requeue,
+                _ = &mut deadline => {
+                    warn!(wait_sec = self.agent_wait.as_secs(), "no answer from the agent, handing the task back");
+                    return Handled::Requeue;
+                }
+            };
+            let Some(answer) = answer else {
+                return Handled::Requeue;
+            };
+            if answer.has_accepted() {
+                let details = if answer.accepted().already_done() {
+                    "agent (already done)"
+                } else {
+                    "agent"
+                };
+                if let Err(e) = self
+                    .lifecycle(header, JobState::Running, Some(details.to_string()))
+                    .await
+                {
+                    warn!(error = %e, "cannot publish RUNNING");
+                }
+            } else if answer.has_refused() {
+                let refused = answer.refused();
+                let message = refused.message().to_string();
+                let result = if message == regencylib::agent::NOT_CONNECTED {
+                    unreachable(message.clone())
+                } else {
+                    let now = chrono::Utc::now();
+                    RegentTaskReport::from(
+                        key.clone(),
+                        header.host_id.clone(),
+                        header.mode,
+                        now,
+                        now,
+                        Err(RegentError::WrongInitialization(format!(
+                            "refused by the host's agent ({:?}): {message}",
+                            refused.reason()
+                        ))),
+                    )
+                };
+                warn!(reason = %message, "task refused by the agent");
+                return self.finish(header, &result, None, job, "refused").await;
+            } else if answer.has_done() {
+                info!("task done by its agent");
+                self.metrics.tasks.with_label_values(&[job, "agent"]).inc();
+                return Handled::Ack;
+            }
+        }
+    }
+
+    async fn send_cancel(&self, host_id: &str, key: &str) {
+        let sent = async {
+            let bytes = regencylib::agent::encode(&regencylib::agent::cancel(key))?;
+            let properties = regencylib::agent::properties(host_id, Some(&self.instance), None)?;
+            self.publisher
+                .publish(EX_AGENTS, host_id, &bytes, properties)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        match sent.await {
+            Ok(()) => info!("cancel sent to the agent"),
+            Err(e) => warn!(error = %e, "cannot send the cancel to the agent"),
+        }
     }
 
     async fn finish(
@@ -426,6 +593,18 @@ impl Executor {
             output_bytes: 0,
             terminal_refused: false,
         };
+        // D51: the channel has no message for a raw command's result yet
+        if header.route == Route::Agent {
+            let result = RawResult {
+                outcome: Err(RegentError::HostUnreachable(
+                    "raw commands do not reach agent-based hosts yet".to_string(),
+                )),
+                ..refused(String::new())
+            };
+            return self
+                .finish_raw(header, &result, &repl::Output::new(0), "unreachable")
+                .await;
+        }
         // D9 and D19, as for every task
         let refusal = reject_inline_secrets(&envelope.host)
             .and_then(|()| regencylib::security::check_host(self.host_level, &envelope.host));
@@ -638,5 +817,23 @@ impl Executor {
                 Handled::Requeue
             }
         }
+    }
+}
+
+const UNROUTABLE: &str = "unroutable";
+
+struct Unregister<'a>(&'a crate::agents::Waiters, &'a str);
+
+impl Drop for Unregister<'_> {
+    fn drop(&mut self) {
+        self.0.unregister(self.1);
+    }
+}
+
+struct Running<'a>(&'a prometheus::IntGauge);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.dec();
     }
 }

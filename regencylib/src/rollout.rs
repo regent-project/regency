@@ -886,6 +886,7 @@ mod tests {
                 compliance: c.to_string(),
                 items: Vec::new(),
                 error: None,
+                failed_actions: Vec::new(),
             }),
             details: BTreeMap::new(),
             repl: None,

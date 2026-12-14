@@ -5,7 +5,8 @@
 //! binding a queue needs write on the queue and read on the exchange;
 //! publishing needs write on the exchange; consuming needs read on the queue.
 
-const EXCHANGES: &str = r"regency\.(tasks|reports|lifecycle|commands|dead|status)";
+const EXCHANGES: &str =
+    r"regency\.(tasks|reports|lifecycle|commands|dead|status|agents|agents\.replies)";
 /// Every service publishes its instance status (D21).
 const STATUS: &str = r"regency\.status";
 const DEAD: &str = r"regency\.dead(\.parked)?";
@@ -58,23 +59,29 @@ pub fn for_service(service: &str) -> Option<Permissions> {
             &[EXCHANGES, r"regency\.tasks\..+", DEAD, r"runner\..+"],
             &[
                 STATUS,
-                r"regency\.(reports|lifecycle)",
+                r"regency\.(reports|lifecycle|agents)",
                 r"regency\.tasks\..+",
                 DEAD,
                 r"runner\..+",
                 r"regency\.live",
             ],
             &[
-                r"regency\.(tasks|dead)",
+                r"regency\.(tasks|dead|agents\.replies)",
                 r"regency\.tasks\..+",
                 r"regency\.control",
                 r"runner\..+",
             ],
         ),
+        // D51: its delivery queue, bound to its hosts on regency.agents
         "agent-gateway" => p(
-            &[EXCHANGES],
-            &[STATUS, r"regency\.(reports|commands)", r"regency\.live"],
-            &[],
+            &[EXCHANGES, r"agent-gateway\..+"],
+            &[
+                STATUS,
+                r"regency\.(reports|commands|agents\.replies)",
+                r"regency\.live",
+                r"agent-gateway\..+",
+            ],
+            &[r"regency\.agents", r"agent-gateway\..+"],
         ),
         "recorder" => p(
             &[
@@ -173,6 +180,14 @@ mod tests {
         assert!(allows(&runner.read, "regency.control"));
         assert!(allows(&runner.configure, "runner.lock.default.256.part-3"));
         assert!(!allows(&runner.write, "regency.tasks"));
+        // D51: runners send work to agents, the agent gateway answers
+        assert!(allows(&runner.write, "regency.agents"));
+        assert!(!allows(&runner.write, "regency.agents.replies"));
+        assert!(allows(&runner.read, "regency.agents.replies"));
+        assert!(allows(&gateway.write, "regency.agents.replies"));
+        assert!(!allows(&gateway.write, "regency.agents"));
+        assert!(allows(&gateway.read, "agent-gateway.gw-1"));
+        assert!(allows(&gateway.configure, "agent-gateway.gw-1"));
         let scheduler = for_service("scheduler").unwrap();
         assert!(allows(&scheduler.write, "regency.tasks"));
         assert!(allows(&scheduler.configure, "scheduler.lock.256.shard-0"));

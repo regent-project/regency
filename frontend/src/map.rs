@@ -4054,6 +4054,7 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
             <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
             {crate::pages::label_lines(&host.labels)}
         </dl>
+        {crate::pages::failed_actions_mark(&host.failed_actions)}
         {(!host.error.is_empty()).then(|| view! { <p class="error">{host.error.clone()}</p> })}
     }
 }

@@ -99,6 +99,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             credentials: None,
             sync: Default::default(),
             collector: None,
+            ansible_inventory: None,
         }),
         CatalogBody::Hostdef(HostDef {
             source_id: source.clone(),
@@ -107,6 +108,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             labels: BTreeMap::from([("env".to_string(), env.clone())]),
             pool: None,
             engine: regent_sdk::engine::EngineKind::Embedded,
+            groups: Vec::new(),
             collected_sources: Vec::new(),
         }),
         CatalogBody::DesiredState(DesiredStateDef {

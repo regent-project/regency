@@ -665,7 +665,8 @@ Attributes:
   - Name: regency, RabbitMQ and CouchDB are gone
     Become: !PRIVILEGE
     Timeout: 10m
-    Detail: !Command
+    Detail: !Exec
+      Unless: "false"
       Cmd: |
         set -e
         export DEBIAN_FRONTEND=noninteractive
@@ -718,7 +719,8 @@ Attributes:
   - Name: regency dev build is installed
     Become: !$privilege
     Timeout: 20m
-    Detail: !Command
+    Detail: !Exec
+      Unless: "false"
       Cmd: |
         set -e
         d=\$(mktemp -d); trap 'rm -rf "\$d"' EXIT
@@ -763,7 +765,8 @@ Attributes:
   - Name: the initial admin password is shown
     Become: !$privilege
     Timeout: 30s
-    Detail: !Command
+    Detail: !Exec
+      Unless: "false"
       Cmd: echo PW-BEGIN; cat /var/lib/regency/secrets/bootstrap-admin; echo; echo PW-END
 EOF
   reg_inference "$work/password.yaml" "$work/password.log"
@@ -785,7 +788,8 @@ Attributes:
   - Name: the runner has an SSH key for the dev hosts
     Become: !$privilege
     Timeout: 30s
-    Detail: !Command
+    Detail: !Exec
+      Unless: "false"
       Cmd: |
         set -e
         k=/var/lib/regency/secrets/dev-hosts-ssh-key
@@ -795,7 +799,8 @@ Attributes:
   - Name: the agent gateway's CA certificate is shown
     Become: !$privilege
     Timeout: 30s
-    Detail: !Command
+    Detail: !Exec
+      Unless: "false"
       Cmd: echo CA-BEGIN; cat /var/lib/regency/tls/ca.pem; echo CA-END
 EOF
 say "fetching inference's runner key and CA (reg; output in $logs/inference-access.log)"

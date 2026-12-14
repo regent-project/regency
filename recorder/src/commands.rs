@@ -377,6 +377,22 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 .await?;
             info!(host_id = %host_id, fingerprint = %fingerprint, auto_approve, "client certificate recorded");
         }
+        CommandBody::HostAgentChannel(channel) => {
+            if issuer != "service:agent-gateway" {
+                return refuse("an agent channel is announced by the agent gateway only");
+            }
+            let mut doc = HostDoc::empty(&channel.host_id, Utc::now());
+            doc.channel = Some(channel.clone());
+            couch
+                .merge_upsert(
+                    DB_STATE,
+                    &host_doc_id(&channel.host_id),
+                    &doc,
+                    HostDoc::merge,
+                )
+                .await?;
+            info!(host_id = %channel.host_id, accepts_tasks = channel.accepts_tasks, accepts_raw = channel.accepts_raw, "agent channel recorded");
+        }
         CommandBody::HostApproveCert {
             host_id,
             fingerprint,

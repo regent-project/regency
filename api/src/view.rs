@@ -575,6 +575,24 @@ impl View {
         (catalog.hostdefs.clone(), catalog.assignment_defs.clone())
     }
 
+    /// D51: agent-based hosts (their host docs' agent part and channel).
+    pub fn agents(&self) -> std::collections::BTreeMap<String, regencylib::selector::AgentHost> {
+        self.hosts
+            .read()
+            .expect("hosts")
+            .values()
+            .filter_map(|host| {
+                Some((
+                    host.host_id.clone(),
+                    regencylib::selector::AgentHost {
+                        report: host.agent.clone()?,
+                        channel: host.channel.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
     pub fn catalog_version(&self) -> u64 {
         self.catalog_version.load(Ordering::Relaxed)
     }
@@ -686,10 +704,6 @@ impl View {
         }
     }
 
-    /// An agent-based host's own labels (its agent's, then its definitions',
-    /// which win on the same key) and its labels with the built-in ones
-    /// (`source` gains the agent's name), D28. Its engine is its
-    /// definitions', else its agent's (D33).
     fn agent_labels(
         catalog: &Catalog,
         host_id: &str,
@@ -703,15 +717,7 @@ impl View {
             .iter()
             .filter(|d| d.host_id == host_id)
             .collect();
-        let mut own = report.labels.clone();
-        own.extend(defs.iter().flat_map(|d| d.labels.clone()));
-        let sources = defs
-            .iter()
-            .map(|d| d.source_id.as_str())
-            .chain([report.agent.as_str()]);
-        let engine = defs.first().map_or(report.engine, |d| d.engine);
-        let labels = regencylib::labels::HostLabels::new(host_id, sources, engine.as_str(), &own);
-        (own, labels)
+        regencylib::selector::agent_labels(host_id, &defs, report)
     }
 
     /// Cedar resource of a host (D12), the assignments selecting it

@@ -255,12 +255,14 @@ pub enum EventKind {
     RolloutWaiting,
     /// D59: every wave of a rollout ran.
     RolloutCompleted,
+    /// D46: a job completed with failed actions (errors not ignored).
+    ActionFailed,
     /// D39: a test message asked by an admin (never subscribed to).
     Test,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 12] = [
+    pub const ALL: [EventKind; 13] = [
         EventKind::JobFailed,
         EventKind::HostNonCompliant,
         EventKind::HostFailed,
@@ -273,6 +275,7 @@ impl EventKind {
         EventKind::RolloutStopped,
         EventKind::RolloutWaiting,
         EventKind::RolloutCompleted,
+        EventKind::ActionFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -289,6 +292,7 @@ impl EventKind {
             EventKind::RolloutStopped => "rollout_stopped",
             EventKind::RolloutWaiting => "rollout_waiting",
             EventKind::RolloutCompleted => "rollout_completed",
+            EventKind::ActionFailed => "action_failed",
             EventKind::Test => "test",
         }
     }
@@ -312,6 +316,7 @@ impl EventKind {
             EventKind::RolloutStopped => "Rollout stopped",
             EventKind::RolloutWaiting => "Rollout waiting for Continue",
             EventKind::RolloutCompleted => "Rollout completed",
+            EventKind::ActionFailed => "Actions failed",
             EventKind::Test => "Test message",
         }
     }
@@ -324,6 +329,7 @@ impl EventKind {
             | EventKind::HostOffline
             | EventKind::RolloutStopped => "error",
             EventKind::HostNonCompliant
+            | EventKind::ActionFailed
             | EventKind::CertPending
             | EventKind::PauseExpired
             | EventKind::RolloutWaiting => "warning",

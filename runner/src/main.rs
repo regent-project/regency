@@ -7,6 +7,7 @@
 //! - Cancels and host pauses (D45): follows the stream `regency.control`.
 //! - Secrets: its own `SecretProvidersPool` (D9).
 
+mod agents;
 mod config;
 mod executor;
 
@@ -18,6 +19,7 @@ use clap::Parser;
 use lapin::{Channel, Connection};
 use regencylib::amqp::{Handled, Publisher, closed, connect_retrying, consume, consume_on};
 use regencylib::control::{self, Cancels, Pauses};
+use regencylib::messages::{Route, TaskHeader};
 use regencylib::shard::{self, ShardSpec, Watchdog};
 use regencylib::telemetry::{Health, counter, gauge, shutdown_signal};
 use regencylib::topology::{self, apply_queue, assess_queue, repl_queue};
@@ -191,6 +193,7 @@ async fn run(
         "Apply partitions owned",
     );
 
+    let agent_waiters = Arc::new(agents::Waiters::default());
     let name = format!("{SERVICE}/{pool}/{instance}");
     while let Some(connection) =
         connect_retrying(&config.common.rabbitmq, &secrets, &name, &consuming).await
@@ -239,7 +242,45 @@ async fn run(
             live.clone(),
             run_log_limit.clone(),
             config.ansible.engine_settings(level),
+            agent_waiters.clone(),
+            Duration::from_secs(config.runner.agent_wait_sec),
         ));
+        // D51: answers of agent-based hosts' agents
+        let replies = {
+            let (connection, waiters, instance) =
+                (connection.clone(), agent_waiters.clone(), instance.clone());
+            let session = consuming.child_token();
+            async move {
+                let setup = async {
+                    let channel = connection.create_channel().await?;
+                    let queue = topology::declare_runner_replies(&channel, &instance).await?;
+                    Ok::<_, regencylib::amqp::AmqpError>((channel, queue))
+                };
+                let (channel, queue) = match setup.await {
+                    Ok(ready) => ready,
+                    Err(e) => {
+                        // regular tasks keep running; agents' do not
+                        // (`regencyctl init` grants the queue, D51)
+                        warn!(error = %e, "no agent replies queue: tasks of agent-based hosts will be handed back");
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                };
+                regencylib::amqp::consume_on(
+                    &channel,
+                    &queue,
+                    &queue,
+                    256,
+                    &session,
+                    move |delivery| {
+                        waiters.deliver(&delivery);
+                        async { Handled::Ack }
+                    },
+                )
+                .await
+                .err()
+            }
+        };
         let session = consuming.child_token();
         let (assess_name, assess_tag) = (assess_queue(&pool), format!("{name}/assess"));
         let assess = {
@@ -282,6 +323,7 @@ async fn run(
             &owned_gauge,
         );
         tokio::select! {
+            result = replies => if let Some(e) = result { warn!(error = %e, "agent replies consumer stopped") },
             result = assess => if let Err(e) = result { warn!(error = %e, "assess consumer stopped") },
             result = repl => if let Err(e) = result { warn!(error = %e, "REPL consumer stopped") },
             _ = reach => {}
@@ -327,6 +369,10 @@ async fn apply_partitions(
     // shared by every owned partition: Apply runs running at once
     let slots = Arc::new(tokio::sync::Semaphore::new(usize::from(
         config.runner.apply_concurrency.max(1),
+    )));
+    // D51: agent-based hosts' Applies wait for their agent, not for a slot
+    let agent_slots = Arc::new(tokio::sync::Semaphore::new(usize::from(
+        config.runner.agent_concurrency.max(1),
     )));
     let (owned_tx, mut owned_rx) = watch::channel(BTreeSet::new());
     let ownership = shard::run(&spec, &connection, &watchdog, &owned_tx, session);
@@ -376,11 +422,18 @@ async fn apply_partitions(
                 let prefetch = config.runner.apply_prefetch;
                 let cancel = token.clone();
                 let slots = slots.clone();
+                let agent_slots = agent_slots.clone();
                 let stop = token.clone();
                 let task = tokio::spawn(async move {
-                    let handler = move |delivery| {
+                    let handler = move |delivery: lapin::message::Delivery| {
                         let executor = executor.clone();
-                        let slots = slots.clone();
+                        let to_agent = TaskHeader::from_bytes(&delivery.data)
+                            .is_ok_and(|header| header.route == Route::Agent);
+                        let slots = if to_agent {
+                            agent_slots.clone()
+                        } else {
+                            slots.clone()
+                        };
                         let stop = stop.clone();
                         async move {
                             // at most apply_concurrency Apply runs at once (FIFO);

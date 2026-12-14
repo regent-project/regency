@@ -1074,7 +1074,7 @@ pub fn SavedViews(
 
 // ---------------------------------------------------------------- notifications
 
-const EVENTS: [(&str, &str); 12] = [
+const EVENTS: [(&str, &str); 13] = [
     ("job_failed", "A job failed"),
     ("host_non_compliant", "A host became non-compliant"),
     ("host_failed", "A host failed (error)"),
@@ -1087,6 +1087,7 @@ const EVENTS: [(&str, &str); 12] = [
     ("rollout_stopped", "A rollout stopped"),
     ("rollout_waiting", "A rollout waits for Continue"),
     ("rollout_completed", "A rollout completed"),
+    ("action_failed", "A job completed with failed actions"),
 ];
 
 fn split_list(text: &str) -> Vec<String> {

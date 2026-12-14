@@ -182,9 +182,11 @@ pub fn AdHocDialog(
             .await
         {
             Ok(response) => {
-                match serde_json::from_str::<Value>(&response.into_inner().schema_json) {
+                let response = response.into_inner();
+                let action = serde_json::from_str::<Value>(&response.action_schema_json).ok();
+                match serde_json::from_str::<Value>(&response.schema_json) {
                     Ok(root) => {
-                        let loaded = Schema::new(root);
+                        let loaded = Schema::new(root).with_action(action);
                         let fresh = loaded.blank_for(loaded.root());
                         let _ = data.try_set(Value::Array(vec![fresh]));
                         let _ = schema.try_set(Some(Arc::new(loaded)));
@@ -593,7 +595,7 @@ fn RunResults(run: PastRun) -> impl IntoView {
                                 <tr>
                                     <td>{job.host_id.clone()}</td>
                                     <td>{badge(job.state.clone())}</td>
-                                    <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} " " <span class="muted">{job.error.clone()}</span></td>
+                                    <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} {crate::pages::failed_actions_mark(&job.failed_actions)} " " <span class="muted">{job.error.clone()}</span></td>
                                     <td>{finished.then(|| view! { <button type="button" class="small" on:click=move |_| show(chosen.clone())>"Details"</button> })}</td>
                                 </tr>
                             }

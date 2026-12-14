@@ -221,6 +221,35 @@ pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
             };
             (class, text)
         }
+        // D46: actions (a skipped one has no `action_started`)
+        "action_started" => (
+            "step attr",
+            format!(
+                "▸ #{} action {}",
+                entry.attribute_index + 1,
+                entry.attribute
+            ),
+        ),
+        "action_finished" => {
+            let at = format!("#{} action {}", entry.attribute_index + 1, entry.attribute);
+            let at = at.trim_end();
+            match entry.verdict.as_str() {
+                "ran" => ("step ok", "  ✓ ran".to_string()),
+                "ran_allowed_failure" => ("step warn", "  ✗ failed (errors ignored)".to_string()),
+                "ran_failed" => (
+                    "step bad",
+                    format!("  ✗ failed: {}", short_json(&entry.text)),
+                ),
+                "would_run" => ("step warn", format!("▸ {at}: would run at an Apply")),
+                "not_triggered" => ("step", format!("▸ {at}: not triggered")),
+                "not_reached" => (
+                    "step",
+                    format!("▸ {at}: not reached (the run stopped before)"),
+                ),
+                "cancelled" => ("step warn", format!("▸ {at}: cancelled")),
+                _ => ("step", format!("▸ {at}: ?")),
+            }
+        }
         "cancelled" => ("step warn", "■ cancelled".to_string()),
         "dropped" => (
             "step warn",
@@ -491,7 +520,8 @@ impl LastRun {
         name: &str,
     ) -> Option<(&'static str, Vec<api::LiveEntry>)> {
         let found = match self.attributes.get(&(index as i64)) {
-            Some((ran, entries)) if ran == name => Some(entries),
+            // a skipped action's entries carry no name (D46)
+            Some((ran, entries)) if ran == name || ran.is_empty() => Some(entries),
             _ => {
                 let mut same = self.attributes.values().filter(|(ran, _)| ran == name);
                 match (same.next(), same.next()) {
@@ -516,6 +546,19 @@ impl LastRun {
 /// `fixed` (Apply), `non_compliant`, `fix_failed`, `cannot_fix`, `failed`
 /// (the assessment itself), `cancelled` or `unknown`.
 pub fn attribute_report(job: i32, entries: &[api::LiveEntry], cancelled: bool) -> &'static str {
+    // D46: an action's part in the run
+    if let Some(finished) = entries.iter().find(|e| e.kind == "action_finished") {
+        return match finished.verdict.as_str() {
+            "ran" => "action_ran",
+            "ran_allowed_failure" => "action_failed_ignored",
+            "ran_failed" => "action_failed",
+            "would_run" => "action_would_run",
+            "not_triggered" => "action_not_triggered",
+            "not_reached" => "action_not_reached",
+            "cancelled" => "cancelled",
+            _ => "unknown",
+        };
+    }
     let reach = job == api::Mode::Apply as i32;
     let verdict = entries
         .iter()
@@ -559,6 +602,12 @@ pub fn report_label(report: &str) -> &'static str {
         "failed" => "Check failed",
         "cancelled" => "Cancelled",
         "not_checked" => "Not checked",
+        "action_ran" => "Ran",
+        "action_failed" => "Failed",
+        "action_failed_ignored" => "Failed (ignored)",
+        "action_would_run" => "Would run",
+        "action_not_triggered" => "Not triggered",
+        "action_not_reached" => "Not reached",
         _ => "Unknown",
     }
 }
@@ -646,6 +695,36 @@ mod tests {
             attribute: "nginx".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn actions_read_in_logs_and_reports() {
+        let started = entry("action_started");
+        assert_eq!(describe(&started).1, "▸ #3 action nginx");
+        let finished = |verdict: &str| api::LiveEntry {
+            verdict: verdict.into(),
+            ..entry("action_finished")
+        };
+        assert_eq!(
+            describe(&finished("ran")),
+            ("step ok", "  ✓ ran".to_string())
+        );
+        assert_eq!(describe(&finished("ran_failed")).0, "step bad");
+        let skipped = api::LiveEntry {
+            attribute: String::new(),
+            ..finished("not_triggered")
+        };
+        assert_eq!(describe(&skipped).1, "▸ #3 action: not triggered");
+        let apply = api::Mode::Apply as i32;
+        assert_eq!(
+            attribute_report(apply, &[started, finished("ran_failed")], false),
+            "action_failed"
+        );
+        assert_eq!(
+            attribute_report(apply, &[finished("would_run")], false),
+            "action_would_run"
+        );
+        assert_eq!(report_label("action_not_triggered"), "Not triggered");
     }
 
     #[test]

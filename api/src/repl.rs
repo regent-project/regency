@@ -83,7 +83,7 @@ pub fn request(
         ReplKind::Regent => {
             let state = ad_hoc_from_yaml(&input)
                 .map_err(|e| Status::invalid_argument(format!("not an attribute (YAML): {e}")))?;
-            if state.attributes.is_empty() {
+            if state.steps.is_empty() {
                 return Err(Status::invalid_argument("no attribute to run"));
             }
             (ReplAction::Regent(state), mode_from(message.mode())?)
@@ -154,6 +154,7 @@ pub fn entry(job: &JobDoc, report: Option<&ReportDoc>) -> api::ReplEntry {
         compliance,
         items,
         error,
+        failed_actions: _,
     }) = state
     {
         entry.set_result(compliance.as_str());

@@ -526,6 +526,10 @@ message HostSummary {
   repeated string incompatible_assignments = 33;
   // D45: Apply paused on the host (unset = not paused).
   HostPauseInfo pause = 34;
+  repeated string failed_actions = 35;  // D46: of its latest report
+  // D51: what its agent accepts over its channel ("tasks", "tasks, raw");
+  // empty = no channel announced.
+  string agent_channel = 36;
 }
 
 // D45: why and until when Apply is paused on a host.
@@ -555,6 +559,7 @@ message AssignmentStatus {
   string job_id = 6;        // job of that report
   string job_month = 7;
   string error = 8;
+  repeated string failed_actions = 9;  // D46, as JobSummary's
 }
 
 message WatchHostsRequest {
@@ -586,6 +591,9 @@ message JobSummary {
   // D34: a raw command's host refused the pseudo-terminal: it ran without
   // one (as `ssh -t` does); only known over SSH
   bool terminal_refused = 13;
+  // D46: actions that ran and failed (errors not ignored): "completed with
+  // failed actions", compliance unchanged
+  repeated string failed_actions = 14;
 }
 
 message WatchJobsRequest {
@@ -629,6 +637,7 @@ message ReportSummary {
   bool ad_hoc = 10;         // D23: history only, never the host's state
   string state_revision = 11; // effective state revision checked (D23)
   RunLogInfo run_log = 12;    // D24: absent when no log was kept
+  repeated string failed_actions = 13;  // D46, as JobSummary's
 }
 
 // ------------------------------------------------------------ live (D24)
@@ -642,8 +651,9 @@ message LiveEntry {
   int64 at = 5;                // Unix ms
   // attribute_started, attribute_assessed, remediation_started,
   // remediation_finished, command_started, output, command_finished,
-  // step_started, step_finished (D33), cancelled, dropped, raw_output (D34),
-  // unknown (from a newer regent-sdk)
+  // step_started, step_finished (D33), action_started, action_finished
+  // (D46), cancelled, dropped, raw_output (D34), unknown (from a newer
+  // regent-sdk)
   string kind = 6;
   int64 attribute_index = 7;   // attribute (or step, D33) being handled; -1 if none
   string attribute = 8;        // its name (a step's: `role : task`)
@@ -651,6 +661,8 @@ message LiveEntry {
   // command_started: the command; output: the line; attribute_assessed: the
   // details or error; remediation_*: the remediation / report (SDK JSON);
   // step_finished: {"change": Remediation, "outcome": ...} (SDK JSON), if any
+  // action_started: the operation (SDK JSON); action_finished: its outcome
+  // (SDK JSON), `verdict` = ran, ran_failed, would_run, not_triggered…
   string text = 10;
   string stream = 11;          // output: stdout / stderr
   // compliant, non_compliant, non_compliant_fatal, failed; step_finished:
@@ -819,6 +831,9 @@ message GetAttributeSchemaRequest {}
 message GetAttributeSchemaResponse {
   string schema_json = 1;
   string sdk_version = 2;
+  // D46: an action's schema (`$ref` to `Action`, with its `$defs`); empty
+  // from an api before 0.13.0
+  string action_schema_json = 3;
 }
 
 // One attribute, a list of attributes or a desired state, as YAML (the
