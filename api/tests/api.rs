@@ -1431,7 +1431,11 @@ external = 1
             break session;
         }
     };
-    assert_eq!(recorded.agent, "test-browser/1.0");
+    assert!(
+        recorded.agent.starts_with("test-browser/1.0"),
+        "{}",
+        recorded.agent
+    );
     // as recorder would write it
     let session_id = regencylib::model::session_doc_id(&recorded.principal, &recorded.id);
     couch

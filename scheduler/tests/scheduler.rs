@@ -136,6 +136,10 @@ async fn scheduler_fires_schedules_and_runs() {
         .unwrap();
     let channel = connection.create_channel().await.unwrap();
     topology::declare_exchanges(&channel).await.unwrap();
+    // rollout events are published mandatory: recorder's queue takes them
+    topology::declare_lifecycle_recorder(&channel, &topology::TopologyConfig::default())
+        .await
+        .unwrap();
     let queue = unique("test.scheduler.");
     channel
         .queue_declare(
