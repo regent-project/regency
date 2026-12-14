@@ -88,11 +88,14 @@ task_concurrency = 4
 - **Jobs.** With `accept_tasks`, jobs started from regency (the map's
   Assess / Apply, schedules, ad hoc runs, REPL *Regent* and *Ansible*
   modes) reach the host through the same connection: runners hand them to
-  the agent gateway instead of connecting over SSH. A host with no
-  connection to an agent gateway fails at once (*host unreachable*,
-  recorded, not retried). The host panel shows what its agent accepts
+  the agent gateway instead of connecting over SSH. A host whose agent has
+  no connection when the job is created gets no job (logged by the
+  scheduler); one whose connection drops before the job reaches it fails
+  at once (*host unreachable*, recorded, not retried). The host panel shows what its agent accepts
   (*Channel*).
 - REPL *Raw* commands do not reach agent-based hosts yet.
+- The drift warning concerns agents applying their own Git repository;
+  those taking their state from regency get none.
 - A state the agent cannot read (sent by a newer regency) is kept as it was
   and recorded as a failed job: upgrade regops.
 

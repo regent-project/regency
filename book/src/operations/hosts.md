@@ -57,10 +57,12 @@ access policies select hosts the same way.
 ```
 
 A host without the label reads as `""` (so `{env!="prod"}` includes hosts
-without `env`). Every host also has three **built-in labels**: `host` (its
+without `env`). Every host also has **built-in labels**: `host` (its
 id), `source` (the sources defining it; `=` holds if one of them
-matches, `!=` if none does) and `engine` (the automation engine checking
+matches, `!=` if none does), `engine` (the automation engine checking
 it: `embedded` for Regent, `ansible`; see
+[Automation engines](automation-engines.md)) and `group` (its groups in
+its Git source's Ansible inventory, several values like `source`; see
 [Automation engines](automation-engines.md)). Hosts cannot set these
 themselves.
 

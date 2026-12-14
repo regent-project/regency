@@ -59,8 +59,9 @@ baseline's.*
 | `key!~"re"` | it does not |
 
 All the matchers must hold. Every host also has the built-in labels
-`host` (its id) and `source` (the sources defining it, `regops` for a
-reporting agent): `{host="web-01"}` is one host.
+`host` (its id), `source` (the sources defining it, `regops` for a
+reporting agent), `engine` and `group` (its Ansible groups):
+`{host="web-01"}` is one host, `{group="webservers"}` an Ansible group.
 
 Assignments can also be created, edited and connected to hosts on the
 map, by relabelling hosts or changing a selector: see

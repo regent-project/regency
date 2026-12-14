@@ -28,9 +28,11 @@ mode.
   listed as chips and added to what the selector matches.
 
 Selected hosts are ringed on the map. Hosts that match but no runner can
-reach are crossed out (⊘), with the reason on hover. These are agent-based
-hosts without a host definition, and hosts defined differently by two
-sources. The count shown is a preview; the api resolves the selection again
+reach are crossed out (⊘), with the reason on hover: hosts defined
+differently by two sources, and agent-based hosts without a host definition
+whose agent takes no task from regency
+([`accept_tasks`](agent-based-hosts.md)). *Raw* commands never reach
+agent-based hosts yet. The count shown is a preview; the api resolves the selection again
 when you send.
 
 A command goes to every selected host at once, however many there are.

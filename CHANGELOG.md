@@ -55,6 +55,8 @@ Breaking changes (clean break, no migration):
 - `HostSummary.agent_channel`: what the host's agent accepts over its
   channel.
 - Host definitions cannot set Ansible groups (they come from Git).
+- Drift is only reported for agents applying their own Git repository, not
+  for those taking their state from regency.
 
 ## agent-gateway
 
@@ -96,6 +98,8 @@ Breaking changes (clean break, no migration):
   mark on jobs and hosts with failed actions; notification event *Actions
   failed*.
 - Host panel: an agent-based host's channel; *Ansible groups* line.
+- REPL: agent-based hosts whose agent takes tasks can be targeted in the
+  *Regent* and *Ansible* modes.
 - Sources: *Ansible inventory* field. Desired states: an Ansible state is a
   role or a playbook.
 

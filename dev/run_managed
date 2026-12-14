@@ -34,9 +34,9 @@
 #   5. start the regops agents on "managed", detached (logs there, in
 #      /tmp/regency-dev/logs/agents/): they keep running once this script
 #      has exited, without this machine, until `--no-agents` (or the next
-#      run, which restarts them) stops them. Until
-#      regops can take its desired state from regency (D23), they show as
-#      unassigned hosts.
+#      run, which restarts them) stops them. One agent in two takes its
+#      state from its Git repository, the other its assignments from
+#      regency and the jobs regency sends it (D51).
 #
 #   dev/run_managed [options]          (from anywhere)
 #

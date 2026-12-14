@@ -7,6 +7,8 @@ schedules (CouchDB) → scheduler → RabbitMQ[tasks] → runner ⇄ agentless h
 agent-based hosts (regops) → gRPC → agent gateway → RabbitMQ[reports] → recorder → CouchDB
                                                                                 ↓ _changes
                                                   web UI ⇐ gRPC-Web stream ⇐ api (filters)
+
+runner → RabbitMQ[agents] → agent gateway ⇄ agent-based hosts (their desired state, jobs)
 ```
 
 Three rules shape everything:
@@ -27,8 +29,8 @@ Three rules shape everything:
 | Component | Role | State |
 |---|---|---|
 | [scheduler](services.md#scheduler) | fires schedules, expands "run now" commands into tasks | none |
-| [runner](services.md#runner) | runs tasks against agentless hosts, publishes reports | none |
-| [agent_gateway](services.md#agent-gateway) | gRPC gateway of agent-based hosts (regops), mTLS | none |
+| [runner](services.md#runner) | runs tasks against agentless hosts (and hands those of agent-based hosts to the agent gateway), publishes reports | none |
+| [agent_gateway](services.md#agent-gateway) | gRPC gateway of agent-based hosts (regops), mTLS: their reports, their desired state, the jobs sent to them | none |
 | [sourcesync](services.md#sourcesync) | syncs Git sources into the catalog | Git clones (cache) |
 | [recorder](services.md#recorder) | writes everything to CouchDB, retention | none |
 | [api](services.md#api) | API (gRPC, gRPC-Web), authentication, authorization, live views, web client | none |

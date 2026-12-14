@@ -26,10 +26,13 @@ Your repository runs **as it is**: put it behind a Git source
 ([Sources](sources.md)) and bind the hosts to the Ansible engine
 ([Automation engines](automation-engines.md)).
 
-- **Inventory:** the source's Ansible inventory (`inventory` file or
-  folder, INI or YAML) gives every host it lists the reserved label
+- **Inventory:** name it on the source (*Ansible inventory*: a file or
+  folder of the repository, static INI or YAML). Every host the source
+  defines in `hosts/` and the inventory lists gets the reserved label
   **`group`**, with one value per group (`{group="webservers"}` selects a
-  group; nested groups count). Host definitions still come from `hosts/`.
+  group; nested groups count). Host ids must be the inventory hostnames.
+  The inventory does not define hosts: their connections come from
+  `hosts/`. Dynamic inventories (scripts, plugins) are not run.
 - **Roles and playbooks:** a desired state is a stack of roles with vars,
   or one of your **playbooks**, run limited to the task's host:
 
@@ -44,8 +47,8 @@ Your repository runs **as it is**: put it behind a Git source
   them.
 - **Vault:** set `[ansible] vault_password` on the runners (and
   `[Ansible] vault_password` in regops) as a secret reference. The
-  password reaches `ansible-playbook` through a file only it can read for
-  the run, never a task, a log or a report.
+  password reaches `ansible-playbook` through the run's environment, never
+  a file, a task, a log or a report.
 - **Collections:** `requirements.yml` (pinned) or a vendored
   `collections/`, installed by the runners once per commit.
 - **Which `ansible-playbook`:** the runner uses the one on its `PATH`, or

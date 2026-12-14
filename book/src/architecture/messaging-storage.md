@@ -9,12 +9,16 @@
 | `regency.lifecycle` | job events (`PENDING`, `RUNNING`, …) | recorder |
 | `regency.commands` | commands (run, order, catalog, settings, users, policies, configuration…) | scheduler (`run`), recorder (the rest), sourcesync (`source.refresh`) |
 | `regency.status` | instance statuses | recorder |
+| `regency.agents` | tasks and cancels for agent-based hosts (routing key = host id) | the agent gateway replica holding the host's channel (`agent-gateway.<instance>`, bound per connected host) |
+| `regency.agents.replies` | agents' answers (accepted, refused, done) | the runner that sent the task (`runner.replies.<instance>`) |
 | `regency.dead` | dead letters | recorder (`regency.dead`), kept for inspection (`regency.dead.parked`) |
 | stream `regency.control` | cancel request | runners |
 
 - Every queue is a **quorum queue** (replicated). Publishers wait for the
   broker's confirmation and use `mandatory` (an unroutable message is an
   error, never silently dropped).
+- A task for an agent-based host that no agent gateway replica holds is
+  unroutable: the runner records it at once as *host unreachable*.
 - Each service account may publish only on the exchanges it needs and
   consume only its own queues (least privilege, set by `regencyctl init`).
 - A message that keeps failing is dead-lettered after a delivery limit; a
@@ -27,7 +31,7 @@
 |---|---|
 | `regency_catalog` | sources, host definitions, desired states, assignments |
 | `regency_schedules` | schedules |
-| `regency_state` | hosts (existence and latest state), instance statuses, certificate pins |
+| `regency_state` | hosts (existence and latest state, their agent's report and channel), instance statuses, certificate pins |
 | `regency_jobs_YYYYMM` | jobs (lifecycle), one database per month |
 | `regency_reports_YYYYMM` | reports (history, with the original protobuf bytes) |
 | `regency_users` | local accounts and API tokens (hashed) |

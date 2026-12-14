@@ -29,6 +29,11 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
 - Publishes `RUNNING`, then the report; acknowledges the task only once the
   report is safely in RabbitMQ.
 - Follows the `regency.control` stream to cancel queued or running tasks.
+- Tasks of **agent-based hosts** (no host definition with a connection, an
+  agent that accepts jobs) go to the agent gateway holding the host's
+  channel instead of over SSH; the runner acknowledges them once the agent
+  says it is done (its report comes through the agent gateway), and
+  forwards cancellations.
 
 ## agent-gateway
 
@@ -40,12 +45,19 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
   certificates approved in the UI.
 - Refuses a report whose host id differs from the certificate identity;
   forwards the host's bytes unchanged.
+- `WatchDesiredState`: streams each agent its desired state (one per
+  assignment selecting it, with its revision and the host's pause), at
+  connection and whenever it changes.
+- `Channel`: holds each agent's connection for jobs; binds the host's id
+  to its own queue on `regency.agents`, forwards runners' tasks and
+  cancellations to the agent, and the agent's answers back to the runner.
 
 ## sourcesync
 
 - Polls each Git source at its interval (or on demand), reads
-  `hosts/`, `desired_states/` and `assignments/` under the
-  source's path,
+  `hosts/`, `desired_states/`, `assignments/` (and, when enabled,
+  `schedules/` and `policies/`) under the source's path, plus the Ansible
+  inventory the source names (its groups become the hosts' `group` label),
   and publishes the differences as catalog commands with the commit sha.
 - Sources are sharded across replicas like the scheduler's schedules.
 

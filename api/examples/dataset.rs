@@ -730,6 +730,15 @@ async fn prepare_agents(
         std::fs::create_dir_all(dir.join("spool"))?;
         // one agent in four remediates
         let mode = if n % 4 == 0 { "Apply" } else { "Assess" };
+        // D51: one agent in two takes its state and its tasks from regency
+        let from_regency = if n % 2 == 0 {
+            format!(
+                "state_source = \"Regency\"\nstate_file = \"{}/state.json\"\naccept_tasks = true\nhost_vars = {{ host = {id:?} }}\n",
+                dir.display()
+            )
+        } else {
+            String::new()
+        };
         let server_name = agents
             .server_name
             .as_ref()
@@ -766,7 +775,7 @@ cert_path = "{dir}/client.pem"
 key_path = "{dir}/client.key"
 enrollment_token_path = "{dir}/enrollment.token"
 spool_dir = "{dir}/spool"
-"#,
+{from_regency}"#,
             repo = repo.display(),
             dir = dir.display(),
             endpoint = agents.endpoint,

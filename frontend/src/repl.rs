@@ -190,14 +190,16 @@ pub struct Targets {
 }
 
 /// The hosts the selector matches, plus the clicked ones, among `hosts`
-/// (`sources`: each host's definitions' sources). Hosts without a definition
-/// (agent-based only) or defined differently by several sources (D11) are
-/// excluded: a runner cannot reach them.
+/// (`sources`: each host's definitions' sources). Excluded: hosts defined
+/// differently by several sources (D11), and agent-based hosts without a
+/// definition unless their agent takes tasks (D51), which raw commands never
+/// reach (no end message for them in the channel yet).
 pub fn targets(
     hosts: &BTreeMap<String, api::HostSummary>,
     sources: &BTreeMap<String, Vec<String>>,
     selector: &str,
     clicked: &BTreeSet<String>,
+    kind: Kind,
 ) -> Targets {
     let mut out = Targets::default();
     let parsed = if selector.trim().is_empty() {
@@ -219,10 +221,19 @@ pub fn targets(
             continue;
         }
         if !sources.contains_key(&host.host_id) {
-            out.excluded.push((
-                host.host_id.clone(),
-                "agent-based only: no runner reaches it",
-            ));
+            if kind == Kind::Raw {
+                out.excluded.push((
+                    host.host_id.clone(),
+                    "agent-based: raw commands do not reach agents yet",
+                ));
+            } else if host.agent_channel.starts_with("tasks") {
+                out.selected.push(host.host_id.clone());
+            } else {
+                out.excluded.push((
+                    host.host_id.clone(),
+                    "agent-based: its agent takes no task from regency",
+                ));
+            }
         } else if host.conflicting {
             out.excluded.push((
                 host.host_id.clone(),
@@ -257,7 +268,7 @@ pub fn targets_memo(repl: Repl, sources: Memo<BTreeMap<String, Vec<String>>>) ->
             sources.with(|sources| {
                 repl.selector.with(|selector| {
                     repl.clicked
-                        .with(|clicked| targets(hosts, sources, selector, clicked))
+                        .with(|clicked| targets(hosts, sources, selector, clicked, repl.kind.get()))
                 })
             })
         })
@@ -2478,21 +2489,23 @@ mod tests {
 
     #[test]
     fn targets_exclude_hosts_no_runner_reaches() {
-        let host = |id: &str, conflicting: bool| {
+        let host = |id: &str, conflicting: bool, channel: &str| {
             (
                 id.to_string(),
                 api::HostSummary {
                     host_id: id.into(),
                     conflicting,
+                    agent_channel: channel.into(),
                     labels: [("role".to_string(), "web".to_string())].into(),
                     ..Default::default()
                 },
             )
         };
         let hosts: BTreeMap<_, _> = [
-            host("web-01", false),
-            host("web-02", true),
-            host("agent-01", false),
+            host("web-01", false, ""),
+            host("web-02", true, ""),
+            host("agent-01", false, ""),
+            host("agent-02", false, "tasks"),
         ]
         .into();
         let sources: BTreeMap<String, Vec<String>> = [
@@ -2500,13 +2513,23 @@ mod tests {
             ("web-02".to_string(), vec!["git".to_string()]),
         ]
         .into();
-        let t = targets(&hosts, &sources, r#"{role="web"}"#, &BTreeSet::new());
-        assert_eq!(t.selected, ["web-01"]);
+        let web = r#"{role="web"}"#;
+        let t = targets(&hosts, &sources, web, &BTreeSet::new(), Kind::Regent);
+        assert_eq!(t.selected, ["agent-02", "web-01"]);
         assert_eq!(t.excluded.len(), 2);
-        let t = targets(&hosts, &sources, "", &["web-01".to_string()].into());
+        let t = targets(&hosts, &sources, web, &BTreeSet::new(), Kind::Raw);
+        assert_eq!(t.selected, ["web-01"]);
+        assert_eq!(t.excluded.len(), 3);
+        let t = targets(
+            &hosts,
+            &sources,
+            "",
+            &["web-01".to_string()].into(),
+            Kind::Raw,
+        );
         assert_eq!(t.selected, ["web-01"]);
         assert!(
-            targets(&hosts, &sources, "{role=", &BTreeSet::new())
+            targets(&hosts, &sources, "{role=", &BTreeSet::new(), Kind::Regent)
                 .problem
                 .is_some()
         );

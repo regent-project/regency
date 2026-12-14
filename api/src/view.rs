@@ -670,7 +670,9 @@ impl View {
                 }
                 Some(_) => "behind",
             };
-            // D33: drift is checked for embedded states only
+            // D33: embedded states only; D51: an agent taking its state from
+            // regency (no repository) applies it per assignment, no drift
+            let from_git = !report.repo.is_empty();
             let drift = match (&effective, &report.desired_state) {
                 (
                     regencylib::assignment::Effective::Ready {
@@ -679,7 +681,7 @@ impl View {
                         revision: _,
                     },
                     Some(applied),
-                ) => regencylib::assignment::drift(&composition.state, applied),
+                ) if from_git => regencylib::assignment::drift(&composition.state, applied),
                 _ => None,
             };
             crate::convert::AgentMeta {
