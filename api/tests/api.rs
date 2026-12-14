@@ -1098,7 +1098,7 @@ external = 1
         }
         other => panic!("unexpected {other:?}"),
     };
-    assert!(factor.totp_secret.starts_with("v1:"), "stored sealed");
+    assert!(factor.totp_secret.starts_with("v2:"), "stored sealed");
     assert_eq!(factor.recovery_codes.len(), 10);
     let mut account = couch
         .get::<UserDoc>(DB_USERS, &user_doc_id(&alice))
