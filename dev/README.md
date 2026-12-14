@@ -89,7 +89,7 @@ homelab's agent gateway, D5). `dev/run_homelab`:
    certificate. Their desired states (baseline, plus web or db for two
    thirds) come from the local Git repository `/tmp/regency-dev/agents-repo`
    (regops is GitOps; the script commits it); one agent in four runs in
-   `Enforce` mode (Apply), the others in `Assess`, every 60 s, live view on.
+   `Apply` mode, the others in `Assess`, every 60 s, live view on.
    Logs in `dev/logs/agents/<host>.log`.
 
 The agents' hosts are **not in the catalog**: a catalog host would also get
@@ -217,6 +217,36 @@ dev/run_managed --wipe
 Security: whoever can run jobs in inference's regency can run commands as
 the managed user on "managed": use a dedicated account there
 (`--managed-user`) if that matters.
+
+### Failure drill: `dev/failure_drill`
+
+Once `dev/run_managed` has deployed, `dev/failure_drill` breaks the lab on
+purpose and checks that regency recovers. Each scenario can be run on its
+own (`dev/failure_drill runner cancel`):
+
+| Scenario | What it does | Checks |
+|---|---|---|
+| `services` | `kill -9` each service in turn | restarted by regency-aio, instances ready, a run goes through |
+| `runner` | kills the runner during an Apply | jobs `COMPLETED` once, host locks free |
+| `rabbitmq`, `couchdb` | restarts the broker / the database during an Apply | jobs `COMPLETED`, instances ready again |
+| `network` | drops inference ⇄ managed traffic for 3 minutes (nft, removed by a timer) | jobs end once, locks free, agents' spools drain |
+| `gateway` | the agent gateway unreachable for the agents for 3 minutes | agents spool, then flush |
+| `cancel` | cancels a running Apply | `CANCELLED`, its next attribute never ran |
+| `pause` | pauses a host | Apply refused without `--confirm-paused`, a queued Apply skipped, Assess still runs |
+
+It signs in with `regencyctl` (context under `/tmp/drill/cfg`), writes
+`dev/logs/drill-*.log` and exits with the number of failed checks.
+
+### Disaster recovery drill: `dev/dr_drill --yes`
+
+Follows the book's disaster recovery runbook (`deployment/modes.md`) on
+the lab: records what regency holds, backs up CouchDB's data directory and
+`/var/lib/regency/{secrets,tls}` (cold, into `/root/regency-dr` on
+inference), **wipes inference**, installs again, restores, then checks
+that hosts, catalog, schedules, users and an old job are back, the old
+admin password works, an Assess goes over SSH, the agents are accepted
+again and schedules fire. `dev/dr_drill --checks-only` runs the checks
+again. Delete `/root/regency-dr` afterwards: it holds the secrets.
 
 ## On this machine: `dev/run_locally`, step by step
 

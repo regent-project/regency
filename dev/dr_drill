@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# Disaster recovery drill on the lab deployed by dev/run_managed, following
+# book/src/deployment/modes.md ("Disaster recovery"): back up, wipe inference,
+# install it again, restore, check that regency is the same.
+#
+# Usage: dev/dr_drill --yes
+#        dev/dr_drill --checks-only   (the checks again, after a drill)
+#
+# DESTRUCTIVE: wipes regency, RabbitMQ and CouchDB on inference (like
+# dev/run_managed --wipe). The backup stays in /root/regency-dr on inference
+# (secrets included: delete it when done). The regops agents on "managed"
+# keep running throughout (they spool, then must be accepted again).
+#
+# Backed up: CouchDB's data (cold copy), /var/lib/regency/secrets and tls.
+# Also the lab's Ansible Git repository (/var/lib/regency/dev-ansible): it
+# stands for an external Git server, not part of regency's backup.
+# Exit status: number of failed checks.
+set -euo pipefail
+
+[[ ${1:-} == --yes || ${1:-} == --checks-only ]] || { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; }
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+inventory="${REGENCY_INFERENCE_INVENTORY:-$root/../homelab/homelab_inventory.yaml}"
+privilege="${REGENCY_INFERENCE_PRIVILEGE:-SudoRs}"
+inference="${REGENCY_INFERENCE:-10.23.6.40}"
+managed="${REGENCY_MANAGED:-10.23.6.50}"
+managed_user="${REGENCY_MANAGED_USER:-managed}"
+url="http://$inference:8080"
+remote=/tmp/regency-dev
+logs=dev/logs
+mkdir -p "$logs" /tmp/drill
+export XDG_CONFIG_HOME=/tmp/drill/cfg
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+failures=0
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok() { printf '  \033[32mOK\033[0m   %s\n' "$*"; }
+bad() { printf '  \033[31mFAIL\033[0m %s\n' "$*"; failures=$((failures + 1)); }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 100; }
+rc() { "$root/target/release/regencyctl" "$@"; }
+m() {
+  local a q="" sq="'\\''"
+  for a; do q+="'${a//\'/$sq}' "; done
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$managed_user@$managed" "$q"
+}
+
+# inf NAME TIMEOUT SCRIPT: SCRIPT as root on inference (reg); prints its output
+inf() {
+  local name=$1 timeout=$2 script=$3 log="$logs/dr-inf-$1.log"
+  {
+    echo "Attributes:"
+    echo "  - Name: dr $name"
+    echo "    Become: !$privilege"
+    echo "    Timeout: $timeout"
+    echo "    Detail: !Command"
+    echo "      Cmd: |"
+    echo "        echo DRILL-BEGIN"
+    sed 's/^/        /' <<< "$script"
+    echo "        echo DRILL-END"
+  } > "$work/$name.yaml"
+  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$work/$name.yaml" -m apply) > "$log" 2>&1 || true
+  if ! grep -q "Desired state applied" "$log" || grep -q "Failed to apply the desired state" "$log"; then
+    sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -E '^\[|ERROR' | tail -n 20 >&2
+    die "reg could not run '$name' on inference ($log)"
+  fi
+  sed 's/\x1b\[[0-9;]*m//g' "$log" | sed -n 's/^\[[^]]*\] *| //p' \
+    | sed -n '/^DRILL-BEGIN$/,/^DRILL-END$/p' | sed '1d;$d'
+}
+
+login() {
+  rc login "$url" --name drill --username admin --password-stdin --plaintext < dev/secrets/homelab-admin > /dev/null
+}
+
+# what must survive: names of every kind, and one old job
+snapshot() {
+  local dir=$1 kind
+  mkdir -p "$dir"
+  for kind in hosts assignments states sources schedules users; do
+    rc get "$kind" -o name 2>/dev/null | sort > "$dir/$kind" || true
+  done
+  rc get hosts -o json | jq -r '.[] | "\(.host_id) \(.first_seen)"' | sort > "$dir/first_seen"
+}
+
+all_ready() {
+  rc get instances -o json > "$work/instances.json" 2>/dev/null || return 1
+  [[ $(jq '[.[] | select(.gone | not)] | length' "$work/instances.json") -ge 8 ]] \
+    && [[ $(jq '[.[] | select(.gone | not) | select(.ready | not)] | length' "$work/instances.json") == 0 ]]
+}
+
+[[ -x target/release/regencyctl ]] || die "no target/release/regencyctl: run dev/run_managed first"
+[[ -s dev/secrets/homelab-admin ]] || die "no dev/secrets/homelab-admin"
+[[ -f target/debian/regency-all-in-one-dev.deb ]] || die "no package: run dev/run_managed first"
+
+if [[ $1 == --yes ]]; then
+# --- 0. state before ---------------------------------------------------------------
+say "recording the state before"
+login || die "regencyctl could not sign in to $url"
+snapshot /tmp/drill/dr-before
+old_job=$(rc get jobs --since-hours 24 -o json | jq -r '[.[] | select(.state == "COMPLETED")] | sort_by(.updated_at) | .[0].job_id')
+for kind in hosts assignments states sources schedules users; do
+  echo "  $kind: $(wc -l < /tmp/drill/dr-before/$kind)"
+done
+echo "  an old job: $old_job"
+[[ -s /tmp/drill/dr-before/hosts ]] || die "no hosts before the drill"
+
+# --- 1. backup ---------------------------------------------------------------------------
+say "backing up on inference (regency and CouchDB stopped for the copy)"
+inf backup 15m 'set -e
+b=/root/regency-dr; rm -rf "$b"; install -d -m 0700 "$b"
+systemctl stop regency-all-in-one
+systemctl stop couchdb
+# /opt/couchdb/data is a symlink in the packages: copy what it points to
+d=$(readlink -f /opt/couchdb/data); echo "CouchDB data: $d ($(du -sh "$d" | cut -f1))"
+tar -C "$d" -czf "$b/couchdb-data.tgz" .
+tar -C /var/lib/regency -czf "$b/regency-secrets.tgz" secrets tls
+tar -C /var/lib/regency -czf "$b/lab-git.tgz" dev-ansible
+systemctl start couchdb
+systemctl start regency-all-in-one
+ls -l "$b" | tail -n +2
+[ "$(stat -c %s "$b/couchdb-data.tgz")" -gt 100000 ] || { echo "the CouchDB copy is too small"; exit 1; }
+(cd /var/lib/regency && find secrets tls -type f -exec sha256sum {} + | sort -k 2) > "$b/sums"
+wc -l < "$b/sums"' | sed 's/^/  /'
+
+# --- 2. wipe -----------------------------------------------------------------------------
+say "wiping regency, RabbitMQ and CouchDB on inference"
+inf wipe 10m 'set -e
+export DEBIAN_FRONTEND=noninteractive
+units=$(systemctl list-unit-files --no-legend "regency*" 2>/dev/null | awk "{print \$1}")
+for u in $units rabbitmq-server.service couchdb.service; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
+pkgs=$(dpkg-query -W -f="\${Package} \${db:Status-Status}\n" "regency*" rabbitmq-server couchdb 2>/dev/null | awk "\$2 != \"not-installed\" {print \$1}")
+if [ -n "$pkgs" ]; then
+  echo PURGE | debconf-communicate couchdb >/dev/null 2>&1 || true
+  apt-get -q -y purge $pkgs >/dev/null
+fi
+rm -rf /var/lib/regency /etc/regency /var/log/regency /var/lib/rabbitmq /etc/rabbitmq /var/log/rabbitmq /opt/couchdb /var/lib/couchdb /var/log/couchdb /etc/couchdb
+pkill -u rabbitmq >/dev/null 2>&1 || true
+systemctl stop epmd.socket epmd.service >/dev/null 2>&1 || true
+for u in regency rabbitmq couchdb; do
+  getent passwd "$u" >/dev/null && userdel "$u" >/dev/null 2>&1 || true
+  getent group "$u" >/dev/null && groupdel "$u" >/dev/null 2>&1 || true
+done
+systemctl daemon-reload
+ls /root/regency-dr' | sed 's/^/  /'
+check "regency no longer answers" bash -c "! curl -fsS -o /dev/null --max-time 5 $url/"
+
+# --- 3. fresh install ------------------------------------------------------------------
+# dev/run_managed authorizes the new runner key and hands the new CA to the
+# agents: lab conveniences a real disaster does not have. "managed" keeps
+# what it had (put back after the install).
+m bash -c 'set -e; d=$1/dr-saved; rm -rf "$d"; mkdir -p "$d"
+  cp ~/.ssh/authorized_keys "$d/authorized_keys"; cp "$1/agents/ca.pem" "$d/ca.pem"' bash "$remote"
+say "installing again (dev/run_managed --no-build --no-dataset; output in $logs/dr-install.log)"
+dev/run_managed --no-build --no-dataset > "$logs/dr-install.log" 2>&1 \
+  || die "the new install failed, see $logs/dr-install.log"
+check "a fresh regency answers" curl -fsS -o /dev/null --max-time 5 "$url/"
+check "the old admin password does not work on the fresh install" eval '! login'
+m bash -c 'set -e; d=$1/dr-saved
+  cat "$d/authorized_keys" > ~/.ssh/authorized_keys; cp "$d/ca.pem" "$1/agents/ca.pem"' bash "$remote"
+
+# --- 4. restore ----------------------------------------------------------------------------
+say "restoring (book: CouchDB, secrets and TLS, then init and the services)"
+restored_at=$(( $(m date +%s) * 1000 ))
+echo "$restored_at $old_job" > /tmp/drill/dr-restored
+inf restore 15m 'set -e
+b=/root/regency-dr
+systemctl stop regency-all-in-one
+systemctl stop couchdb
+d=$(readlink -f /opt/couchdb/data)
+find "$d" -mindepth 1 -delete
+tar -C "$d" -xzf "$b/couchdb-data.tgz" --no-same-owner
+chown -R couchdb:couchdb "$d"
+systemctl start couchdb
+for i in $(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:5984/_up && break; sleep 1; done
+rm -rf /var/lib/regency/secrets /var/lib/regency/tls /var/lib/regency/dev-ansible
+tar -C /var/lib/regency -xzf "$b/regency-secrets.tgz" --no-same-owner
+tar -C /var/lib/regency -xzf "$b/lab-git.tgz" --no-same-owner
+chown -R regency:regency /var/lib/regency/secrets /var/lib/regency/tls /var/lib/regency/dev-ansible
+(cd /var/lib/regency && find secrets tls -type f -exec sha256sum {} + | sort -k 2) | diff - "$b/sums" && echo "secrets and TLS as backed up"
+systemctl start regency-all-in-one
+sleep 20
+journalctl -u regency-all-in-one --since "-1min" --no-pager | grep -E "\"level\":\"(error|warn)\"" | grep -oE "\"process\":\"[^\"]*\"|\"message\":\"[^\"]*\"|\"error\":\"[^\"]{0,160}" | paste - - - | sort | uniq -c | sort -rn | head -n 15' | sed 's/^/  /'
+
+fi
+
+# --- 5. checks ------------------------------------------------------------------------------
+read -r restored_at old_job < /tmp/drill/dr-restored
+say "checking"
+# a few tries only: every refused sign-in counts towards the lockout
+for _ in $(seq 60); do curl -fsS -o /dev/null --max-time 5 "$url/" && break; sleep 5; done
+for _ in 1 2; do sleep 20; login 2>/dev/null && break; done
+check "the old admin password works again" login
+for _ in $(seq 36); do all_ready && break; sleep 5; done
+jq -r '.[] | select(.gone | not) | "  \(.service) \(.instance) ready=\(.ready) \(.config_error)"' "$work/instances.json" 2>/dev/null || true
+check "every instance ready" all_ready
+snapshot /tmp/drill/dr-after
+# agents may report for the first time meanwhile: what was there must be
+# there, unchanged
+for kind in hosts assignments states sources schedules users first_seen; do
+  missing=$(comm -23 /tmp/drill/dr-before/$kind /tmp/drill/dr-after/$kind | wc -l)
+  added=$(comm -13 /tmp/drill/dr-before/$kind /tmp/drill/dr-after/$kind | wc -l)
+  check "every $kind back ($(wc -l < /tmp/drill/dr-before/$kind) before, $missing missing or changed, $added new)" test "$missing" = 0
+done
+check "the old job is there ($old_job)" bash -c "'$root/target/release/regencyctl' describe job '$old_job' -o json | jq -e '.state == \"COMPLETED\"' > /dev/null"
+
+pick=$(grep -m 3 '^api-' /tmp/drill/dr-after/hosts || true)
+args=(); for h in $pick; do args+=(--host "$h"); done
+code=0
+rc run assess "${args[@]}" --wait --timeout 300 > "$logs/dr-assess.log" 2>&1 || code=$?
+check "an Assess over SSH goes through with the restored runner key (exit $code)" test "$code" = 0 -o "$code" = 10
+
+agents_after() { rc get hosts -o json | jq "[.[] | select(.host_id | startswith(\"regops-\")) | select(.state_at > $restored_at)] | length"; }
+n=0
+for _ in $(seq 40); do n=$(agents_after); (( n > 500 )) && break; sleep 15; done
+check "agents accepted again with their certificates ($n agent-based hosts reported since the restore)" test "$n" -gt 500
+tls_errors=$(m bash -c 'for f in "$1"/logs/agents/*.log; do tail -n 2 "$f"; done | grep -ciE "certificate|tls|handshake" || true' bash "$remote")
+check "no agent stuck on TLS errors ($tls_errors lines)" test "$tls_errors" -lt 20
+
+sched=0
+for _ in $(seq 28); do
+  # from the hosts: the job list is capped (agents' passes fill it)
+  sched=$(rc get hosts -o json | jq "[.[] | select(.last_assess_job | startswith(\"rec:dataset-web-assess:\")) | select(.state_at > $restored_at)] | length")
+  (( sched > 0 )) && break
+  sleep 15
+done
+check "a schedule fires after the restore ($sched hosts assessed by dataset-web-assess since)" test "$sched" -gt 0
+
+say "done: $failures failed check(s); backup left in /root/regency-dr on inference (holds secrets)"
+exit "$failures"

@@ -77,7 +77,7 @@ when_found = "ansible-playbook"
 [process.env]
 REGENCY_INSTANCE = "aio-runner-ansible"
 REGENCY_RUNNER_POOL = "ansible"
-REGENCY_HEALTH_LISTEN = "127.0.0.1:9097"
+REGENCY_HEALTH_LISTEN = "127.0.0.1:9098"
 REGENCY_RUNNER_SSH_KEY = "/var/lib/regency/secrets/runner-ansible-ssh-key"
 REGENCY_ANSIBLE_CONTENT_CACHE = "/var/lib/regency/ansible-cache"
 

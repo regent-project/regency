@@ -160,12 +160,17 @@ What to keep, and how to restore it:
 
 | Item | Where | Restore |
 |---|---|---|
-| CouchDB databases `regency_*` | CouchDB | from your backup (replication to a backup cluster, or file snapshots of every node) |
+| CouchDB databases `regency_*` | CouchDB | from your backup (replication to a backup cluster, or file snapshots of every node: CouchDB stopped, its whole data directory) |
 | built-in CA key and certificate | `/var/lib/regency/tls` (all-in-one) or your secret store | put back before starting the agent gateway; else every agent-based host enrolls again |
 | runner SSH key(s) | `[runner] ssh_key` | put back; else authorize the new public key on every host |
 | `api.session_key`, `api.mfa_seal_key` | secret references | put back; else every user signs in again / enrolls their second factor again |
 | enrollment key, bootstrap admin password, services' passwords | secret references | put back, or set new ones and run `regencyctl init` |
 | RabbitMQ | — | nothing to back up: `regencyctl init` declares the topology again; queued work is lost and is redone by the next schedule slots |
+
+CouchDB's deb and rpm packages keep their data in `/var/lib/couchdb`, with
+`/opt/couchdb/data` a symbolic link to it: copy the directory it points to
+(`readlink -f /opt/couchdb/data`), not the link, and check that the copy has
+the size you expect.
 
 Restore order:
 

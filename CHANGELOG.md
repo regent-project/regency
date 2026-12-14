@@ -273,6 +273,10 @@ scheduler and sourcesync: it gives them read access to the jobs databases
 
 ## api
 
+- Job lists (Jobs page, `regencyctl get jobs`, live views by origin or
+  hosts) kept the **oldest** 5,000 jobs of their period and missed the
+  newest on a busy fleet; they now keep the newest (new view `by_created`
+  in the jobs databases).
 - D53: WebAuthn second factor (`BeginKeyEnrollment`,
   `ConfirmKeyEnrollment`, `RemoveSecurityKey`, `LoginMfa.webauthn`,
   settings `webauthn_rp_id` / `webauthn_origins`); SCIM 2.0 endpoint
@@ -470,6 +474,18 @@ the end; reads the pauses in `regency_schedules`).
 
 ## frontend
 
+- Live view: a schedule firing now shows on its assignment's card (a
+  clock badge on its corner, a running outline, blue for Assess, orange for Apply, and the
+  schedule's progress bar under it, as in a run's panel, the card's own statistics greyed out meanwhile); the
+  ribbons and links to its hosts turn the job colour, as for a run from
+  the map, and their flow speeds up while a job is in progress.
+- Live view: hovering a ribbon between an assignment and a group of hosts
+  shows its statistics (hosts per state, as hovering the assignment does
+  for all its ribbons); its hosts' own links show when it is clicked.
+- REPL, Raw mode: the results' output column splits into boxes of tabs,
+  like an editor: drag a host from the results onto it (middle: a tab;
+  an edge: a new box beside or below), move tabs between boxes, close,
+  resize.
 - D53: *Use a security key* at sign-in; security keys on the Profile;
   WebAuthn domain and origins in Settings.
 - D49: *Administration → Evidence*; 30-day compliance strip on the host
@@ -587,3 +603,5 @@ the end; reads the pauses in `regency_schedules`).
 
 - Every change above; runs the notifier too (configure e-mail and channels
   in `/etc/regency/notifier.toml`).
+- The Ansible runner's health port is now 9098: it shared 9097 with the
+  notifier, so one of them could not start.

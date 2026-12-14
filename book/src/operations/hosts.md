@@ -111,7 +111,8 @@ picked up by the next firing.
   chevrons slowly flow along it). Hover or click an assignment's card to see, on each
   of its ribbons, how many hosts are in each state for it (Ctrl / Cmd +
   click selects several; Escape or a click on empty space drops them).
-  Hover a host, or hover / click a ribbon, to see the hosts' own links,
+  Hover a ribbon to see the same statistics for that ribbon only. Hover a
+  host, or click a ribbon, to see the hosts' own links,
   each coloured with the host's state for that assignment only; Escape
   closes them; the toolbar's **Links: per host** shows them all. In a
   group with both kinds, agent-based hosts (regops) are on the left and
@@ -139,7 +140,14 @@ picked up by the next firing.
   pans to fit the whole map in view without moving anything. A host with
   a job in progress (pending, running or cancellation requested) turns light blue
   until it finishes; so do the links (ribbons and per-host links) from the
-  assignment that job runs (Assess / Apply) to that host. Zoom with the wheel, pan by dragging;
+  assignment that job runs (Assess / Apply) to that host, with a faster
+  flow. When a schedule fires, its assignment's card gets a clock badge
+  on its corner (fired by a schedule, not by a click), a running
+  outline (blue for Assess, orange for Apply) and, under it, the
+  schedule's progress bar, as in a run's panel ("336 of 2291 jobs
+  done"; the schedule and the counts on hover), while the card's own
+  statistics are greyed out; all this goes away once every job of that
+  firing has ended. Zoom with the wheel, pan by dragging;
   hovering a host shows a tip next to the cursor; clicking it opens the
   right panel: its summary, what runs on it live, and its **Last known
   state**, the attributes of its effective state each coloured with its

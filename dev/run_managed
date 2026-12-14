@@ -637,6 +637,7 @@ fi
 # --- how many hosts ---------------------------------------------------------------
 # measured before anything is wiped or deployed: a machine too small stops here
 if [[ $measure == 1 ]]; then
+  stop_agents   # the previous run's agents would count as load
   assess_capacity
   if [[ -z $hosts ]]; then
     (( cap_hosts > ${agents:-0} )) || die "\"managed\" cannot run ${agents:-0} agents and any agentless host (see above; --hosts forces a size)"
@@ -657,7 +658,8 @@ agentless=$((hosts - agents))
 if [[ $wipe == 1 ]]; then
   stop_agents
   say "deleting /tmp/regency-dev on $managed"
-  m rm -rf /tmp/regency-dev
+  # the dataset makes some host directories read-only (drift)
+  m sh -c 'chmod -R u+w /tmp/regency-dev 2>/dev/null; rm -rf /tmp/regency-dev'
   cat > "$work/wipe.yaml" <<'EOF'
 Attributes:
   - Name: regency, RabbitMQ and CouchDB are gone

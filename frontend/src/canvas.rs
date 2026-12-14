@@ -172,14 +172,14 @@ fn dash(pattern: &[f64]) -> JsValue {
         .into()
 }
 
-/// (cluster, node) of the ribbons hovered or opened: their hosts' own links
-/// are drawn instead.
+/// (cluster, node) of the ribbons opened by a click: their hosts' own links
+/// are drawn instead (hovering a ribbon only highlights it).
 fn fanned(f: &Frame) -> Vec<(usize, usize)> {
     f.layout
         .bundles
         .iter()
         .enumerate()
-        .filter(|(i, _)| f.hovered_bundle == Some(*i) || f.opened.contains(i))
+        .filter(|(i, _)| f.opened.contains(i))
         .map(|(_, b)| (b.cluster, b.node))
         .collect()
 }
@@ -227,6 +227,8 @@ pub fn draw_flow(
     let fanned = fanned(f);
     let focus = !f.focus.is_empty() || f.hovered_bundle.is_some();
     let phase = (now / 1000.0 * FLOW_SPEED) % FLOW_SPACING;
+    // a job in progress along a ribbon (a run, a schedule firing): faster
+    let busy_phase = (now / 1000.0 * FLOW_SPEED * 2.5) % FLOW_SPACING;
     ctx.set_line_cap("round");
     ctx.set_line_join("round");
     ctx.set_line_width(1.4 / vp.k);
@@ -262,7 +264,7 @@ pub fn draw_flow(
             continue;
         }
         let (half, depth) = ((pixels * 0.45 + 2.5) / vp.k, (pixels * 0.35 + 3.0) / vp.k);
-        let mut at = phase;
+        let mut at = if busy { busy_phase } else { phase };
         while at < length {
             // fade in after the card, out before the arrowhead
             let edge = at.min(length - at);
@@ -403,7 +405,7 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     // ribbon per (cluster, assignment), its width the number of hosts (the
     // hosts show their colours); its statistics only when its assignment
     // is hovered or selected; a host's own links only on demand (hovered
-    // host, a ribbon hovered or opened). Per host: every link (ribbons
+    // host, a ribbon opened by a click). Per host: every link (ribbons
     // only when zoomed far out, or for folded clusters).
     let tiny = DOT * vp.k < 3.0;
     if f.layout.links {
@@ -764,13 +766,18 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     }
 
     // D31: statistics of the ribbons of the hovered or selected
-    // assignments, at their middle, over everything else
-    if f.layout.links && f.links == Links::Grouped && !f.focus.is_empty() {
-        for bundle in f
+    // assignments, and of the hovered ribbon, at their middle, over
+    // everything else
+    if f.layout.links
+        && f.links == Links::Grouped
+        && (!f.focus.is_empty() || f.hovered_bundle.is_some())
+    {
+        for (_, bundle) in f
             .layout
             .bundles
             .iter()
-            .filter(|b| f.focus.contains(&b.node))
+            .enumerate()
+            .filter(|(i, b)| f.focus.contains(&b.node) || f.hovered_bundle == Some(*i))
         {
             let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
                 continue;

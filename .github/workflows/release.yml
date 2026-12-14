@@ -58,14 +58,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for crate in scheduler runner recorder api agent-gateway sourcesync notifier regencyctl frontend regency-aio; do
+          crates=(scheduler runner recorder api agent-gateway sourcesync notifier regencyctl frontend regency-aio)
+          for crate in "${crates[@]}"; do
             cargo deb --no-build -p "$crate" -o dist/
             cargo generate-rpm -p "$crate" -o dist/
           done
           ls -l dist
           # exactly one deb and one rpm per component
-          test "$(ls dist/*.deb | wc -l)" = 9
-          test "$(ls dist/*.rpm | wc -l)" = 9
+          test "$(ls dist/*.deb | wc -l)" = "${#crates[@]}"
+          test "$(ls dist/*.rpm | wc -l)" = "${#crates[@]}"
           # the one-line installer (releases/latest/download/install.sh) and
           # the checksums it verifies
           cp install.sh dist/

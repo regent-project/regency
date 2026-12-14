@@ -134,6 +134,8 @@ docker compose -f deploy/compose/quickstart.yaml down -v    # deletes everything
 | api (+ web UI, port 8080) | 9094 |
 | agent gateway (port 8443) | 9095 |
 | sourcesync | 9096 |
+| notifier | 9097 |
+| runner (pool `ansible`, when ansible-core is installed) | 9098 |
 
 The services run at security level 1 (authenticated, no TLS) inside and
 outside. Raise the outside level with `REGENCY_SECURITY_EXTERNAL` once you

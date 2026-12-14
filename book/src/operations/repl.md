@@ -93,6 +93,25 @@ session, like `clush -b`: 500 hosts printing the same thing form one group,
 and a host whose answer differs gets its own. The right column shows the
 output of the group (or host) you look at.
 
+In **Raw** mode the right column works like an editor's split view, to
+compare hosts side by side:
+
+- its first tab (in italics) shows what you pick in the left column, and
+  changes with your next pick;
+- **drag a host** (a one-host group, or a host of a group) from the left
+  column onto the right one. Drop it in the middle of a box to add it there
+  as a tab, near an edge to split the box: left or right side by side, top
+  or bottom one above the other. The highlighted area shows where it will
+  go. A box too small to split only takes tabs;
+- a host's tab shows its outputs to every command of the session, newest
+  first, and follows the next commands;
+- drag a **tab** to another box (or an edge of one) to move it; close it
+  with its × or a middle click. A box whose last tab closes goes away, and
+  its neighbour takes the room;
+- drag the line between two boxes to resize them.
+
+The arrangement is kept in the browser for the session.
+
 In the left column:
 
 - **label filters** (the same field as the targets) keep only some hosts;

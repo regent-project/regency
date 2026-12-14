@@ -726,8 +726,8 @@ async fn prepare_agents(
 
         let dir = Path::new(ROOT).join("agents").join(&id);
         std::fs::create_dir_all(dir.join("spool"))?;
-        // one agent in four remediates (regops Enforce = Apply)
-        let mode = if n % 4 == 0 { "Enforce" } else { "Assess" };
+        // one agent in four remediates
+        let mode = if n % 4 == 0 { "Apply" } else { "Assess" };
         let server_name = agents
             .server_name
             .as_ref()

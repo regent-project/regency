@@ -97,6 +97,12 @@ pub fn design(db: &str) -> Value {
             "by_origin".into(),
             json!({ "map": "function (doc) { if (doc.type === 'job') emit([doc.origin, doc.created_at], null); }" }),
         );
+        // newest first with descending=true: snapshots capped by a limit
+        // keep the latest jobs
+        views.insert(
+            "by_created".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'job') emit(doc.created_at, null); }" }),
+        );
         views.insert(
             "by_state".into(),
             json!({ "map": "function (doc) { if (doc.type === 'job') emit([doc.state, doc.created_at], null); }" }),

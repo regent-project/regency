@@ -340,6 +340,27 @@ svg.map .group .badge-count { fill: var(--fg); font-size: 10px; font-weight: 600
 /* an assignment whose cluster is hovered */
 svg.map .group.node.related .card { stroke: var(--primary); stroke-width: 2; }
 svg.map .group.node.chosen .card { stroke: var(--fg); stroke-width: 2; }
+/* a schedule firing now on this assignment: a running outline around the
+   card, a banner under it (what, on how many hosts) */
+svg.map .sched-ring { fill: color-mix(in srgb, var(--job) 10%, transparent); stroke: var(--job); stroke-width: 2.5; stroke-dasharray: 10 6; pointer-events: none; animation: sched-run 1s linear infinite; }
+svg.map .sched-ring.apply { stroke: var(--apply); fill: color-mix(in srgb, var(--apply) 10%, transparent); }
+@keyframes sched-run { to { stroke-dashoffset: -16; } }
+/* a schedule firing: the card's own statistics step back, its progress
+   bar below has the focus */
+svg.map .group.scheduled :is(.sub, .donut, .donut-track, .pct, .count-ok, .count-bad, .count-none) { filter: grayscale(1); opacity: .35; transition: opacity .3s; }
+svg.map .sched-bar .done { fill: var(--fg); font-size: 11px; font-variant-numeric: tabular-nums; }
+svg.map .sched-bar .track { fill: var(--panel-2); stroke: var(--line); }
+svg.map .sched-bar .ok { fill: var(--ok); }
+svg.map .sched-bar .bad { fill: var(--bad); }
+svg.map .sched-bar .other { fill: var(--warn); }
+svg.map .sched-bar .running { fill: var(--job); }
+svg.map .sched-bar .pending { fill: var(--unknown); opacity: .6; }
+svg.map .sched-clock .face { fill: var(--job); stroke: var(--panel); stroke-width: 2; }
+svg.map .sched-clock.apply .face { fill: var(--apply); }
+svg.map .sched-clock .dial { fill: none; stroke: #fff; stroke-width: 1.6; }
+svg.map .sched-clock line { stroke: #fff; stroke-width: 1.8; stroke-linecap: round; }
+svg.map .sched-clock .pin { fill: #fff; }
+@media (prefers-reduced-motion: reduce) { svg.map .sched-ring { animation: none; } }
 svg.map .btn rect { stroke-width: 1; }
 svg.map .btn text { font-size: 12px; font-weight: 500; pointer-events: none; }
 /* Assess reads only: quiet; Apply changes hosts: the action colour; Run
@@ -893,6 +914,39 @@ svg.map .lbox-count .running { fill: var(--job); }
 .repl-results { flex: 1; min-height: 0; display: flex; gap: 1rem; }
 .repl-results-left { flex: 0 0 min(40%, 460px); min-width: 280px; display: flex; flex-direction: column; gap: .5rem; overflow-y: auto; padding-right: .4rem; }
 .repl-results-right { flex: 1; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); padding-left: 1rem; }
+/* raw REPL outputs in boxes split and tabbed like an editor's (panes.rs) */
+.pane-root { padding-left: .6rem; }
+.pane-split { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.pane-split.row { flex-direction: row; }
+.pane-split.column { flex-direction: column; }
+.pane-part { min-width: 0; min-height: 0; display: flex; }
+.pane-divider { flex: none; position: relative; touch-action: none; user-select: none; }
+.pane-split.row > .pane-divider { width: 7px; cursor: col-resize; }
+.pane-split.column > .pane-divider { height: 7px; cursor: row-resize; }
+.pane-divider::after { content: ""; position: absolute; background: var(--line); }
+.pane-split.row > .pane-divider::after { top: 0; bottom: 0; left: 3px; width: 1px; }
+.pane-split.column > .pane-divider::after { left: 0; right: 0; top: 3px; height: 1px; }
+.pane-divider:hover::after, .pane-divider:active::after { background: var(--primary); }
+.pane-split.row > .pane-divider:hover::after, .pane-split.row > .pane-divider:active::after { left: 2px; width: 3px; }
+.pane-split.column > .pane-divider:hover::after, .pane-split.column > .pane-divider:active::after { top: 2px; height: 3px; }
+.pane-box { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
+.pane-tabs { flex: none; display: flex; overflow-x: auto; border-bottom: 1px solid var(--line); scrollbar-width: thin; }
+.pane-tab { --tone: var(--muted); display: inline-flex; align-items: center; gap: .35rem; padding: .25rem .3rem .25rem .6rem; font-size: 12px; white-space: nowrap; cursor: pointer; border-right: 1px solid var(--line); border-top: 2px solid transparent; color: var(--muted); }
+.pane-tab.active { color: var(--fg-strong); background: var(--panel-2); border-top-color: var(--primary); }
+.pane-tab.preview .pane-tab-name { font-style: italic; }
+.pane-tab.ok { --tone: var(--ok); } .pane-tab.changed { --tone: #6ea8ff; } .pane-tab.failed { --tone: var(--bad); } .pane-tab.running { --tone: var(--job, #7fb2d6); }
+.pane-tab .repl-tab-dot { flex: none; }
+.pane-tab-x { border: none; background: none; padding: 0 .25rem; color: var(--muted); cursor: pointer; visibility: hidden; font-size: 13px; line-height: 1; }
+.pane-tab:hover .pane-tab-x, .pane-tab.active .pane-tab-x { visibility: visible; }
+.pane-tab-x:hover { color: var(--fg-strong); }
+.pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: .4rem 0 0 .2rem; }
+.pane-drop { position: absolute; pointer-events: none; background: color-mix(in srgb, var(--primary) 22%, transparent); border: 1px solid var(--primary); border-radius: 3px; transition: all .08s ease-out; }
+.pane-drop.off { display: none; }
+.pane-drop.center { inset: 0; }
+.pane-drop.left { top: 0; bottom: 0; left: 0; width: 50%; }
+.pane-drop.right { top: 0; bottom: 0; right: 0; width: 50%; }
+.pane-drop.top { left: 0; right: 0; top: 0; height: 50%; }
+.pane-drop.bottom { left: 0; right: 0; bottom: 0; height: 50%; }
 .repl-bottom .repl-results-left .repl-results-head { flex-direction: column; align-items: stretch; gap: .3rem; margin: 0; }
 .repl-bottom .repl-results-left .repl-results-head h3 { padding-top: 0; }
 .repl-results-left .repl-results-bar { width: auto; padding-top: 0; }

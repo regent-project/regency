@@ -18,7 +18,9 @@ use crate::client::api::{self, live_event, watch_jobs_request, watch_live_reques
 use crate::client::{authed, client, command_id, format_ms};
 use crate::labels::{HostLabels, LabelSelector};
 use crate::pages::{labels_of, next_batch, spawn_scoped, watch_jobs_of};
+use crate::panes::{self, Dir, Layout, Node, Pane, Zone};
 use crate::term::Screen;
+use js_sys::wasm_bindgen::JsCast;
 
 /// Output kept per job in the browser (the stored output is fetched on
 /// demand beyond).
@@ -1730,6 +1732,98 @@ pub fn ReplResults(
         repl.frozen
             .with(|hosts| hosts.as_ref()?.get(&host).map(host_line))
     });
+    // the output boxes (raw: split and tabbed like an editor's)
+    let layout = RwSignal::new(load_panes(&repl.session_id.get_untracked()));
+    Effect::new(move |previous: Option<String>| {
+        let session_id = repl.session_id.get();
+        if previous.is_some_and(|p| p != session_id) {
+            layout.set(load_panes(&session_id));
+        }
+        session_id
+    });
+    Effect::new(move |_| {
+        let session_id = repl.session_id.get_untracked();
+        layout.with(|l| save_panes(&session_id, l));
+    });
+    let dragging = RwSignal::new(None::<Dragged>);
+    let shape = Memo::new(move |_| layout.with(|l| l.shape()));
+    let preview = Callback::new(move |()| {
+        let Some(tab) = shown
+            .get()
+            .and_then(|index| tabs.with(|t| t.get(index).cloned()))
+        else {
+            return view! { <p class="muted small">"No output yet."</p> }.into_any();
+        };
+        let commands = commands.get();
+        view! {
+            <div class="repl-tab-body">
+                {move || summary.get().map(|line| view! { <div class="repl-host-line mono">{line}</div> })}
+                <div class="term repl-outcomes">
+                    {tab.outcomes.into_iter().rev().map(|(i, outcome)| {
+                        let cmd = &commands[i];
+                        view! { <OutcomeView line=command_line(cmd) at=format_ms(cmd.at as i64) outcome cols=cmd.cols /> }
+                    }).collect_view()}
+                </div>
+            </div>
+        }
+        .into_any()
+    });
+    let preview_label = Signal::derive(move || {
+        shown
+            .get()
+            .and_then(|index| tabs.with(|t| t.get(index).map(|t| t.label())))
+            .unwrap_or_else(|| "Preview".to_string())
+    });
+    let host_view = Callback::new(move |host: String| {
+        let line = repl
+            .frozen
+            .with_untracked(|hosts| hosts.as_ref().and_then(|h| h.get(&host)).map(host_line));
+        let outputs = move || {
+            let session_id = repl.session_id.get();
+            commands.with(|commands| {
+                repl.jobs.with(|jobs| {
+                    repl.outputs.with(|outputs| {
+                        commands
+                            .iter()
+                            .filter(|c| c.hosts.contains(&host))
+                            .rev()
+                            .map(|cmd| {
+                                let outcome = outcome_of(cmd, &host, &session_id, jobs, outputs);
+                                view! { <OutcomeView line=command_line(cmd) at=format_ms(cmd.at as i64) outcome cols=cmd.cols /> }
+                            })
+                            .collect_view()
+                    })
+                })
+            })
+        };
+        view! {
+            <div class="repl-tab-body">
+                {line.map(|line| view! { <div class="repl-host-line mono">{line}</div> })}
+                <div class="term repl-outcomes">{outputs}</div>
+            </div>
+        }
+        .into_any()
+    });
+    let host_dot = Callback::new(move |host: String| {
+        latest.with(|latest| latest.get(&host).copied().unwrap_or(Dot::Pending))
+    });
+    let boxes = Boxes {
+        layout,
+        dragging,
+        hover: RwSignal::new(None),
+        preview,
+        preview_label,
+        host: host_view,
+        host_dot,
+    };
+    let drag_host = move |ev: &web_sys::DragEvent, host: &str| {
+        start_drag(ev, host);
+        dragging.set(Some(Dragged::Host(host.to_string())));
+    };
+    let drag_end = move || {
+        dragging.set(None);
+        boxes.hover.set(None);
+    };
     let segment = move |dot: Dot, class: &'static str, label: &'static str| {
         view! {
             <button type="button" class=class
@@ -1826,25 +1920,39 @@ pub fn ReplResults(
                             let class = format!("repl-tab {}", dot_class(tab.dot()));
                             let hosts = tab.hosts.clone();
                             let many = hosts.len() > 1;
+                            let title = if many { title } else { format!("{title}\n(drag it onto the output to keep it open)") };
+                            let only = (!many).then(|| first.clone());
                             view! {
                                 <button type="button" role="tab" class=class title=title
                                     class:active=move || shown.get() == Some(i)
+                                    draggable=if many { "false" } else { "true" }
+                                    on:dragstart=move |ev: web_sys::DragEvent| {
+                                        if let Some(host) = &only {
+                                            drag_host(&ev, host);
+                                        }
+                                    }
+                                    on:dragend=move |_| drag_end()
                                     on:click=move |_| {
                                         anchor.set(Some(first.clone()));
                                         repl.focus.set(None);
+                                        layout.update(|l| l.reveal_preview());
                                     }>
                                     <span class="repl-tab-dot"></span>{tab.label()}
                                 </button>
                                 // the group shown: its hosts, one to look at
                                 <Show when=move || shown.get() == Some(i) && many>
-                                    <div class="chips repl-tab-hosts" title="These hosts answered the same to every command; click one for its summary">
+                                    <div class="chips repl-tab-hosts" title="These hosts answered the same to every command; click one for its summary, drag one onto the output to keep it open">
                                         {hosts.iter().map(|h| {
-                                            let (id, id2) = (h.clone(), h.clone());
+                                            let (id, id2, id3) = (h.clone(), h.clone(), h.clone());
                                             view! {
                                                 <button class="chip" class:active=move || repl.focus.with(|f| f.as_deref() == Some(id.as_str()))
+                                                    draggable="true"
+                                                    on:dragstart=move |ev: web_sys::DragEvent| drag_host(&ev, &id3)
+                                                    on:dragend=move |_| drag_end()
                                                     on:click=move |_| {
                                                         let again = repl.focus.with_untracked(|f| f.as_deref() == Some(id2.as_str()));
                                                         repl.focus.set(if again { None } else { Some(id2.clone()) });
+                                                        layout.update(|l| l.reveal_preview());
                                                     }>{h.clone()}</button>
                                             }
                                         }).collect_view()}
@@ -1855,28 +1963,264 @@ pub fn ReplResults(
                     </div>
                 </div>
             </div>
-            // right: the output of the hosts shown
-            <div class="repl-results-right">
-                {move || {
-                    let Some(tab) = shown.get().and_then(|index| tabs.with(|t| t.get(index).cloned())) else {
-                        return view! { <p class="muted small">"No output yet."</p> }.into_any();
-                    };
-                    let commands = commands.get();
-                    view! {
-                        <div class="repl-tab-body">
-                            {move || summary.get().map(|line| view! { <div class="repl-host-line mono">{line}</div> })}
-                            <div class="term repl-outcomes">
-                                {tab.outcomes.into_iter().rev().map(|(i, outcome)| {
-                                    let cmd = &commands[i];
-                                    view! { <OutcomeView line=command_line(cmd) at=format_ms(cmd.at as i64) outcome cols=cmd.cols /> }
-                                }).collect_view()}
-                            </div>
-                        </div>
-                    }.into_any()
+            // right: the outputs, in boxes split and tabbed like an editor's
+            <div class="repl-results-right pane-root">
+                {move || if repl.kind.get() == Kind::Raw {
+                    render_node(shape.get(), boxes)
+                } else {
+                    preview.run(())
                 }}
             </div>
         </div>
     }
+}
+
+// ------------------------------------------------------------------ output boxes
+
+/// What is dragged onto the output boxes.
+#[derive(Clone, Debug, PartialEq)]
+enum Dragged {
+    Host(String),
+    Tab { group: u32, index: usize },
+}
+
+/// The output boxes' layout of the last session, kept per browser.
+const PANES_KEY: &str = "regency.repl.panes";
+
+fn load_panes(session_id: &str) -> Layout {
+    crate::client::storage()
+        .and_then(|s| s.get_item(PANES_KEY).ok().flatten())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|v| v["session"].as_str() == Some(session_id))
+        .and_then(|v| serde_json::from_value(v["layout"].clone()).ok())
+        .unwrap_or_default()
+}
+
+fn save_panes(session_id: &str, layout: &Layout) {
+    if let Some(storage) = crate::client::storage() {
+        let value = serde_json::json!({ "session": session_id, "layout": layout });
+        let _ = storage.set_item(PANES_KEY, &value.to_string());
+    }
+}
+
+fn start_drag(ev: &web_sys::DragEvent, text: &str) {
+    if let Some(dt) = ev.data_transfer() {
+        dt.set_effect_allowed("copyMove");
+        let _ = dt.set_data("text/plain", text);
+    }
+}
+
+/// What the boxes need, passed down the layout tree.
+#[derive(Clone, Copy)]
+struct Boxes {
+    layout: RwSignal<Layout>,
+    dragging: RwSignal<Option<Dragged>>,
+    hover: RwSignal<Option<(u32, Zone)>>,
+    preview: Callback<(), AnyView>,
+    preview_label: Signal<String>,
+    host: Callback<String, AnyView>,
+    host_dot: Callback<String, Dot>,
+}
+
+impl Boxes {
+    fn drop_on(&self, group: u32, zone: Zone) {
+        let Some(dragged) = self.dragging.get_untracked() else {
+            return;
+        };
+        self.layout.update(|layout| match dragged {
+            Dragged::Host(host) => layout.drop_pane(group, zone, Pane::Host(host)),
+            Dragged::Tab { group: from, index } => layout.move_tab(from, index, group, zone),
+        });
+        self.dragging.set(None);
+        self.hover.set(None);
+    }
+}
+
+fn render_node(node: Node, boxes: Boxes) -> AnyView {
+    match node {
+        Node::Group(group) => render_group(group, boxes),
+        Node::Split {
+            id,
+            dir,
+            ratio: _,
+            first,
+            second,
+        } => {
+            let row = dir == Dir::Row;
+            let ratio = move || boxes.layout.with(|l| l.ratio(id)).unwrap_or(0.5);
+            let resizing = StoredValue::new(None::<web_sys::DomRect>);
+            view! {
+                <div class=if row { "pane-split row" } else { "pane-split column" }>
+                    <div class="pane-part" style=move || format!("flex: {} 1 0", ratio())>
+                        {render_node(*first, boxes)}
+                    </div>
+                    <div class="pane-divider" title="Drag to resize"
+                        on:pointerdown=move |ev: web_sys::PointerEvent| {
+                            if ev.button() != 0 {
+                                return;
+                            }
+                            ev.prevent_default();
+                            let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else {
+                                return;
+                            };
+                            let _ = el.set_pointer_capture(ev.pointer_id());
+                            resizing.set_value(el.parent_element().map(|p| p.get_bounding_client_rect()));
+                        }
+                        on:pointermove=move |ev: web_sys::PointerEvent| {
+                            if let Some(rect) = resizing.get_value() {
+                                let share = if row {
+                                    (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0)
+                                } else {
+                                    (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0)
+                                };
+                                boxes.layout.update(|l| l.set_ratio(id, share));
+                            }
+                        }
+                        on:pointerup=move |_| resizing.set_value(None)
+                        on:pointercancel=move |_| resizing.set_value(None)>
+                    </div>
+                    <div class="pane-part" style=move || format!("flex: {} 1 0", 1.0 - ratio())>
+                        {render_node(*second, boxes)}
+                    </div>
+                </div>
+            }
+            .into_any()
+        }
+    }
+}
+
+fn render_group(group: panes::Group, boxes: Boxes) -> AnyView {
+    let id = group.id;
+    let active = move || boxes.layout.with(|l| l.active_of(id)).unwrap_or(0);
+    let tabs = group.tabs.clone();
+    let shown = group.tabs;
+    let over = move |ev: web_sys::DragEvent, center_only: bool| {
+        if boxes.dragging.with_untracked(|d| d.is_none()) {
+            return;
+        }
+        ev.prevent_default();
+        ev.stop_propagation();
+        let zone = if center_only {
+            Zone::Center
+        } else {
+            let Some(el) = ev
+                .current_target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            else {
+                return;
+            };
+            let rect = el.get_bounding_client_rect();
+            panes::zone_at(
+                ev.client_x() as f64 - rect.left(),
+                ev.client_y() as f64 - rect.top(),
+                rect.width(),
+                rect.height(),
+            )
+        };
+        if boxes.hover.get_untracked() != Some((id, zone)) {
+            boxes.hover.set(Some((id, zone)));
+        }
+    };
+    let leave = move |ev: web_sys::DragEvent| {
+        let inside = match (
+            ev.current_target()
+                .and_then(|t| t.dyn_into::<web_sys::Node>().ok()),
+            ev.related_target()
+                .and_then(|t| t.dyn_into::<web_sys::Node>().ok()),
+        ) {
+            (Some(el), Some(to)) => el.contains(Some(&to)),
+            _ => false,
+        };
+        if !inside
+            && boxes
+                .hover
+                .with_untracked(|h| h.is_some_and(|(g, _)| g == id))
+        {
+            boxes.hover.set(None);
+        }
+    };
+    let drop = move |ev: web_sys::DragEvent| {
+        ev.prevent_default();
+        ev.stop_propagation();
+        if let Some((group, zone)) = boxes.hover.get_untracked().filter(|(g, _)| *g == id) {
+            boxes.drop_on(group, zone);
+        }
+    };
+    view! {
+        <div class="pane-box"
+            on:dragover=move |ev| over(ev, false)
+            on:dragleave=leave
+            on:drop=drop>
+            <div class="pane-tabs" role="tablist"
+                on:dragover=move |ev| over(ev, true)>
+                {tabs.into_iter().enumerate().map(|(index, pane)| {
+                    let (label, class) = match &pane {
+                        Pane::Preview => (None, "pane-tab preview".to_string()),
+                        Pane::Host(host) => (Some(host.clone()), "pane-tab".to_string()),
+                    };
+                    let tone = {
+                        let pane = pane.clone();
+                        move || match &pane {
+                            Pane::Host(host) => dot_class(boxes.host_dot.run(host.clone())),
+                            Pane::Preview => "",
+                        }
+                    };
+                    let title = match &pane {
+                        Pane::Preview => "What is picked in the list on the left (replaced by the next pick); drag a host from the list here to keep it open".to_string(),
+                        Pane::Host(host) => format!("{host}: every output of the session (middle click: close)"),
+                    };
+                    view! {
+                        <div role="tab" class=move || format!("{class} {}", tone())
+                            class:active=move || active() == index
+                            title=title draggable="true"
+                            on:click=move |_| boxes.layout.update(|l| l.activate(id, index))
+                            on:auxclick=move |ev: web_sys::MouseEvent| {
+                                if ev.button() == 1 {
+                                    ev.prevent_default();
+                                    boxes.layout.update(|l| l.close_tab(id, index));
+                                }
+                            }
+                            on:dragstart=move |ev: web_sys::DragEvent| {
+                                start_drag(&ev, "tab");
+                                boxes.dragging.set(Some(Dragged::Tab { group: id, index }));
+                            }
+                            on:dragend=move |_| {
+                                boxes.dragging.set(None);
+                                boxes.hover.set(None);
+                            }>
+                            <span class="repl-tab-dot"></span>
+                            <span class="pane-tab-name">{match label {
+                                Some(host) => host.into_any(),
+                                None => (move || boxes.preview_label.get()).into_any(),
+                            }}</span>
+                            <button type="button" class="pane-tab-x" title="Close"
+                                on:click=move |ev: web_sys::MouseEvent| {
+                                    ev.stop_propagation();
+                                    boxes.layout.update(|l| l.close_tab(id, index));
+                                }>"×"</button>
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+            <div class="pane-body">
+                {move || match shown.get(active()).cloned() {
+                    Some(Pane::Host(host)) => boxes.host.run(host),
+                    Some(Pane::Preview) | None => boxes.preview.run(()),
+                }}
+            </div>
+            <div class=move || match boxes.hover.get() {
+                Some((g, zone)) if g == id => format!("pane-drop {}", match zone {
+                    Zone::Center => "center",
+                    Zone::Left => "left",
+                    Zone::Right => "right",
+                    Zone::Top => "top",
+                    Zone::Bottom => "bottom",
+                }),
+                _ => "pane-drop off".to_string(),
+            }></div>
+        </div>
+    }
+    .into_any()
 }
 
 #[component]

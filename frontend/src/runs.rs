@@ -122,20 +122,32 @@ pub struct Progress {
 
 impl Progress {
     pub fn of(jobs: &BTreeMap<String, api::JobSummary>) -> Self {
-        let mut p = Progress {
-            jobs: jobs.len(),
-            ..Default::default()
-        };
+        let mut p = Progress::default();
         for job in jobs.values() {
-            match Stage::of(job) {
-                Stage::Running => p.running += 1,
-                Stage::Pending => p.pending += 1,
-                Stage::Bad => p.bad += 1,
-                Stage::Other => p.other += 1,
-                Stage::Ok => p.ok += 1,
-            }
+            p.add(job);
         }
         p
+    }
+
+    pub fn add(&mut self, job: &api::JobSummary) {
+        self.jobs += 1;
+        match Stage::of(job) {
+            Stage::Running => self.running += 1,
+            Stage::Pending => self.pending += 1,
+            Stage::Bad => self.bad += 1,
+            Stage::Other => self.other += 1,
+            Stage::Ok => self.ok += 1,
+        }
+    }
+
+    /// "336 of 2291 jobs done"
+    pub fn summary(&self) -> String {
+        format!(
+            "{} of {} job{} done",
+            self.done(),
+            self.jobs,
+            if self.jobs == 1 { "" } else { "s" }
+        )
     }
 
     pub fn done(&self) -> usize {
@@ -249,12 +261,7 @@ pub fn RunPanel(
                 RunStatus::Refused(_) => String::new(),
             };
         }
-        format!(
-            "{} of {} job{} done",
-            p.done(),
-            p.jobs,
-            if p.jobs == 1 { "" } else { "s" }
-        )
+        p.summary()
     };
     view! {
         <div class="host-head">

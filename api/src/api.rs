@@ -1454,8 +1454,9 @@ async fn job_snapshot(
                     "regency",
                     "by_origin",
                     &[
-                        ("startkey", json!([origin, since])),
-                        ("endkey", json!([origin, {}])),
+                        ("startkey", json!([origin, {}])),
+                        ("endkey", json!([origin, since])),
+                        ("descending", json!(true)),
                         ("include_docs", json!(true)),
                         ("limit", json!(5000)),
                     ],
@@ -1467,7 +1468,7 @@ async fn job_snapshot(
                 .collect(),
             JobFilter::Hosts(_) => {
                 // jobs in progress first (by_state view): the
-                // capped find below may miss them on a busy
+                // capped list below may miss them on a busy
                 // fleet, and the live view (D24) needs them
                 let mut docs: Vec<JobDoc> = Vec::new();
                 for state in ["PENDING", "RUNNING", "CANCELLING"] {
@@ -1478,8 +1479,9 @@ async fn job_snapshot(
                                 "regency",
                                 "by_state",
                                 &[
-                                    ("startkey", json!([state, since])),
-                                    ("endkey", json!([state, {}])),
+                                    ("startkey", json!([state, {}])),
+                                    ("endkey", json!([state, since])),
+                                    ("descending", json!(true)),
                                     ("include_docs", json!(true)),
                                     ("limit", json!(5000)),
                                 ],
@@ -1492,16 +1494,22 @@ async fn job_snapshot(
                 }
                 docs.extend(
                     view.couch
-                        .find::<JobDoc>(
+                        .view::<Value, Value>(
                             &db,
-                            json!({"type": "job", "created_at": {"$gte": since}}),
-                            5000,
-                            None,
-                            None,
+                            "regency",
+                            "by_created",
+                            &[
+                                ("startkey", json!({})),
+                                ("endkey", json!(since)),
+                                ("descending", json!(true)),
+                                ("include_docs", json!(true)),
+                                ("limit", json!(5000)),
+                            ],
                         )
                         .await
-                        .map(|(docs, _)| docs.into_iter().map(|s| s.doc).collect::<Vec<_>>())
-                        .unwrap_or_default(),
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|row| row.doc.and_then(|d| serde_json::from_value(d).ok())),
                 );
                 docs
             }

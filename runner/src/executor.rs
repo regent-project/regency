@@ -183,9 +183,7 @@ impl Executor {
         if self.cancels.is_cancelled(&key) {
             return self.skip_cancelled(&envelope.header, job).await;
         }
-        if envelope.header.pausable()
-            && let Some(pause) = self.pauses.paused(envelope.task.host_id())
-        {
+        if let Some(pause) = self.pause_of(&envelope) {
             return self.skip_paused(&envelope.header, job, &pause).await;
         }
         // D9: never run a task carrying inline credentials; D19: nor one whose
@@ -239,6 +237,10 @@ impl Executor {
         } else {
             None
         };
+        // a pause that came while this Apply waited for the host
+        if let Some(pause) = self.pause_of(&envelope) {
+            return self.skip_paused(&envelope.header, job, &pause).await;
+        }
         let token = self.stop_tasks.child_token();
         let Some(_running) = self.cancels.start(&key, token.clone()) else {
             return self.skip_cancelled(&envelope.header, job).await;
@@ -575,6 +577,13 @@ impl Executor {
         }
         .instrument(span)
         .await
+    }
+
+    fn pause_of(&self, envelope: &TaskEnvelope) -> Option<regencylib::model::HostPause> {
+        if !envelope.header.pausable() {
+            return None;
+        }
+        self.pauses.paused(envelope.task.host_id())
     }
 
     /// D45: recorded as skipped (`CANCELLED`, the pause as details).

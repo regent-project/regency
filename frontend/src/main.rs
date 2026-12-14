@@ -34,6 +34,7 @@ mod map;
 mod mfa;
 mod onboarding;
 mod pages;
+mod panes;
 mod pause;
 mod prefs;
 mod repl;

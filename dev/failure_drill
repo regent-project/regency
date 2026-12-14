@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# Failure drill on the lab deployed by dev/run_managed: regency all-in-one on
+# "inference", dataset hosts and regops agents on "managed".
+#
+# Usage: dev/failure_drill [SCENARIO...]
+#
+# Scenarios (all by default, in this order):
+#   services   kill -9 each service in turn: the supervisor restarts it, and a
+#              run goes through afterwards
+#   runner     kill the runner during an Apply: the tasks are redelivered,
+#              every job ends once, the host locks are free
+#   rabbitmq   restart RabbitMQ during an Apply: every job ends
+#   couchdb    restart CouchDB during an Apply: every job ends
+#   network    cut inference <-> managed during an Apply: the jobs end (with
+#              an error), the agents spool, everything recovers afterwards
+#   gateway    the agent gateway unreachable for the agents: they spool, then
+#              flush once it is back
+#   cancel     cancel a running Apply: CANCELLED, its next attribute never ran
+#   pause      a paused host skips Apply, still runs Assess
+#
+# Inference is reached with reg (as dev/run_managed does), "managed" over SSH,
+# regency through regencyctl (own context under /tmp/drill/cfg). Logs:
+# dev/logs/drill-*.log. Exit status: number of failed checks.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+inventory="${REGENCY_INFERENCE_INVENTORY:-$root/../homelab/homelab_inventory.yaml}"
+privilege="${REGENCY_INFERENCE_PRIVILEGE:-SudoRs}"
+inference="${REGENCY_INFERENCE:-10.23.6.40}"
+managed="${REGENCY_MANAGED:-10.23.6.50}"
+managed_user="${REGENCY_MANAGED_USER:-managed}"
+url="http://$inference:8080"
+remote=/tmp/regency-dev
+logs=dev/logs
+mkdir -p "$logs" /tmp/drill
+export XDG_CONFIG_HOME=/tmp/drill/cfg
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+failures=0
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok() { printf '  \033[32mOK\033[0m   %s\n' "$*"; }
+bad() { printf '  \033[31mFAIL\033[0m %s\n' "$*"; failures=$((failures + 1)); }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 100; }
+
+rc() { "$root/target/release/regencyctl" "$@"; }
+
+m() {
+  local a q="" sq="'\\''"
+  for a; do q+="'${a//\'/$sq}' "; done
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto \
+    -o ControlPath="$work/ssh-%C" -o ControlPersist=300 \
+    "$managed_user@$managed" "$q"
+}
+m_sh() { local script=$1; shift; m bash -c "$script" bash "$@"; }
+
+# inf NAME TIMEOUT SCRIPT: runs SCRIPT as root on inference (reg), prints its
+# output (the lines between the markers)
+inf() {
+  local name=$1 timeout=$2 script=$3 log="$logs/drill-inf-$1.log"
+  {
+    echo "Attributes:"
+    echo "  - Name: drill $name"
+    echo "    Become: !$privilege"
+    echo "    Timeout: $timeout"
+    echo "    Detail: !Command"
+    echo "      Cmd: |"
+    echo "        echo DRILL-BEGIN"
+    sed 's/^/        /' <<< "$script"
+    echo "        echo DRILL-END"
+  } > "$work/$name.yaml"
+  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$work/$name.yaml" -m apply) > "$log" 2>&1 || true
+  if ! grep -q "Desired state applied" "$log" || grep -q "Failed to apply the desired state" "$log"; then
+    sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -E '^\[|ERROR' | tail -n 20 >&2
+    bad "reg could not run '$name' on inference ($log)"
+    return 1
+  fi
+  sed 's/\x1b\[[0-9;]*m//g' "$log" | sed -n 's/^\[[^]]*\] *| //p' \
+    | sed -n '/^DRILL-BEGIN$/,/^DRILL-END$/p' | sed '1d;$d'
+}
+
+# jobs of a run: JSON array
+run_jobs() { rc get jobs --origin "$1" --since-hours 2 -o json 2>/dev/null || echo '[]'; }
+count_state() { jq "[.[] | select(.state == \"$2\")] | length" <<< "$1"; }
+terminal() { jq '[.[] | select(.state == "COMPLETED" or .state == "CANCELLED" or .state == "EXPIRED" or .state == "FAILED")] | length' <<< "$1"; }
+
+# wait_jobs RUN N TIMEOUT JQ_FILTER: until N jobs of RUN match the filter
+wait_jobs() {
+  local run=$1 want=$2 timeout=$3 filter=$4 jobs n
+  local end=$((SECONDS + timeout))
+  while (( SECONDS < end )); do
+    jobs=$(run_jobs "$run")
+    n=$(jq "[.[] | select($filter)] | length" <<< "$jobs")
+    (( n >= want )) && return 0
+    sleep 3
+  done
+  return 1
+}
+summary() { jq -r 'group_by(.state + "/" + .compliance) | map("\(.[0].state)/\(.[0].compliance // "")=\(length)") | join(" ")' <<< "$1"; }
+
+# SIGKILLs the default pool's runner on inference
+kill_runner_script='for p in $(pgrep -x regency-runner); do
+  if ! tr "\0" "\n" < /proc/$p/environ | grep -q "^REGENCY_RUNNER_POOL=ansible$"; then
+    echo "killed runner $p"; kill -9 "$p"
+  fi
+done'
+
+# start_run ARGS...: prints the command id
+start_run() {
+  rc -y run "$@" 2>>"$logs/drill-regencyctl.log" | tail -n 1 || true
+}
+
+# the agentless hosts (SSH) and the agent-based ones
+pick_hosts() {
+  rc get hosts -o json > "$work/hosts.json"
+  mapfile -t agentless < <(jq -r '.[] | select((.agent // "") == "" and (.host_id | startswith("api-"))) | .host_id' "$work/hosts.json" | sort)
+  mapfile -t agents < <(jq -r '.[] | select(.host_id | startswith("regops-")) | .host_id' "$work/hosts.json" | sort)
+}
+
+# slow_state FILE SECONDS TAG [SECOND_TAG]: an ad hoc Apply writing its tag
+# on "managed" (one line per execution), then sleeping
+slow_state() {
+  {
+    echo "- Name: drill $3"
+    echo "  Become: !None"
+    echo "  Timeout: 5m"
+    echo "  Detail: !Command"
+    echo "    Cmd: mkdir -p $remote/drill && echo $3 >> $remote/drill/$3 && sleep $2"
+    if [[ -n ${4:-} ]]; then
+      echo "- Name: drill $4"
+      echo "  Become: !None"
+      echo "  Timeout: 5m"
+      echo "  Detail: !Command"
+      echo "    Cmd: mkdir -p $remote/drill && echo $4 >> $remote/drill/$4"
+    fi
+  } > "$1"
+}
+marks() { m_sh 'f=$1/drill/$2; [ -f "$f" ] && wc -l < "$f" || echo 0' "$remote" "$1"; }
+locks_free() {
+  m_sh 'busy=0; for h in "${@:2}"; do flock -n "$1/locks/$h" true || { echo "lock held: $h"; busy=1; }; done; exit $busy' "$remote" "$@"
+}
+
+# newest report time of the agent-based hosts (Unix ms)
+agent_freshness() {
+  rc get hosts -o json | jq '[.[] | select((.agent // "") != "") | .state_at] | max // 0'
+}
+spooled() { m_sh 'n=0; for d in "$1"/agents/*/spool; do [ -d "$d" ] && n=$((n + $(find "$d" -type f | wc -l))); done; echo $n' "$remote"; }
+
+# --- scenarios -----------------------------------------------------------------------
+
+preflight() {
+  say "preflight"
+  [[ -x target/release/regencyctl ]] || die "no target/release/regencyctl: run dev/run_managed first"
+  [[ -s dev/secrets/homelab-admin ]] || die "no dev/secrets/homelab-admin"
+  rc login "$url" --name drill --username admin --password-stdin --plaintext < dev/secrets/homelab-admin > /dev/null \
+    || die "regencyctl could not sign in to $url"
+  ok "regencyctl signed in to $url"
+  local out
+  out=$(inf preflight 1m 'date +%s; systemctl is-active regency-all-in-one rabbitmq-server couchdb | tr "\n" " "; echo
+command -v nft iptables | tr "\n" " "; echo; ss -ltnp | grep -E ":(8080|8443|9443|909[0-9]) " | sed "s/  */ /g"') || die "inference unreachable"
+  echo "$out" | sed 's/^/  /'
+  local skew=$(( $(head -n 1 <<< "$out") - $(m date +%s) ))
+  check "inference's and managed's clocks agree (skew ${skew}s)" test "${skew#-}" -le 10
+  rc get instances -o json > "$work/instances.json"
+  jq -r '.[] | "  \(.service) \(.instance) ready=\(.ready) gone=\(.gone) \(.config_error)"' "$work/instances.json"
+  check "every instance ready" test "$(jq '[.[] | select(.gone | not) | select(.ready | not)] | length' "$work/instances.json")" = 0
+  pick_hosts
+  say "${#agentless[@]} agentless hosts, ${#agents[@]} agent-based hosts"
+  (( ${#agentless[@]} >= 12 )) || die "not enough agentless hosts"
+  m_sh 'rm -rf "$1/drill"; mkdir -p "$1/drill"' "$remote"
+}
+
+scenario_services() {
+  say "services: kill -9 each one, the supervisor restarts it"
+  local out
+  out=$(inf services 15m 'for s in recorder scheduler api agent-gateway sourcesync notifier runner; do
+  if [ $s = runner ]; then
+    old=$(for p in $(pgrep -x regency-runner); do tr "\0" "\n" < /proc/$p/environ | grep -q "^REGENCY_RUNNER_POOL=ansible$" || echo $p; done)
+  else
+    old=$(pgrep -f "^/usr/bin/regency-$s " | head -n 1)
+  fi
+  [ -n "$old" ] || { echo "$s NOT-RUNNING"; continue; }
+  kill -9 $old
+  new=""
+  for i in $(seq 60); do
+    sleep 1
+    if [ $s = runner ]; then
+      new=$(for p in $(pgrep -x regency-runner); do tr "\0" "\n" < /proc/$p/environ | grep -q "^REGENCY_RUNNER_POOL=ansible$" || echo $p; done)
+    else
+      new=$(pgrep -f "^/usr/bin/regency-$s " | head -n 1)
+    fi
+    [ -n "$new" ] && [ "$new" != "$old" ] && break
+  done
+  echo "$s $old -> ${new:-NONE} after ${i}s"
+  sleep 20
+done
+journalctl -u regency-all-in-one --since "-20min" --no-pager | grep -iE "restart|exited|crash" | tail -n 30') || return
+  echo "$out" | sed 's/^/  /'
+  local s
+  for s in recorder scheduler api agent-gateway sourcesync notifier runner; do
+    check "$s restarted" grep -qE "^$s [0-9]+ -> [0-9]+ after" <<< "$out"
+  done
+  sleep 40
+  rc get instances -o json > "$work/instances.json"
+  check "every instance ready again" test "$(jq '[.[] | select(.gone | not) | select(.ready | not)] | length' "$work/instances.json")" = 0
+  local run code=0
+  rc run assess --host "${agentless[0]}" --host "${agentless[1]}" --host "${agentless[2]}" --wait --timeout 300 \
+    > "$logs/drill-services-run.log" 2>&1 || code=$?
+  check "an Assess goes through afterwards (exit $code: 0 compliant, 10 non-compliant)" test "$code" = 0 -o "$code" = 10
+}
+
+scenario_runner() {
+  say "runner: killed during an Apply"
+  local hosts=("${agentless[@]:3:4}") args=() h run jobs
+  for h in "${hosts[@]}"; do args+=(--host "$h"); done
+  slow_state "$work/slow.yaml" 30 runner-kill
+  run=$(start_run apply --ad-hoc "$work/slow.yaml" "${args[@]}")
+  [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
+  echo "  run $run"
+  if ! wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"'; then
+    bad "the jobs never all ran: $(summary "$(run_jobs "$run")")"; return
+  fi
+  sleep 5
+  inf kill-runner 1m "$kill_runner_script" | sed 's/^/  /'
+  if wait_jobs "$run" "${#hosts[@]}" 400 '.state == "COMPLETED" or .state == "FAILED" or .state == "CANCELLED" or .state == "EXPIRED"'; then
+    jobs=$(run_jobs "$run")
+    echo "  $(summary "$jobs")"
+    check "every job COMPLETED" test "$(count_state "$jobs" COMPLETED)" = "${#hosts[@]}"
+    check "one job per host" test "$(jq 'length' <<< "$jobs")" = "${#hosts[@]}"
+  else
+    bad "jobs still unfinished after 400 s: $(summary "$(run_jobs "$run")")"
+  fi
+  local n; n=$(marks runner-kill)
+  echo "  the command ran $n times on ${#hosts[@]} hosts (redelivered tasks run again)"
+  check "the command ran on every host" test "$n" -ge "${#hosts[@]}"
+  check "the host locks are free" locks_free "${hosts[@]}"
+}
+
+broker_or_db() {
+  local name=$1 unit=$2
+  say "$name: restarted during an Apply"
+  local hosts=("${agentless[@]:7:5}") args=() h run jobs
+  for h in "${hosts[@]}"; do args+=(--host "$h"); done
+  slow_state "$work/slow-$name.yaml" 20 "restart-$name"
+  run=$(start_run apply --ad-hoc "$work/slow-$name.yaml" "${args[@]}")
+  [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
+  echo "  run $run"
+  wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"' || echo "  (not all RUNNING: $(summary "$(run_jobs "$run")"))"
+  inf "restart-$name" 5m "systemctl restart $unit; systemctl is-active $unit" | sed 's/^/  /'
+  if wait_jobs "$run" "${#hosts[@]}" 600 '.state == "COMPLETED" or .state == "FAILED" or .state == "CANCELLED" or .state == "EXPIRED"'; then
+    jobs=$(run_jobs "$run")
+    echo "  $(summary "$jobs")"
+    check "every job COMPLETED" test "$(count_state "$jobs" COMPLETED)" = "${#hosts[@]}"
+  else
+    bad "jobs still unfinished after 600 s: $(summary "$(run_jobs "$run")")"
+  fi
+  check "the host locks are free" locks_free "${hosts[@]}"
+  sleep 30
+  rc get instances -o json > "$work/instances.json"
+  jq -r '.[] | select(.gone | not) | select(.ready | not) | "  not ready: \(.service) \(.instance)"' "$work/instances.json"
+  check "every instance ready again" test "$(jq '[.[] | select(.gone | not) | select(.ready | not)] | length' "$work/instances.json")" = 0
+  local code=0
+  rc run assess --host "${hosts[0]}" --wait --timeout 300 > "$logs/drill-$name-run.log" 2>&1 || code=$?
+  check "a new Assess goes through (exit $code)" test "$code" = 0 -o "$code" = 10
+}
+
+# cut_rule RULES SECONDS: script for inference adding nft RULES, removed after
+# SECONDS by a transient timer (also if this script dies)
+cut_rule() {
+  cat <<EOF
+nft delete table inet regency_drill 2>/dev/null || true
+nft add table inet regency_drill
+nft add chain inet regency_drill in '{ type filter hook input priority -10; }'
+nft add chain inet regency_drill out '{ type filter hook output priority -10; }'
+$1
+systemd-run --quiet --on-active=$2 --unit=regency-drill-restore-\$\$ nft delete table inet regency_drill
+echo "cut for $2 s"
+EOF
+}
+
+scenario_network() {
+  say "network: inference <-> managed cut during an Apply"
+  local hosts=("${agentless[@]:12:4}") args=() h run jobs before after
+  for h in "${hosts[@]}"; do args+=(--host "$h"); done
+  slow_state "$work/slow-net.yaml" 30 network-cut
+  run=$(start_run apply --ad-hoc "$work/slow-net.yaml" "${args[@]}")
+  [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
+  echo "  run $run"
+  wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"' || echo "  (not all RUNNING: $(summary "$(run_jobs "$run")"))"
+  before=$(agent_freshness)
+  inf network-cut 1m "$(cut_rule "nft add rule inet regency_drill in ip saddr $managed drop
+nft add rule inet regency_drill out ip daddr $managed drop" 180)" | sed 's/^/  /'
+  sleep 120
+  echo "  during the cut: $(summary "$(run_jobs "$run")"), $(spooled) reports spooled on managed"
+  sleep 75
+  say "  network back"
+  if wait_jobs "$run" "${#hosts[@]}" 600 '.state == "COMPLETED" or .state == "FAILED" or .state == "CANCELLED" or .state == "EXPIRED"'; then
+    jobs=$(run_jobs "$run")
+    echo "  $(summary "$jobs")"
+    jq -r '.[] | "  \(.host_id) \(.state) \(.compliance) \(.error)"' <<< "$jobs"
+    check "every job ended once" test "$(jq 'length' <<< "$jobs")" = "${#hosts[@]}"
+  else
+    bad "jobs still unfinished 10 min after the cut: $(summary "$(run_jobs "$run")")"
+  fi
+  sleep 60
+  check "the host locks are free" locks_free "${hosts[@]}"
+  after=$(agent_freshness)
+  check "agent reports arrive again (newest $(( (after - before) / 1000 )) s newer)" test "$after" -gt "$before"
+  local left; left=$(spooled)
+  check "the agents' spools drained ($left left)" test "$left" -le "${#agents[@]}"
+  local code=0
+  rc run assess --host "${hosts[0]}" --wait --timeout 300 > "$logs/drill-network-run.log" 2>&1 || code=$?
+  check "a new Assess goes through (exit $code)" test "$code" = 0 -o "$code" = 10
+}
+
+scenario_gateway() {
+  say "gateway: unreachable for the agents for 3 minutes"
+  local port before after peak
+  port=$(m_sh 'grep -h -o "https://[^\"]*" "$1"/agents/*/config.toml | head -n 1' "$remote" | sed -E 's#.*:([0-9]+).*#\1#')
+  [[ -n $port ]] || { bad "no agent gateway URL in the agents' configuration"; return; }
+  before=$(agent_freshness)
+  inf gateway-cut 1m "$(cut_rule "nft add rule inet regency_drill in ip saddr $managed tcp dport $port drop" 180)" | sed 's/^/  /'
+  sleep 150
+  peak=$(spooled)
+  echo "  $peak reports spooled on managed"
+  check "the agents spool while the gateway is unreachable" test "$peak" -gt 0
+  sleep 120
+  after=$(agent_freshness)
+  check "agent reports arrive again" test "$after" -gt "$before"
+  local left; left=$(spooled)
+  check "the spools drained ($left left of $peak)" test "$left" -le "${#agents[@]}"
+  m_sh 'grep -h -iE "error|retry|push" "$1"/logs/agents/*.log | tail -n 5' "$remote" | sed 's/^/  agent: /' || true
+}
+
+scenario_cancel() {
+  say "cancel: a running Apply"
+  local hosts=("${agentless[@]:16:2}") args=() h run jobs
+  for h in "${hosts[@]}"; do args+=(--host "$h"); done
+  slow_state "$work/slow-cancel.yaml" 20 cancel-first cancel-second
+  run=$(start_run apply --ad-hoc "$work/slow-cancel.yaml" "${args[@]}")
+  [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
+  echo "  run $run"
+  wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"' || { bad "not RUNNING: $(summary "$(run_jobs "$run")")"; return; }
+  sleep 3
+  rc -y cancel --run "$run" 2>&1 | sed 's/^/  /'
+  if wait_jobs "$run" "${#hosts[@]}" 120 '.state == "CANCELLED" or .state == "COMPLETED" or .state == "FAILED"'; then
+    jobs=$(run_jobs "$run")
+    echo "  $(summary "$jobs")"
+    check "every job CANCELLED" test "$(count_state "$jobs" CANCELLED)" = "${#hosts[@]}"
+  else
+    bad "not ended 120 s after the cancel: $(summary "$(run_jobs "$run")")"
+  fi
+  check "the second attribute never ran" test "$(marks cancel-second)" = 0
+  check "the host locks are free" locks_free "${hosts[@]}"
+}
+
+scenario_pause() {
+  say "pause: a paused host skips Apply"
+  local h=${agentless[18]} a b jobs code=0 out
+  rc -y host pause "$h" --reason "failure drill" --for 30m 2>&1 | sed 's/^/  /'
+  sleep 5
+  slow_state "$work/paused.yaml" 1 paused-refused
+  out=$(rc -y run apply --ad-hoc "$work/paused.yaml" --host "$h" 2>&1) || code=$?
+  echo "  $out"
+  check "an Apply on the paused host is refused without --confirm-paused (exit $code)" test "$code" = 5
+  code=0
+  rc run assess --host "$h" --wait --timeout 300 > "$logs/drill-pause-run.log" 2>&1 || code=$?
+  check "Assess still runs on it (exit $code)" test "$code" = 0 -o "$code" = 10
+  rc -y host resume "$h" 2>&1 | sed 's/^/  /'
+
+  # an Apply queued behind another one when the pause comes: skipped by the runner
+  slow_state "$work/pause-a.yaml" 30 pause-first
+  slow_state "$work/pause-b.yaml" 1 pause-queued
+  a=$(start_run apply --ad-hoc "$work/pause-a.yaml" --host "$h")
+  wait_jobs "$a" 1 120 '.state == "RUNNING"' || { bad "the first Apply never ran: $(summary "$(run_jobs "$a")")"; return; }
+  b=$(start_run apply --ad-hoc "$work/pause-b.yaml" --host "$h")
+  [[ -n $b ]] || { bad "the queued Apply was not accepted"; return; }
+  sleep 3
+  rc -y host pause "$h" --reason "failure drill (queued)" --for 30m 2>&1 | sed 's/^/  /'
+  if wait_jobs "$b" 1 180 '.state != "PENDING" and .state != "RUNNING"'; then
+    jobs=$(run_jobs "$b")
+    jq -r '.[] | "  queued: \(.state) \(.compliance) \(.error)"' <<< "$jobs"
+    check "the queued Apply was skipped" test "$(count_state "$jobs" CANCELLED)" = 1
+  else
+    bad "the queued Apply: $(summary "$(run_jobs "$b")")"
+  fi
+  check "the queued Apply's command never ran" test "$(marks pause-queued)" = 0
+  wait_jobs "$a" 1 120 '.state != "PENDING" and .state != "RUNNING"' || true
+  echo "  first: $(summary "$(run_jobs "$a")")"
+  rc -y host resume "$h" 2>&1 | sed 's/^/  /'
+}
+
+all=(services runner rabbitmq couchdb network gateway cancel pause)
+(( $# )) || set -- "${all[@]}"
+preflight
+for s in "$@"; do
+  case $s in
+    services) scenario_services ;;
+    runner) scenario_runner ;;
+    rabbitmq) broker_or_db rabbitmq rabbitmq-server ;;
+    couchdb) broker_or_db couchdb couchdb ;;
+    network) scenario_network ;;
+    gateway) scenario_gateway ;;
+    cancel) scenario_cancel ;;
+    pause) scenario_pause ;;
+    *) die "unknown scenario: $s" ;;
+  esac
+done
+say "done: $failures failed check(s)"
+exit "$failures"

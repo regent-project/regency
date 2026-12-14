@@ -57,7 +57,7 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use crate::adhoc::AdHocDialog;
 use crate::canvas::{self, Frame, Palette, View};
 use crate::catalog::{AssignmentEditor, AssignmentForm, CatalogData};
-use crate::client::{api, command_id};
+use crate::client::{api, authed, client, command_id};
 use crate::config::message_view;
 use crate::desired::{
     AssignmentEntry, GroupTarget, HostStateExplorer, describe_selector, job_label,
@@ -66,7 +66,7 @@ use crate::feeds::Feeds;
 use crate::graphedit::{ArrowDialog, ClusterPanel, DeleteAssignmentDialog, GraphEdit};
 use crate::live::{HostLive, HostTip, running_jobs};
 use crate::pages::{assignments_line, badge, host_state};
-use crate::runs::{ActiveRun, KeptRun, RunPanel, RunStatus, watch_run_over};
+use crate::runs::{ActiveRun, KeptRun, Progress, RunPanel, RunStatus, watch_run_over};
 use crate::{Session, Theme};
 
 pub const DOT: f64 = 7.0;
@@ -111,7 +111,7 @@ pub fn map_state(state: &str) -> &str {
 pub enum Links {
     /// One plain ribbon per (cluster, assignment), as wide as its hosts;
     /// its statistics when its assignment is hovered or selected; a host's
-    /// own links only on demand (hovering it, a ribbon hovered or opened).
+    /// own links only on demand (hovering it, a ribbon opened by a click).
     #[default]
     Grouped,
     /// Every host's links (bundled only when zoomed far out or folded).
@@ -233,10 +233,20 @@ fn rings(jobs: &BTreeMap<String, api::JobSummary>) -> Rings {
         .collect()
 }
 
-/// The assignment a run's job checks, from its key
-/// `run:{command}:{host}:{assignment}` (D30). `None` for ad hoc runs
-/// (`run:{command}:{host}`) and recurring jobs.
-fn job_assignment(job: &api::JobSummary) -> Option<&str> {
+/// Schedule id → the assignment it runs (D16, D30).
+pub type ScheduleAssignments = HashMap<String, String>;
+
+/// The assignment a job checks: from its key `run:{command}:{host}:{assignment}`
+/// (D30), or, for a schedule's job (`rec:{schedule}:…`, `chg:{schedule}:…`),
+/// its schedule's. `None` for ad hoc runs (`run:{command}:{host}`) and jobs
+/// of an unknown schedule.
+fn job_assignment<'a>(
+    job: &'a api::JobSummary,
+    schedules: &'a ScheduleAssignments,
+) -> Option<&'a str> {
+    if let Some(schedule) = scheduled_origin(job) {
+        return schedules.get(schedule).map(String::as_str);
+    }
     job.job_id
         .strip_prefix("run:")?
         .strip_prefix(job.origin.as_str())?
@@ -246,14 +256,26 @@ fn job_assignment(job: &api::JobSummary) -> Option<&str> {
         .filter(|a| !a.is_empty())
 }
 
-/// (host, assignment) pairs whose newest run job is in progress: the links
-/// between them are drawn in the job colour until it ends.
+/// The schedule that fired a job (D3, D50), from its key.
+fn scheduled_origin(job: &api::JobSummary) -> Option<&str> {
+    let rest = job
+        .job_id
+        .strip_prefix("rec:")
+        .or_else(|| job.job_id.strip_prefix("chg:"))?;
+    rest.strip_prefix(job.origin.as_str())?
+        .starts_with(':')
+        .then_some(job.origin.as_str())
+}
+
+/// (host, assignment) pairs whose newest job of an assignment (a run's or
+/// a schedule's) is in progress: the links between them are drawn in the
+/// job colour until it ends.
 pub type Working = HashSet<(String, String)>;
 
-fn working(jobs: &BTreeMap<String, api::JobSummary>) -> Working {
+fn working(jobs: &BTreeMap<String, api::JobSummary>, schedules: &ScheduleAssignments) -> Working {
     let mut newest: HashMap<(&str, &str), &api::JobSummary> = HashMap::new();
     for job in jobs.values() {
-        let Some(assignment) = job_assignment(job) else {
+        let Some(assignment) = job_assignment(job, schedules) else {
             continue;
         };
         let entry = newest
@@ -268,6 +290,93 @@ fn working(jobs: &BTreeMap<String, api::JobSummary>) -> Working {
         .filter(|(_, job)| Ring::of(&job.state).is_some())
         .map(|((host, assignment), _)| (host.to_string(), assignment.to_string()))
         .collect()
+}
+
+fn load_schedules(session: Session, into: RwSignal<ScheduleAssignments>) {
+    spawn_local(async move {
+        match client()
+            .list_schedules(authed(api::ListSchedulesRequest {}, &session.token()))
+            .await
+        {
+            Ok(response) => {
+                let schedules = response
+                    .into_inner()
+                    .schedules
+                    .into_iter()
+                    .map(|s| (s.schedule_id, s.assignment))
+                    .collect();
+                if into.try_with_untracked(|old| *old != schedules) == Some(true) {
+                    let _ = into.try_set(schedules);
+                }
+            }
+            Err(status) => session.check(&status),
+        }
+    });
+}
+
+/// A schedule firing now: its newest firing (one slot, or one revision for
+/// on-change schedules) while some of its jobs are in progress.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduledRun {
+    pub schedule_id: String,
+    pub mode: api::Mode,
+    /// Its jobs, one per host, by where they stand.
+    pub progress: Progress,
+}
+
+/// The schedules firing now, by the assignment they run.
+fn scheduled_runs(
+    jobs: &BTreeMap<String, api::JobSummary>,
+    schedules: &ScheduleAssignments,
+) -> BTreeMap<String, Vec<ScheduledRun>> {
+    // (schedule, firing) → (newest creation, mode, progress)
+    let mut firings: HashMap<(&str, &str), (i64, i32, Progress)> = HashMap::new();
+    for job in jobs.values() {
+        let Some(schedule) = scheduled_origin(job) else {
+            continue;
+        };
+        let Some(firing) = job
+            .job_id
+            .strip_suffix(job.host_id.as_str())
+            .and_then(|f| f.strip_suffix(':'))
+        else {
+            continue;
+        };
+        let entry = firings.entry((schedule, firing)).or_insert((
+            job.created_at,
+            job.mode,
+            Progress::default(),
+        ));
+        entry.0 = entry.0.max(job.created_at);
+        entry.2.add(job);
+    }
+    let mut newest: HashMap<&str, (i64, i32, Progress)> = HashMap::new();
+    for ((schedule, _), firing) in firings {
+        let entry = newest.entry(schedule).or_insert(firing);
+        if firing.0 > entry.0 {
+            *entry = firing;
+        }
+    }
+    let mut runs: BTreeMap<String, Vec<ScheduledRun>> = BTreeMap::new();
+    for (schedule, (_, mode, progress)) in newest {
+        let Some(assignment) = schedules.get(schedule) else {
+            continue;
+        };
+        if progress.finished() {
+            continue;
+        }
+        runs.entry(assignment.clone())
+            .or_default()
+            .push(ScheduledRun {
+                schedule_id: schedule.to_string(),
+                mode: api::Mode::try_from(mode).unwrap_or(api::Mode::Assess),
+                progress,
+            });
+    }
+    for list in runs.values_mut() {
+        list.sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
+    }
+    runs
 }
 
 /// A host on the map: what the canvas draws, no copy of its summary. Mode
@@ -1895,8 +2004,14 @@ pub fn Map() -> impl IntoView {
     catalog.load(session);
     // the catalog has no live feed: refreshed while the map is open (new
     // host definitions show up as never run)
+    // schedule → assignment: a schedule's jobs shown on its assignment
+    let schedules = RwSignal::new(ScheduleAssignments::new());
+    load_schedules(session, schedules);
     let refresh = set_interval_with_handle(
-        move || catalog.load(session),
+        move || {
+            catalog.load(session);
+            load_schedules(session, schedules);
+        },
         std::time::Duration::from_secs(30),
     )
     .ok();
@@ -2032,7 +2147,9 @@ pub fn Map() -> impl IntoView {
     let collapsed = RwSignal::new(BTreeSet::<String>::new());
     let rings = Memo::new(move |_| jobs.with(rings));
     // (host, assignment) with a run job in progress: their links in the job colour
-    let working = Memo::new(move |_| jobs.with(working));
+    let working = Memo::new(move |_| jobs.with(|j| schedules.with(|s| working(j, s))));
+    // the schedules firing now, on their assignments' cards
+    let firing = Memo::new(move |_| jobs.with(|j| schedules.with(|s| scheduled_runs(j, s))));
     // where the user moved groups and hosts
     let arrangement = RwSignal::new(Arrangement::saved());
     // by assignment (the graph) or in boxes by label values
@@ -3235,7 +3352,7 @@ pub fn Map() -> impl IntoView {
                     </Show>
                     <Show when=move || !display.with(|d| d.by_labels)>
                         <span class="muted">"Links"</span>
-                        <select title="Grouped: one ribbon per cluster and assignment (hover or click an assignment for its ribbons' statistics, a ribbon or a host for its hosts' links); per host: every host's link"
+                        <select title="Grouped: one ribbon per cluster and assignment (hover or click an assignment for its ribbons' statistics, hover a ribbon for its own; click a ribbon or hover a host for its hosts' links); per host: every host's link"
                             on:change=move |ev| {
                                 let value = if event_target_value(&ev) == "per-host" { Links::PerHost } else { Links::Grouped };
                                 value.save();
@@ -3681,7 +3798,7 @@ pub fn Map() -> impl IntoView {
                             (g.name.clone(), g.total, g.ok, g.bad, *running, g.collapsed, g.target.is_some(), at)
                         }
                         let:entry>
-                        {card(entry.0, entry.1, CardSignals { cards, picks, moved, hovered_node, hovered_cluster, chosen, editable, connecting, edit: edit_assignment, remove: remove_assignment }, toggle_group, CardActions { ask, run_attribute })}
+                        {card(entry.0, entry.1, CardSignals { cards, picks, moved, hovered_node, hovered_cluster, chosen, editable, connecting, firing, edit: edit_assignment, remove: remove_assignment }, toggle_group, CardActions { ask, run_attribute })}
                     </For>
                     // D32: the arrow being drawn, from the card's handle
                     {move || connecting.get().map(|c| {
@@ -3761,7 +3878,7 @@ pub fn Map() -> impl IntoView {
                                 <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="none" stroke="var(--warn)" stroke-width="2" /></svg> " agent-based host behind its repository's latest commit"</li>
                                 <li><svg width="16" height="16"><path d="M8 1 V15" stroke="var(--muted)" stroke-width="2" stroke-dasharray="2 2" /></svg> " a cluster with both: agent-based hosts on the left, agentless ones on the right"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6.5" fill="none" stroke="var(--muted)" stroke-width="1" /></svg> " graph: hosts selected by exactly the same assignments, drawn together; point at it for its assignments and counts (folded: a pie of their states)"</li>
-                                <li><svg width="16" height="16"><path d="M1 8 H9" stroke="var(--muted)" stroke-width="5" opacity=".5" /><path d="M9 3 L15 8 L9 13 Z" fill="var(--muted)" opacity=".5" /></svg> " graph: one ribbon per cluster and assignment, as wide as its hosts, pointing from the assignment to the hosts it constrains (faint chevrons flow along it); assignments sharing many hosts lie close together; hover or click the assignment for its hosts' states, the ribbon for its hosts' links"</li>
+                                <li><svg width="16" height="16"><path d="M1 8 H9" stroke="var(--muted)" stroke-width="5" opacity=".5" /><path d="M9 3 L15 8 L9 13 Z" fill="var(--muted)" opacity=".5" /></svg> " graph: one ribbon per cluster and assignment, as wide as its hosts, pointing from the assignment to the hosts it constrains (faint chevrons flow along it); assignments sharing many hosts lie close together; hover or click the assignment for its hosts' states, hover the ribbon for its own, click it for its hosts' links"</li>
                                 <li><svg width="16" height="16"><path d="M15 4 L5 10" stroke="var(--bad)" stroke-width="2" /><path d="M1 12.5 L6.5 12.6 L4.4 7.6 Z" fill="var(--bad)" /></svg> " a link assignment → host (hover a host or a ribbon, or Links: per host): the host's state for that assignment only; a host is its worst link"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="5" fill="var(--panel)" stroke="var(--accent)" stroke-width="2" /></svg> " handle under an assignment's card: drag it to hosts to make the assignment select them; click a ribbon, then its × (or Delete) to stop; click inside a cluster to edit its labels"</li>
                             </ul>
@@ -3960,6 +4077,8 @@ struct CardSignals {
     /// D32: the assignments regency may edit (references), the arrow being
     /// drawn, and what the card's Edit / Delete do.
     editable: Memo<BTreeSet<String>>,
+    /// The schedules firing now, by assignment.
+    firing: Memo<BTreeMap<String, Vec<ScheduledRun>>>,
     connecting: RwSignal<Option<Connecting>>,
     edit: Callback<String>,
     remove: Callback<(String, usize)>,
@@ -4170,7 +4289,10 @@ fn group_card(
         editable,
         edit,
         remove,
-        ..
+        firing,
+        cards: _,
+        moved: _,
+        connecting: _,
     } = signals;
     let CardActions { ask, run_attribute } = actions;
     let session = expect_context::<crate::Session>();
@@ -4269,6 +4391,88 @@ fn group_card(
             }
         }
     };
+    // a schedule firing now: the card's outline runs, and a progress bar
+    // under it per firing schedule (as in a run's panel)
+    let fired_as = group.label.clone();
+    let runs = Memo::new(move |_| firing.with(|f| f.get(&fired_as).cloned().unwrap_or_default()));
+    let applying = move || runs.with(|r| r.iter().any(|r| r.mode == api::Mode::Apply));
+    let assignment_name = group.label.clone();
+    let bars = move || {
+        runs.get()
+            .into_iter()
+            .enumerate()
+            .map(|(i, run)| {
+                let p = run.progress;
+                let apply = run.mode == api::Mode::Apply;
+                let (verb, ok, bad) = if apply {
+                    ("Apply", "succeeded", "failed")
+                } else {
+                    ("Assess", "compliant", "not compliant")
+                };
+                let y = top + h + 10.0 + i as f64 * 30.0;
+                let total = p.jobs.max(1) as f64;
+                let mut x = left;
+                let segments = [
+                    ("ok", p.ok),
+                    ("bad", p.bad),
+                    ("other", p.other),
+                    ("running", p.running),
+                    ("pending", p.pending),
+                ]
+                .into_iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(class, n)| {
+                    let sw = w * n as f64 / total;
+                    let at = x;
+                    x += sw;
+                    view! { <rect class=class x=at y=y + 14.0 width=sw height="8" /> }
+                })
+                .collect::<Vec<_>>();
+                let title = format!(
+                    "Schedule {} is running now: {verb} of {} on {} host{}\n{} running, {} pending, {} {ok}, {} {bad}, {} other",
+                    run.schedule_id,
+                    assignment_name,
+                    p.jobs,
+                    if p.jobs == 1 { "" } else { "s" },
+                    p.running,
+                    p.pending,
+                    p.ok,
+                    p.bad,
+                    p.other,
+                );
+                view! {
+                    <g class="sched-bar">
+                        <text class="done" x=left y=y + 9.0>{p.summary()}</text>
+                        <rect class="track" x=left y=y + 14.0 width=w height="8" rx="2" />
+                        {segments}
+                        <title>{title}</title>
+                    </g>
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    // a clock on the card's corner: fired by a schedule, not by a click
+    let (cx, cy) = (-left - 2.0, top + 2.0);
+    let clock = move || {
+        runs.with(|r| !r.is_empty()).then(|| {
+            let ids = runs.with(|r| {
+                r.iter()
+                    .map(|r| r.schedule_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            view! {
+                <g class="sched-clock" class:apply=applying transform=format!("translate({cx} {cy})")>
+                    <circle class="face" r="13" />
+                    <circle class="dial" r="9" />
+                    <line class="hour" x1="0" y1="0" x2="0" y2="-5" />
+                    <line class="minute" x1="0" y1="0" x2="6" y2="0" />
+                    <circle class="pin" r="1.4" />
+                    <title>{format!("Scheduled: {ids} is running now")}</title>
+                </g>
+            }
+        })
+    };
     let bad_class = if group.bad > 0 {
         "count-bad"
     } else {
@@ -4277,9 +4481,13 @@ fn group_card(
     view! {
         <g class="group node" class:picked=move || picks.with(|p| p.contains(&picked_as)) class:related=related
             class:chosen=move || chosen.with(|c| c.contains(&chosen_as))
+            class:scheduled=move || runs.with(|r| !r.is_empty())
             data-group=group.name.clone() transform=transform
             on:mouseenter=move |_| hovered_node.set(Some(enter.clone()))
             on:mouseleave=move |_| if hovered_node.with_untracked(|h| h.as_ref() == Some(&leave)) { hovered_node.set(None) }>
+            {move || runs.with(|r| !r.is_empty()).then(|| view! {
+                <rect class="sched-ring" class:apply=applying x=left - 5.0 y=top - 5.0 width=w + 10.0 height=h + 10.0 rx="14" />
+            })}
             <rect class="card" x=left y=top width=w height=h rx="10" />
             <rect class="band" x=left + 8.0 y=top width=w - 16.0 height="4" />
             <text class="title" x=left + 12.0 y=top + 24.0>{truncate(&group.label, 20)}</text>
@@ -4292,6 +4500,8 @@ fn group_card(
             <text class="count-ok" x=left + 12.0 y=top + 60.0>{format!("{} compliant", group.ok)}</text>
             <text class=bad_class x=left + 12.0 y=top + 75.0>{format!("{} not compliant", group.bad)}</text>
             {buttons}
+            {bars}
+            {clock}
             {tools}
             <title>{format!("Assignment {} — its hosts' states for it; hover or click it for the statistics of its ribbons; drag to move, Ctrl + click to pick; drag its bottom handle to hosts to make it select them", name_for_title)}</title>
         </g>
@@ -5052,13 +5262,13 @@ mod tests {
             job("run:c1:h1:git/db", "c1", "h1", "PENDING", 10),
             // a newer job of the same pair ended: back to normal
             job("run:c2:h1:git/db", "c2", "h1", "COMPLETED", 20),
-            // ad hoc run and recurring job: no assignment in the key
+            // ad hoc run, job of an unknown schedule: no assignment
             job("run:c3:h4", "c3", "h4", "RUNNING", 10),
             job("rec:o1:r1:5:h7", "o1", "h7", "RUNNING", 10),
         ]
         .into_iter()
         .collect();
-        let working = working(&jobs);
+        let working = working(&jobs, &ScheduleAssignments::new());
         assert_eq!(
             working,
             [("shared".to_string(), "git/web".to_string())].into()
@@ -5077,6 +5287,116 @@ mod tests {
             .position(|p| p.host_id == "shared")
             .unwrap();
         assert_eq!(links, [(index, web)].into());
+    }
+
+    #[test]
+    fn a_schedule_firing_now_shows_on_its_assignment() {
+        let job = |id: &str, origin: &str, host: &str, state: &str, mode: api::Mode, at| {
+            let job = api::JobSummary {
+                job_id: id.into(),
+                origin: origin.into(),
+                host_id: host.into(),
+                state: state.into(),
+                mode: mode as i32,
+                created_at: at,
+                ..Default::default()
+            };
+            (job.job_id.clone(), job)
+        };
+        let (assess, apply) = (api::Mode::Assess, api::Mode::Apply);
+        let jobs = [
+            // an earlier slot, ended
+            job(
+                "rec:web-assess:r1:4:h1",
+                "web-assess",
+                "h1",
+                "COMPLETED",
+                assess,
+                10,
+            ),
+            // this slot: one done, two in progress
+            job(
+                "rec:web-assess:r1:5:h1",
+                "web-assess",
+                "h1",
+                "COMPLETED",
+                assess,
+                20,
+            ),
+            job(
+                "rec:web-assess:r1:5:h2",
+                "web-assess",
+                "h2",
+                "RUNNING",
+                assess,
+                20,
+            ),
+            job(
+                "rec:web-assess:r1:5:h3",
+                "web-assess",
+                "h3",
+                "PENDING",
+                assess,
+                21,
+            ),
+            // on change, every host done: not firing any more
+            job(
+                "chg:db-apply:rev9:h4",
+                "db-apply",
+                "h4",
+                "COMPLETED",
+                apply,
+                30,
+            ),
+            job(
+                "chg:edge-apply:rev2:h5",
+                "edge-apply",
+                "h5",
+                "RUNNING",
+                apply,
+                30,
+            ),
+            // a schedule since deleted
+            job("rec:gone:r1:5:h6", "gone", "h6", "RUNNING", assess, 20),
+        ]
+        .into_iter()
+        .collect();
+        let schedules: ScheduleAssignments = [
+            ("web-assess", "git/web"),
+            ("db-apply", "git/db"),
+            ("edge-apply", "git/edge"),
+        ]
+        .into_iter()
+        .map(|(s, a)| (s.to_string(), a.to_string()))
+        .collect();
+        let pair = |h: &str, a: &str| (h.to_string(), a.to_string());
+        assert_eq!(
+            working(&jobs, &schedules),
+            [
+                pair("h2", "git/web"),
+                pair("h3", "git/web"),
+                pair("h5", "git/edge")
+            ]
+            .into()
+        );
+        let runs = scheduled_runs(&jobs, &schedules);
+        assert_eq!(runs.keys().collect::<Vec<_>>(), ["git/edge", "git/web"]);
+        assert_eq!(
+            runs["git/web"],
+            [ScheduledRun {
+                schedule_id: "web-assess".into(),
+                mode: assess,
+                progress: Progress {
+                    jobs: 3,
+                    pending: 1,
+                    running: 1,
+                    ok: 0,
+                    bad: 0,
+                    other: 1,
+                },
+            }]
+        );
+        assert_eq!(runs["git/edge"][0].mode, apply);
     }
 
     #[test]
