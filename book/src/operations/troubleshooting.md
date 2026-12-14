@@ -5,6 +5,7 @@
 | a service exits at startup with "refusing to start" | the listed violations: its configuration is weaker than its [security levels](security.md) |
 | a service is not ready | `/readyz` on its health port, or **Administration → Services** |
 | jobs stay `PENDING` | runners of the job's pool (`regency.tasks.<pool>.*` queues have consumers?), the runner's logs |
+| every authenticator code is refused ("wrong code"), or jobs show times in the future | the clock of the api's machine: codes are accepted 30 s either side of it, so run NTP (chrony, systemd-timesyncd) on every regency machine |
 | a job ends in error "refused" | the runner's security level vs the host's connection (e.g. SSH without `HostKey` at level 2) |
 | a job ends in error "inline credentials" | the host definition holds a password instead of a secret reference |
 | "host busy" | another remediation (or regops) held the host lock longer than the timeout |

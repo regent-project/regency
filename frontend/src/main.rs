@@ -280,6 +280,9 @@ fn App() -> impl IntoView {
     if session.token.get_untracked().is_some() {
         prefs::refresh_pending(session, 0);
     }
+    prefs::init();
+    ux::init();
+    let _ = client::ticket();
     let theme = Theme::load();
     provide_context(theme);
     // live feeds of every host and of the last hour's jobs, for the

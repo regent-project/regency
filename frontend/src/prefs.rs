@@ -23,6 +23,14 @@ fn prefs() -> Option<RwSignal<api::Preferences>> {
     PREFS.get()
 }
 
+/// Creates the preferences signals under the app's root owner: the pages
+/// of a pending step (D39) read them while the signed-in branch, where
+/// `PrefsLoader` runs, is disposed.
+pub fn init() {
+    PREFS.set(Some(RwSignal::new(api::Preferences::default())));
+    LOADED.set(Some(RwSignal::new(false)));
+}
+
 /// Reads the preferences (tracked); `None` before the profile loader runs.
 pub fn read<R>(f: impl FnOnce(&api::Preferences) -> R) -> Option<R> {
     prefs().map(|p| p.with(f))
@@ -205,10 +213,11 @@ pub fn toggle_theme(session: Session, theme: Theme) {
 pub fn PrefsLoader() -> impl IntoView {
     let session = expect_context::<Session>();
     let theme = expect_context::<Theme>();
-    let signal = RwSignal::new(api::Preferences::default());
-    PREFS.set(Some(signal));
-    let loaded = RwSignal::new(false);
-    LOADED.set(Some(loaded));
+    let (Some(signal), Some(loaded)) = (PREFS.get(), LOADED.get()) else {
+        return;
+    };
+    signal.set(api::Preferences::default());
+    loaded.set(false);
     Effect::new(move |_| signal.with(|p| apply_density(&p.density)));
     let navigate = use_navigate();
     let opened_on_map = on_live_view();
@@ -978,11 +987,11 @@ pub fn PendingStepPage() -> impl IntoView {
                 <span class="sidebar-brand"><img src="/regent-logo.png" alt="" /><span>"regency"</span></span>
                 <span class="spacer"></span>
                 <button on:click=move |_| {
-                    save_token(None);
+                    crate::client::sign_out(session);
                     session.pending.set(None);
-                    session.token.set(None);
                 }><icons::Icon name="logout" />"Log out"</button>
             </header>
+            <ux::UxHost />
             <main>
                 <p class="warning">{move || pending_text(&session.pending.get().unwrap_or_default())}</p>
                 <ProfilePage />

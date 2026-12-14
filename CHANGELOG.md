@@ -10,7 +10,7 @@ the GitHub releases (and this file's git history). See RELEASING.md.
 
 # Release v0.13.0
 
-regent-sdk 0.31.0. Desired states hold **actions** next to attributes
+regent-sdk 0.31.1. Desired states hold **actions** next to attributes
 (regent-sdk's `Action`, like Puppet's `refreshonly` exec or Ansible's
 handlers), agent-based hosts get their desired state and their tasks from
 regency, and an existing Ansible repository runs as it is.
@@ -42,6 +42,9 @@ Breaking changes (clean break, no migration):
   forwarded. A host with no open channel is recorded as `HostUnreachable`.
   Settings `[runner] agent_concurrency` (256) and `agent_wait_sec` (1800).
 - Raw REPL commands do not reach agent-based hosts yet (`HostUnreachable`).
+- Fix: a `LineInFile` `!Absent` Apply removing a line from the middle of
+  a file no longer ends as *failed* although the line was deleted
+  (regent-sdk 0.31.1).
 
 ## recorder
 
@@ -57,6 +60,9 @@ Breaking changes (clean break, no migration):
 - Host definitions cannot set Ansible groups (they come from Git).
 - Drift is only reported for agents applying their own Git repository, not
   for those taking their state from regency.
+- `WatchJobs` filtered to up to 200 hosts reads each host's jobs, so none
+  is left out on a busy fleet; a cut snapshot is announced
+  (`JobEvent.snapshot_truncated`).
 
 ## agent-gateway
 
@@ -91,6 +97,7 @@ Breaking changes (clean break, no migration):
 
 - `init` declares the exchanges `regency.agents` / `regency.agents.replies`
   and grants runners and the agent gateway their rights on them.
+- `get jobs` warns when the api left older jobs of the period out.
 
 ## frontend
 
@@ -100,8 +107,13 @@ Breaking changes (clean break, no migration):
 - Host panel: an agent-based host's channel; *Ansible groups* line.
 - REPL: agent-based hosts whose agent takes tasks can be targeted in the
   *Regent* and *Ansible* modes.
+- Jobs page: the search also reads every job of the hosts whose id holds
+  its first word; a list cut to the newest jobs says so.
 - Sources: *Ansible inventory* field. Desired states: an Ansible state is a
   role or a playbook.
+- Fix: a user whose password must be changed (set by an admin, or
+  expired) got an empty Profile page and could not go on; that page now
+  shows toasts and confirmations, and its *Log out* ends the session.
 
 ## all-in-one
 

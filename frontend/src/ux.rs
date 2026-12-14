@@ -351,16 +351,23 @@ fn focus_search() -> bool {
     }
 }
 
+/// Creates the signals of toasts, the confirmation dialog and the clock
+/// under the app's root owner, so they outlive the branches `UxHost` is
+/// mounted in (signed in, pending step).
+pub fn init() {
+    TOASTS.set(Some(RwSignal::new(Vec::new())));
+    ASKING.set(Some(RwSignal::new(None)));
+    NOW.set(Some(RwSignal::new(js_sys::Date::now())));
+}
+
 /// Toasts, the confirmation dialog, the shortcuts list and the global key
-/// handler. Mounted once, inside the router.
+/// handler. Mounted inside the router, by the signed-in app and by the
+/// pending-step page.
 #[component]
 pub fn UxHost() -> impl IntoView {
-    let toasts = RwSignal::new(Vec::<Toast>::new());
-    let asking = RwSignal::new(None::<Ask>);
-    let now = RwSignal::new(js_sys::Date::now());
-    TOASTS.set(Some(toasts));
-    ASKING.set(Some(asking));
-    NOW.set(Some(now));
+    let (Some(toasts), Some(asking), Some(now)) = (TOASTS.get(), ASKING.get(), NOW.get()) else {
+        return ().into_any();
+    };
     if let Ok(handle) = set_interval_with_handle(
         move || {
             let _ = now.try_set(js_sys::Date::now());
@@ -471,6 +478,7 @@ pub fn UxHost() -> impl IntoView {
             </div>
         </Show>
     }
+    .into_any()
 }
 
 /// D44: the tab's change reference in the masthead: set, changed or
