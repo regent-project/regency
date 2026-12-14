@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::Stream;
+use futures::{Stream, StreamExt as _};
 use regencylib::amqp::PublisherLink;
 use regencylib::api::regency_server::Regency;
 use regencylib::assignment::{Effective, EffectiveState, FinalState};
@@ -1426,15 +1426,24 @@ impl JobFilter {
     }
 }
 
+/// Rows read per view query of a job snapshot.
+const SNAPSHOT_LIMIT: usize = 5000;
+
+/// Up to this many hosts, a host filter reads each host's jobs (`by_host`)
+/// instead of the newest jobs of the fleet: none of them is left out.
+const SNAPSHOT_PER_HOST_MAX: usize = 200;
+
 /// The jobs a `WatchJobs` stream starts with (and reads again after a lag):
 /// those created since `since` in the current and previous month, jobs in
-/// progress first. Not yet checked against the filter's hosts or Cedar.
+/// progress first, and whether older jobs of the period were left out. Not
+/// yet checked against the filter's hosts or Cedar.
 async fn job_snapshot(
     view: &View,
     filter: &JobFilter,
     since: chrono::DateTime<chrono::Utc>,
-) -> Vec<JobDoc> {
+) -> (Vec<JobDoc>, bool) {
     let mut all = Vec::new();
+    let mut truncated = false;
     let now = chrono::Utc::now();
     for month in [month_offset(now, 0), month_offset(now, -1)] {
         let db = jobs_db(&month);
@@ -1458,7 +1467,7 @@ async fn job_snapshot(
                         ("endkey", json!([origin, since])),
                         ("descending", json!(true)),
                         ("include_docs", json!(true)),
-                        ("limit", json!(5000)),
+                        ("limit", json!(SNAPSHOT_LIMIT)),
                     ],
                 )
                 .await
@@ -1466,6 +1475,39 @@ async fn job_snapshot(
                 .into_iter()
                 .filter_map(|row| row.doc.and_then(|d| serde_json::from_value(d).ok()))
                 .collect(),
+            JobFilter::Hosts(Some(ids)) if ids.len() <= SNAPSHOT_PER_HOST_MAX => {
+                let reads = ids.iter().cloned().map(|host| {
+                    let (db, couch) = (db.clone(), view.couch.clone());
+                    async move {
+                        couch
+                            .view::<Value, Value>(
+                                &db,
+                                "regency",
+                                "by_host",
+                                &[
+                                    ("startkey", json!([host, {}])),
+                                    ("endkey", json!([host, since])),
+                                    ("descending", json!(true)),
+                                    ("include_docs", json!(true)),
+                                    ("limit", json!(SNAPSHOT_LIMIT)),
+                                ],
+                            )
+                            .await
+                            .unwrap_or_default()
+                    }
+                });
+                let rows: Vec<_> = futures::stream::iter(reads)
+                    .buffer_unordered(8)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                truncated |= rows.len() >= SNAPSHOT_LIMIT;
+                rows.into_iter()
+                    .filter_map(|row| row.doc.and_then(|d| serde_json::from_value(d).ok()))
+                    .collect()
+            }
             JobFilter::Hosts(_) => {
                 // jobs in progress first (by_state view): the
                 // capped list below may miss them on a busy
@@ -1483,7 +1525,7 @@ async fn job_snapshot(
                                     ("endkey", json!([state, since])),
                                     ("descending", json!(true)),
                                     ("include_docs", json!(true)),
-                                    ("limit", json!(5000)),
+                                    ("limit", json!(SNAPSHOT_LIMIT)),
                                 ],
                             )
                             .await
@@ -1492,22 +1534,25 @@ async fn job_snapshot(
                             .filter_map(|row| row.doc.and_then(|d| serde_json::from_value(d).ok())),
                     );
                 }
+                let newest = view
+                    .couch
+                    .view::<Value, Value>(
+                        &db,
+                        "regency",
+                        "by_created",
+                        &[
+                            ("startkey", json!({})),
+                            ("endkey", json!(since)),
+                            ("descending", json!(true)),
+                            ("include_docs", json!(true)),
+                            ("limit", json!(SNAPSHOT_LIMIT)),
+                        ],
+                    )
+                    .await
+                    .unwrap_or_default();
+                truncated |= newest.len() >= SNAPSHOT_LIMIT;
                 docs.extend(
-                    view.couch
-                        .view::<Value, Value>(
-                            &db,
-                            "regency",
-                            "by_created",
-                            &[
-                                ("startkey", json!({})),
-                                ("endkey", json!(since)),
-                                ("descending", json!(true)),
-                                ("include_docs", json!(true)),
-                                ("limit", json!(5000)),
-                            ],
-                        )
-                        .await
-                        .unwrap_or_default()
+                    newest
                         .into_iter()
                         .filter_map(|row| row.doc.and_then(|d| serde_json::from_value(d).ok())),
                 );
@@ -1516,7 +1561,7 @@ async fn job_snapshot(
         };
         all.extend(docs.into_iter().filter(|doc| doc.created_at >= since));
     }
-    all
+    (all, truncated)
 }
 
 /// Job updates waiting to be sent to one client: the latest update of each
@@ -2578,13 +2623,21 @@ impl Regency for Api {
                     event.set_upsert(job_summary(doc));
                     event
                 };
-                for doc in job_snapshot(&view, &filter, since).await {
+                let (snapshot, truncated) = job_snapshot(&view, &filter, since).await;
+                for doc in snapshot {
                     if !filter.matches(&doc)
                         || !api.readable(&caller, &mut cache, &authorizer, &doc.host_id)
                     {
                         continue;
                     }
                     if tx.send(Ok(upsert(&doc))).await.is_err() {
+                        return;
+                    }
+                }
+                if truncated {
+                    let mut cut = api::JobEvent::new();
+                    cut.set_snapshot_truncated(true);
+                    if tx.send(Ok(cut)).await.is_err() {
                         return;
                     }
                 }
@@ -2616,7 +2669,7 @@ impl Regency for Api {
                             }
                             Err(broadcast::error::RecvError::Lagged(missed)) => {
                                 warn!(missed, "job updates lagged, reading the recent jobs again");
-                                for doc in job_snapshot(&view, &filter, since).await {
+                                for doc in job_snapshot(&view, &filter, since).await.0 {
                                     if filter.matches(&doc)
                                         && api.readable(&caller, &mut cache, &authorizer, &doc.host_id)
                                     {

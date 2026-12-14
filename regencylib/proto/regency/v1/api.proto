@@ -610,6 +610,10 @@ message JobEvent {
   oneof event {
     JobSummary upsert = 1;
     bool snapshot_done = 2;
+    // sent before snapshot_done when the snapshot left older jobs of the
+    // period out (the newest jobs only); a host filter reads every job of
+    // its hosts
+    bool snapshot_truncated = 3;
   }
 }
 

@@ -81,3 +81,13 @@ A job's report tells you:
 
 The full report (every attribute, remediation, change and action) is on the host
 page, under **History → Details**.
+
+## The Jobs page
+
+**Activity → Jobs** lists the jobs of the last 24 hours, live. On a busy
+fleet it holds only the newest ones and says so (*newest jobs only*). Its
+search box filters what is listed, and also reads every job of the hosts
+whose id holds the first word you type, however old within the 24 hours:
+type a host id (or part of it) to see all of that host's jobs.
+`regencyctl get jobs` warns likewise, and lists all the jobs of the hosts
+selected with `-l '{host="…"}'`.

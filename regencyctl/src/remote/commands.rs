@@ -644,6 +644,9 @@ pub async fn jobs(
             Some(api::job_event::Event::Upsert(job)) => {
                 jobs.insert(job.job_id.clone(), job);
             }
+            Some(api::job_event::Event::SnapshotTruncated(_)) => eprintln!(
+                "regencyctl: only the newest jobs of the period; select hosts (-l '{{host=\"…\"}}') to list all of theirs"
+            ),
             Some(api::job_event::Event::SnapshotDone(_)) => break,
             None => {}
         }

@@ -1252,6 +1252,13 @@ pub fn engine_of(host: &api::HostSummary) -> &str {
 }
 
 /// The words of a plain search, lower case.
+/// Label selector of the hosts whose id holds `word` (any case).
+fn host_search_selector(word: &str) -> String {
+    let pattern = format!("(?i).*{}.*", regex::escape(word));
+    let quoted = pattern.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{{host=~\"{quoted}\"}}")
+}
+
 fn search_words(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_lowercase).collect()
 }
@@ -1625,7 +1632,7 @@ pub fn watch_jobs(
     flashes: RwSignal<Flashes>,
     error: RwSignal<Option<String>>,
 ) {
-    follow_jobs(None, since_hours, jobs, Some(flashes), error)
+    follow_jobs(None, since_hours, jobs, Some(flashes), None, error)
 }
 
 /// Follow WatchJobs with a filter (job id, origin, hosts) into `jobs`.
@@ -1635,7 +1642,19 @@ pub fn watch_jobs_of(
     jobs: RwSignal<BTreeMap<String, api::JobSummary>>,
     error: RwSignal<Option<String>>,
 ) {
-    follow_jobs(filter, since_hours, jobs, None, error)
+    follow_jobs(filter, since_hours, jobs, None, None, error)
+}
+
+/// [`watch_jobs_of`], telling in `truncated` whether the api left older jobs
+/// of the period out.
+pub fn watch_jobs_cut(
+    filter: Option<api::watch_jobs_request::Filter>,
+    since_hours: u32,
+    jobs: RwSignal<BTreeMap<String, api::JobSummary>>,
+    truncated: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+) {
+    follow_jobs(filter, since_hours, jobs, None, Some(truncated), error)
 }
 
 /// Hosts drawn in the job colour for a moment although no job of theirs is
@@ -1682,6 +1701,7 @@ fn follow_jobs(
     since_hours: u32,
     jobs: RwSignal<BTreeMap<String, api::JobSummary>>,
     flashes: Option<RwSignal<Flashes>>,
+    truncated: Option<RwSignal<bool>>,
     error: RwSignal<Option<String>>,
 ) {
     let session = expect_context::<Session>();
@@ -1707,6 +1727,11 @@ fn follow_jobs(
                 match message.event {
                     Some(job_event::Event::Upsert(job)) => upserts.push((job, snapshot_done)),
                     Some(job_event::Event::SnapshotDone(_)) => snapshot_done = true,
+                    Some(job_event::Event::SnapshotTruncated(_)) => {
+                        if let Some(truncated) = truncated {
+                            let _ = truncated.try_set(true);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -1758,46 +1783,92 @@ pub fn Jobs() -> impl IntoView {
     let session = expect_context::<Session>();
     let jobs = RwSignal::new(BTreeMap::<String, api::JobSummary>::new());
     let error = RwSignal::new(None::<String>);
-    watch_jobs_of(None, 24, jobs, error);
+    // the fleet's newest jobs only on a busy fleet: `truncated` says so
+    let truncated = RwSignal::new(false);
+    watch_jobs_cut(None, 24, jobs, truncated, error);
     // filters (B7: a way to narrow the list instead of a silent cut)
     let search = RwSignal::new(String::new());
     let state_filter = RwSignal::new(String::new());
     sync_query("/jobs", [("q", search), ("state", state_filter)]);
+    // every job of the hosts whose id holds the search's first word, read by
+    // host on the server (a few hundred hosts at most), merged into the list
+    let host_word = RwSignal::new(String::new());
+    let host_jobs = RwSignal::new(BTreeMap::<String, api::JobSummary>::new());
+    Effect::new(move |_| {
+        let word = search_words(&search.get())
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        set_timeout(
+            move || {
+                let current = search
+                    .try_with_untracked(|s| search_words(s).into_iter().next().unwrap_or_default());
+                if current.as_ref() == Some(&word) && host_word.get_untracked() != word {
+                    host_word.set(word);
+                }
+            },
+            std::time::Duration::from_millis(400),
+        );
+    });
+    let host_stream = move || {
+        let word = host_word.get();
+        untrack(|| {
+            host_jobs.set(BTreeMap::new());
+            if !word.is_empty() {
+                let selector = api::HostSelector {
+                    selector: host_search_selector(&word),
+                    ..Default::default()
+                };
+                watch_jobs_of(
+                    Some(api::watch_jobs_request::Filter::Hosts(selector)),
+                    24,
+                    host_jobs,
+                    error,
+                );
+            }
+        });
+    };
+    let each_job = move |f: &mut dyn FnMut(&api::JobSummary)| {
+        jobs.with(|jobs| {
+            jobs.values().for_each(&mut *f);
+            host_jobs.with(|extra| {
+                extra
+                    .values()
+                    .filter(|j| !jobs.contains_key(&j.job_id))
+                    .for_each(&mut *f)
+            });
+        })
+    };
     let sort = RwSignal::new(crate::ux::Sort::new("created", false));
     crate::columns::follow_default_sort("jobs", JOB_COLUMNS, sort);
     let states = Memo::new(move |_| {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        jobs.with(|jobs| {
-            for job in jobs.values() {
-                *counts.entry(job.state.clone()).or_default() += 1;
-            }
-        });
+        each_job(&mut |job| *counts.entry(job.state.clone()).or_default() += 1);
         counts.into_iter().collect::<Vec<_>>()
     });
     let filtered = Memo::new(move |_| {
         let words = search_words(&search.get());
         let state = state_filter.get();
         let sort = sort.get();
-        let mut list: Vec<_> = jobs.with(|jobs| {
-            jobs.values()
-                .filter(|j| state.is_empty() || j.state == state)
-                .filter(|j| {
-                    words.is_empty() || {
-                        let hay = format!(
-                            "{} {} {} {} {} {}",
-                            j.host_id,
-                            j.origin,
-                            j.state,
-                            j.compliance,
-                            j.error,
-                            job_label(j.mode)
-                        )
-                        .to_lowercase();
-                        words.iter().all(|w| hay.contains(w.as_str()))
-                    }
-                })
-                .cloned()
-                .collect()
+        let mut list: Vec<api::JobSummary> = Vec::new();
+        each_job(&mut |j| {
+            let shown = (state.is_empty() || j.state == state)
+                && (words.is_empty() || {
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        j.host_id,
+                        j.origin,
+                        j.state,
+                        j.compliance,
+                        j.error,
+                        job_label(j.mode)
+                    )
+                    .to_lowercase();
+                    words.iter().all(|w| hay.contains(w.as_str()))
+                });
+            if shown {
+                list.push(j.clone());
+            }
         });
         list.sort_by(|a, b| sort.apply(compare_jobs(sort.key, a, b)));
         list
@@ -1892,10 +1963,17 @@ pub fn Jobs() -> impl IntoView {
                     view! { <option value=name.clone() selected=current>{format!("{} ({n})", humanize(&name))}</option> }
                 }).collect_view()}
             </select>
+            {host_stream}
             <span class="muted">{move || {
-                let (shown, total) = (filtered.with(Vec::len), jobs.with(BTreeMap::len));
+                let mut total = 0;
+                each_job(&mut |_| total += 1);
+                let shown = filtered.with(Vec::len);
                 if shown == total { format!("{total} jobs") } else { format!("{shown} of {total} jobs") }
             }}</span>
+            <Show when=move || truncated.get()>
+                <span class="muted" title="On a busy fleet the list holds the newest jobs of the last 24 h only. A search also reads every job of the hosts whose id holds its first word.">
+                    "· newest jobs only: search a host for all of its jobs"</span>
+            </Show>
             <span class="spacer"></span>
             <crate::team::SavedViews page="jobs" path="/jobs" />
             <crate::columns::ColumnsMenu table="jobs" all=JOB_COLUMNS sort=sort default_page=JOBS_PAGE
@@ -2118,6 +2196,22 @@ mod tests {
         assert!(ok("git/web"));
         assert!(!ok("staging"));
         assert!(!ok("web staging"));
+    }
+
+    #[test]
+    fn a_host_search_selects_hosts_whose_id_holds_the_word() {
+        let labels = |id: &str| {
+            let mut h = host();
+            h.host_id = id.into();
+            labels_of(&h, None)
+        };
+        let sel = |word: &str| LabelSelector::parse(&host_search_selector(word)).unwrap();
+        assert!(sel("as1-0014").matches(&labels("regops-as1-0014")));
+        assert!(sel("web").matches(&labels("WEB-01.lab")));
+        assert!(!sel("as1-0014").matches(&labels("regops-as1-0015")));
+        assert!(sel("a.b").matches(&labels("x-a.b-y")));
+        assert!(!sel("a.b").matches(&labels("x-axb-y")));
+        assert!(sel(r#"q"\"#).matches(&labels(r#"pq"\r"#)));
     }
 
     #[test]

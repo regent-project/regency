@@ -1532,6 +1532,88 @@ external = 1
             .contains("Max-Age=0")
     );
 
+    // WatchJobs on a busy fleet: the fleet's list keeps the newest jobs and
+    // says it was cut; a host filter reads every job of its hosts
+    let now = chrono::Utc::now();
+    let job = |id: String, host_id: &str, created_at: chrono::DateTime<chrono::Utc>| JobDoc {
+        kind: "job".into(),
+        job_id: id,
+        host_id: host_id.to_string(),
+        mode: regent_sdk::task::Mode::Assess,
+        origin: "busy-fleet".into(),
+        created_at,
+        state: regencylib::messages::JobState::Completed,
+        states: BTreeMap::new(),
+        report: None,
+        result: None,
+        details: BTreeMap::new(),
+        repl: None,
+        terminal_refused: false,
+    };
+    let mut docs: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    let mut put = |doc: JobDoc| {
+        let db = jobs_db(&month_offset(doc.created_at, 0));
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value["_id"] = job_doc_id(&doc.job_id).into();
+        docs.entry(db).or_default().push(value);
+    };
+    put(job(unique("old"), &host, now - chrono::Duration::hours(2)));
+    for n in 0..5001 {
+        put(job(
+            format!("busy-{n}"),
+            &format!("busy-{}", n % 20),
+            now - chrono::Duration::minutes(60) + chrono::Duration::milliseconds(n),
+        ));
+    }
+    for (db, docs) in docs {
+        regencylib::databases::ensure(&couch, &db).await.unwrap();
+        for chunk in docs.chunks(1000) {
+            couch.bulk_docs(&db, chunk.to_vec()).await.unwrap();
+        }
+    }
+    let snapshot = |filter: Option<api::HostSelector>| {
+        let mut client = client.clone();
+        let token = token.clone();
+        async move {
+            let mut request = api::WatchJobsRequest::new();
+            if let Some(selector) = filter {
+                request.set_hosts(selector);
+            }
+            let mut stream = client
+                .watch_jobs(authed(request, &token))
+                .await
+                .unwrap()
+                .into_inner();
+            let (mut hosts, mut truncated) = (BTreeSet::new(), false);
+            while let Some(event) = stream.next().await {
+                let event = event.unwrap();
+                if event.has_snapshot_done() {
+                    break;
+                }
+                truncated |= event.has_snapshot_truncated();
+                if event.has_upsert() {
+                    hosts.insert(event.upsert().host_id().to_string());
+                }
+            }
+            (hosts, truncated)
+        }
+    };
+    let (hosts, truncated) = snapshot(None).await;
+    assert!(truncated, "the fleet's list says it was cut");
+    assert!(
+        !hosts.contains(&host),
+        "an older job falls out of the fleet's list"
+    );
+    let mut selector = api::HostSelector::new();
+    selector.set_selector(format!("{{host=~\"(?i).*{}.*\"}}", host.to_uppercase()));
+    let (hosts, truncated) = snapshot(Some(selector)).await;
+    assert!(!truncated);
+    assert_eq!(
+        hosts,
+        BTreeSet::from([host.clone()]),
+        "a host filter finds it"
+    );
+
     // gRPC-Web over HTTP/1.1 (browsers, D14)
     let response = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/regency.v1.Regency/WhoAmI"))
