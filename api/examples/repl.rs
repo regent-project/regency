@@ -3,8 +3,11 @@
 //! as the web client sends them, with their results, live output, history
 //! and the separation from regular jobs checked.
 //!
-//!   cargo run -p api --example repl -- <api url> <admin password file>
-//!   e.g. http://10.23.6.40:8080 dev/secrets/homelab-admin
+//!   cargo run -p api --example repl -- <api url> <admin password file> [agent host]
+//!   e.g. http://10.23.6.40:8080 dev/secrets/homelab-admin regops-as1-0014
+//!
+//! With an agent host (D51: its agent takes tasks), a Regent command goes
+//! through its channel and a raw one is refused (host unreachable).
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -152,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
     let password_file = args
         .next()
         .unwrap_or_else(|| "dev/secrets/homelab-admin".into());
+    let agent_host = args.next();
     let password = std::fs::read_to_string(&password_file)?;
     let mut client = RegencyClient::connect(url).await?;
     let mut login = api::LoginRequest::new();
@@ -405,6 +409,35 @@ async fn main() -> anyhow::Result<()> {
             .any(|r| r.job_id().to_string().starts_with("repl:")),
         "REPL reports stay out of a host's report history",
     )?;
+    // 6. an agent-based host: Regent through its channel, raw refused
+    if let Some(host) = &agent_host {
+        let hosts = std::slice::from_ref(host);
+        let probe = format!(
+            "Name: repl agent check\nBecome: !None\nDetail: !LineInFile\n  FilePath: /tmp/regency-repl-agent-{session}\n  State: !Absent\n  Line: !Raw \"never\"\n"
+        );
+        let (ends, _) = run
+            .command(
+                hosts,
+                api::ReplKind::Regent,
+                api::Mode::Assess,
+                &probe,
+                |_| {},
+            )
+            .await?;
+        check(
+            ends.values()
+                .all(|(s, c, _)| s == "COMPLETED" && c == "compliant"),
+            &format!("Regent on agent host {host}: through its channel"),
+        )?;
+        let (ends, _) = run
+            .command(hosts, api::ReplKind::Raw, api::Mode::Apply, "true", |_| {})
+            .await?;
+        check(
+            ends.values()
+                .all(|(_, _, e)| e.to_lowercase().contains("unreachable")),
+            &format!("raw on agent host {host}: refused (host unreachable)"),
+        )?;
+    }
     println!("REPL check passed (session {session})");
     Ok(())
 }
