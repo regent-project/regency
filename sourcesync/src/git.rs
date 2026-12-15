@@ -17,7 +17,7 @@ fn token_credentials(
     move |action| match action {
         gix::credentials::helper::Action::Get(context) => {
             Ok(Some(gix::credentials::protocol::Outcome {
-                identity: gix::sec::identity::Account {
+                credentials: gix::sec::identity::Credentials::UsernamePassword {
                     username: "oauth2".to_string(),
                     password: token.clone(),
                     oauth_refresh_token: None,

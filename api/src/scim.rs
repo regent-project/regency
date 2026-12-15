@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::{TimeZone, Utc};
-use rand::RngCore;
+use rand::Rng;
 use regencylib::messages::CommandBody;
 use regencylib::model::{AccountKind, ScimGroupDoc, ScimLink, UserDoc};
 use regencylib::policy::Resource;

@@ -7,6 +7,7 @@
 //! (nothing scrolls away); a full-screen program shows its last screen.
 
 use leptos::prelude::*;
+use std::num::NonZero;
 
 /// At most this many lines are drawn (the output itself is kept whole).
 const MAX_ROWS: usize = 5000;
@@ -23,15 +24,15 @@ pub struct Span {
 /// dropped).
 pub fn render(bytes: &[u8], cols: u16) -> Vec<Vec<Span>> {
     let lines = bytes.iter().filter(|b| **b == b'\n').count() + 1;
-    let rows = (lines + 24).min(MAX_ROWS) as u16;
-    let cols = cols.max(20);
+    let rows = NonZero::<u16>::new((lines + 24).min(MAX_ROWS) as u16).expect("at least one row");
+    let cols = NonZero::<u16>::new(cols.max(20)).expect("at least 20 columns");
     let mut parser = vt100::Parser::new(rows, cols, 0);
     parser.process(bytes);
     let screen = parser.screen();
     let mut out = Vec::new();
-    for row in 0..rows {
+    for row in 0..rows.get() {
         let mut spans: Vec<Span> = Vec::new();
-        for col in 0..cols {
+        for col in 0..cols.get() {
             let Some(cell) = screen.cell(row, col) else {
                 continue;
             };

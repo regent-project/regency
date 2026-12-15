@@ -48,12 +48,9 @@ impl KeyRing {
     pub fn sign<C: Serialize>(&self, claims: &C) -> Result<String, TokenError> {
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some(self.current.clone());
-        encode(
-            &header,
-            claims,
-            &EncodingKey::from_secret(&self.keys[&self.current]),
-        )
-        .map_err(|e| TokenError::Invalid(e.to_string()))
+        let key = EncodingKey::from_secret(&self.keys[&self.current])
+            .map_err(|e| TokenError::Invalid(e.to_string()))?;
+        encode(&header, claims, &key).map_err(|e| TokenError::Invalid(e.to_string()))
     }
 
     pub fn verify<C: for<'de> Deserialize<'de>>(
@@ -70,7 +67,9 @@ impl KeyRing {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_audience(&[audience]);
         validation.leeway = 30;
-        decode::<C>(token, &DecodingKey::from_secret(key), &validation)
+        let decoding_key =
+            DecodingKey::from_secret(key).map_err(|e| TokenError::Invalid(e.to_string()))?;
+        decode::<C>(token, &decoding_key, &validation)
             .map(|data| data.claims)
             .map_err(|e| TokenError::Invalid(e.to_string()))
     }

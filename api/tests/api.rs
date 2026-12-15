@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
+use argon2::password_hash::PasswordHasher;
 use futures::StreamExt;
 use lapin::options::{BasicAckOptions, BasicConsumeOptions, QueueBindOptions, QueueDeclareOptions};
 use lapin::types::FieldTable;
@@ -23,7 +23,7 @@ use tonic::transport::Channel;
 
 /// RFC 6238 code of `secret` at `step` (30 s steps, 6 digits).
 fn totp(secret: &[u8], step: i64) -> String {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(secret).unwrap();
     mac.update(&(step as u64).to_be_bytes());
     let digest = mac.finalize().into_bytes();
@@ -60,7 +60,7 @@ async fn backend_authenticates_authorizes_and_streams() {
     let alice = unique("alice");
     let env = unique("test");
     let hash = argon2::Argon2::default()
-        .hash_password(b"alice-password-123", &SaltString::generate(&mut OsRng))
+        .hash_password(b"alice-password-123")
         .unwrap()
         .to_string();
     couch

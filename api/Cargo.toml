@@ -20,7 +20,7 @@ tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 ldap3 = { workspace = true }
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tower-http = { version = "0.7", features = ["cors", "fs"] }
 tower-layer = "0.3"
 # D53: the SCIM endpoint next to gRPC (same axum as tonic)
 axum = { workspace = true }
@@ -46,9 +46,9 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 # D37: TOTP and its stored secret
-hmac = "0.12"
-sha1 = "0.10"
-hkdf = "0.12"
+hmac = "0.13"
+sha1 = "0.11"
+hkdf = "0.13"
 aes-gcm = "0.11"
 data-encoding = "2"
 # D53: security keys and passkeys (pure Rust crypto, no OpenSSL)

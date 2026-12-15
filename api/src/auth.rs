@@ -1177,7 +1177,7 @@ pub fn session_cookie_header(token: &str, max_age: i64, secure: bool) -> String 
 }
 
 fn random_hex(bytes: usize) -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut buffer = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buffer);
     buffer.iter().map(|b| format!("{b:02x}")).collect()

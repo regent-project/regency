@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
-use rand::RngCore;
+use rand::Rng;
 
 const KEY_TYPE: &str = "ssh-ed25519";
 

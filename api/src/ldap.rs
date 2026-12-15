@@ -6,8 +6,6 @@ use std::time::Duration;
 
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry, ldap_escape};
 use regent_sdk::secrets::SecretProvidersPool;
-use rustls::crypto::CryptoProvider;
-use rustls_aws_lc_rs::DEFAULT_PROVIDER;
 use tracing::{info, warn};
 
 use crate::config::LdapDirectory;
@@ -57,9 +55,13 @@ impl Directory {
                     roots.add(cert?)?;
                 }
                 Some(Arc::new(
-                    rustls::ClientConfig::builder_with_provider(Arc::new(DEFAULT_PROVIDER))
-                        .with_root_certificates(roots)
-                        .with_no_client_auth(),
+                    rustls::ClientConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| anyhow::anyhow!("LDAP directory {}: TLS: {e}", config.name))?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
                 ))
             }
             None => None,

@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 regencylib = { workspace = true }
 regent-sdk = { workspace = true }
-gix = { version = "0.90", features = ["blocking-network-client", "blocking-http-transport-reqwest", "blocking-http-transport-reqwest-rust-tls"] }
+gix = { version = "0.91", features = ["blocking-network-client", "blocking-http-transport-reqwest", "blocking-http-transport-reqwest-rust-tls"] }
 lapin = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

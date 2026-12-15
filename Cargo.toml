@@ -67,27 +67,27 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 cron = "0.17"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-rand = "0.9"
-base64 = "0.22"
-sha2 = "0.10"
+rand = "0.10"
+base64 = "0.23"
+sha2 = "0.11"
 hex = "0.4"
-lapin = "4.12"
+lapin = "4.13"
 rabbitmq-stream-client = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "query"] }
 axum = "0.8"
 prometheus = "0.14"
-cedar-policy = "4.14"
-argon2 = "0.5"
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
-ed25519-dalek = "2"
+cedar-policy = "4.15"
+argon2 = "0.6"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+ed25519-dalek = "3"
 regex = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 x509-parser = "0.18"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 rustls-pemfile = "2"
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
-testcontainers = "0.28"
+testcontainers = "0.29"
 url = "2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls-tls", "aws-lc-rs", "builder", "hostname", "pool"] }
 
