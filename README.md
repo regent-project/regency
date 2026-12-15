@@ -62,6 +62,8 @@ overrides.
 
 ## REPL: a terminal on your fleet
 
+<img src="book/src/images/demo-repl.gif" alt="REPL live interactive view - raw mode" width="900" />
+
 Open **REPL mode** from the fleet map, select hosts with a label selector
 (or click them on the map), and get a live terminal across all of them at
 once — like `ansible-console` or `clush`, but built in:

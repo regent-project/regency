@@ -5,6 +5,8 @@ type commands that run on every one of them independently. It is meant for
 investigating and one-off fixes, not for managing hosts: desired states,
 assignments and schedules stay the way to do that.
 
+![REPL mode in raw mode: on the map laid out by region and team, REPL mode freezes every host in grey; label filters env="prod", region="ap-southeast-1" and team="payments" select 101 hosts, ringed on the map; raw commands (uptime, echo) run on all of them at once; the results panel shows the progress bar, label statistics per outcome and the hosts grouped by identical output, and each host's terminal output side by side](../images/demo-repl.gif)
+
 ## Entering and leaving
 
 On the live view, **REPL mode** (toolbar) freezes the map: every host is
