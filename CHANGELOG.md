@@ -56,3 +56,5 @@ No change.
 - Image `regency-aio`, used by `deploy/compose/quickstart.yaml`.
 - Images run on Debian 13 (was 12) and are built from the release's
   binaries; `deploy/docker/docker-bake.hcl` builds all of them from source.
+- Source builds of the images take `CARGO_BUILD_JOBS` (bake variable or
+  build argument) to fit machines with little memory.

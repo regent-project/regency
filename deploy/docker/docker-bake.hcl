@@ -21,6 +21,11 @@ variable "LATEST" {
   default = false
 }
 
+# compile / link jobs of a source build (empty: one per CPU)
+variable "CARGO_BUILD_JOBS" {
+  default = ""
+}
+
 variable "PREBUILT" {
   default = ""
 }
@@ -52,7 +57,8 @@ target "images" {
   dockerfile = "deploy/docker/Dockerfile"
   target     = image
   args = {
-    VERSION = VERSION
+    VERSION          = VERSION
+    CARGO_BUILD_JOBS = CARGO_BUILD_JOBS
   }
   contexts = PREBUILT != "" ? {
     build = "${PREBUILT}/build"

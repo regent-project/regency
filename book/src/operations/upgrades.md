@@ -3,7 +3,12 @@
 regency has one version: every service, `regencyctl`, the web client and
 the all-in-one package are released together (GitHub release `v<version>`).
 
-- **Helm:** `helm upgrade regency oci://ghcr.io/regent-project/charts/regency --version <x.y.z>`;
+**Before 1.0:** a minor release (0.x.0) may change configuration keys,
+messages or stored documents without a migration tool; its release notes
+list what to do, sometimes a reinstall. Patch releases (0.x.y) only fix
+bugs. Compatibility guarantees come with 1.0.
+
+- **Helm** (chart not released yet; from a clone): `helm upgrade regency deploy/helm/regency`;
   `regencyctl init` runs again as a hook.
 - **Packages:** upgrade the packages; each service restarts itself
   (systemd). Run `regencyctl init` after upgrading `regencyctl`.

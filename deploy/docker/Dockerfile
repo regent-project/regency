@@ -43,8 +43,11 @@ WORKDIR /src
 
 # ---------------------------------------------------------------- services
 FROM toolchain AS build
+# parallel compile and link jobs (default: one per CPU); LTO links take
+# several GB each, lower it on machines with little memory
+ARG CARGO_BUILD_JOBS
 COPY . .
-RUN cargo build --release --locked --workspace --exclude frontend \
+RUN cargo build --release --locked ${CARGO_BUILD_JOBS:+-j $CARGO_BUILD_JOBS} --workspace --exclude frontend \
  && mkdir -p /out \
  && cp target/release/regency-scheduler target/release/regency-runner \
        target/release/regency-recorder target/release/regency-api \
@@ -55,10 +58,11 @@ RUN cargo build --release --locked --workspace --exclude frontend \
 # ---------------------------------------------------------------- web client
 FROM toolchain AS web
 ARG TRUNK_VERSION=0.22.1
+ARG CARGO_BUILD_JOBS
 RUN rustup target add wasm32-unknown-unknown \
- && cargo install --locked trunk --version "${TRUNK_VERSION}"
+ && cargo install --locked trunk --version "${TRUNK_VERSION}" ${CARGO_BUILD_JOBS:+-j $CARGO_BUILD_JOBS}
 COPY . .
-RUN cd frontend && trunk build --release --dist /web
+RUN cd frontend && ${CARGO_BUILD_JOBS:+env CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS} trunk build --release --dist /web
 
 # ---------------------------------------------------------------- runtime base
 FROM debian:${DEBIAN}-slim AS runtime

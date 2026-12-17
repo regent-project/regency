@@ -1,7 +1,8 @@
 <div align="center">
   <img src="frontend/regent-logo.png" alt="regency" width="140" />
   <h1>regency</h1>
-  <p><em>Stop SSH-ing into servers one by one. regency watches your whole fleet live — checks every host, fixes drift automatically, records every change, and lets your team work together safely.</em></p>
+  <p><strong>Desired state for servers, with a live fleet map.</strong><br/>
+  <em>GitOps for VMs and bare metal.</em></p>
 
   [![Release](https://img.shields.io/github/v/release/regent-project/regency?include_prereleases)](https://github.com/regent-project/regency/releases)
   [![CI](https://github.com/regent-project/regency/actions/workflows/ci.yml/badge.svg)](https://github.com/regent-project/regency/actions/workflows/ci.yml)
@@ -19,24 +20,33 @@ lightweight agent — regency gives you one control plane with a live fleet map,
 a built-in terminal, and full audit history. Built for sysadmins, DevOps and
 SRE teams managing hundreds to thousands of machines.
 
-## Why teams switch to regency
+**Try it on your real hosts without risk:** Assess is read-only. regency
+shows every host's drift and changes nothing until someone runs Apply (and
+the shipped *operator* role cannot). Apache-2.0.
+
+> **Status: pre-1.0.** regency is released often. Until 1.0, a minor release
+> may still change configuration or stored data without a migration tool;
+> its release notes say what to do. Patch releases only fix bugs. See
+> [Upgrades](book/src/operations/upgrades.md).
+
+## What it changes
 
 | Your daily pain | How regency addresses it |
 |---|---|
 | "I maintain host lists in spreadsheets" | Label selectors — add/remove a label and the host joins/leaves instantly |
-| "Ansible runs take 20 minutes at scale" | Embedded engine: ~0.5s/host vs ~12s with Ansible (same parallelism). Ansible roles still work natively |
+| "Ansible runs take 20 minutes at scale" | The embedded engine runs native Rust attributes inside the runner, over one SSH connection per host: no Python on the host, no fact gathering, no process per host. Your Ansible roles still run unchanged |
 | "I SSH into boxes to check things manually" | **REPL mode**: a terminal on any set of hosts, right from the fleet map. Run shell commands, Ansible modules, or Regent attributes across hundreds of hosts at once |
 | "I don't know what changed on prod" | Every Assess/Apply is recorded with full diffs; **audit trail** shows who changed what, when, before/after |
 | "A bad push took down 50 servers" | Conflict detection refuses to act on ambiguous hosts; host-level locking prevents concurrent runs; **apply approval workflow** for change freezes |
 | "My team doesn't know what others are doing" | **Activity stream** ("alice is applying web-prod right now"), **notifications** (Slack/PagerDuty/email on failures), **comments** on hosts and assignments |
 | "I can't prove compliance to auditors" | Full report history, **auth-event audit log** (logins, token ops, policy changes), Cedar policy-as-code RBAC with OIDC/SSO and **MFA** |
-| "We're outgrowing single-node tools" | Stateless, replicated services — no single point of failure. Deploy via Helm, Docker Compose, deb/rpm, or Windows MSI |
+| "We're outgrowing single-node tools" | Stateless, replicated services — no single point of failure. Released as deb/rpm packages and container images; Helm chart and Windows MSI in the repository |
 
-## Hosts selected by labels, the Kubernetes way
+## Hosts selected by labels, PromQL-style
 
 You don't maintain lists of hosts. Each host carries labels, and each
-**assignment** selects its hosts with a label selector, as a Kubernetes
-Service selects pods or a Loki query selects streams. A host gets every
+**assignment** selects its hosts as a Kubernetes Service selects pods, with
+selectors written like in PromQL (`=`, `!=`, `=~`, `!~`). A host gets every
 assignment that matches it:
 
 ```yaml
@@ -99,9 +109,7 @@ distributed control plane better:
   run of each commit waits for it.
 - **Cheaper runs.** A Regent run is a few async tasks inside the runner
   process. An Ansible run starts an `ansible-playbook` process (Python,
-  facts gathered every time) and opens its own SSH sessions. On our test
-  bench, with the same 16 runs at a time, an Ansible host took about 12 s
-  and a Regent host about 0.5 s.
+  facts gathered every time) and opens its own SSH sessions.
 - **Any runner, any pool.** Every runner can run Regent tasks: a single
   binary, no interpreter. Ansible tasks need runners with ansible-core,
   in a pool of their own.
@@ -163,11 +171,12 @@ curl -fsSL https://github.com/regent-project/regency/releases/latest/download/in
 
 It asks for sudo when needed, takes a few minutes, and prints the web UI's
 address and the generated password of `admin` at the end. Choose that
-password, or a release, with options:
+password (and a release other than the latest, with `--version x.y.z`) with
+options:
 
 ```bash
 curl -fsSL https://github.com/regent-project/regency/releases/latest/download/install.sh \
-  | sh -s -- --admin-password 'choose-a-password' --version 0.3.1
+  | sh -s -- --admin-password 'choose-a-password'
 ```
 
 Running it again is safe (it upgrades regency). This is a single-node setup

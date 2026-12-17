@@ -12,12 +12,12 @@ for storage. The rest are rust-written stateless and scalable components.
 
 ## What you get
 
-- **Hosts selected by labels, the Kubernetes way.** No host lists to
-  maintain. Each host carries labels, and each assignment selects its hosts
-  with a label selector (`{role="web", env=~"prod|staging"}`), as a
-  Kubernetes Service selects pods. Label a host `role=web` and it gets the
-  web desired states. A host's assignments add up by priority, and
-  regency reports conflicts between them (see
+- **Hosts selected by labels, PromQL-style.** No host lists to maintain.
+  Each host carries labels, and each assignment selects its hosts as a
+  Kubernetes Service selects pods, with selectors written like in PromQL
+  (`{role="web", env=~"prod|staging"}`). Label a host `role=web` and it
+  gets the web desired states. A host's assignments add up by priority,
+  and regency reports conflicts between them (see
   [Assignments](operations/assignments.md)).
 - **Two ways to manage a host.** *Agentless* hosts are reached by regency's
   runners over SSH or SSHOQ (SSH over QUIC); nothing is installed on them.
