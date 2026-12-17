@@ -250,7 +250,8 @@ impl Assignments {
                 CatalogBody::Hostdef(_)
                 | CatalogBody::Inventory(_)
                 | CatalogBody::Labels(_)
-                | CatalogBody::CollectorStatus(_) => {}
+                | CatalogBody::CollectorStatus(_)
+                | CatalogBody::Credential(_) => {}
             }
         }
         this

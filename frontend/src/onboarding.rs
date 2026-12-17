@@ -1,5 +1,5 @@
 //! The "Add a host" dialog of the Hosts page (D25): everything needed to
-//! manage a host right after installation (one tab each):
+//! manage a host right after installation, by connection type:
 //! - hosts reached by runners over SSH or SSHOQ: the runners' public keys
 //!   (advertised in their instance status) to authorize on the host, and a
 //!   short form creating the host definition with the pool's key (SSHOQ
@@ -18,9 +18,10 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::client::{api, authed, client, format_ms};
 use crate::config::{
-    Entry, InstanceView, load_catalog_with, load_instances, message_view, parse_pairs, report,
+    Entry, InstanceView, editable_source, load_catalog_with, load_instances, message_view, report,
     split_list, str_of, upsert_item,
 };
+use crate::credentials::{Credential, CredentialEditor, CredentialForm, credentials_of};
 use crate::pages::{sleep_ms, spawn_scoped};
 
 /// Where regops keeps the files written by the commands below.
@@ -158,7 +159,12 @@ pub fn regops_commands(ca_cert: &str, token: &str) -> String {
 }
 
 /// The lines to put in regops' `/etc/regops/config.toml`.
-pub fn regops_config(url: &str, server_name: Option<&str>, host_id: &str) -> String {
+pub fn regops_config(
+    url: &str,
+    server_name: Option<&str>,
+    host_id: &str,
+    labels: &BTreeMap<String, String>,
+) -> String {
     let mut text = format!(
         "# top-level key: before the first [Section]\n\
          Reporting = \"Regency\"\n\n\
@@ -177,6 +183,14 @@ pub fn regops_config(url: &str, server_name: Option<&str>, host_id: &str) -> Str
          tls_mode = \"BuiltInCa\"\n\
          enrollment_token_path = \"{TOKEN_PATH}\"\n"
     ));
+    if !labels.is_empty() {
+        // keys are `[a-zA-Z_][a-zA-Z0-9_]*`; a JSON string is a TOML string
+        let pairs: Vec<String> = labels
+            .iter()
+            .map(|(k, v)| format!("{k} = {}", Value::from(v.as_str())))
+            .collect();
+        text.push_str(&format!("labels = {{ {} }}\n", pairs.join(", ")));
+    }
     text
 }
 
@@ -187,6 +201,7 @@ pub struct SshHostForm {
     pub address: String,
     pub user: String,
     pub pool: String,
+    /// The labels field's text (`{env="prod"}`).
     pub labels: String,
     /// SSH only: host key fingerprints.
     pub fingerprints: String,
@@ -201,12 +216,173 @@ pub struct SshHostForm {
     pub known_hosts: String,
     /// D33: checked by Ansible (SSH only) instead of Regent.
     pub ansible: bool,
+    pub auth: Auth,
+    /// D61: the credential picked (`Auth::Credential`), `{source_id}/{name}`.
+    pub credential: String,
+    /// `key=value, ...`
+    pub vars: String,
+    /// Editing: the connection is kept as stored (`Way::Kept`: localhost,
+    /// none), only the address and the rest change.
+    pub keep_connection: bool,
+    /// Editing: the definition as stored, whose other fields (host lock,
+    /// vars of other types, …) are kept.
+    pub base: Option<Value>,
+    /// Editing: the stored authentication (`Auth::Stored`).
+    pub stored_auth: Option<Value>,
+    /// Editing: a stored host key other than fingerprints (kept unless
+    /// fingerprints are given).
+    pub host_key: Option<Value>,
+}
+
+/// How the runners log in to the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Auth {
+    /// The pool's generated key (D25).
+    #[default]
+    RunnerKey,
+    /// D61: a credential of the catalog.
+    Credential,
+    /// Editing: the authentication saved with the definition.
+    Stored,
+}
+
+/// What a stored authentication method (regent-sdk's serde form) uses.
+pub fn auth_summary(method: &Value) -> String {
+    let secret = |r: &Value| {
+        let sec_ref = str_of(r, "SecRef");
+        match r["Provider"].as_str() {
+            Some(provider) => format!("{sec_ref} ({provider})"),
+            None => sec_ref,
+        }
+    };
+    if let Some(key) = method.get("Key") {
+        format!(
+            "key {} for user {}",
+            secret(&key["Key"]),
+            str_of(key, "Username")
+        )
+    } else if let Some(r) = method.get("UsernamePassword") {
+        format!("user and password from {}", secret(r))
+    } else if let Some(r) = method.get("BearerToken") {
+        format!("token {}", secret(r))
+    } else {
+        method.to_string()
+    }
+}
+
+/// What the dialog edits: a definition of `source_id` (`item`), or a new
+/// one of `host_id` there.
+#[derive(Clone, Debug)]
+pub struct HostTarget {
+    pub source_id: String,
+    pub host_id: String,
+    pub item: Option<Value>,
 }
 
 impl SshHostForm {
-    /// The host definition (catalog item of `source_id`), the runner key at
-    /// `key_path` as its credentials.
-    pub fn to_item(&self, source_id: &str, key_path: &str) -> Result<Value, String> {
+    /// The form of a stored definition, and its connection type.
+    fn from_item(item: &Value) -> (Self, Way) {
+        let builder = &item["builder"];
+        let connection = &builder["Connection"];
+        let (way, auth) = match (connection.get("Ssh2"), connection.get("Sshoq")) {
+            (Some(auth), _) => (Way::Ssh, auth.clone()),
+            (None, Some(auth)) => (Way::Sshoq, auth.clone()),
+            (None, None) => (Way::Kept, Value::Null),
+        };
+        let endpoint = str_of(builder, "Endpoint");
+        let port = if way == Way::Sshoq { ":443" } else { ":22" };
+        let address = match endpoint.strip_suffix(port) {
+            _ if way == Way::Kept => endpoint.clone(),
+            Some(rest) if rest.starts_with('[') && rest.ends_with(']') => {
+                rest[1..rest.len() - 1].to_string()
+            }
+            Some(rest) if !rest.contains(':') => rest.to_string(),
+            _ => endpoint.clone(),
+        };
+        let method = &auth["AuthMethod"];
+        let credential = str_of(item, "credential");
+        let (auth_kind, stored_auth) = if !credential.is_empty() {
+            (Auth::Credential, None)
+        } else if method.is_null() {
+            (Auth::default(), None)
+        } else {
+            (Auth::Stored, Some(method.clone()))
+        };
+        let (fingerprints, host_key) = match auth["HostKey"].get("Fingerprints") {
+            Some(list) => (
+                list.as_array()
+                    .map(|l| {
+                        l.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default(),
+                None,
+            ),
+            None if !auth["HostKey"].is_null() => (String::new(), Some(auth["HostKey"].clone())),
+            None => (String::new(), None),
+        };
+        let (tls, known_hosts) = match &auth["TlsConfig"] {
+            Value::String(s) if s == "Insecure" => ("insecure", String::new()),
+            other => match other.get("KnownHostsFile") {
+                Some(file) => ("known_hosts", file.as_str().unwrap_or_default().to_string()),
+                None => ("system", String::new()),
+            },
+        };
+        let labels = item["labels"]
+            .as_object()
+            .filter(|m| !m.is_empty())
+            .map(|m| {
+                let drafts: Vec<_> = m
+                    .iter()
+                    .map(|(key, value)| crate::labelpicker::Draft {
+                        key: key.clone(),
+                        op: "=".into(),
+                        value: value.as_str().unwrap_or_default().to_string(),
+                    })
+                    .collect();
+                crate::labelpicker::text_of(&drafts)
+            })
+            .unwrap_or_default();
+        let pool = str_of(item, "pool");
+        let form = Self {
+            host_id: str_of(item, "host_id"),
+            address,
+            user: str_of(&method["Key"], "Username"),
+            pool: if pool.is_empty() {
+                "default".into()
+            } else {
+                pool
+            },
+            labels,
+            fingerprints,
+            sshoq: way == Way::Sshoq,
+            path: str_of(&auth, "Path"),
+            tls: tls.into(),
+            known_hosts,
+            ansible: item["engine"].as_str() == Some("Ansible"),
+            auth: auth_kind,
+            credential,
+            vars: crate::hostdefs::pairs_text(&builder["HostVars"]),
+            keep_connection: way == Way::Kept,
+            base: Some(item.clone()),
+            stored_auth,
+            host_key,
+        };
+        (form, way)
+    }
+
+    /// The host definition (catalog item of `source_id`); `runner_key`: the
+    /// path of the pool's key on the runners (`Auth::RunnerKey`);
+    /// `credential`: the one picked (`Auth::Credential`), whose
+    /// authentication is stored with it (api resolves it again at each task).
+    pub fn to_item(
+        &self,
+        source_id: &str,
+        runner_key: Option<&str>,
+        credential: Option<&Credential>,
+    ) -> Result<Value, String> {
         let host_id = self.host_id.trim();
         if host_id.is_empty() || host_id.contains(['/', ':']) {
             return Err("host id: required, without '/' or ':'".into());
@@ -224,17 +400,29 @@ impl SshHostForm {
         } else {
             format!("{address}:{port}")
         };
-        let user = self.user.trim();
-        if user.is_empty() {
-            return Err("user: the account the runner logs in as".into());
-        }
-        let mut auth = json!({
-            "AuthMethod": { "Key": {
-                "Username": user,
-                "Key": { "SecRef": key_path, "Provider": "files" },
-            } },
-        });
-        let method = if self.sshoq {
+        let base = self.base.clone().unwrap_or_else(|| json!({}));
+        let method = match self.auth {
+            _ if self.keep_connection => Value::Null,
+            Auth::Stored => self
+                .stored_auth
+                .clone()
+                .ok_or("authentication: pick a method")?,
+            Auth::RunnerKey => {
+                let user = self.user.trim();
+                if user.is_empty() {
+                    return Err("user: the account the runner logs in as".into());
+                }
+                let path = runner_key.ok_or("no runner of this pool has published its key")?;
+                json!({ "Key": { "Username": user, "Key": { "SecRef": path, "Provider": "files" } } })
+            }
+            Auth::Credential => credential
+                .ok_or("credential: pick one (or create it)")?
+                .auth_method(self.sshoq)?,
+        };
+        let mut auth = json!({ "AuthMethod": method });
+        let method = if self.keep_connection {
+            base["builder"]["Connection"].clone()
+        } else if self.sshoq {
             let path = self.path.trim();
             if !path.is_empty() {
                 if !path.starts_with('/') {
@@ -262,31 +450,65 @@ impl SshHostForm {
             }
             if !fingerprints.is_empty() {
                 auth["HostKey"] = json!({ "Fingerprints": fingerprints });
+            } else if let Some(host_key) = &self.host_key {
+                auth["HostKey"] = host_key.clone();
             }
             json!({ "Ssh2": auth })
         };
-        let labels = parse_pairs(&self.labels)?;
-        let own: BTreeMap<String, String> = labels
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
-            .collect();
-        crate::labels::check_user_labels(&own)?;
-        let mut item = json!({
-            "type": "hostdef",
-            "source_id": source_id,
-            "host_id": host_id,
-            "builder": {
-                "Id": host_id,
-                "Endpoint": endpoint,
-                "Connection": method,
-            },
-            "labels": labels,
+        let labels = crate::selectorinput::labels_of_text(&self.labels)?;
+        let stored_vars = &base["builder"]["HostVars"];
+        let vars = if self.base.is_some() && self.vars == crate::hostdefs::pairs_text(stored_vars) {
+            stored_vars.clone()
+        } else {
+            let vars =
+                crate::config::parse_pairs(&self.vars).map_err(|e| format!("host vars: {e}"))?;
+            if vars.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(vars)
+            }
+        };
+        let mut item = base.clone();
+        let mut builder = base["builder"].clone();
+        if !builder.is_object() {
+            builder = json!({});
+        }
+        builder["Id"] = json!(host_id);
+        builder["Endpoint"] = json!(if self.keep_connection {
+            address.to_string()
+        } else {
+            endpoint
         });
+        builder["Connection"] = method;
+        match (vars.is_null(), builder.as_object_mut()) {
+            (true, Some(map)) => {
+                map.remove("HostVars");
+            }
+            _ => builder["HostVars"] = vars,
+        }
+        if !item.is_object() {
+            item = json!({});
+        }
+        item["type"] = json!("hostdef");
+        item["source_id"] = json!(source_id);
+        item["host_id"] = json!(host_id);
+        item["builder"] = builder;
+        item["labels"] = json!(labels);
+        if let Some(map) = item.as_object_mut() {
+            map.remove("pool");
+            map.remove("engine");
+            map.remove("credential");
+        }
         if !self.pool.is_empty() && self.pool != "default" {
             item["pool"] = json!(self.pool);
         }
         if self.ansible && !self.sshoq {
             item["engine"] = json!("Ansible");
+        }
+        if let (Auth::Credential, Some(credential), false) =
+            (self.auth, credential, self.keep_connection)
+        {
+            item["credential"] = json!(credential.reference());
         }
         Ok(item)
     }
@@ -308,31 +530,108 @@ pub(crate) fn snippet(text: String) -> impl IntoView {
     }
 }
 
-/// The dialog's two ways (tabs).
+/// The dialog's first choice: how the host is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
     Ssh,
     Sshoq,
     Regops,
+    /// Editing a definition whose connection is neither SSH nor SSHOQ
+    /// (localhost, none): kept as is.
+    Kept,
 }
 
-/// "Add a host" (D25), opened from the Hosts page.
+impl Way {
+    const ALL: [Way; 3] = [Way::Ssh, Way::Sshoq, Way::Regops];
+
+    fn title(self) -> &'static str {
+        match self {
+            Way::Ssh => "SSH",
+            Way::Sshoq => "SSHOQ",
+            Way::Regops => "Regops agent",
+            Way::Kept => "As defined",
+        }
+    }
+}
+
+/// "Add a host" (D25), opened from the Hosts page: what is common first
+/// (engine, runner pool, labels), then the connection type and the fields
+/// that type needs, step by step. With `edit`, the same dialog edits a
+/// host definition (or adds one of that host in another source).
 #[component]
-pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
+pub fn AddHostDialog(
+    on_close: Callback<()>,
+    #[prop(optional)] edit: Option<HostTarget>,
+    #[prop(optional)] on_saved: Option<Callback<()>>,
+) -> impl IntoView {
     let session = expect_context::<Session>();
-    let way = RwSignal::new(Way::Ssh);
+    let (initial, initial_way) = match &edit {
+        Some(HostTarget {
+            source_id: _,
+            host_id: _,
+            item: Some(item),
+        }) => SshHostForm::from_item(item),
+        Some(HostTarget {
+            source_id: _,
+            host_id,
+            item: None,
+        }) => (
+            SshHostForm {
+                host_id: host_id.clone(),
+                pool: "default".into(),
+                ..Default::default()
+            },
+            Way::Ssh,
+        ),
+        None => (
+            SshHostForm {
+                pool: "default".into(),
+                ..Default::default()
+            },
+            Way::Ssh,
+        ),
+    };
+    let editing = edit.is_some();
+    let fixed_source = StoredValue::new(edit.as_ref().map(|t| t.source_id.clone()));
+    let title = match &edit {
+        Some(HostTarget {
+            source_id,
+            host_id,
+            item: Some(_),
+        }) => format!("Edit {host_id} (source {source_id})"),
+        Some(HostTarget {
+            source_id,
+            host_id,
+            item: None,
+        }) => format!("Define {host_id} in source {source_id}"),
+        None => "Add a host".to_string(),
+    };
+    let kept_connection = (initial_way == Way::Kept).then(|| {
+        let connection = initial
+            .base
+            .as_ref()
+            .map(|b| b["builder"]["Connection"].clone())
+            .unwrap_or_default();
+        let name = match connection
+            .as_object()
+            .and_then(|m| m.keys().next().cloned())
+        {
+            Some(kind) => kind,
+            None => "No connection".to_string(),
+        };
+        (name, connection)
+    });
+    let way = RwSignal::new(initial_way);
     let instances = RwSignal::new(Vec::<InstanceView>::new());
     let sources = RwSignal::new(Vec::<Entry>::new());
     let error = RwSignal::new(None::<String>);
     let message = RwSignal::new(None::<(bool, String)>);
     let setting_url = RwSignal::new(String::new());
-    let reload = move || {
-        load_instances(session, instances, error);
-        load_catalog_with(session, "source", sources, error);
-    };
-    reload();
+    load_instances(session, instances, error);
+    load_catalog_with(session, "source", sources, error);
     // instances publish their status every 30 s (the first one may be lost
-    // on a brand-new broker): follow them while the dialog is open
+    // on a brand-new broker): follow them while the dialog is open, so a
+    // runner or agent gateway started meanwhile shows up by itself
     spawn_scoped(async move {
         loop {
             sleep_ms(10_000).await;
@@ -348,6 +647,16 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
                 serde_json::from_str(&response.into_inner().settings_json).unwrap_or_default();
             let _ = setting_url.try_set(str_of(&values, "agent_gateway_url"));
         }
+    });
+    // the known hosts' labels, suggested in the labels field
+    let feeds = expect_context::<crate::feeds::Feeds>();
+    let known_labels = Signal::derive(move || {
+        feeds.hosts.with(|hosts| {
+            hosts
+                .values()
+                .map(|h| (h.host_id.clone(), crate::pages::labels_of(h, None)))
+                .collect::<Vec<_>>()
+        })
     });
 
     let pools = Memo::new(move |_| instances.with(|i| runner_keys(i)));
@@ -366,75 +675,101 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
         })
     });
 
-    // ---- SSH hosts
-    let ssh = RwSignal::new(SshHostForm {
-        pool: "default".into(),
-        ..Default::default()
+    let form = RwSignal::new(initial);
+    let pool_names = Memo::new(move |_| -> Vec<String> {
+        pools
+            .get()
+            .into_iter()
+            .filter(|(_, keys)| !keys.is_empty())
+            .map(|(pool, _)| pool)
+            .collect()
     });
-    let created = RwSignal::new(None::<String>);
-    let ensure_source = move || async move {
-        let editable = sources.with_untracked(|s| {
-            s.iter()
-                .find(|e| str_of(&e.item, "kind") != "git")
-                .map(|e| str_of(&e.item, "source_id"))
-        });
-        match editable {
-            Some(source_id) => Ok(source_id),
-            None => {
-                let item = json!({ "type": "source", "source_id": "ui", "kind": "frontend" });
-                upsert_item(session, item).await?;
-                // recorder applies commands concurrently: a host sent now
-                // could arrive before its source and be refused
-                for _ in 0..20 {
-                    sleep_ms(500).await;
-                    let request = api::ListCatalogRequest {
-                        source_id: "ui".into(),
-                        r#type: "source".into(),
-                    };
-                    let listed = client()
-                        .list_catalog(authed(request, &session.token()))
-                        .await
-                        .is_ok_and(|r| !r.into_inner().items.is_empty());
-                    if listed {
-                        load_catalog_with(session, "source", sources, error);
-                        return Ok("ui".to_string());
-                    }
-                }
-                Err(tonic::Status::unavailable(
-                    "source “ui” not created yet: try again in a moment",
-                ))
-            }
+    // the pool shown is the pool used: the first one when `default` has no
+    // runner
+    Effect::new(move |_| {
+        let names = pool_names.get();
+        if !editing && !names.is_empty() && form.with_untracked(|f| !names.contains(&f.pool)) {
+            form.update(|f| f.pool = names[0].clone());
         }
-    };
-    let add_ssh = move || {
-        let mut form = ssh.get_untracked();
-        form.sshoq = way.get_untracked() == Way::Sshoq;
-        let key_path = pools.with_untracked(|p| {
-            p.get(&form.pool)
-                .and_then(|keys| keys.first())
-                .map(|k| k.path.clone())
+    });
+    let pool_keys = Memo::new(move |_| {
+        let pool = form.with(|f| f.pool.clone());
+        pools.with(|p| p.get(&pool).cloned().unwrap_or_default())
+    });
+    let labels = Memo::new(move |_| form.with(|f| crate::selectorinput::labels_of_text(&f.labels)));
+    // D61: the catalog's credentials, the one picked, the inline editor
+    let credential_entries = RwSignal::new(Vec::<Entry>::new());
+    load_catalog_with(session, "credential", credential_entries, error);
+    let credentials = Memo::new(move |_| credential_entries.with(|c| credentials_of(c)));
+    let picked = Memo::new(move |_| {
+        let reference = form.with(|f| f.credential.clone());
+        credentials.with(|list| list.iter().find(|c| c.reference() == reference).cloned())
+    });
+    let creating = RwSignal::new(false);
+    // a stored key that is the pool's own key reads as "Runners' key"
+    Effect::new(move |_| {
+        let paths: Vec<String> = pool_keys.with(|k| k.iter().map(|k| k.path.clone()).collect());
+        let runner_key = form.with_untracked(|f| {
+            f.auth == Auth::Stored
+                && f.stored_auth.as_ref().is_some_and(|m| {
+                    m["Key"]["Key"]["Provider"].as_str() == Some("files")
+                        && m["Key"]["Key"]["SecRef"]
+                            .as_str()
+                            .is_some_and(|p| paths.iter().any(|k| k == p))
+                })
         });
-        let Some(key_path) = key_path else {
-            message.set(Some((
-                false,
-                format!("no runner of pool {} has an SSH key", form.pool),
-            )));
+        if runner_key {
+            form.update(|f| f.auth = Auth::RunnerKey);
+        }
+    });
+    Effect::new(move |_| {
+        let has_key = !pool_keys.with(Vec::is_empty);
+        if !has_key && form.with_untracked(|f| f.auth == Auth::RunnerKey) {
+            form.update(|f| f.auth = Auth::Credential);
+        }
+    });
+
+    // ---- SSH / SSHOQ hosts
+    let created = RwSignal::new(None::<String>);
+    let add_ssh = move || {
+        let mut host = form.get_untracked();
+        host.sshoq = way.get_untracked() == Way::Sshoq;
+        host.keep_connection = way.get_untracked() == Way::Kept;
+        let key_path = pool_keys.with_untracked(|k| k.first().map(|k| k.path.clone()));
+        let credential = picked.get_untracked();
+        let fixed_source = fixed_source.get_value();
+        // checked before the source may be created
+        if let Err(e) = host.to_item(
+            fixed_source.as_deref().unwrap_or("ui"),
+            key_path.as_deref(),
+            credential.as_ref(),
+        ) {
+            message.set(Some((false, e)));
             return;
-        };
+        }
         spawn_local(async move {
-            let source_id = match ensure_source().await {
-                Ok(id) => id,
-                Err(status) => return report(message, session, Err(status)),
+            let source_id = match fixed_source {
+                Some(id) => id,
+                None => match editable_source(session, sources).await {
+                    Ok(id) => id,
+                    Err(status) => return report(message, session, Err(status)),
+                },
             };
-            match form.to_item(&source_id, &key_path) {
+            match host.to_item(&source_id, key_path.as_deref(), credential.as_ref()) {
                 Err(e) => {
                     let _ = message.try_set(Some((false, e)));
                 }
                 Ok(item) => {
                     let result = upsert_item(session, item).await;
+                    if result.is_ok() && editing {
+                        if let Some(saved) = on_saved {
+                            saved.run(());
+                        }
+                        return on_close.run(());
+                    }
                     if result.is_ok() {
-                        let _ = created.try_set(Some(form.host_id.trim().to_string()));
-                        let _ = ssh.try_update(|f| {
+                        let _ = created.try_set(Some(host.host_id.trim().to_string()));
+                        let _ = form.try_update(|f| {
                             f.host_id.clear();
                             f.address.clear();
                             f.fingerprints.clear();
@@ -445,34 +780,13 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
             }
         });
     };
-    let ssh_input = move |label: &'static str,
-                          get: fn(&SshHostForm) -> String,
-                          set: fn(&mut SshHostForm, String),
-                          hint: &'static str| {
-        view! {
-            <label>{label}
-                <input prop:value=move || get(&ssh.get()) placeholder=hint
-                    on:input=move |ev| { let v = event_target_value(&ev); ssh.update(|f| set(f, v)); } />
-            </label>
-        }
-    };
-
-    let pool_names = move || -> Vec<String> {
-        pools
-            .get()
-            .into_iter()
-            .filter(|(_, keys)| !keys.is_empty())
-            .map(|(pool, _)| pool)
-            .collect()
-    };
 
     // ---- regops hosts
-    let agent_id = RwSignal::new(String::new());
     let ttl_hours = RwSignal::new("24".to_string());
-    // (host id, token, expires at ms)
-    let token = RwSignal::new(None::<(String, String, i64)>);
+    // (host id, token, expires at ms, labels)
+    let token = RwSignal::new(None::<(String, String, i64, BTreeMap<String, String>)>);
     let issue = move || {
-        let host_id = agent_id.get_untracked().trim().to_lowercase();
+        let host_id = form.with_untracked(|f| f.host_id.trim().to_lowercase());
         if !valid_host_id(&host_id) {
             message.set(Some((false, "host id: a DNS name (letters, digits, '-', '.'); by default regops uses the machine's hostname".into())));
             return;
@@ -483,6 +797,10 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
                 "validity: a number of hours (1 to 168)".into(),
             )));
             return;
+        };
+        let own = match labels.get_untracked() {
+            Ok(own) => own,
+            Err(e) => return message.set(Some((false, e))),
         };
         spawn_local(async move {
             let request = api::IssueEnrollmentTokenRequest {
@@ -495,8 +813,12 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
             {
                 Ok(response) => {
                     let response = response.into_inner();
-                    let _ =
-                        token.try_set(Some((host_id, response.token, response.expires_at * 1000)));
+                    let _ = token.try_set(Some((
+                        host_id,
+                        response.token,
+                        response.expires_at * 1000,
+                        own,
+                    )));
                     let _ = message.try_set(None);
                 }
                 Err(status) => report(message, session, Err(status)),
@@ -505,133 +827,314 @@ pub fn AddHostDialog(on_close: Callback<()>) -> impl IntoView {
     };
     let ca_cert = move || endpoint.with(|e| e.as_ref().and_then(|e| e.ca_cert.clone()));
 
+    let input = move |label: &'static str,
+                      get: fn(&SshHostForm) -> String,
+                      set: fn(&mut SshHostForm, String),
+                      hint: &'static str| {
+        view! {
+            <label>{label}
+                <input prop:value=move || get(&form.get()) placeholder=hint
+                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| set(f, v)); } />
+            </label>
+        }
+    };
+    let regops = move || way.get() == Way::Regops;
+    let ansible = move || form.with(|f| f.ansible);
+
     view! {
         <div class="overlay" on:click=move |_| on_close.run(())>
         <div class="dialog wide add-host" on:click=|ev| ev.stop_propagation()>
         <div class="dialog-head">
-            <h2>"Add a host"</h2>
-            <div class="modes" role="tablist">
-                <button type="button" role="tab" class:active=move || way.get() == Way::Ssh
-                    on:click=move |_| way.set(Way::Ssh)>"Over SSH"</button>
-                <button type="button" role="tab" class:active=move || way.get() == Way::Sshoq
-                    on:click=move |_| way.set(Way::Sshoq)>"Over SSHOQ"</button>
-                <button type="button" role="tab" class:active=move || way.get() == Way::Regops
-                    on:click=move |_| way.set(Way::Regops)>"With Regops"</button>
+            <h2>{title}</h2>
+            <div class="head-actions">
+                {move || if regops() {
+                    view! {
+                        <button class="primary" disabled=move || endpoint.with(Option::is_none)
+                            title="Issue an enrollment token for this host id"
+                            on:click=move |_| issue()>"Issue a token"</button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <button class="primary" title=if editing { "Save the host definition" } else { "Create the host definition" }
+                            on:click=move |_| add_ssh()>{if editing { "Save" } else { "Add the host" }}</button>
+                    }.into_any()
+                }}
+                <button on:click=move |_| on_close.run(())>"Close"</button>
             </div>
         </div>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
+        {move || created.get().map(|host| view! {
+            <p class="notice">"Added: " <a href=format!("/hosts/{host}")>{host.clone()}</a></p>
+        })}
 
-        <Show when=move || way.get() != Way::Regops>
-            <h3>"Runners' key"</h3>
-            {move || {
-                let pools = pools.get();
-                if pools.values().all(Vec::is_empty) {
-                    return view! { <p class="muted">"No runner key yet."</p> }.into_any();
-                }
-                pools.into_iter().filter(|(_, keys)| !keys.is_empty()).map(|(pool, keys)| {
-                    let lines = keys.iter().map(|k| k.public_key.clone()).collect::<Vec<_>>().join("\n");
-                    let command = format!(
-                        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys <<'EOF'\n{lines}\nEOF\nchmod 600 ~/.ssh/authorized_keys"
-                    );
+        <div class="add-host-common">
+            <label title="The automation engine checking this host (built-in label engine)">"Engine"
+                <select disabled=regops
+                    title=move || if regops() { "regops follows the state file of its repository" } else { "" }
+                    on:change=move |ev| {
+                        let ansible = event_target_value(&ev) == "ansible";
+                        form.update(|f| f.ansible = ansible);
+                        // Ansible connects with its own SSH
+                        if ansible && way.get_untracked() == Way::Sshoq {
+                            way.set(Way::Ssh);
+                        }
+                    }>
+                    <option value="embedded" selected=move || !ansible()>"Regent"</option>
+                    <option value="ansible" selected=ansible>"Ansible"</option>
+                </select>
+            </label>
+            <label title="The runners reaching this host">"Runner pool"
+                <select disabled=move || regops() || (!editing && pool_names.with(Vec::is_empty))
+                    title=move || if regops() { "A regops host is not reached by runners" } else { "" }
+                    on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| f.pool = v); }>
+                    {move || {
+                        let mut names = pool_names.get();
+                        let current = form.with(|f| f.pool.clone());
+                        if editing && !names.contains(&current) {
+                            names.push(current);
+                        }
+                        if names.is_empty() {
+                            return view! { <option>"no runner yet"</option> }.into_any();
+                        }
+                        names.into_iter().map(|pool| {
+                            let selected = form.with_untracked(|f| f.pool == pool);
+                            view! { <option value=pool.clone() selected=selected>{pool.clone()}</option> }
+                        }).collect_view().into_any()
+                    }}
+                </select>
+            </label>
+            <div class="labels-field">
+                <span class="field-label">"Labels"</span>
+                <crate::selectorinput::SelectorInput labels=true
+                    selector=Signal::derive(move || form.with(|f| f.labels.clone()))
+                    set_selector=Callback::new(move |text: String| form.update(|f| f.labels = text))
+                    hosts=known_labels />
+            </div>
+        </div>
+
+        <section class="step">
+            <h3><span class="step-n">"1"</span>"Connection type"</h3>
+            <div class="choice-cards" role="radiogroup">
+                {Way::ALL.into_iter()
+                    .filter(|w| !(editing && *w == Way::Regops))
+                    .chain(kept_connection.is_some().then_some(Way::Kept))
+                    .map(|w| {
+                    let kept_name = kept_connection.as_ref().map(|(name, _)| name.clone());
+                    let unavailable = move || w == Way::Sshoq && ansible();
                     view! {
-                        <p class="muted small">{format!("Pool {pool}")}</p>
-                        {snippet(command)}
+                        <button type="button" role="radio" class="choice-card"
+                            class:active=move || way.get() == w
+                            aria-checked=move || (way.get() == w).to_string()
+                            disabled=unavailable
+                            title=move || if unavailable() { "Ansible connects over SSH" } else { "" }
+                            on:click=move |_| {
+                                way.set(w);
+                                message.set(None);
+                                // a token credential is for SSHOQ hosts
+                                if w != Way::Sshoq && picked.with_untracked(|c| c.as_ref().is_some_and(|c| !c.fits(false))) {
+                                    form.update(|f| f.credential.clear());
+                                }
+                            }>
+                            <b>{if w == Way::Kept { kept_name.unwrap_or_default() } else { w.title().to_string() }}</b>
+                        </button>
                     }
-                }).collect_view().into_any()
-            }}
-            <h3>"Host"</h3>
-            <div class="form">
-                {ssh_input("Host id", |f| f.host_id.clone(), |f, v| f.host_id = v, "web-01")}
-                <label>"Address"
-                    <input prop:value=move || ssh.get().address
-                        placeholder=move || if way.get() == Way::Sshoq { "web-01.example.com (:443)" } else { "10.0.0.5 (:22)" }
-                        on:input=move |ev| { let v = event_target_value(&ev); ssh.update(|f| f.address = v); } />
+                }).collect_view()}
+            </div>
+        </section>
+
+        <section class="step">
+            <h3><span class="step-n">"2"</span>"Host"</h3>
+            <div class="step-fields">
+                <label>"Host id"
+                    <input prop:value=move || form.get().host_id placeholder="web-01" disabled=editing
+                        on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| f.host_id = v); } />
                 </label>
-                {ssh_input("User", |f| f.user.clone(), |f, v| f.user = v, "ops")}
-                <label>"Runner pool"
-                    <select on:change=move |ev| { let v = event_target_value(&ev); ssh.update(|f| f.pool = v); }>
-                        <For each=pool_names key=|p| p.clone() let:pool>
-                            {
-                                let (value, text) = (pool.clone(), pool.clone());
-                                view! { <option value=value selected=move || ssh.with(|f| f.pool == pool)>{text}</option> }
-                            }
-                        </For>
-                    </select>
-                </label>
-                {ssh_input("Labels", |f| f.labels.clone(), |f, v| f.labels = v, "env=prod, role=web")}
-                <Show when=move || way.get() == Way::Ssh>
-                    <label title="The automation engine checking this host (built-in label engine); Ansible hosts are run by the Ansible runners (pool ansible unless another is picked)">"Engine"
-                        <select on:change=move |ev| { let v = event_target_value(&ev); ssh.update(|f| f.ansible = v == "ansible"); }>
-                            <option value="embedded" selected=move || ssh.with(|f| !f.ansible)>"Regent"</option>
-                            <option value="ansible" selected=move || ssh.with(|f| f.ansible)>"Ansible"</option>
-                        </select>
+                <Show when=move || !regops()>
+                    <label>"Address"
+                        <input prop:value=move || form.get().address
+                            placeholder=move || match way.get() { Way::Sshoq => "web-01.example.com (:443)", Way::Kept => "localhost", _ => "10.0.0.5 (:22)" }
+                            on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| f.address = v); } />
                     </label>
                 </Show>
+                <Show when=move || !regops()>
+                    {input("Host vars (optional)", |f| f.vars.clone(), |f, v| f.vars = v, "key=value, ...")}
+                </Show>
                 <Show when=move || way.get() == Way::Ssh>
-                    {ssh_input("Host key fingerprints", |f| f.fingerprints.clone(), |f, v| f.fingerprints = v, "SHA256:…")}
+                    <label title="Without fingerprints, any host key is accepted (refused by runners from security level 2)">"Host key fingerprints (optional)"
+                        <input prop:value=move || form.get().fingerprints placeholder="SHA256:…, from ssh-keygen -lf"
+                            on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| f.fingerprints = v); } />
+                    </label>
                 </Show>
                 <Show when=move || way.get() == Way::Sshoq>
-                    {ssh_input("URL path", |f| f.path.clone(), |f, v| f.path = v, "/sshoq-server")}
+                    {input("URL path (optional)", |f| f.path.clone(), |f, v| f.path = v, "/sshoq-server")}
                     <label>"Server certificate"
-                        <select on:change=move |ev| { let v = event_target_value(&ev); ssh.update(|f| f.tls = v); }>
-                            <option value="system" selected=move || ssh.with(|f| f.tls.is_empty() || f.tls == "system")>"System CAs"</option>
-                            <option value="known_hosts" selected=move || ssh.with(|f| f.tls == "known_hosts")>"known_hosts file"</option>
-                            <option value="insecure" selected=move || ssh.with(|f| f.tls == "insecure")>"Not verified"</option>
+                        <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| f.tls = v); }>
+                            <option value="system" selected=move || form.with(|f| f.tls.is_empty() || f.tls == "system")>"Checked against the system CAs"</option>
+                            <option value="known_hosts" selected=move || form.with(|f| f.tls == "known_hosts")>"Pinned in a known_hosts file"</option>
+                            <option value="insecure" selected=move || form.with(|f| f.tls == "insecure")>"Not verified"</option>
                         </select>
                     </label>
-                    <Show when=move || ssh.with(|f| f.tls == "known_hosts")>
-                        {ssh_input("known_hosts file", |f| f.known_hosts.clone(), |f, v| f.known_hosts = v, "/etc/regency/sshoq_known_hosts")}
+                    <Show when=move || form.with(|f| f.tls == "known_hosts")>
+                        {input("known_hosts file (on the runners)", |f| f.known_hosts.clone(), |f, v| f.known_hosts = v, "/etc/regency/sshoq_known_hosts")}
                     </Show>
                 </Show>
-                <div class="toolbar">
-                    <button class="primary" disabled=move || pools.with(|p| p.values().all(Vec::is_empty))
-                        on:click=move |_| add_ssh()>"Add the host"</button>
-                </div>
+                {move || (way.get() == Way::Ssh).then(|| form.with(|f| f.host_key.clone())).flatten().map(|key| view! {
+                    <p class="muted small">"Stored host key " <code>{key.to_string()}</code> " (kept unless fingerprints are given)"</p>
+                })}
+                {kept_connection.clone().map(|(_, connection)| view! {
+                    <Show when=move || way.get() == Way::Kept>
+                        <p class="muted small">"Connection kept as defined: " <code>{connection.to_string()}</code></p>
+                    </Show>
+                })}
+                <Show when=regops>
+                    <p>
+                        {move || match endpoint.get() {
+                            None => view! { <span class="muted">"No agent gateway yet."</span> }.into_any(),
+                            Some(_) => view! { <span>"regops reports to the agent gateway at " <code>{move || url.get()}</code>"."</span> }.into_any(),
+                        }}
+                        " Install regops on the host: "
+                        <a href="https://github.com/regent-project/regops/releases" target="_blank">"regops releases"</a>
+                    </p>
+                </Show>
             </div>
-            {move || created.get().map(|host| view! {
-                <p class="notice">"Added: " <a href=format!("/hosts/{host}")>{host.clone()}</a></p>
-            })}
+        </section>
+
+        <Show when=move || matches!(way.get(), Way::Ssh | Way::Sshoq)>
+            <section class="step">
+                <h3><span class="step-n">"3"</span>"Authentication"</h3>
+                <div class="step-fields">
+                    <label>"Method"
+                        <select on:change=move |ev| {
+                            let auth = match event_target_value(&ev).as_str() {
+                                "credential" => Auth::Credential,
+                                "stored" => Auth::Stored,
+                                _ => Auth::RunnerKey,
+                            };
+                            form.update(|f| f.auth = auth);
+                        }>
+                            <Show when=move || form.with(|f| f.stored_auth.is_some())>
+                                <option value="stored" selected=move || form.with(|f| f.auth == Auth::Stored)>"As stored"</option>
+                            </Show>
+                            <option value="runner_key" disabled=move || pool_keys.with(Vec::is_empty)
+                                selected=move || form.with(|f| f.auth == Auth::RunnerKey)>
+                                {move || if pool_keys.with(Vec::is_empty) { "Runners' key (none published)" } else { "Runners' key" }}
+                            </option>
+                            <option value="credential" selected=move || form.with(|f| f.auth == Auth::Credential)>"Credential"</option>
+                        </select>
+                    </label>
+                    <Show when=move || form.with(|f| f.auth == Auth::RunnerKey)>
+                        {input("User", |f| f.user.clone(), |f, v| f.user = v, "ops")}
+                    </Show>
+                    <Show when=move || form.with(|f| f.auth == Auth::Credential)>
+                        <label title="Credentials are managed on Administration → Secrets">"Credential"
+                            <select on:change=move |ev| {
+                                let v = event_target_value(&ev);
+                                if v == "+new" {
+                                    creating.set(true);
+                                } else {
+                                    creating.set(false);
+                                    form.update(|f| f.credential = v);
+                                }
+                            }>
+                                <option value="" selected=move || picked.with(Option::is_none) && !creating.get()>"— pick one —"</option>
+                                {move || {
+                                    let sshoq = way.get() == Way::Sshoq;
+                                    credentials.get().into_iter().filter(|c| c.fits(sshoq)).map(|c| {
+                                        let reference = c.reference();
+                                        let text = if c.username.is_empty() {
+                                            format!("{} ({})", c.name, crate::credentials::kind_title(&c.kind))
+                                        } else {
+                                            format!("{} ({}, {})", c.name, crate::credentials::kind_title(&c.kind), c.username)
+                                        };
+                                        let current = reference.clone();
+                                        view! { <option value=reference selected=move || !creating.get() && form.with(|f| f.credential == current)>{text}</option> }
+                                    }).collect_view()
+                                }}
+                                <option value="+new" selected=move || creating.get()>"+ New credential…"</option>
+                            </select>
+                        </label>
+                    </Show>
+                </div>
+                {move || match form.with(|f| f.auth) {
+                    Auth::Stored => view! {
+                        <p class="muted small">{form.with(|f| f.stored_auth.as_ref().map(auth_summary).unwrap_or_default())}</p>
+                    }.into_any(),
+                    Auth::RunnerKey => {
+                        let keys = pool_keys.get();
+                        let lines = keys.iter().map(|k| k.public_key.clone()).collect::<Vec<_>>().join("\n");
+                        let command = format!(
+                            "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys <<'EOF'\n{lines}\nEOF\nchmod 600 ~/.ssh/authorized_keys"
+                        );
+                        let pool = form.with(|f| f.pool.clone());
+                        view! {
+                            <p class="muted small">{move || {
+                                let user = form.with(|f| f.user.trim().to_string());
+                                let user = if user.is_empty() { "that user".to_string() } else { user };
+                                format!("Run this on the host as {user} to authorize the key of pool {pool}:")
+                            }}</p>
+                            {snippet(command)}
+                        }.into_any()
+                    }
+                    Auth::Credential if creating.get() => {
+                        let sshoq = way.get() == Way::Sshoq;
+                        view! {
+                            <CredentialEditor initial=CredentialForm::default()
+                                kinds=Signal::derive(move || {
+                                    crate::credentials::KINDS.iter().map(|(id, _)| *id)
+                                        .filter(|id| sshoq || *id != "token").collect()
+                                })
+                                on_saved=Callback::new(move |reference: String| {
+                                    load_catalog_with(session, "credential", credential_entries, error);
+                                    form.update(|f| f.credential = reference);
+                                    creating.set(false);
+                                })
+                                on_cancel=Callback::new(move |()| creating.set(false)) />
+                        }.into_any()
+                    }
+                    Auth::Credential => match picked.get() {
+                        None => view! { <p class="muted small">"Pick a credential, or create one."</p> }.into_any(),
+                        Some(c) => view! {
+                            <p class="muted small">
+                                {format!("{} · ", crate::credentials::kind_title(&c.kind))}
+                                {(!c.username.is_empty()).then(|| format!("user {} · ", c.username))}
+                                "secret " <code>{c.secret_text()}</code>
+                                ". Hosts follow later edits of the credential."
+                            </p>
+                        }.into_any(),
+                    },
+                }}
+            </section>
         </Show>
 
-        <Show when=move || way.get() == Way::Regops>
-            {move || match endpoint.get() {
-                None => view! { <p class="muted">"No agent gateway yet."</p> }.into_any(),
-                Some(_) => view! { <p>"Agent gateway: " <code>{move || url.get()}</code></p> }.into_any(),
-            }}
-            <p>"Install: " <a href="https://github.com/regent-project/regops/releases" target="_blank">"regops releases"</a></p>
-            <h3>"Enrollment token"</h3>
-            <div class="form">
-                <label>"Host id"
-                    <input placeholder="web-01" prop:value=move || agent_id.get() on:input=move |ev| agent_id.set(event_target_value(&ev)) />
-                </label>
-                <label>"Validity (hours)"
-                    <input type="number" min="1" max="168" prop:value=move || ttl_hours.get() on:input=move |ev| ttl_hours.set(event_target_value(&ev)) />
-                </label>
-                <div class="toolbar">
-                    <button class="primary" disabled=move || endpoint.with(Option::is_none) on:click=move |_| issue()>"Issue a token"</button>
+        <Show when=regops>
+            <section class="step">
+                <h3><span class="step-n">"3"</span>"Enrollment"</h3>
+                <div class="step-fields">
+                    <label title="regops must enroll within this time">"Token validity (hours)"
+                        <input type="number" min="1" max="168" prop:value=move || ttl_hours.get() on:input=move |ev| ttl_hours.set(event_target_value(&ev)) />
+                    </label>
                 </div>
-            </div>
-            {move || token.get().map(|(host_id, value, expires)| {
-                let commands = match ca_cert() {
-                    Some(ca) => regops_commands(&ca, &value),
-                    None => format!("# the agent gateway has no built-in CA: put the CA of its certificate in {CA_PATH}\necho '{value}' | sudo tee {TOKEN_PATH} >/dev/null\nsudo chgrp regops {TOKEN_PATH} && sudo chmod 0640 {TOKEN_PATH}\n"),
-                };
-                let config = regops_config(&url.get(), server_name.get().as_deref(), &host_id);
-                view! {
-                    <h3>{format!("On {host_id}")}</h3>
-                    <p class="muted small">{format!("Token valid until {}", format_ms(expires))}</p>
-                    {snippet(commands)}
-                    <h3>"/etc/regops/config.toml"</h3>
-                    {snippet(config)}
-                    {snippet("sudo systemctl restart regops".to_string())}
-                }
-            })}
+                {move || match token.get() {
+                    None => view! { <p class="muted small">"Issue a token (top right) to get the commands to run on the host."</p> }.into_any(),
+                    Some((host_id, value, expires, own)) => {
+                        let commands = match ca_cert() {
+                            Some(ca) => regops_commands(&ca, &value),
+                            None => format!("# the agent gateway has no built-in CA: put the CA of its certificate in {CA_PATH}\necho '{value}' | sudo tee {TOKEN_PATH} >/dev/null\nsudo chgrp regops {TOKEN_PATH} && sudo chmod 0640 {TOKEN_PATH}\n"),
+                        };
+                        let config = regops_config(&url.get(), server_name.get().as_deref(), &host_id, &own);
+                        view! {
+                            <h3>{format!("On {host_id}")}</h3>
+                            <p class="muted small">{format!("Token valid until {}", format_ms(expires))}</p>
+                            {snippet(commands)}
+                            <h3>"/etc/regops/config.toml"</h3>
+                            {snippet(config)}
+                            {snippet("sudo systemctl restart regops".to_string())}
+                        }.into_any()
+                    }
+                }}
+            </section>
         </Show>
-        <div class="actions">
-            <button on:click=move |_| reload()>"Refresh"</button>
-            <button on:click=move |_| on_close.run(())>"Close"</button>
-        </div>
         </div>
         </div>
     }
@@ -703,11 +1206,13 @@ mod tests {
 
     #[test]
     fn regops_snippets() {
-        let config = regops_config("https://10.0.0.9:8443", Some("regency"), "web-01");
+        let labels = BTreeMap::from([("env".to_string(), "prod".to_string())]);
+        let config = regops_config("https://10.0.0.9:8443", Some("regency"), "web-01", &labels);
+        assert!(config.contains("labels = { env = \"prod\" }\n"));
         assert!(config.contains("Reporting = \"Regency\"\n\n[Regency]\n"));
         assert!(config.contains("server_name = \"regency\""));
         assert!(config.contains("tls_mode = \"BuiltInCa\""));
-        assert!(!regops_config("https://a:1", None, "h").contains("server_name"));
+        assert!(!regops_config("https://a:1", None, "h", &BTreeMap::new()).contains("server_name"));
         let commands = regops_commands(
             "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n",
             "tok",
@@ -729,12 +1234,12 @@ mod tests {
             address: "10.0.0.5".into(),
             user: "ops".into(),
             pool: "dmz".into(),
-            labels: "env=prod".into(),
+            labels: r#"{env="prod"}"#.into(),
             fingerprints: "SHA256:abc".into(),
             ..Default::default()
         };
         let item = form
-            .to_item("ui", "/var/lib/regency/secrets/runner-ssh-key")
+            .to_item("ui", Some("/var/lib/regency/secrets/runner-ssh-key"), None)
             .unwrap();
         assert_eq!(item["builder"]["Endpoint"], "10.0.0.5:22");
         let ssh = &item["builder"]["Connection"]["Ssh2"];
@@ -749,7 +1254,7 @@ mod tests {
             ansible: true,
             ..form.clone()
         }
-        .to_item("ui", "/k")
+        .to_item("ui", Some("/k"), None)
         .unwrap();
         assert_eq!(ansible["engine"], "Ansible");
         let plain = SshHostForm {
@@ -758,7 +1263,7 @@ mod tests {
             address: "h:2222".into(),
             ..form.clone()
         }
-        .to_item("ui", "/k")
+        .to_item("ui", Some("/k"), None)
         .unwrap();
         assert_eq!(plain["builder"]["Endpoint"], "h:2222");
         assert!(
@@ -772,7 +1277,7 @@ mod tests {
                 address: "fe80::1".into(),
                 ..form.clone()
             }
-            .to_item("ui", "/k")
+            .to_item("ui", Some("/k"), None)
             .unwrap()["builder"]["Endpoint"],
             "[fe80::1]:22"
         );
@@ -781,7 +1286,7 @@ mod tests {
                 fingerprints: "MD5:x".into(),
                 ..form.clone()
             }
-            .to_item("ui", "/k")
+            .to_item("ui", Some("/k"), None)
             .is_err()
         );
         assert!(
@@ -789,9 +1294,54 @@ mod tests {
                 user: String::new(),
                 ..form
             }
-            .to_item("ui", "/k")
+            .to_item("ui", Some("/k"), None)
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_host_names_its_credential() {
+        let credential = |kind: &str| Credential {
+            doc_id: String::new(),
+            source_id: "ui".into(),
+            name: "ops".into(),
+            kind: kind.into(),
+            username: "ops".into(),
+            secret: json!({ "SecRef": "/etc/regency/keys/ops" }),
+            description: String::new(),
+        };
+        let form = SshHostForm {
+            host_id: "web-01".into(),
+            address: "10.0.0.5".into(),
+            auth: Auth::Credential,
+            credential: "ui/ops".into(),
+            ..Default::default()
+        };
+        let key = credential("ssh_key");
+        let item = form.to_item("ui", None, Some(&key)).unwrap();
+        assert_eq!(item["credential"], "ui/ops");
+        assert_eq!(
+            item["builder"]["Connection"]["Ssh2"]["AuthMethod"],
+            json!({ "Key": { "Username": "ops", "Key": { "SecRef": "/etc/regency/keys/ops" } } })
+        );
+        assert!(form.to_item("ui", None, None).is_err(), "none picked");
+        let token = credential("token");
+        assert!(form.to_item("ui", None, Some(&token)).is_err());
+        let sshoq = SshHostForm {
+            sshoq: true,
+            ..form.clone()
+        }
+        .to_item("ui", None, Some(&token))
+        .unwrap();
+        assert!(sshoq["builder"]["Connection"]["Sshoq"]["AuthMethod"]["BearerToken"].is_object());
+        let runner_key = SshHostForm {
+            auth: Auth::RunnerKey,
+            user: "ops".into(),
+            ..form
+        }
+        .to_item("ui", Some("/k"), Some(&key))
+        .unwrap();
+        assert!(runner_key.get("credential").is_none());
     }
 
     #[test]
@@ -805,7 +1355,7 @@ mod tests {
             sshoq: true,
             ..Default::default()
         };
-        let item = form.to_item("ui", "/k").unwrap();
+        let item = form.to_item("ui", Some("/k"), None).unwrap();
         assert_eq!(item["builder"]["Endpoint"], "web-01.example.com:443");
         let method = &item["builder"]["Connection"];
         assert!(method.get("Ssh2").is_none());
@@ -820,7 +1370,7 @@ mod tests {
             known_hosts: "/etc/regency/kh".into(),
             ..form.clone()
         }
-        .to_item("ui", "/k")
+        .to_item("ui", Some("/k"), None)
         .unwrap();
         let sshoq = &pinned["builder"]["Connection"]["Sshoq"];
         assert_eq!(sshoq["Path"], "/ssh3");
@@ -832,7 +1382,7 @@ mod tests {
             tls: "insecure".into(),
             ..form.clone()
         }
-        .to_item("ui", "/k")
+        .to_item("ui", Some("/k"), None)
         .unwrap();
         assert_eq!(
             insecure["builder"]["Connection"]["Sshoq"]["TlsConfig"],
@@ -843,7 +1393,7 @@ mod tests {
                 tls: "known_hosts".into(),
                 ..form.clone()
             }
-            .to_item("ui", "/k")
+            .to_item("ui", Some("/k"), None)
             .is_err()
         );
         assert!(
@@ -851,8 +1401,64 @@ mod tests {
                 path: "ssh3".into(),
                 ..form
             }
-            .to_item("ui", "/k")
+            .to_item("ui", Some("/k"), None)
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_edited_definition_keeps_what_the_form_does_not_show() {
+        let stored = json!({
+            "type": "hostdef", "source_id": "api", "host_id": "web-01", "revision": "r1",
+            "builder": {
+                "Id": "web-01", "Endpoint": "[fe80::1]:22",
+                "Connection": { "Ssh2": {
+                    "AuthMethod": { "Key": { "Username": "ops", "Key": { "SecRef": "/k", "Provider": "files" } } },
+                    "HostKey": { "KnownHostsFile": "/etc/ssh/known" },
+                } },
+                "HostVars": { "port": 8080 },
+                "HostLock": { "path": "/run/lock" },
+            },
+            "labels": { "env": "prod", "role": "web" },
+            "pool": "dmz",
+        });
+        let (form, way) = SshHostForm::from_item(&stored);
+        assert!(way == Way::Ssh);
+        assert_eq!(form.address, "fe80::1");
+        assert_eq!(form.auth, Auth::Stored);
+        assert_eq!(form.labels, r#"{env="prod", role="web"}"#);
+        assert_eq!(
+            auth_summary(form.stored_auth.as_ref().unwrap()),
+            "key /k (files) for user ops"
+        );
+        let item = form.to_item("api", None, None).unwrap();
+        assert_eq!(item["builder"], stored["builder"]);
+        assert_eq!(item["labels"], stored["labels"]);
+        assert_eq!(item["pool"], "dmz");
+
+        let mut changed = form.clone();
+        changed.vars = "a=b".into();
+        changed.pool = "default".into();
+        let item = changed.to_item("api", None, None).unwrap();
+        assert_eq!(item["builder"]["HostVars"], json!({ "a": "b" }));
+        assert!(item.get("pool").is_none());
+        assert_eq!(item["builder"]["HostLock"], stored["builder"]["HostLock"]);
+    }
+
+    #[test]
+    fn a_localhost_definition_keeps_its_connection() {
+        let stored = json!({
+            "type": "hostdef", "source_id": "dev", "host_id": "h1",
+            "builder": { "Id": "h1", "Endpoint": "localhost", "Connection": { "Localhost": "CurrentUser" } },
+            "labels": {},
+        });
+        let (form, way) = SshHostForm::from_item(&stored);
+        assert!(way == Way::Kept);
+        assert!(form.keep_connection);
+        let mut form = form;
+        form.labels = r#"{env="lab"}"#.into();
+        let item = form.to_item("dev", None, None).unwrap();
+        assert_eq!(item["builder"], stored["builder"]);
+        assert_eq!(item["labels"], json!({ "env": "lab" }));
     }
 }

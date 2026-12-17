@@ -353,7 +353,16 @@ impl Default for SecretsConfig {
 impl SecretsConfig {
     /// Build the SDK pool from these providers.
     pub fn pool(&self) -> Result<SecretProvidersPool, ConfigError> {
-        let mut providers: HashMap<&str, SecretProvider> = HashMap::new();
+        self.pool_with(Vec::new())
+    }
+
+    /// [`Self::pool`] plus `extra` providers (D62: declared centrally); a
+    /// local provider of the same name wins.
+    pub fn pool_with(
+        &self,
+        extra: Vec<SecretProvider>,
+    ) -> Result<SecretProvidersPool, ConfigError> {
+        let mut providers: HashMap<String, SecretProvider> = HashMap::new();
         for provider in &self.providers {
             let built = match provider.kind.as_str() {
                 "files" => SecretProvider::files(&provider.name),
@@ -365,7 +374,12 @@ impl SecretsConfig {
                     )));
                 }
             };
-            providers.insert(&provider.name, built);
+            providers.insert(provider.name.clone(), built);
+        }
+        for provider in extra {
+            providers
+                .entry(provider.name().to_string())
+                .or_insert(provider);
         }
         let default = providers
             .get(self.default.as_str())

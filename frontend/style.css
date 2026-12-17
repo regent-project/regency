@@ -1172,3 +1172,31 @@ td.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .trend-bar.good { background: var(--ok, #12b76a); }
 .trend-bar.bad { background: var(--danger, #f04438); }
 .trend-bar.none { background: var(--muted-line, #98a2b3); opacity: .5; }
+
+/* Hosts page: the label filter and "Add host" on one row */
+.filters .filter-row { flex-wrap: nowrap; }
+.filters .filter-row .filter-labels { flex: 1; min-width: 0; padding-top: 0; border-top: none; }
+.filter-state { display: flex; gap: .4rem; }
+
+/* Add a host: header actions, common fields, numbered steps */
+.dialog.add-host { gap: 1rem; }
+.dialog .head-actions { display: flex; gap: .5rem; margin-left: auto; }
+.dialog.add-host .dialog-head { position: sticky; top: -1.5rem; z-index: 2; background: var(--panel); margin: -1.5rem -1.5rem 0; padding: 1.5rem 1.5rem .7rem; border-bottom: 1px solid var(--line); }
+.add-host-common { display: grid; grid-template-columns: minmax(8rem, 10rem) minmax(8rem, 12rem) 1fr; gap: .8rem; align-items: start; }
+.add-host-common .labels-field { display: flex; flex-direction: column; gap: .4rem; min-width: 0; }
+.add-host-common .field-label { font-size: 14px; font-weight: 500; color: var(--fg); }
+.add-host-common select:disabled { opacity: .6; }
+.dialog .step { display: flex; flex-direction: column; gap: .6rem; padding-top: .8rem; border-top: 1px solid var(--line); }
+.dialog .step h3 { display: flex; align-items: center; gap: .5rem; margin: 0; }
+.step-n { display: inline-grid; place-items: center; width: 1.4rem; height: 1.4rem; border-radius: 50%; background: var(--primary); color: #fff; font-size: 12px; }
+.step-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); gap: .8rem; }
+.choice-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: .6rem; }
+.choice-card { display: flex; flex-direction: column; align-items: flex-start; gap: .25rem; text-align: left; padding: .6rem .8rem; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; white-space: normal; }
+.choice-card.active { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary) inset; }
+.choice-card:disabled { opacity: .5; cursor: not-allowed; }
+
+/* D61: credentials (Secrets page, Add host) */
+.credential-editor { display: flex; flex-direction: column; gap: .6rem; padding: .8rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); margin: .4rem 0; }
+.credential-editor label { display: flex; flex-direction: column; gap: .4rem; font-size: 14px; font-weight: 500; color: var(--fg); }
+.credential-editor label input, .credential-editor label select { font-weight: 400; }
+.card .toolbar h2 { margin: 0; }

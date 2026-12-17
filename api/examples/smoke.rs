@@ -63,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
             engine: regent_sdk::engine::EngineKind::Embedded,
             groups: Vec::new(),
             collected_sources: Vec::new(),
+            credential: None,
         }),
         CatalogBody::DesiredState(DesiredStateDef {
             source_id: "smoke".into(),

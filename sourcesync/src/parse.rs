@@ -213,6 +213,7 @@ fn parse_hosts(source_id: &str, text: &str) -> Result<Vec<HostDef>, String> {
             engine: host_engine.or(engine).unwrap_or(EngineKind::Embedded),
             groups: Vec::new(),
             collected_sources: Vec::new(),
+            credential: None,
         });
     }
     Ok(defs)

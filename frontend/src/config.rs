@@ -230,6 +230,58 @@ pub(crate) async fn delete_item(
         .map(|_| "deletion accepted".to_string())
 }
 
+/// Waits (10 s at most) until recorder has written `doc_id` (of `kind`, in
+/// `source_id`): commands are applied concurrently, so an item naming it
+/// sent before could be refused.
+pub(crate) async fn wait_for_item(
+    session: Session,
+    kind: &str,
+    source_id: &str,
+    doc_id: &str,
+) -> bool {
+    for _ in 0..20 {
+        crate::pages::sleep_ms(500).await;
+        let request = api::ListCatalogRequest {
+            source_id: source_id.into(),
+            r#type: kind.into(),
+        };
+        let found = client()
+            .list_catalog(authed(request, &session.token()))
+            .await
+            .is_ok_and(|r| r.into_inner().items.iter().any(|i| i.doc_id == doc_id));
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// The source items created from the web client go in: the first
+/// API/frontend source, else a new `ui` source.
+pub(crate) async fn editable_source(
+    session: Session,
+    sources: RwSignal<Vec<Entry>>,
+) -> Result<String, tonic::Status> {
+    let editable = sources.with_untracked(|s| {
+        s.iter()
+            .find(|e| str_of(&e.item, "kind") != "git")
+            .map(|e| str_of(&e.item, "source_id"))
+    });
+    if let Some(source_id) = editable {
+        return Ok(source_id);
+    }
+    let item = json!({ "type": "source", "source_id": "ui", "kind": "frontend" });
+    upsert_item(session, item).await?;
+    if wait_for_item(session, "source", "ui", "source:ui").await {
+        load_catalog_with(session, "source", sources, RwSignal::new(None));
+        Ok("ui".to_string())
+    } else {
+        Err(tonic::Status::unavailable(
+            "source “ui” not created yet: try again in a moment",
+        ))
+    }
+}
+
 // ---------------------------------------------------------------- sources
 
 #[derive(Clone, Default)]

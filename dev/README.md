@@ -47,7 +47,8 @@ Ctrl-C stops them all. It runs a fleet-sized setup:
   by the `edge` runners only. The catalog is only rewritten when it changed.
 
 Options: `--runners N`, `--recorders N`, `--hosts N`, `--no-dataset`,
-`--release` (much faster under this load), `--no-frontend`, `--no-agent-gateway`
+`--release` (services and web client in release: slower to build, much
+faster under this load; debug by default), `--no-frontend`, `--no-agent-gateway`
 (the agent gateway only starts when `dev/tls/` exists), `--down` (stop the
 containers on exit, data kept), `--reset` (remove the containers and their
 data first); `--help`. Note that `docker compose -f dev/compose.yaml down`
@@ -248,38 +249,13 @@ admin password works, an Assess goes over SSH, the agents are accepted
 again and schedules fire. `dev/dr_drill --checks-only` runs the checks
 again. Delete `/root/regency-dr` afterwards: it holds the secrets.
 
-## On this machine: `dev/run_locally`, step by step
+### Freeing the lab machines: `dev/clean_lab`
 
-Step by step, from `regency/`:
+Removes everything the lab put on a machine (regency, regops, RabbitMQ,
+CouchDB, Erlang, ansible-core, Docker, their data, users and repositories,
+`/tmp/regency-dev`, the runner's key lines, the sshd drop-in, the drills'
+leftovers). Run it on inference and on managed, as root:
 
 ```bash
-docker compose -f dev/compose.yaml up -d
-cargo run -p regencyctl -- --config dev/regencyctl.toml init   # idempotent
-
-cargo run -p recorder   -- --config dev/recorder.toml
-cargo run -p runner     -- --config dev/runner.toml
-cargo run -p scheduler  -- --config dev/scheduler.toml
-cargo run -p api    -- --config dev/api.toml      # gRPC + gRPC-Web + web UI on 127.0.0.1:8080
-cargo run -p sourcesync -- --config dev/sourcesync.toml
-cargo run -p notifier -- --config dev/notifier.toml
-# agent gateway: needs TLS material in dev/tls/ (see dev/agent-gateway.toml)
-
-cargo run -p api --example smoke   # logs in as admin, runs an Assess on this machine
-
-# web UI: build the client once (api serves frontend/dist), open http://127.0.0.1:8080
-(cd frontend && trunk build --release)
+scp dev/clean_lab <machine>:/tmp/ && ssh -t <machine> sudo bash /tmp/clean_lab
 ```
-
-- Logins: `admin` / content of `dev/secrets/bootstrap-admin`. Management UI:
-  http://localhost:15672 (regency / regency); Fauxton: http://localhost:5984/_utils
-  (admin / admin).
-- `dev/secrets/` holds development-only credentials; never reuse them.
-- Health/metrics ports: agent gateway 9091, recorder 9092, runner 9093, scheduler
-  9094, api 9095, sourcesync 9096, notifier 9097 (`/healthz`, `/readyz`, `/metrics`).
-- Security levels (D19, `SECURITY-LEVELS.md`): the dev configs and tests run
-  at `internal = 1`, `external = 1` (credentials, no TLS). Without a
-  `[security]` section a service defaults to level 3 and refuses this plain
-  stack.
-- Logs are JSON lines by default; the dev configs set `[log] format = "text"`.
-- Integration tests do not need this stack (they start containers with
-  `testcontainers`), but can reuse it: `REGENCY_TEST_EXTERNAL=1 cargo test -- --include-ignored`.

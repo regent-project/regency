@@ -20,6 +20,7 @@ Rules:
 | ID | Decision | Priority | Size |
 |---|---|---|---|
 | TODO-32 | SAML: which XML signature implementation | 3 | M |
+| TODO-33 | Raw secrets stored by regency (amends D9) | 2 | L |
 
 Priority 1 = the review's first gaps to close; 5 = only if an audience
 asks for it. New features keep being added meanwhile (no feature freeze,
@@ -50,6 +51,21 @@ release builds against xmlsec 1.3, behind an api Cargo feature `saml` so
 default builds stay free of C XML libraries.
 
 ## H. Architecture and audiences
+
+### TODO-33 — Raw secrets stored by regency (amends D9)
+Part 1 (named credentials holding secret *references*) is D61. Part 2,
+asked by the user (2026-12-17) like Semaphore UI's key store: a secret's
+value typed in the UI and kept by regency. Proposal, to be discussed:
+- write-only values (never shown again), sealed by api with their own key
+  (key ids for rotation, as D52) and stored through recorder;
+- only references on RabbitMQ: `{SecRef: "<name>", Provider: "regency"}`,
+  each runner unsealing with its copy of the key;
+- regent-sdk: a pluggable custom provider in `SecretProvidersPool` (its
+  providers are a closed set today): an SDK change.
+Open questions: one sealing key for every runner (any runner could read
+every secret, unlike today's per-pool providers, D9) or one per pool;
+encrypted secrets in CouchDB backups (the key is then part of DR); which
+security levels allow it (all with the key required, or refused at 3).
 
 ### Ideas not yet worth a decision
 - A shared cache (Redis / Valkey) for api: not needed today (2026-12-11):

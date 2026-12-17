@@ -72,7 +72,27 @@ key = { SecRef = "RUNNER_TLS_KEY", Provider = "env" }                  # an envi
 
 The default providers are `files` (the default) and `env`.
 
-*Administration → Secrets* lists every secret reference regency knows,
+Runners can also get providers **declared centrally**, on
+*Administration → Secrets → Secret providers* (setting
+`secret_providers`): a name, a kind (`files`, `env`, `aws` for AWS
+Secrets Manager, `gcp` for Google Cloud Secret Manager), the runner pools
+that get it (empty = every pool) and, for AWS, a region. Each runner adds
+the providers of its pool to those of its own `[secrets]` (a local
+provider of the same name wins) and follows changes without a restart.
+Regency stores no credential of the provider itself: AWS and Google Cloud
+are reached with the runner's own environment (instance role, workload
+identity, `AWS_*` variables, `GOOGLE_APPLICATION_CREDENTIALS`).
+References are then an ARN or secret name (AWS) or a secret version
+(`projects/…/secrets/…/versions/latest`, Google Cloud). The page warns
+when the runners of a pool are built without a kind (runner features
+`aws` and `gcp`, on by default). A service's own `[secrets]` (what it
+needs to reach RabbitMQ and CouchDB) always stays in its local file.
+
+*Administration → Secrets* also holds the **credentials**: named
+secret references (an SSH key with its user, a password, an SSHOQ bearer
+token) that host definitions pick instead of carrying their own
+authentication; editing one reaches every host using it (see
+[Hosts](hosts.md#credentials)). Below, it lists every secret reference regency knows,
 each with where it is used: host definitions and sources of the catalog,
 and the configuration of every running service. Use it to see what a
 credential rotation touches. Values are never shown: they stay with their

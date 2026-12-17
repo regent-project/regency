@@ -1614,6 +1614,73 @@ pub struct HostDef {
     /// [`crate::wlm::hostdefs`], never stored), in the built-in `source`.
     #[serde(skip)]
     pub collected_sources: Vec<String>,
+    /// D61: the credential (`{source_id}/{name}`) the runners log in with;
+    /// it replaces the builder's authentication when tasks are built
+    /// ([`crate::credential`]), so editing it reaches every host using it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+/// D61: `credential:{source_id}:{name}`, a named secret reference the
+/// runners log in with (D9: the reference, never the secret), chosen by
+/// host definitions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialDef {
+    pub source_id: String,
+    pub name: String,
+    pub kind: CredentialKind,
+    /// The login (`SshKey` only: a password's secret holds its own).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    pub secret: SecretReference,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// D61: what a credential's secret holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    /// An OpenSSH private key (SSH, SSHOQ).
+    SshKey,
+    /// `{"Username": …, "Password": …}` (SSH, SSHOQ).
+    Password,
+    /// A bearer token (SSHOQ).
+    Token,
+}
+
+impl CredentialDef {
+    /// `{source_id}/{name}`.
+    pub fn reference(&self) -> String {
+        format!("{}/{}", self.source_id, self.name)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty() || self.name.contains(['/', ':']) {
+            return Err("credential name must be non-empty, without '/' or ':'".to_string());
+        }
+        if self.secret.sec_ref().trim().is_empty() {
+            return Err(format!(
+                "credential {}: a secret reference is required",
+                self.name
+            ));
+        }
+        match (self.kind, self.username.trim().is_empty()) {
+            (CredentialKind::SshKey, true) => Err(format!(
+                "credential {}: an SSH key needs the user it logs in as",
+                self.name
+            )),
+            (CredentialKind::Password | CredentialKind::Token, false) => Err(format!(
+                "credential {}: a password's or token's secret holds the login (no username)",
+                self.name
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub fn credential_doc_id(reference: &str) -> Option<String> {
+    split_ref(reference).map(|(source, name)| format!("credential:{source}:{name}"))
 }
 
 /// A path inside a repository: relative, never leaving it.
@@ -1959,6 +2026,8 @@ pub enum CatalogBody {
     Labels(CollectedLabels),
     /// D58: the last read of a workload-manager source.
     CollectorStatus(CollectorStatus),
+    /// D61: a named secret reference hosts log in with.
+    Credential(CredentialDef),
 }
 
 /// D58: `labels:{source_id}:{host_id}`, written by recorder from
@@ -2073,8 +2142,16 @@ impl CatalogItem {
                 }
             }
             CatalogBody::CollectorStatus(d) => name_ok("source id", &d.source_id),
+            CatalogBody::Credential(d) => d.validate(),
             CatalogBody::Hostdef(d) => {
                 name_ok("host id", &d.host_id)?;
+                if let Some(credential) = &d.credential
+                    && split_ref(credential).is_none()
+                {
+                    return Err(format!(
+                        "credential {credential:?} must be <source_id>/<name>"
+                    ));
+                }
                 if d.builder.id != d.host_id {
                     return Err("hostdef: builder id and host_id differ".to_string());
                 }
@@ -2100,6 +2177,7 @@ impl CatalogItem {
             CatalogBody::SourceRevision(d) => &d.source_id,
             CatalogBody::Labels(d) => &d.source_id,
             CatalogBody::CollectorStatus(d) => &d.source_id,
+            CatalogBody::Credential(d) => &d.source_id,
         }
     }
 
@@ -2113,6 +2191,7 @@ impl CatalogItem {
             CatalogBody::SourceRevision(d) => source_revision_doc_id(&d.source_id),
             CatalogBody::Labels(d) => collected_labels_doc_id(&d.source_id, &d.host_id),
             CatalogBody::CollectorStatus(d) => collector_status_doc_id(&d.source_id),
+            CatalogBody::Credential(d) => format!("credential:{}:{}", d.source_id, d.name),
         }
     }
 }

@@ -85,6 +85,7 @@ async fn scheduler_fires_schedules_and_runs() {
         engine: regent_sdk::engine::EngineKind::Embedded,
         groups: Vec::new(),
         collected_sources: Vec::new(),
+        credential: None,
     }));
     let state = item(CatalogBody::DesiredState(DesiredStateDef {
         source_id: source.clone(),

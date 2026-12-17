@@ -5,11 +5,16 @@
 //! - Apply: partitions `regency.tasks.<pool>.<P>.<N>` owned through exclusive
 //!   lock queues (`regencylib::shard`), at most `ceil(P / live)` each.
 //! - Cancels and host pauses (D45): follows the stream `regency.control`.
-//! - Secrets: its own `SecretProvidersPool` (D9).
+//! - Secrets: its own `SecretProvidersPool` (D9), plus the providers
+//!   declared for its pool (D62).
+
+// the cloud secret providers' futures (D62) nest deeper than the default
+#![recursion_limit = "256"]
 
 mod agents;
 mod config;
 mod executor;
+mod providers;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -123,6 +128,21 @@ async fn run(
         "embedded"
     };
     central.advertised.insert("engines".into(), engines.into());
+    // D62: the secret provider kinds it can use, its local providers
+    central
+        .advertised
+        .insert("secret_provider_kinds".into(), providers::kinds().into());
+    central.advertised.insert(
+        "secret_providers".into(),
+        config
+            .common
+            .secrets
+            .providers
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
     central.spawn(&health);
     health.register("rabbitmq");
     health.register("control");
@@ -173,6 +193,13 @@ async fn run(
             drain.clone(),
         )
     });
+    // D62: plus the providers declared for this pool, followed
+    let task_secrets = providers::Providers::new(config.common.secrets.clone(), secrets.clone());
+    task_secrets.spawn_follower(
+        regencylib::couch::Couch::from_config(&config.common.couchdb, &secrets).await?,
+        config.runner.pool.clone(),
+        drain.clone(),
+    );
     let run_log_limit = regencylib::live::RunLogLimit::default();
     run_log_limit.spawn_follower(
         regencylib::couch::Couch::from_config(&config.common.couchdb, &secrets).await?,
@@ -231,7 +258,7 @@ async fn run(
         }
         let executor = Arc::new(Executor::new(
             publisher,
-            secrets.clone(),
+            task_secrets.clone(),
             cancels.clone(),
             pauses.clone(),
             stop_tasks.clone(),

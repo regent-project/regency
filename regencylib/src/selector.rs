@@ -366,6 +366,7 @@ mod tests {
             engine: EngineKind::Embedded,
             groups: Vec::new(),
             collected_sources: Vec::new(),
+            credential: None,
         }
     }
 

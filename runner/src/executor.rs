@@ -22,7 +22,6 @@ use regencylib::topology::{EX_AGENTS, EX_LIFECYCLE, EX_OUTCOMES};
 use regencylib::validate::reject_inline_secrets;
 use regent_sdk::engine::EngineSettings;
 use regent_sdk::hosts::live::RunLog;
-use regent_sdk::secrets::SecretProvidersPool;
 use regent_sdk::task::{Mode, RegentTaskReport};
 use regent_sdk::{RawResult, RegentError};
 use tokio_util::sync::CancellationToken;
@@ -35,7 +34,8 @@ pub struct Metrics {
 
 pub struct Executor {
     pub publisher: Publisher,
-    pub secrets: SecretProvidersPool,
+    /// D62: local + declared providers, current.
+    pub secrets: crate::providers::Providers,
     pub cancels: Cancels,
     /// D45: hosts whose queued Applies are skipped.
     pub pauses: Pauses,
@@ -66,7 +66,7 @@ impl Executor {
     #[allow(clippy::too_many_arguments)] // plain wiring, called once
     pub fn new(
         publisher: Publisher,
-        secrets: SecretProvidersPool,
+        secrets: crate::providers::Providers,
         cancels: Cancels,
         pauses: Pauses,
         stop_tasks: CancellationToken,
@@ -302,7 +302,7 @@ impl Executor {
             })
         });
         let result = task
-            .run_with_cancellation(Some(self.secrets.clone()), run_token)
+            .run_with_cancellation(Some(self.secrets.get()), run_token)
             .await;
         if let Some(limit) = limit {
             limit.abort();
@@ -636,12 +636,7 @@ impl Executor {
             .live
             .clone()
             .map(|link| RawForwarder::spawn(link, key.clone(), header.host_id.clone()));
-        let result = match envelope
-            .host
-            .clone()
-            .build(Some(self.secrets.clone()))
-            .await
-        {
+        let result = match envelope.host.clone().build(Some(self.secrets.get())).await {
             Err(error) => RawResult {
                 host_id: header.host_id.clone(),
                 started_at,

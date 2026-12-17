@@ -384,12 +384,15 @@ pub fn pairs_of(text: &str) -> Result<Vec<Draft>, String> {
 /// with its host count). A pair becomes a chip once set (a value picked, or
 /// Enter); only then the selector changes. No braces are shown.
 /// `empty`: the selector without any pair (`""`: none; `"{}"`: every host).
+/// `labels`: the field edits a host's own labels, not a selector: `=` only,
+/// no built-in key, one value per key (a key set again replaces it).
 #[component]
 pub fn SelectorInput(
     selector: Signal<String>,
     set_selector: Callback<String>,
     #[prop(into)] hosts: Signal<Vec<(String, HostLabels)>>,
     #[prop(optional)] empty: &'static str,
+    #[prop(optional)] labels: bool,
 ) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
     // the pairs set: those of the selector
@@ -417,7 +420,11 @@ pub fn SelectorInput(
             return Completion::default();
         }
         let text = draft.get();
-        hosts.with(|hosts| complete_pair(&text, cursor.get(), hosts))
+        let mut completion = hosts.with(|hosts| complete_pair(&text, cursor.get(), hosts));
+        if labels {
+            completion.items.retain(own_label_item);
+        }
+        completion
     });
     let read_cursor = move || {
         if let Some(el) = input.get_untracked() {
@@ -443,9 +450,17 @@ pub fn SelectorInput(
         if text.trim().is_empty() {
             return true;
         }
-        match pairs_of(&text) {
+        match pairs_of(&text).and_then(|pairs| {
+            if labels {
+                own_labels(&pairs)?;
+            }
+            Ok(pairs)
+        }) {
             Ok(pairs) if !pairs.is_empty() => {
                 let mut all = chips.get_untracked();
+                if labels {
+                    all.retain(|chip| pairs.iter().all(|p| p.key != chip.key));
+                }
                 all.extend(pairs);
                 write(all);
                 set_field("", 0);
@@ -501,14 +516,21 @@ pub fn SelectorInput(
             <div class="selector-box" on:click=move |_| { if let Some(el) = input.get_untracked() { let _ = el.focus(); } }>
                 {move || chips.get().into_iter().enumerate().map(|(index, pair)| view! {
                     <span class="chip">
-                        <button type="button" class="chip-text" title="Edit this filter"
+                        <button type="button" class="chip-text" title=if labels { "Edit this label" } else { "Edit this filter" }
                             on:click=move |ev| { ev.stop_propagation(); edit(index); }>{chip_text(&pair)}</button>
-                        <button type="button" class="chip-x" title="Remove this filter" aria-label="Remove this filter"
+                        <button type="button" class="chip-x"
+                            title=if labels { "Remove this label" } else { "Remove this filter" }
+                            aria-label=if labels { "Remove this label" } else { "Remove this filter" }
                             on:click=move |ev| { ev.stop_propagation(); remove(index); }>"×"</button>
                     </span>
                 }).collect_view()}
                 <input node_ref=input class="mono selector-pair" spellcheck="false" autocomplete="off"
-                    placeholder=move || if chips.with(Vec::is_empty) { r#"label filter, e.g. env="prod""# } else { "+ filter" }
+                    placeholder=move || match (labels, chips.with(Vec::is_empty)) {
+                        (true, true) => r#"labels, e.g. env="prod""#,
+                        (true, false) => "+ label",
+                        (false, true) => r#"label filter, e.g. env="prod""#,
+                        (false, false) => "+ filter",
+                    }
                     on:input=move |ev| {
                         draft.set(event_target_value(&ev));
                         read_cursor();
@@ -586,6 +608,46 @@ pub fn SelectorInput(
             {move || error.get().map(|e| view! { <p class="error small">{e}</p> })}
         </div>
     }
+}
+
+/// Labels mode: a suggestion a host's own label can use (no operator but
+/// `=`, no built-in key).
+fn own_label_item(item: &Item) -> bool {
+    if OPERATORS.iter().any(|(op, _)| *op == item.label) {
+        return item.label == "=";
+    }
+    // values are inserted with their quote, keys without
+    item.insert.starts_with('"')
+        || crate::labels::check_user_labels(&BTreeMap::from([(item.label.clone(), String::new())]))
+            .is_ok()
+}
+
+/// Labels mode: pairs a host's own labels can be.
+fn own_labels(pairs: &[Draft]) -> Result<(), String> {
+    for pair in pairs {
+        if pair.op != "=" {
+            return Err(format!(
+                "{}: a label is key=\"value\" ({} is for filters)",
+                pair.key, pair.op
+            ));
+        }
+        crate::labels::check_user_labels(&BTreeMap::from([(
+            pair.key.clone(),
+            pair.value.clone(),
+        )]))?;
+    }
+    Ok(())
+}
+
+/// A host's own labels from the field's text (labels mode).
+pub fn labels_of_text(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let text = text.trim();
+    if text.is_empty() || text == "{}" {
+        return Ok(BTreeMap::new());
+    }
+    let pairs = drafts_of(&LabelSelector::parse(text)?);
+    own_labels(&pairs)?;
+    Ok(pairs.into_iter().map(|d| (d.key, d.value)).collect())
 }
 
 #[cfg(test)]
@@ -728,6 +790,38 @@ mod tests {
         assert_eq!(keys(r#"env="prod","#).unwrap(), ["env=prod"]);
         assert!(pairs_of("env").is_err());
         assert!(pairs_of("en").is_err());
+    }
+
+    #[test]
+    fn labels_mode_takes_own_labels_only() {
+        let c = complete_pair("", 0, &hosts());
+        let keys: Vec<&str> = c
+            .items
+            .iter()
+            .filter(|i| own_label_item(i))
+            .map(|i| i.label.as_str())
+            .collect();
+        assert!(keys.contains(&"env"));
+        assert!(!keys.contains(&"host") && !keys.contains(&"engine"));
+        let ops = complete_pair("env", 3, &hosts());
+        let ops: Vec<&str> = ops
+            .items
+            .iter()
+            .filter(|i| own_label_item(i))
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(ops, ["="]);
+        assert_eq!(
+            labels_of_text(r#"{env="prod", role="web"}"#).unwrap(),
+            BTreeMap::from([
+                ("env".to_string(), "prod".to_string()),
+                ("role".to_string(), "web".to_string())
+            ])
+        );
+        assert!(labels_of_text("").unwrap().is_empty());
+        assert!(labels_of_text(r#"{env!="prod"}"#).is_err());
+        assert!(labels_of_text(r#"{host="a"}"#).is_err());
+        assert!(own_labels(&pairs_of("slurm_state=idle").unwrap()).is_err());
     }
 
     #[test]

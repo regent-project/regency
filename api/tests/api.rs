@@ -110,6 +110,7 @@ async fn backend_authenticates_authorizes_and_streams() {
             engine: regent_sdk::engine::EngineKind::Embedded,
             groups: Vec::new(),
             collected_sources: Vec::new(),
+            credential: None,
         }),
         CatalogBody::DesiredState(DesiredStateDef {
             source_id: source.clone(),

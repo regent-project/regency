@@ -8,113 +8,90 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.13.0
+# Release v0.14.0
 
-regent-sdk 0.31.1. Desired states hold **actions** next to attributes
-(regent-sdk's `Action`, like Puppet's `refreshonly` exec or Ansible's
-handlers), agent-based hosts get their desired state and their tasks from
-regency, and an existing Ansible repository runs as it is.
+Adding hosts from the web UI without hand-written JSON: **named
+credentials** and **secret providers** are declared once on the Secrets
+page and picked when adding a host (still references only: regency never
+stores a secret's value), and the *Add host* dialog, now in steps, also
+edits existing host definitions.
 
-Breaking changes (clean break, no migration):
-
-- The `Command` attribute is gone (regent-sdk 0.31.0): write it as an action
-  (`Action: !Command`, run when an earlier attribute changed, `Always: true`
-  to run it on every Apply) or as the new guarded attribute `Exec` (`Cmd` +
-  `Unless` / `Creates`). Desired states, ad hoc runs and REPL lines using
-  `Detail: !Command` are refused until rewritten.
-- Services of this release need the topology of `regencyctl init` 0.13.0
-  (new exchanges `regency.agents`, `regency.agents.replies` and their
-  permissions): run it again before starting them.
+Nothing to do when upgrading: the new catalog item (`credential`) and the
+new setting (`secret_providers`) are additive. regent-sdk unchanged
+(0.31.1).
 
 ## scheduler
 
-- Tasks for an agent-based host (no host definition with a connection, its
-  regops connected with `accept_tasks`) are routed through its agent's
-  channel; agent-based hosts that cannot take tasks are skipped and logged.
-- Reads `regency_state` (agents and their channels).
-- Ansible playbooks and the source's Ansible inventory reach the runs.
+- D61: a host definition naming a credential gets that credential's
+  current authentication when its tasks are built (a missing or unfitting
+  credential leaves the authentication saved with the definition, logged).
 
 ## runner
 
-- Runs tasks of agent-based hosts through the agent gateway (exchange
-  `regency.agents`, answers on its own `runner.replies.<instance>` queue):
-  `RUNNING` when the agent accepts, acknowledged when it is done, cancels
-  forwarded. A host with no open channel is recorded as `HostUnreachable`.
-  Settings `[runner] agent_concurrency` (256) and `agent_wait_sec` (1800).
-- Raw REPL commands do not reach agent-based hosts yet (`HostUnreachable`).
-- Fix: a `LineInFile` `!Absent` Apply removing a line from the middle of
-  a file no longer ends as *failed* although the line was deleted
-  (regent-sdk 0.31.1).
+- D62: secret providers declared on the Secrets page (files, env, AWS
+  Secrets Manager, Google Cloud Secret Manager) for the runner's pool are
+  added to its own `[secrets]` (a local provider of the same name wins)
+  and followed without restart; a task uses the providers current when it
+  starts. Cargo features `aws` and `gcp` (on by default). A cloud
+  provider's own credentials come from the runner's environment (instance
+  role, workload identity, `AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`).
+- The instance status advertises the provider kinds the runner can use
+  (`secret_provider_kinds`) and its local providers (`secret_providers`).
 
 ## recorder
 
-- Reports record their failed actions; command `host.agent_channel` (from the
-  agent gateway only) stores what an agent accepts on its host document.
+- Stores the new catalog item `credential` (D61).
 
 ## api
 
-- Actions in effective states, blame, ad hoc runs and run logs; host and job
-  summaries list failed actions (`failed_actions`).
-- `HostSummary.agent_channel`: what the host's agent accepts over its
-  channel.
-- Host definitions cannot set Ansible groups (they come from Git).
-- Drift is only reported for agents applying their own Git repository, not
-  for those taking their state from regency.
-- `WatchJobs` filtered to up to 200 hosts reads each host's jobs, so none
-  is left out on a busy fleet; a cut snapshot is announced
-  (`JobEvent.snapshot_truncated`).
+- D61: catalog item `credential` (`kind` `ssh_key` / `password` /
+  `token`, `username` for SSH keys, a secret reference, a description);
+  host definitions may name one (`credential: <source>/<name>`) and get its
+  authentication in the effective views. A definition naming a missing or
+  unfitting credential is refused, and so is deleting a credential still
+  named by a host.
+- D62: setting `secret_providers` (name, kind, runner pools, AWS region,
+  description), checked by `SetSettings`.
 
 ## agent-gateway
 
-- `WatchDesiredState`: streams each agent-based host its desired state per
-  assignment (with revisions, its pause and the run log limit), at connection
-  and on every change.
-- `Channel`: carries runners' tasks to the host and its answers back
-  (exchange `regency.agents`, one queue per replica bound to its connected
-  hosts). Reports of those tasks keep the task's origin.
-- Reads `regency_catalog` and `regency_schedules` (pauses).
+No change.
 
 ## sourcesync
 
-- Fixed: Git sources' `hosts/`, `schedules/` and `policies/` folders were
-  never read (only `desired_states/`, `assignments/` and the former
-  `inventories/`).
-- A Git source may name its **Ansible inventory** (`ansible_inventory`: a
-  file or folder, static YAML or INI): its groups become the hosts' built-in
-  label `group` (several values; `{group="webservers"}`), and Ansible runs
-  use it, with its `group_vars` / `host_vars`. Dynamic inventories are not
-  run.
-- Ansible desired states may be a **playbook** of the source
-  (`!Ansible { Playbook: site.yml, Vars: {..} }`), run as it is on each
-  host, alone in its assignment.
+No change.
 
 ## notifier
 
-- New event `action_failed`: a job completed with failed actions (not for
-  actions with `IgnoreErrors`).
+- Host definitions naming a credential are read like the scheduler's
+  (D61); nothing else changes.
 
 ## regencyctl
 
-- `init` declares the exchanges `regency.agents` / `regency.agents.replies`
-  and grants runners and the agent gateway their rights on them.
-- `get jobs` warns when the api left older jobs of the period out.
+No change.
 
 ## frontend
 
-- Actions in desired states, run logs, the live view and the host panel; a
-  mark on jobs and hosts with failed actions; notification event *Actions
-  failed*.
-- Host panel: an agent-based host's channel; *Ansible groups* line.
-- REPL: agent-based hosts whose agent takes tasks can be targeted in the
-  *Regent* and *Ansible* modes.
-- Jobs page: the search also reads every job of the hosts whose id holds
-  its first word; a list cut to the newest jobs says so.
-- Sources: *Ansible inventory* field. Desired states: an Ansible state is a
-  role or a playbook.
-- Fix: a user whose password must be changed (set by an admin, or
-  expired) got an empty Profile page and could not go on; that page now
-  shows toasts and confirmations, and its *Log out* ends the session.
+- Secrets page: *Secret providers* (D62: declared providers, kind, runner
+  pools, AWS region, next to the runners' own and with a warning when a
+  pool's runners cannot use a kind) and *Credentials* (D61: created,
+  edited, deleted, with the hosts using each one).
+- Hosts page: one label filter, next to *Add host* (the search, state and
+  assignment filters are gone; a state from the masthead's counts shows
+  as a removable chip).
+- *Add host* dialog in steps: engine, runner pool and labels first (the
+  labels field completes keys and values like the label filters), then
+  the connection type (SSH, SSHOQ, regops agent), the host's fields (host
+  vars included) and how runners log in: the pool's generated key or a
+  credential, picked from the list or created on the spot. *Add the host*
+  / *Issue a token* and *Close* at the top right. A regops host's labels
+  go into its generated `[Regency]` section.
+- Host page: *Edit* and *Add a definition* open the same dialog,
+  prefilled; the raw JSON form below the definitions is gone. What the
+  dialog does not show (a localhost connection, a stored authentication or
+  host key, other host vars, the host lock) is kept as stored.
 
 ## all-in-one
 
-- Every component above.
+- Ships the components above (its runner can use AWS and Google Cloud
+  secret providers).

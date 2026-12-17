@@ -70,6 +70,7 @@ fn catalog_link(doc_id: &str) -> Option<String> {
             Some(format!("/hosts/{}", js_sys::encode_uri_component(host)))
         }
         (Some("source"), Some(_), None) => Some("/config/sources".into()),
+        (Some("credential"), Some(_), Some(_)) => Some("/config/secrets".into()),
         _ => None,
     }
 }
@@ -158,7 +159,11 @@ pub fn SecretsPage() -> impl IntoView {
             .collect::<Vec<_>>()
     });
     view! {
-        <h1>"Secrets " <span class="muted">"(references in use; values never leave their provider)"</span></h1>
+        <h1>"Secrets " <span class="muted">"(references only; values never leave their provider)"</span></h1>
+        // D62, D61
+        <crate::providers::ProvidersCard />
+        <crate::credentials::CredentialsCard />
+        <h2>"References in use"</h2>
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         <div class="toolbar">
             <input type="search" placeholder="Filter: reference, provider, host, service"

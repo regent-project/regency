@@ -614,71 +614,19 @@ pub fn Hosts() -> impl IntoView {
     // D25: the "Add a host" dialog
     let adding = RwSignal::new(false);
 
-    // filters, all optional and combined (AND), all kept in the URL so a
-    // filtered view can be shared (B8: `?q=`, `?state=`, `?assignment=`,
-    // `?labels=`):
-    // - plain search: words anywhere in the host's id, state, labels,
-    //   assignments or error, no syntax;
-    // - state (e.g. from the header's counts);
-    // - assignment (`(unassigned)` for hosts without one);
-    // - labels: a Loki-style selector (D26), as chips
+    // filters, combined (AND), kept in the URL so a filtered view can be
+    // shared (B8: `?labels=`, `?state=`):
+    // - labels: a Loki-style selector (D26), as chips;
+    // - state: only from a link (the masthead's counts), shown as a chip
     let query = use_query_map();
     let from_query = move |key: &str| query.with_untracked(|q| q.get(key)).unwrap_or_default();
-    let search = RwSignal::new(from_query("q"));
     let state_filter = RwSignal::new(from_query("state"));
-    let assignment = RwSignal::new(from_query("assignment"));
     let selector_text = RwSignal::new(from_query("labels"));
     let state = Memo::new(move |_| Some(state_filter.get()).filter(|s| !s.is_empty()));
-    // the URL changed (a link, back / forward): follow it
-    Effect::new(move |_| {
-        let (q, st, a, l) = query.with(|q| {
-            (
-                q.get("q").unwrap_or_default(),
-                q.get("state").unwrap_or_default(),
-                q.get("assignment").unwrap_or_default(),
-                q.get("labels").unwrap_or_default(),
-            )
-        });
-        for (signal, value) in [
-            (search, q),
-            (state_filter, st),
-            (assignment, a),
-            (selector_text, l),
-        ] {
-            if signal.with_untracked(|v| *v != value) {
-                signal.set(value);
-            }
-        }
-    });
-    let navigate = leptos_router::hooks::use_navigate();
-    let location = leptos_router::hooks::use_location();
-    // the filters changed: into the URL (replacing the entry, no history spam)
-    Effect::new({
-        let navigate = navigate.clone();
-        move |_| {
-            let url = hosts_url(&[
-                ("q", search.get()),
-                ("state", state_filter.get()),
-                ("assignment", assignment.get()),
-                ("labels", selector_text.get()),
-            ]);
-            // the router's search has no leading `?`
-            let current = match location.search.get_untracked() {
-                search if search.is_empty() => "/hosts".to_string(),
-                search => format!("/hosts?{search}"),
-            };
-            if url != current && location.pathname.get_untracked() == "/hosts" {
-                navigate(
-                    &url,
-                    leptos_router::NavigateOptions {
-                        replace: true,
-                        scroll: false,
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-    });
+    sync_query(
+        "/hosts",
+        [("state", state_filter), ("labels", selector_text)],
+    );
     let selector = Memo::new(move |_| {
         selector_text.with(|text| {
             let text = text.trim();
@@ -712,39 +660,10 @@ pub fn Hosts() -> impl IntoView {
             })
         })
     });
-    let assignment_names = Memo::new(move |_| {
-        hosts.with(|hosts| {
-            let mut names: Vec<String> = hosts
-                .values()
-                .flat_map(|h| h.assignments.iter().cloned())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if hosts.values().any(|h| h.assignments.is_empty()) {
-                names.push(UNASSIGNED.to_string());
-            }
-            names
-        })
-    });
-    let state_counts = Memo::new(move |_| {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        hosts.with(|hosts| {
-            for host in hosts.values() {
-                *counts.entry(host_state(host).to_string()).or_default() += 1;
-            }
-        });
-        counts.into_iter().collect::<Vec<_>>()
-    });
-    let filtering = move || {
-        !search.with(|s| s.trim().is_empty())
-            || state.with(Option::is_some)
-            || !assignment.with(String::is_empty)
-            || selector.with(|s| !matches!(s, Ok(None)))
-    };
+    let filtering =
+        move || state.with(Option::is_some) || selector.with(|s| !matches!(s, Ok(None)));
     let clear = move |_| {
-        search.set(String::new());
         state_filter.set(String::new());
-        assignment.set(String::new());
         selector_text.set(String::new());
     };
 
@@ -753,9 +672,7 @@ pub fn Hosts() -> impl IntoView {
     crate::columns::follow_default_sort("hosts", HOST_COLUMNS, sort);
     // every host the filters keep, in the table's order (paged below)
     let visible = Memo::new(move |_| {
-        let words = search_words(&search.get());
         let state = state.get();
-        let assignment = assignment.get();
         // an invalid selector filters nothing (its error is shown)
         let selector = selector.get().ok().flatten();
         let sort = sort.get();
@@ -764,17 +681,11 @@ pub fn Hosts() -> impl IntoView {
                 hosts
                     .values()
                     .filter(|h| state.as_deref().is_none_or(|s| host_state(h) == s))
-                    .filter(|h| match assignment.as_str() {
-                        "" => true,
-                        UNASSIGNED => h.assignments.is_empty(),
-                        name => h.assignments.iter().any(|a| a == name),
-                    })
                     .filter(|h| {
                         selector
                             .as_ref()
                             .is_none_or(|s| s.matches(&labels_of(h, sources.get(&h.host_id))))
                     })
-                    .filter(|h| search_matches(h, &words))
                     .cloned()
                     .collect::<Vec<_>>()
             })
@@ -918,39 +829,22 @@ pub fn Hosts() -> impl IntoView {
         </Show>
         <div class="card filters">
             <div class="filter-row">
-                <label class="filter">"Search"
-                    <input type="search" placeholder="Host, label, assignment…  ( / )" class="filter-search" data-search=""
-                        prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev)) />
-                </label>
-                <label class="filter">"State"
-                    <select on:change=move |ev| state_filter.set(event_target_value(&ev))>
-                        <option value="" selected=move || state.with(Option::is_none)>"All states"</option>
-                        {move || state_counts.get().into_iter().map(|(name, n)| {
-                            let current = state.get().as_deref() == Some(name.as_str());
-                            view! { <option value=name.clone() selected=current>{format!("{} ({n})", humanize(&name))}</option> }
-                        }).collect::<Vec<_>>()}
-                    </select>
-                </label>
-                <label class="filter">"Assignment"
-                    <select on:change=move |ev| assignment.set(event_target_value(&ev))>
-                        <option value="" selected=move || assignment.with(String::is_empty)>"All assignments"</option>
-                        {move || assignment_names.get().into_iter().map(|name| {
-                            let current = assignment.get() == name;
-                            let text = if name == UNASSIGNED { "Unassigned".to_string() } else { name.clone() };
-                            view! { <option value=name selected=current>{text}</option> }
-                        }).collect::<Vec<_>>()}
-                    </select>
-                </label>
-                <span class="spacer"></span>
+                <div class="filter-labels">
+                    <span class="field-label">"Labels (all filters must hold)"</span>
+                    {label_body}
+                    {move || selector.get().err().map(|e| view! { <p class="error">{format!("Label selector: {e}")}</p> })}
+                </div>
                 <button class="primary" on:click=move |_| adding.set(true)>"Add host"</button>
             </div>
-            <div class="filter-labels">
-                <div class="field-head">
-                    <span class="field-label">"Labels (all filters must hold)"</span>
+            {move || state.get().map(|name| view! {
+                <div class="filter-state">
+                    <span class="chip">
+                        <span class="chip-text">{format!("state: {}", humanize(&name))}</span>
+                        <button type="button" class="chip-x" title="Show every state" aria-label="Show every state"
+                            on:click=move |_| state_filter.set(String::new())>"×"</button>
+                    </span>
                 </div>
-                {label_body}
-                {move || selector.get().err().map(|e| view! { <p class="error">{format!("Label selector: {e}")}</p> })}
-            </div>
+            })}
         </div>
         <div class="toolbar">
             <span class="muted">{move || if !ready.get() {
@@ -1153,11 +1047,6 @@ pub fn head_cell(
     }
 }
 
-/// `/hosts?…` with the filters that are set.
-fn hosts_url(params: &[(&str, String)]) -> String {
-    page_url("/hosts", params)
-}
-
 pub(crate) fn page_url(path: &str, params: &[(&str, String)]) -> String {
     let query: Vec<String> = params
         .iter()
@@ -1221,9 +1110,6 @@ fn compare_hosts(key: &str, a: &api::HostSummary, b: &api::HostSummary) -> std::
     by.then_with(|| a.host_id.cmp(&b.host_id))
 }
 
-/// The Hosts page's choice for hosts without assignment.
-const UNASSIGNED: &str = "(unassigned)";
-
 /// A host's labels for label selectors (D26): its own (agent labels
 /// included, D28), built-in `host` and `source` (its definitions' sources,
 /// plus `regops` for a reporting agent).
@@ -1251,7 +1137,6 @@ pub fn engine_of(host: &api::HostSummary) -> &str {
     }
 }
 
-/// The words of a plain search, lower case.
 /// Label selector of the hosts whose id holds `word` (any case).
 fn host_search_selector(word: &str) -> String {
     let pattern = format!("(?i).*{}.*", regex::escape(word));
@@ -1259,33 +1144,9 @@ fn host_search_selector(word: &str) -> String {
     format!("{{host=~\"{quoted}\"}}")
 }
 
+/// The words of a plain search, lower case.
 fn search_words(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_lowercase).collect()
-}
-
-/// Plain search: every word appears (case-insensitive) in the host's id,
-/// state, a label (`key=value`), an assignment or its error.
-fn search_matches(host: &api::HostSummary, words: &[String]) -> bool {
-    if words.is_empty() {
-        return true;
-    }
-    let state = host_state(host);
-    let mut haystack = format!(
-        "{} {} {} {}",
-        host.host_id,
-        state,
-        humanize(state),
-        host.error
-    );
-    for (k, v) in &host.labels {
-        haystack.push_str(&format!(" {k}={v}"));
-    }
-    for a in &host.assignments {
-        haystack.push(' ');
-        haystack.push_str(a);
-    }
-    let haystack = haystack.to_lowercase();
-    words.iter().all(|w| haystack.contains(w.as_str()))
 }
 
 #[component]
@@ -2182,20 +2043,6 @@ mod tests {
             state_revision: "r".into(),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn plain_search_needs_no_syntax() {
-        let h = host();
-        let ok = |text: &str| search_matches(&h, &search_words(text));
-        assert!(ok(""));
-        assert!(ok("WEB"));
-        assert!(ok("prod web-01"));
-        assert!(ok("env=prod"));
-        assert!(ok("non compliant"));
-        assert!(ok("git/web"));
-        assert!(!ok("staging"));
-        assert!(!ok("web staging"));
     }
 
     #[test]

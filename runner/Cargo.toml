@@ -25,10 +25,18 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 anyhow = { workspace = true }
 prometheus = { workspace = true }
+# D62: secret providers declared centrally (AWS needs its SDK config)
+aws-config = { version = "1.13.0", features = ["behavior-version-latest"], optional = true }
+serde_json = { workspace = true }
+
+[features]
+# D62: declared AWS / Google Cloud secret providers
+default = ["aws", "gcp"]
+aws = ["regent-sdk/aws-secretsmanager", "dep:aws-config"]
+gcp = ["regent-sdk/gcp-secretmanager"]
 
 [dev-dependencies]
 regencylib = { workspace = true, features = ["testing"] }
-serde_json = { workspace = true }
 reqwest = { workspace = true }
 
 # Packages (D15, D20: one version, released with tag v<version>): cargo deb -p runner / cargo generate-rpm -p runner

@@ -11,7 +11,8 @@
 #
 #   dev/run_locally [options]          (from anywhere)
 #
-#   --release       build and run release binaries
+#   --release       build and run release binaries, and a release web client
+#                   (default: debug, faster to compile, bigger and slower)
 #   --runners N     number of runners (default 12; the last 2 in pool `edge`)
 #   --recorders N   number of recorders (default 3)
 #   --hosts N       hosts of the dataset (default 3000)
@@ -99,10 +100,12 @@ bin="target/$profile"
 
 if [[ $frontend == 1 ]]; then
   if command -v trunk >/dev/null; then
-    say "building the web client (trunk)"
+    say "building the web client (trunk, $profile)"
     # trunk needs a toolchain with the wasm32 std (rustup's stable here)
     wasm_path="$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"
-    (cd frontend && PATH="$wasm_path:$PATH" trunk build --release)
+    trunk_flags=()
+    [[ $profile == release ]] && trunk_flags+=(--release)
+    (cd frontend && PATH="$wasm_path:$PATH" trunk build "${trunk_flags[@]}")
   else
     say "trunk not found: web client not built (install it, or use --no-frontend)"
   fi

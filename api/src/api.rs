@@ -818,6 +818,46 @@ impl Api {
             CatalogBody::SourceRevision(d) => Resource::Source(d.source_id.clone()),
             CatalogBody::Labels(d) => Resource::Source(d.source_id.clone()),
             CatalogBody::CollectorStatus(d) => Resource::Source(d.source_id.clone()),
+            // D61: in its source
+            CatalogBody::Credential(d) => Resource::Source(d.source_id.clone()),
+        }
+    }
+
+    /// D61: a definition names an existing credential that fits its
+    /// connection; a credential changed still fits every definition naming
+    /// it.
+    fn check_credentials(&self, item: &CatalogItem) -> Result<(), Status> {
+        match &item.body {
+            CatalogBody::Hostdef(def) => {
+                let Some(reference) = &def.credential else {
+                    return Ok(());
+                };
+                let credential = regencylib::model::credential_doc_id(reference)
+                    .and_then(|id| self.view.catalog_item(&id))
+                    .and_then(|item| match item.body {
+                        CatalogBody::Credential(credential) => Some(credential),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Status::failed_precondition(format!("no credential {reference}"))
+                    })?;
+                regencylib::credential::apply(&mut def.builder.clone(), &credential)
+                    .map_err(Status::invalid_argument)
+            }
+            CatalogBody::Credential(credential) => {
+                let reference = credential.reference();
+                let (defs, _) = self.view.hostdefs();
+                for def in defs
+                    .iter()
+                    .filter(|d| d.credential.as_deref() == Some(reference.as_str()))
+                {
+                    regencylib::credential::apply(&mut def.builder.clone(), credential).map_err(
+                        |e| Status::failed_precondition(format!("host {}: {e}", def.host_id)),
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -882,7 +922,8 @@ impl Api {
                             | CatalogBody::Assignment(_)
                             | CatalogBody::SourceRevision(_)
                             | CatalogBody::Labels(_)
-                            | CatalogBody::CollectorStatus(_) => false,
+                            | CatalogBody::CollectorStatus(_)
+                            | CatalogBody::Credential(_) => false,
                         });
                     if !git {
                         return Err(Status::failed_precondition(format!(
@@ -905,7 +946,8 @@ impl Api {
             CatalogBody::Source(_)
             | CatalogBody::Inventory(_)
             | CatalogBody::Hostdef(_)
-            | CatalogBody::Assignment(_) => Ok(()),
+            | CatalogBody::Assignment(_)
+            | CatalogBody::Credential(_) => Ok(()),
         }
     }
 
@@ -3996,6 +4038,11 @@ impl Regency for Api {
             if let Some(checked) = regencylib::identity::validate(&key, &value) {
                 value = checked.map_err(Status::invalid_argument)?;
             }
+            // D62
+            if key == regencylib::secretproviders::SETTING {
+                value = regencylib::secretproviders::validate(&value)
+                    .map_err(Status::invalid_argument)?;
+            }
             if (key == "retention_months"
                 || key == regencylib::model::AUDIT_RETENTION_MONTHS_KEY
                 || key == regencylib::evidence::HISTORY_MONTHS_KEY)
@@ -4350,6 +4397,7 @@ impl Regency for Api {
                 ));
             }
             self.check_engines(&item)?;
+            self.check_credentials(&item)?;
             // D29: two assignments with the same priority and name cannot be
             // ordered: the user changes one first
             if let CatalogBody::Assignment(def) = &item.body {
@@ -4392,6 +4440,23 @@ impl Regency for Api {
                 .catalog_item(&doc_id)
                 .ok_or_else(|| Status::not_found("no such catalog item"))?;
             self.allow(&caller, "catalog.delete", &self.catalog_resource(&item))?;
+            // D61: a credential named by hosts stays until they leave it
+            if let CatalogBody::Credential(credential) = &item.body {
+                let reference = credential.reference();
+                let (defs, _) = self.view.hostdefs();
+                let users: Vec<&str> = defs
+                    .iter()
+                    .filter(|d| d.credential.as_deref() == Some(reference.as_str()))
+                    .map(|d| d.host_id.as_str())
+                    .collect();
+                if !users.is_empty() {
+                    return Err(Status::failed_precondition(format!(
+                        "credential {reference} is used by {} host(s): {}",
+                        users.len(),
+                        users.join(", ")
+                    )));
+                }
+            }
             self.publish_command(
                 &caller,
                 &message.command_id().to_string(),

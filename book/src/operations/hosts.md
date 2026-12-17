@@ -14,10 +14,13 @@ A host definition gives regency everything it needs to reach a host:
 | host vars | variables for templates |
 
 Definitions come from [sources](sources.md): Git repositories (read-only in
-regency), the API, or the web UI: **Hosts → Add host** (tabs *Over SSH*,
-*Over SSHOQ*, *With Regops*) for a host reached with the runners' key (SSHOQ
+regency), the API, or the web UI: **Hosts → Add host** (connection type
+*SSH*, *SSHOQ* or *Regops agent*) for a host reached with the runners' key (SSHOQ
 authenticates with the same key) or running the regops agent; a host's page (**Hosts →** the host) shows its
-definitions and edits, adds or deletes them (any connection).
+definitions; **Edit** and **Add a definition** open the same dialog,
+prefilled (a localhost connection, a stored authentication or host key,
+host vars and host lock are kept unless changed), and **Delete** removes
+one.
 
 The **Hosts** page lists every host, whether regency has seen it (it has
 reports) or only defined it: a defined host that never ran shows as
@@ -30,7 +33,7 @@ host's history.
 
 A runner with `[runner] ssh_key` set (the all-in-one and the packages set
 it) generates an ed25519 key there at its first start and publishes its
-public key; **Hosts → Add host** shows it per runner pool, with the command
+public key; **Hosts → Add host** shows the chosen runner pool's keys, with the command
 authorizing it on a host. Runners of one pool on several machines each
 have their own key at the same path: authorize every key of the pool. The
 host definition refers to the key by its path (a `files` secret reference),
@@ -39,6 +42,19 @@ never by its content.
 A host defined but never run has no state yet: it shows on the map and in
 the Hosts table after its first job. Its page (`/hosts/<id>`) already shows
 its effective desired state, with Assess and Apply.
+
+## Credentials
+
+Instead of the runners' key, a host definition may name a **credential**
+(`credential:{source}:{name}` in the catalog, managed on *Administration
+→ Secrets* or created from *Add host*): a secret reference with its kind
+(SSH key + user, password, SSHOQ bearer token). The definition stores a
+copy of the authentication, but the scheduler takes the credential's
+current one whenever it builds a task: rotating a key means editing one
+credential. A definition naming a credential that does not exist, or that
+does not fit its connection (a token on an SSH host), is refused, and a
+credential still named by hosts cannot be deleted. Host definitions from
+Git sources cannot name credentials yet.
 
 ## Labels
 

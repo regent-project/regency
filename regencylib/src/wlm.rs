@@ -350,15 +350,17 @@ pub fn collected(source_id: &str, host_id: &str, labels: &Labels, at: i64) -> Co
 /// `collected_sources`. State keys of a source unread for longer than its
 /// `stale_after_sec` read `stale` (`now`: Unix seconds). D48: the Ansible
 /// groups of every definition of a host make its `group` label, on each of
-/// them.
+/// them. D61: a definition naming a credential gets its authentication.
 pub fn hostdefs<'a>(items: impl IntoIterator<Item = &'a CatalogItem>, now: i64) -> Vec<HostDef> {
     let mut defs = Vec::new();
     let mut stale_after: BTreeMap<&str, u64> = BTreeMap::new();
     let mut read_at: BTreeMap<&str, i64> = BTreeMap::new();
     let mut collected: Vec<&CollectedLabels> = Vec::new();
+    let mut credentials = Vec::new();
     for item in items {
         match &item.body {
             CatalogBody::Hostdef(def) => defs.push(def.clone()),
+            CatalogBody::Credential(def) => credentials.push(def),
             CatalogBody::Source(def) if def.kind.collects() => {
                 let after = def.collector.as_ref().map_or_else(
                     || Collector::default().stale_after_sec(),
@@ -374,6 +376,8 @@ pub fn hostdefs<'a>(items: impl IntoIterator<Item = &'a CatalogItem>, now: i64) 
         }
     }
     merge_groups(&mut defs);
+    // D61: the authentication of the credential a definition names
+    crate::credential::resolve(&mut defs, &crate::credential::by_reference(credentials));
     if collected.is_empty() {
         return defs;
     }

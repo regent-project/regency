@@ -388,6 +388,7 @@ fn doc_id(body: &CatalogBody) -> String {
         CatalogBody::SourceRevision(r) => format!("source_revision:{}", r.source_id),
         CatalogBody::Labels(l) => format!("labels:{}:{}", l.source_id, l.host_id),
         CatalogBody::CollectorStatus(c) => format!("collector:{}", c.source_id),
+        CatalogBody::Credential(c) => format!("credential:{}:{}", c.source_id, c.name),
     }
 }
 
@@ -661,6 +662,7 @@ async fn main() -> anyhow::Result<()> {
             engine: host.engine,
             groups: Vec::new(),
             collected_sources: Vec::new(),
+            credential: None,
         }));
     }
     if let Some((source, repo)) = &args.ansible {

@@ -7,7 +7,7 @@ appears in regency like any other, with its history.
 
 ## On the regops host
 
-**Hosts → Add host → With Regops** issues an enrollment
+**Hosts → Add host**, connection type *Regops agent*, issues an enrollment
 token for a host id and gives the commands writing the agent gateway's CA
 certificate and the token, and the configuration below, filled in (with
 `server_name` when the agent gateway's address is not in its certificate).

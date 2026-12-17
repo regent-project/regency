@@ -11,95 +11,13 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::client::api;
 use crate::config::{
-    Entry, InstanceView, delete_item, load_catalog_with, load_instances, message_view, parse_pairs,
-    report, str_of, upsert_item,
+    Entry, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
 };
 use crate::labels::{HostLabels, LabelSelector};
 use crate::ux::Ask;
 
-const SSH_TEMPLATE: &str = r#"{
-  "Ssh2": {
-    "AuthMethod": { "Key": { "Username": "ops", "Key": { "SecRef": "ops_ed25519", "Provider": "files" } } },
-    "HostKey": { "Fingerprints": ["SHA256:..."] }
-  }
-}"#;
-
-#[derive(Clone, Default)]
-struct HostForm {
-    source_id: String,
-    host_id: String,
-    endpoint: String,
-    connection: String,
-    labels: String,
-    pool: String,
-    vars: String,
-    /// D33: `Embedded` or `Ansible` (regent-sdk's `EngineKind`).
-    engine: String,
-}
-
-impl HostForm {
-    fn from_item(item: &Value) -> Self {
-        let builder = &item["builder"];
-        let pretty = |v: &Value| {
-            if v.is_null() {
-                String::new()
-            } else {
-                serde_json::to_string_pretty(v).unwrap_or_default()
-            }
-        };
-        Self {
-            source_id: str_of(item, "source_id"),
-            host_id: str_of(item, "host_id"),
-            endpoint: str_of(builder, "Endpoint"),
-            connection: pretty(&builder["Connection"]),
-            labels: pairs_text(&item["labels"]),
-            pool: str_of(item, "pool"),
-            vars: pairs_text(&builder["HostVars"]),
-            engine: item["engine"].as_str().unwrap_or("Embedded").to_string(),
-        }
-    }
-
-    fn to_item(&self) -> Result<Value, String> {
-        if self.source_id.is_empty() || self.host_id.trim().is_empty() {
-            return Err("source and host id are required".into());
-        }
-        let connection: Value = if self.connection.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&self.connection).map_err(|e| format!("connection: {e}"))?
-        };
-        let vars = parse_pairs(&self.vars)?;
-        // D29: labels decide the host's assignments; host and source are built in
-        let labels = parse_pairs(&self.labels)?;
-        let own: std::collections::BTreeMap<String, String> = labels
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
-            .collect();
-        crate::labels::check_user_labels(&own)?;
-        let mut item = json!({
-            "type": "hostdef",
-            "source_id": self.source_id,
-            "host_id": self.host_id.trim(),
-            "builder": {
-                "Id": self.host_id.trim(),
-                "Endpoint": self.endpoint.trim(),
-                "Connection": connection,
-                "HostVars": if vars.is_empty() { Value::Null } else { Value::Object(vars) },
-            },
-            "labels": labels,
-        });
-        if !self.pool.trim().is_empty() {
-            item["pool"] = json!(self.pool.trim());
-        }
-        if self.engine == "Ansible" {
-            item["engine"] = json!("Ansible");
-        }
-        Ok(item)
-    }
-}
-
 /// `key=value, ...` of a JSON object of strings.
-fn pairs_text(value: &Value) -> String {
+pub(crate) fn pairs_text(value: &Value) -> String {
     value
         .as_object()
         .map(|m| {
@@ -237,9 +155,6 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
         load_catalog_with(session, "source", sources, error);
     };
     reload();
-    // D25: new SSH definitions use the runners' own key (default pool)
-    let instances = RwSignal::new(Vec::<InstanceView>::new());
-    load_instances(session, instances, error);
 
     let mine = {
         let host_id = host_id.clone();
@@ -278,31 +193,17 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
         }
     };
 
-    let form = RwSignal::new(None::<HostForm>);
-    // true while adding (the source can be picked), false while editing
-    let adding = RwSignal::new(false);
+    let editing = RwSignal::new(None::<crate::onboarding::HostTarget>);
     let new_definition = {
         let (host_id, free_sources) = (host_id.clone(), free_sources.clone());
         move || {
-            let key = instances.with_untracked(|i| {
-                crate::onboarding::runner_keys(i)
-                    .remove("default")
-                    .and_then(|keys| keys.into_iter().next())
-            });
-            let connection = match key {
-                Some(key) => SSH_TEMPLATE.replace(
-                    r#""SecRef": "ops_ed25519""#,
-                    &format!(r#""SecRef": {}"#, json!(key.path)),
-                ),
-                None => SSH_TEMPLATE.to_string(),
-            };
-            adding.set(true);
-            form.set(Some(HostForm {
-                source_id: free_sources().first().cloned().unwrap_or_default(),
-                host_id: host_id.clone(),
-                connection,
-                ..Default::default()
-            }));
+            if let Some(source_id) = free_sources().first().cloned() {
+                editing.set(Some(crate::onboarding::HostTarget {
+                    source_id,
+                    host_id: host_id.clone(),
+                    item: None,
+                }));
+            }
         }
     };
     let create_ui_source = move |_| {
@@ -311,36 +212,6 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
             report(message, session, upsert_item(session, item).await);
             reload();
         });
-    };
-    let save = move || {
-        let Some(current) = form.get_untracked() else {
-            return;
-        };
-        match current.to_item() {
-            Err(e) => message.set(Some((false, e))),
-            Ok(item) => spawn_local(async move {
-                let result = upsert_item(session, item).await;
-                let ok = result.is_ok();
-                report(message, session, result);
-                if ok {
-                    let _ = form.try_set(None);
-                    // the catalog is written asynchronously (D10)
-                    set_timeout(reload, std::time::Duration::from_millis(1500));
-                }
-            }),
-        }
-    };
-    let field = move |label: &'static str,
-                      get: fn(&HostForm) -> String,
-                      set: fn(&mut HostForm, String),
-                      hint: &'static str| {
-        view! {
-            <label>{label}
-                <input prop:value=move || form.get().map(|f| get(&f)).unwrap_or_default()
-                    placeholder=hint
-                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { set(f, v) }); } />
-            </label>
-        }
     };
     let no_editable = move || sources.with(|s| s.iter().all(|s| str_of(&s.item, "kind") == "git"));
 
@@ -367,7 +238,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                     serde_json::to_string_pretty(&builder["Connection"]).unwrap_or_default()
                 };
                 let pool = str_of(&item, "pool");
-                let (edit_item, doc_id, delete_source) = (item.clone(), entry.doc_id.clone(), source_id.clone());
+                let (edit_item, edit_source, doc_id, delete_source) = (item.clone(), source_id.clone(), entry.doc_id.clone(), source_id.clone());
                 view! {
                     <div class="card">
                         <dl>
@@ -383,11 +254,20 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                                 if crate::catalog::engine_label(&item) == "ansible" { "ansible (default for Ansible hosts)".to_string() } else { "default".to_string() }
                             } else { pool }}</dd>
                             <dt>"Host vars"</dt><dd>{pairs_text(&builder["HostVars"])}</dd>
+                            {(!str_of(&item, "credential").is_empty()).then(|| view! {
+                                <dt>"Credential"</dt>
+                                <dd><a href="/config/secrets">{str_of(&item, "credential")}</a>
+                                    <span class="muted small">" (its authentication replaces the connection's)"</span></dd>
+                            })}
                             <dt>"Connection"</dt><dd><pre>{connection}</pre></dd>
                         </dl>
                         {editable.then(|| view! {
                             <div class="toolbar">
-                                <button on:click=move |_| { adding.set(false); form.set(Some(HostForm::from_item(&edit_item))); }>"Edit"</button>
+                                <button on:click=move |_| editing.set(Some(crate::onboarding::HostTarget {
+                                    source_id: edit_source.clone(),
+                                    host_id: str_of(&edit_item, "host_id"),
+                                    item: Some(edit_item.clone()),
+                                }))>"Edit"</button>
                                 <button on:click=move |_| {
                                     let (doc_id, source_id) = (doc_id.clone(), delete_source.clone());
                                     crate::ux::confirm_then(
@@ -409,7 +289,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 let (new_definition, free_sources) = (new_definition.clone(), free_sources.clone());
                 move || {
                     let new_definition = new_definition.clone();
-                    (!free_sources().is_empty() && form.with(Option::is_none)).then(|| view! {
+                    (!free_sources().is_empty()).then(|| view! {
                         <button on:click=move |_| new_definition()>"Add a definition"</button>
                     })
                 }
@@ -419,50 +299,12 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 <button on:click=create_ui_source>"Create source “ui”"</button>
             </Show>
         </div>
-        <Show when=move || form.get().is_some()>
-            <div class="card form">
-                <h2>"Host definition"</h2>
-                {
-                    let free_sources = free_sources.clone();
-                    move || if adding.get() {
-                        let free_sources = free_sources.clone();
-                        view! {
-                            <label>"Source"
-                                <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.source_id = v }); }>
-                                    {free_sources().into_iter().map(|source| {
-                                        let selected = form.with_untracked(|f| f.as_ref().is_some_and(|f| f.source_id == source));
-                                        view! { <option value=source.clone() selected=selected>{source.clone()}</option> }
-                                    }).collect::<Vec<_>>()}
-                                </select>
-                            </label>
-                        }.into_any()
-                    } else {
-                        view! { <p class="muted">{move || form.get().map(|f| format!("Source {}", f.source_id))}</p> }.into_any()
-                    }
-                }
-                {field("Address", |f| f.endpoint.clone(), |f, v| f.endpoint = v, "10.0.0.5:22 or localhost")}
-                {field("Labels (they decide the host's assignments)", |f| f.labels.clone(), |f, v| f.labels = v, "env=prod, role=web")}
-                <label title="The automation engine checking this host (built-in label engine)">"Engine"
-                    <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.engine = v }); }>
-                        <option value="Embedded" selected=move || form.with(|f| f.as_ref().is_none_or(|f| f.engine != "Ansible"))>"Regent"</option>
-                        <option value="Ansible" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.engine == "Ansible"))>"Ansible"</option>
-                    </select>
-                </label>
-                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| f.engine == "Ansible"))>
-                    <p class="muted small">"Ansible hosts are run by runners with ansible-core (the Ansible runner image), pool “ansible” unless set below."</p>
-                </Show>
-                {field("Runner pool", |f| f.pool.clone(), |f, v| f.pool = v, "default")}
-                {field("Host vars", |f| f.vars.clone(), |f, v| f.vars = v, "key=value, ...")}
-                <label>"connection (regent-sdk JSON; secrets as references only)"
-                    <textarea rows="8" prop:value=move || form.get().map(|f| f.connection).unwrap_or_default()
-                        on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.connection = v }); }></textarea>
-                </label>
-                <div class="toolbar">
-                    <button class="primary" on:click=move |_| save()>"Save"</button>
-                    <button on:click=move |_| form.set(None)>"Cancel"</button>
-                </div>
-            </div>
-        </Show>
+        {move || editing.get().map(|target| view! {
+            <crate::onboarding::AddHostDialog edit=target
+                on_close=Callback::new(move |()| editing.set(None))
+                // the catalog is written asynchronously (D10)
+                on_saved=Callback::new(move |()| set_timeout(reload, std::time::Duration::from_millis(1500))) />
+        })}
     }
 }
 
