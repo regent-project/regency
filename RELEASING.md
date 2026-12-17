@@ -22,7 +22,22 @@ and these assets (amd64):
 | `regency-all-in-one` | all of the above on one host, under one systemd unit; conflicts with the packages above |
 
 RabbitMQ and CouchDB are never packaged: every package connects to existing
-ones. OCI images and the Helm chart are not released yet.
+ones.
+
+The workflow also pushes **one OCI image per component** (amd64) to
+`ghcr.io/regent-project/regency-<image>`, where `<image>` is `aio`,
+`scheduler`, `runner`, `runner-ansible`, `recorder`, `api`, `agent-gateway`,
+`sourcesync`, `notifier`, `regencyctl` or `frontend`
+(`deploy/docker/docker-bake.hcl`). Tags: `<version>`, plus `<major>.<minor>`
+and `latest` unless it is a pre-release. The images contain the binaries and
+web client built for the packages (no second compile; Debian 13 runtime,
+the workflow fails if a binary needs a newer glibc than its 2.41).
+
+GitHub creates a new package as **private**: after the first release that
+pushes images, make each `regency-*` package public once (organization →
+Packages → package settings → Change visibility).
+
+The Helm chart is not released yet.
 
 The binaries are built on Ubuntu 26.04. They need only the glibc versions of
 the functions they use (2.39 for v0.1.0, printed by the workflow): Debian 13,

@@ -7,8 +7,12 @@
 #     regency-runner, regency-recorder, regency-api, regency-agent-gateway,
 #     regency-sourcesync, regency-notifier, regencyctl, regency-frontend;
 #   - regency-all-in-one (.deb and .rpm): everything on one host;
-#   - install.sh (the one-line installer of the all-in-one) and SHA256SUMS.
-# OCI images and the Helm chart are not released yet.
+#   - install.sh (the one-line installer of the all-in-one) and SHA256SUMS;
+# and pushes one OCI image per component (amd64) to
+# ghcr.io/regent-project/regency-<image>:<version> (deploy/docker/docker-bake.hcl),
+# also tagged <major>.<minor> and latest unless it is a pre-release. The
+# images take the binaries and the web client built here (no second compile).
+# The Helm chart is not released yet.
 name: release
 
 on:
@@ -18,6 +22,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   release:
@@ -72,9 +77,36 @@ jobs:
           cp install.sh dist/
           (cd dist && sha256sum *.deb *.rpm install.sh > SHA256SUMS)
 
+      - name: image build contexts (the binaries and web client built above)
+        run: |
+          set -euo pipefail
+          oci="$RUNNER_TEMP/oci"
+          mkdir -p "$oci/build/out" "$oci/web"
+          for b in regency-aio regency-scheduler regency-runner regency-recorder regency-api regency-agent-gateway regency-sourcesync regency-notifier regencyctl; do
+            # the images' runtime is Debian 13 (glibc 2.41)
+            needed=$(objdump -T "target/release/$b" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+            if [ "$(printf '%s\n' "$needed" 2.41 | sort -V | tail -1)" != 2.41 ]; then
+              echo "$b needs glibc $needed, newer than the images' 2.41"; exit 1
+            fi
+            cp "target/release/$b" "$oci/build/out/"
+          done
+          cp -r frontend/dist "$oci/web/web"
+
       - uses: softprops/action-gh-release@v2
         with:
           name: regency v${{ env.VERSION }}
           body_path: ${{ runner.temp }}/notes.md
           prerelease: ${{ contains(env.VERSION, '-') }}
           files: dist/*
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: images
+        env:
+          PREBUILT: ${{ runner.temp }}/oci
+          LATEST: ${{ !contains(env.VERSION, '-') }}
+        run: docker buildx bake -f deploy/docker/docker-bake.hcl --allow "fs.read=$PREBUILT" --push

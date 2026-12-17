@@ -4,13 +4,14 @@
 RabbitMQ and CouchDB: see [Quick start](../getting-started/quick-start.md).
 
 For a compose deployment closer to production, run one container per
-service from the per-service images (`ghcr.io/regent-project/regency-<service>`),
+service from the per-service images (`ghcr.io/regent-project/regency-<service>`,
+one per component and release, also tagged `<major>.<minor>` and `latest`),
 configured with environment variables:
 
 ```yaml
 services:
   api:
-    image: ghcr.io/regent-project/regency-api:1.2.0
+    image: ghcr.io/regent-project/regency-api:<version>
     environment:
       REGENCY_INSTANCE: api-1
       REGENCY_SECURITY_INTERNAL: "1"

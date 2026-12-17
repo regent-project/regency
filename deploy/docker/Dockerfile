@@ -2,9 +2,16 @@
 # repository root (regency/):
 #
 #   docker build -f deploy/docker/Dockerfile --target <image> -t regency-<image> .
+#   docker buildx bake -f deploy/docker/docker-bake.hcl        # every image
 #
 # targets: scheduler runner runner-ansible recorder api agent-gateway
 #          sourcesync notifier regencyctl frontend aio
+#
+# The stages `build` (binaries in /out) and `web` (web client in /web) can be
+# replaced by binaries built elsewhere with named build contexts
+# (`--build-context build=<dir holding out/>`, `web=<dir holding web/>`):
+# the release workflow does so, so it compiles once for packages and images.
+# Such binaries need glibc >= the runtime's (Debian 13: 2.41).
 #
 # Every image runs as the unprivileged user `regency` (uid 10001), reads
 # /etc/regency/<service>.toml when present, and takes every key from
@@ -12,7 +19,8 @@
 # need no file at all.
 
 ARG RUST_VERSION=1.99
-ARG DEBIAN=bookworm
+ARG DEBIAN=trixie
+ARG VERSION=dev
 
 # ---------------------------------------------------------------- toolchain
 FROM rust:${RUST_VERSION}-${DEBIAN} AS toolchain
@@ -54,6 +62,11 @@ RUN cd frontend && trunk build --release --dist /web
 
 # ---------------------------------------------------------------- runtime base
 FROM debian:${DEBIAN}-slim AS runtime
+ARG VERSION
+LABEL org.opencontainers.image.source="https://github.com/regent-project/regency" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="regency: desired state for servers, with a live fleet map"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
@@ -142,6 +155,11 @@ CMD ["init"]
 # The web client alone (static files), for a CDN or a separate web server.
 # REGENCY_API_URL: api's gRPC-Web URL (empty = same origin).
 FROM nginxinc/nginx-unprivileged:stable-alpine AS frontend
+ARG VERSION
+LABEL org.opencontainers.image.source="https://github.com/regent-project/regency" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="regency web client (static files)"
 COPY --from=web /web /usr/share/nginx/html
 COPY deploy/docker/frontend/default.conf /etc/nginx/conf.d/default.conf
 COPY deploy/docker/frontend/40-regency-api.sh /docker-entrypoint.d/40-regency-api.sh

@@ -86,6 +86,9 @@ REGENCY_ADMIN_PASSWORD='choose-a-password' \
   docker compose -f deploy/compose/quickstart.yaml up -d
 ```
 
+`latest` is the newest release; to stay on one, set
+`REGENCY_AIO_IMAGE=ghcr.io/regent-project/regency-aio:<version>`.
+
 To use an image you built yourself instead of the published one:
 
 ```bash

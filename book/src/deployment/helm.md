@@ -1,5 +1,9 @@
 # Kubernetes (Helm)
 
+> The chart is in the repository (`deploy/helm/regency`) but **not released
+> yet**: install it from a clone (`helm install regency deploy/helm/regency`)
+> and set each service's image `tag`. The images it uses are released.
+
 ```bash
 helm install regency oci://ghcr.io/regent-project/charts/regency \
   --namespace regency --create-namespace

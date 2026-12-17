@@ -234,10 +234,10 @@ concurrent runs — even if a runner crashes mid-task.
 | Form | Best for |
 |---|---|
 | [One-liner all-in-one](#quick-start) | Trying it in minutes |
-| [Docker Compose](book/src/deployment/compose.md) | Small installs, labs |
-| [Helm chart on Kubernetes](book/src/deployment/helm.md) | Production |
+| [Docker Compose](book/src/deployment/compose.md) (images for every component, from the all-in-one to a lone runner) | Small installs, labs |
 | [deb / rpm packages](book/src/deployment/packages.md) | Bare metal, VMs |
-| [Windows MSI](book/src/deployment/windows.md) | Windows servers |
+| [Helm chart on Kubernetes](book/src/deployment/helm.md) (in the repository, not released yet) | Production |
+| [Windows MSI](book/src/deployment/windows.md) (build them yourself, not released yet) | Windows servers |
 
 Every form runs the same binaries with the same configuration — mix and
 match (e.g., runners on bare metal in a DMZ, control plane on Kubernetes).
