@@ -7,6 +7,7 @@
 | jobs stay `PENDING` | runners of the job's pool (`regency.tasks.<pool>.*` queues have consumers?), the runner's logs |
 | every authenticator code is refused ("wrong code"), or jobs show times in the future | the clock of the api's machine: codes are accepted 30 s either side of it, so run NTP (chrony, systemd-timesyncd) on every regency machine |
 | a job ends in error "refused" | the runner's security level vs the host's connection (e.g. SSH without `HostKey` at level 2) |
+| a job ends in `Failed to get secret: '<path> : No such file or directory'` although the file exists | the runner's sandbox: its `/tmp` is its own and home directories are hidden; move the file (e.g. `/etc/regency/host-secrets/`, readable by `regency`), see [Where the runner can read files](../deployment/packages.md#where-the-runner-can-read-files) |
 | a job ends in error "inline credentials" | the host definition holds a password instead of a secret reference |
 | "host busy" | another remediation (or regops) held the host lock longer than the timeout |
 | "task built with regent-sdk X" | scheduler and runners run different regent-sdk versions: finish the upgrade |

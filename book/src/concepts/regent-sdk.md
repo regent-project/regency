@@ -7,17 +7,20 @@ is a regent-sdk operation.
 
 ## Desired states and attributes
 
-An **desired state** describes what a host should look like. It is a list of
-**attributes**, each one a building block with its own typed parameters:
+A **desired state** describes what a host should look like. It is a list of
+**attributes**, each one a building block with its own typed parameters.
+Every attribute, its parameters and a YAML example are in the
+[attribute reference](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/index.html) (regent-sdk's API documentation;
+each category below links to its part):
 
 | Category | Attributes (examples) |
 |---|---|
-| system | services, users, groups, cron, hostname, storage |
-| package | apt, yum/dnf, pacman, repositories |
-| utilities | line in file, templates (Tera), ping, debug |
-| network | iptables, DNS, DHCP |
-| shell | guarded commands (`Exec`: `Unless` / `Creates`) |
-| containers, GPU, observability, AI | Docker/Podman/Apptainer, NVIDIA drivers, Fluent Bit, OpenTelemetry Collector, Grafana Alloy, Ollama… |
+| [system](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/system/index.html) | services, users, groups, cron, hostname, storage |
+| [package](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/package/index.html) | apt, yum/dnf, pacman, repositories |
+| [utilities](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/utilities/index.html) | line in file, templates (Tera), ping, debug |
+| [network](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/network/index.html) | iptables, DNS, DHCP |
+| [shell](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/shell/index.html) | guarded commands (`Exec`: `Unless` / `Creates`) |
+| [containers](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/container/index.html), [GPU](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/gpu/index.html), [observability](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/observability/index.html), [AI](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/ai/index.html) | Docker/Podman/Apptainer, NVIDIA drivers, Fluent Bit, OpenTelemetry Collector, Grafana Alloy, Ollama… |
 
 Desired states are written in YAML (or built in Rust). YAML uses tags for
 variants (`!Present`, `!Raw`…) and PascalCase keys:

@@ -4,7 +4,7 @@ Every host is checked by one **automation engine**:
 
 | Engine | Desired state | Runs where |
 |---|---|---|
-| **Regent** (`embedded`) | regent-sdk attributes | runners, over SSH / SSHOQ (or regops on the host) |
+| **Regent** (`embedded`) | regent-sdk attributes ([reference](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/index.html)) | runners, over SSH / SSHOQ (or regops on the host) |
 | **Ansible** (`ansible`) | an Ansible role and its vars | runners with ansible-core (`ansible-playbook`, Ansible's own SSH) |
 
 The map, the hover tip and the host panel show each host's engine as a

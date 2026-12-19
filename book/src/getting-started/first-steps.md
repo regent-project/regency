@@ -38,7 +38,11 @@ in the dialog, then picked for any number of hosts. A credential is a
 provider `env`) with the user it logs in as, a **password** (the secret
 holds `{"Username": "ops", "Password": "…"}`; refused at security
 level 3) or, for SSHOQ, a **bearer token**. The runners read the secret
-with their own providers: regency keeps only the reference. Editing a
+with their own providers: regency keeps only the reference. A `files`
+secret must be a file the runner can see: not in `/tmp` or a home
+directory, and readable by the `regency` user (e.g. under
+`/etc/regency/host-secrets/`, see
+[Where the runner can read files](../deployment/packages.md#where-the-runner-can-read-files)). Editing a
 credential (a rotated key path, say) reaches every host using it, and a
 credential still used cannot be deleted. A runner without
 `[runner] ssh_key` set publishes no key, so only credentials are offered.

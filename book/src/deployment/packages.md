@@ -89,6 +89,37 @@ sudo install -d -o regency -g regency -m 0700 /etc/regency/secrets /etc/regency/
 and reference them in the configuration:
 `password = { SecRef = "/etc/regency/secrets/api.rabbitmq" }`.
 
+### Where the runner can read files
+
+Every unit, `regency-all-in-one` included, runs as the `regency` user in
+a systemd sandbox (`PrivateTmp=yes`, `ProtectHome=yes`,
+`ProtectSystem=strict`). A file only counts if the service itself can
+see and read it:
+
+- **`/tmp` and `/var/tmp` are the service's own**, empty: a file you put
+  in `/tmp` is not there for the runner.
+- **`/home`, `/root` and `/run/user` are hidden.**
+- The file must be readable by the `regency` user.
+
+Otherwise a job ends in `Failed to get secret: '<path> : No such file or
+directory (os error 2)'`, although `ls <path>` finds the file. This holds
+for every `files` secret the runner reads: SSH keys and passwords of
+[credentials](../operations/hosts.md#credentials) and host definitions,
+an Ansible vault password, `known_hosts` files. Keep host secrets in a
+directory of their own, for example:
+
+```bash
+sudo install -d -o root -g regency -m 0750 /etc/regency/host-secrets
+sudo install -o root -g regency -m 0640 ops_ed25519 /etc/regency/host-secrets/
+sudo -u regency cat /etc/regency/host-secrets/ops_ed25519 >/dev/null && echo readable
+```
+
+and reference `/etc/regency/host-secrets/ops_ed25519`. Runners read
+secrets when a task starts: a moved file needs no restart, only its
+reference updated (editing the credential is enough). In containers the
+same goes for the container's file system: mount the files
+(`/etc/regency/host-secrets` in the [Helm chart](helm.md)).
+
 ### Initial setup
 
 On one machine, with `regencyctl` installed and
