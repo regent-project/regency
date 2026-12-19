@@ -14,7 +14,7 @@ use regencylib::model::{
 use regencylib::topology;
 use regent_sdk::secrets::SecretProvidersPool;
 use serde_json::{Value, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::permissions::{couch_role, for_service};
@@ -311,11 +311,113 @@ impl Init<'_> {
             {
                 Ok(_) => info!(user = %bootstrap.name, "bootstrap admin created"),
                 Err(CouchError::Conflict(_)) => {
-                    info!(user = %bootstrap.name, "bootstrap admin already present")
+                    let stored = couch
+                        .get::<UserDoc>(DB_USERS, &user_doc_id(&bootstrap.name))
+                        .await?
+                        .map(|stored| stored.doc);
+                    report_present_admin(
+                        &bootstrap.name,
+                        bootstrap.password.sec_ref(),
+                        &password,
+                        stored.as_ref(),
+                    )
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PresentAdmin {
+    SamePassword,
+    ChangedSince,
+    /// Kept from an earlier installation whose secrets are gone: the
+    /// configured password does not sign in.
+    OtherPassword,
+}
+
+fn present_admin(password: &str, stored: Option<&UserDoc>) -> PresentAdmin {
+    let Some(user) = stored else {
+        return PresentAdmin::OtherPassword;
+    };
+    let same = user
+        .password_hash
+        .as_deref()
+        .is_some_and(|hash| regencylib::passwords::verify(password, hash));
+    if same {
+        PresentAdmin::SamePassword
+    } else if user.password_changed_at.is_some() {
+        PresentAdmin::ChangedSince
+    } else {
+        PresentAdmin::OtherPassword
+    }
+}
+
+fn report_present_admin(name: &str, source: &str, password: &str, stored: Option<&UserDoc>) {
+    match present_admin(password, stored) {
+        PresentAdmin::SamePassword => info!(user = %name, "bootstrap admin already present"),
+        PresentAdmin::ChangedSince => info!(
+            user = %name,
+            "bootstrap admin already present (password changed since its creation)"
+        ),
+        PresentAdmin::OtherPassword => warn!(
+            user = %name,
+            password_source = %source,
+            "bootstrap admin already present with another password than the configured one: \
+             kept from an earlier installation, the configured password does not sign in"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admin(password: &str, changed_at: Option<i64>) -> UserDoc {
+        UserDoc {
+            name: "admin".into(),
+            account: AccountKind::User,
+            password_hash: Some(regencylib::passwords::hash(password).unwrap()),
+            tokens: Vec::new(),
+            groups: Default::default(),
+            disabled: false,
+            bootstrap: true,
+            sessions_after: None,
+            mfa: None,
+            password_changed_at: changed_at,
+            password_history: Vec::new(),
+            must_change_password: false,
+            kind: None,
+            scim: None,
+        }
+    }
+
+    #[test]
+    fn the_configured_password_is_in_use() {
+        let user = admin("initial-one", None);
+        assert_eq!(
+            present_admin("initial-one", Some(&user)),
+            PresentAdmin::SamePassword
+        );
+    }
+
+    #[test]
+    fn a_password_changed_by_its_user_is_expected() {
+        let user = admin("chosen-later", Some(1_765_000_000));
+        assert_eq!(
+            present_admin("initial-one", Some(&user)),
+            PresentAdmin::ChangedSince
+        );
+    }
+
+    #[test]
+    fn an_account_from_an_earlier_installation_is_reported() {
+        let user = admin("from-the-last-install", None);
+        assert_eq!(
+            present_admin("new-file", Some(&user)),
+            PresentAdmin::OtherPassword
+        );
     }
 }

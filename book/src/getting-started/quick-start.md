@@ -52,6 +52,8 @@ curl -fsSL https://github.com/regent-project/regency/releases/latest/download/in
 | `--tls-cert <file>`, `--tls-key <file>` | `REGENCY_TLS_CERT`, `REGENCY_TLS_KEY` | your own certificate for the web UI; see [Your own certificate](#your-own-certificate) |
 | `--tls-names <n1,n2>` | `REGENCY_TLS_NAMES` | more names (DNS names, IP addresses) for the web UI's certificate, e.g. the DNS entry you make for this machine; see [A DNS name for your server](#a-dns-name-for-your-server) |
 | `--no-start` | | install and configure only |
+| `--reuse-data`, `--delete-data` | | data of an earlier installation found (see [Reinstalling over earlier data](#reinstalling-over-earlier-data)): reuse it or delete it without being asked |
+| `--uninstall` [`--delete-data` [`--yes`]] | | remove regency, see [Uninstall](#uninstall) |
 
 Running it again is safe: it keeps the generated credentials and upgrades
 regency to the requested (or latest) release. A RabbitMQ or CouchDB already
@@ -325,52 +327,73 @@ The `regency` volume keeps data, secrets and certificates.
 
 ### On a Linux machine
 
-This removes regency, its data and its keys for good: agents and browsers
-will not trust a new installation's CA, and every regops agent enrolls
-again. Back up first if you may come back
-([Disaster recovery](../deployment/modes.md#disaster-recovery)).
+The installer removes regency too, in one of two ways.
 
-**1. regency itself** (RabbitMQ and CouchDB keep running):
+**Keep the data** (to reinstall later, or move to another release by hand):
 
 ```bash
-sudo apt purge regency-all-in-one        # or: sudo dnf remove regency-all-in-one
-sudo rm -rf /var/lib/regency /etc/regency
-sudo userdel regency; sudo groupdel regency 2>/dev/null || true
+curl -fsSL https://github.com/regent-project/regency/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
-Removing the package stops `regency-all-in-one`. `/var/lib/regency` holds
-the secrets, the CA, the runner's SSH key and Git clones; `/etc/regency` the
-configuration, the RabbitMQ and CouchDB admin credentials written by the
-installer and your own certificate, if any. Your managed hosts still
-authorize the runner's SSH key: remove its line from their
-`authorized_keys` (it ends with `regency-runner-default`, or
-`regency-runner-ansible`). On agent-based hosts, remove regops:
-`sudo apt purge regops` (or `sudo dnf remove regops`), then
-`sudo rm -rf /etc/regops /var/lib/regops`.
+It removes the `regency-all-in-one` package (which stops the service) and
+keeps everything else: `/etc/regency` (configuration, RabbitMQ and CouchDB
+admin credentials, your own certificate), `/var/lib/regency` (secrets, CA,
+runner SSH key, Git clones) and regency's data in RabbitMQ and CouchDB,
+which keep running. Running the installer again brings it all back: same
+hosts, history, accounts, admin password, CA and keys.
 
-**2. RabbitMQ and CouchDB**, when the installer installed them on a machine
-that has no other use for them:
+**Delete everything**, for good:
 
 ```bash
-sudo systemctl disable --now rabbitmq-server couchdb
-# Debian, Ubuntu
-echo PURGE | sudo debconf-communicate couchdb >/dev/null
-sudo apt purge rabbitmq-server couchdb 'erlang-*'
-sudo rm -f /etc/apt/sources.list.d/rabbitmq.list /etc/apt/sources.list.d/couchdb.list \
-  /usr/share/keyrings/com.rabbitmq.team.gpg /usr/share/keyrings/couchdb-archive-keyring.gpg
-sudo apt update
-# RHEL and compatibles, Fedora
-sudo dnf remove rabbitmq-server couchdb erlang
-sudo rm -f /etc/yum.repos.d/rabbitmq.repo /etc/yum.repos.d/couchdb.repo
-# both: their data, configuration, logs and accounts
-sudo rm -rf /var/lib/rabbitmq /etc/rabbitmq /var/log/rabbitmq \
-  /opt/couchdb /var/lib/couchdb /var/log/couchdb /etc/couchdb
-for u in rabbitmq couchdb; do sudo userdel "$u" 2>/dev/null; sudo groupdel "$u" 2>/dev/null; done
+curl -fsSL https://github.com/regent-project/regency/releases/latest/download/install.sh | sh -s -- --uninstall --delete-data
 ```
 
-If **RabbitMQ or CouchDB were already there** (the installer reused them),
-keep them and remove only what regency created there, before step 1 (the
-admin credentials are in `/etc/regency/all-in-one.env`):
+It lists what it is about to delete and asks you to type `delete` (`--yes`
+skips the question, e.g. in a script without a terminal), then removes:
+
+- regency: its package, `/etc/regency`, `/var/lib/regency` and the
+  `regency` system account;
+- RabbitMQ and CouchDB **when the installer installed them**: packages,
+  repositories, data, logs and accounts;
+- when they **were already there** (the installer reused them): only what
+  regency created in them (RabbitMQ accounts `regency-*`, queues, streams
+  and exchanges `regency.*`; CouchDB databases `regency_*`, accounts
+  `regency-*`, and the admin accounts the installer added). They keep
+  running.
+
+Back up first if you may come back
+([Disaster recovery](../deployment/modes.md#disaster-recovery)): agents and
+browsers will not trust a new installation's CA, and every regops agent
+enrolls again. Neither way touches your managed hosts: they still authorize
+the runner's SSH key (remove the line ending with `regency-runner-default`,
+or `regency-runner-ansible`, from their `authorized_keys`). On agent-based
+hosts, remove regops: `sudo apt purge regops` (or `sudo dnf remove
+regops`), then `sudo rm -rf /etc/regops /var/lib/regops`.
+
+#### Reinstalling over earlier data
+
+Deleting `/var/lib/regency` by hand while CouchDB keeps regency's data (for
+instance removing only the package and that directory) leaves the data of
+the earlier installation without its secrets. The installer notices it and
+asks:
+
+- **Reuse it** (the default, and the choice without a terminal): hosts,
+  assignments, history and accounts come back. What depended on the lost
+  secrets does not: `admin` keeps the **earlier installation's password**
+  (the one in the new `/var/lib/regency/secrets/bootstrap-admin` does not
+  sign in), second factors must be reset by an admin, regops agents enroll
+  again, hosts authorize the new runner SSH key, browsers trust the new CA.
+- **Delete it**: regency's databases, accounts and queues are deleted and
+  the installation starts from scratch.
+
+`--reuse-data` or `--delete-data` answers without being asked.
+
+#### By hand
+
+What `--uninstall --delete-data` does, for a machine where the installer
+cannot run. **1. What regency created in RabbitMQ and CouchDB**, when they
+were already there before regency and stay (the admin credentials are in
+`/etc/regency/all-in-one.env`, so do this before step 2):
 
 ```bash
 # RabbitMQ: accounts regency-*, queues and streams, exchanges regency.*
@@ -397,8 +420,38 @@ fi
 With regency in its own RabbitMQ virtual host (`[rabbitmq] vhost`, see
 [Using a RabbitMQ or CouchDB you already run](../deployment/modes.md#using-a-rabbitmq-or-couchdb-you-already-run)),
 `sudo rabbitmqctl delete_vhost <vhost>` replaces the queues and exchanges
-part. The RabbitMQ admin account the installer added (`regency-admin`)
-goes with the accounts loop.
+part.
+
+**2. regency itself:**
+
+```bash
+sudo apt purge regency-all-in-one        # or: sudo dnf remove regency-all-in-one
+sudo rm -rf /var/lib/regency /etc/regency
+sudo userdel regency; sudo groupdel regency 2>/dev/null || true
+```
+
+**3. RabbitMQ and CouchDB**, when the installer installed them (skip step 1
+then: their data goes with them):
+
+```bash
+sudo systemctl disable --now rabbitmq-server couchdb
+# Debian, Ubuntu
+echo PURGE | sudo debconf-communicate couchdb >/dev/null
+sudo apt purge rabbitmq-server couchdb 'erlang-*'
+sudo rm -f /etc/apt/sources.list.d/rabbitmq.list /etc/apt/sources.list.d/couchdb.list \
+  /usr/share/keyrings/com.rabbitmq.team.gpg /usr/share/keyrings/couchdb-archive-keyring.gpg
+sudo apt update
+# RHEL and compatibles, Fedora
+sudo dnf remove rabbitmq-server couchdb erlang
+sudo rm -f /etc/yum.repos.d/rabbitmq.repo /etc/yum.repos.d/couchdb.repo
+# both: their data, configuration, logs and accounts
+sudo rm -rf /var/lib/rabbitmq /etc/rabbitmq /var/log/rabbitmq \
+  /opt/couchdb /var/lib/couchdb /var/log/couchdb /etc/couchdb
+for u in rabbitmq couchdb; do sudo userdel "$u" 2>/dev/null; sudo groupdel "$u" 2>/dev/null; done
+```
+
+Step 2 alone (without 1 or 3) leaves regency's data in CouchDB: the next
+installation finds it, see [Reinstalling over earlier data](#reinstalling-over-earlier-data).
 
 ### With Docker
 

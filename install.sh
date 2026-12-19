@@ -25,6 +25,18 @@
 #                             key unencrypted), copied to /etc/regency/tls/
 #                             [REGENCY_TLS_CERT, REGENCY_TLS_KEY]
 #   --no-start                install and configure, do not start regency
+#   --reuse-data              when CouchDB still holds the data of an earlier
+#   --delete-data             installation whose secrets are gone (e.g.
+#                             /var/lib/regency removed): reuse it or delete
+#                             it without asking (default: ask; reuse it when
+#                             there is no terminal)
+#   --uninstall               remove regency, keep its data: configuration,
+#                             secrets, CouchDB/RabbitMQ data (running the
+#                             script again brings everything back)
+#   --uninstall --delete-data remove regency and everything it brought: its
+#                             data, and RabbitMQ / CouchDB when this script
+#                             installed them (asks for confirmation; --yes
+#                             skips it)
 #   -h, --help
 #
 # Supported: x86_64 with systemd; Debian 13+, Ubuntu 24.04+, RHEL 10 and
@@ -97,10 +109,22 @@ Options (environment variable in brackets):
                           PEM key, copied to /etc/regency/tls/web.{pem,key}
                           [REGENCY_TLS_CERT, REGENCY_TLS_KEY]
   --no-start              install and configure, do not start regency
+  --reuse-data            data of an earlier installation found in CouchDB
+  --delete-data           (its secrets gone): reuse or delete it without
+                          asking (default: ask; reuse without a terminal)
   -h, --help
 
 Existing RabbitMQ/CouchDB installations are reused; for CouchDB, pass an admin
 account with COUCHDB_ADMIN_USER / COUCHDB_ADMIN_PASSWORD or one is added.
+
+Uninstall:
+  curl -fsSL .../install.sh | sh -s -- --uninstall
+      remove regency, keep its configuration, secrets and data (RabbitMQ and
+      CouchDB keep running): running the installer again brings it all back
+  curl -fsSL .../install.sh | sh -s -- --uninstall --delete-data [--yes]
+      remove regency and everything it brought, for good: its configuration,
+      secrets and data, and RabbitMQ / CouchDB when the installer installed
+      them (otherwise only regency's accounts, queues and databases in them)
 EOF
 }
 
@@ -159,6 +183,17 @@ wait_for() { # <seconds> <command...>: until the command succeeds
         [ "$t" -gt 0 ] || return 1
         sleep 2
     done
+}
+
+# a terminal to ask on, even when the script is piped into sh (stdin is then
+# the script itself)
+has_tty() { (exec < /dev/tty) 2>/dev/null; }
+
+ask() { # <prompt>: the answer typed on the terminal
+    printf '%s' "$1" > /dev/tty
+    answer=""
+    read -r answer < /dev/tty || true
+    printf '%s' "$answer"
 }
 
 # ---------------------------------------------------------------- checks
@@ -555,6 +590,8 @@ configure_regency() {
     if [ -n "$ADMIN_PASSWORD" ]; then
         if as_root test -e "$SECRETS_DIR/bootstrap-admin"; then
             warn "regency was already initialized: --admin-password ignored (change it in the web UI)."
+        elif [ "$(env_get EARLIER_DATA)" = reused ]; then
+            warn "the earlier installation's data is reused: --admin-password ignored (its admin keeps its password)."
         else
             env_set REGENCY_ADMIN_PASSWORD "$ADMIN_PASSWORD"
         fi
@@ -654,7 +691,10 @@ summary() {
     scheme=https
     [ "$(env_get PLAIN_HTTP)" = true ] && scheme=http
     echo "  Web UI:       $scheme://$host:8080   (user: admin)"
-    if [ "$FIRST_START" = 1 ]; then
+    if [ "$(env_get EARLIER_DATA)" = reused ]; then
+        echo "  Password:     the earlier installation's (its data was reused; not the one in"
+        echo "                $SECRETS_DIR/bootstrap-admin)"
+    elif [ "$FIRST_START" = 1 ]; then
         if [ -n "$ADMIN_PASSWORD" ]; then
             echo "  Password:     the one you chose (--admin-password)"
         else
@@ -701,6 +741,240 @@ summary() {
     fi
 }
 
+# ------------------------------------------------------ regency's data in brokers
+
+# couch <method> <path>: as the CouchDB admin (COUCHDB_USER / COUCHDB_PASSWORD)
+couch() {
+    printf 'user = "%s:%s"\n' "$COUCHDB_USER" "$COUCHDB_PASSWORD" |
+        curl -fsS --max-time 60 -K - -X "$1" "http://127.0.0.1:5984$2"
+}
+
+couch_status() { # <path>: HTTP status of a GET as the CouchDB admin
+    printf 'user = "%s:%s"\n' "$COUCHDB_USER" "$COUCHDB_PASSWORD" |
+        curl -s -o /dev/null -w '%{http_code}' --max-time 10 -K - "http://127.0.0.1:5984$1" || true
+}
+
+# regency's databases and accounts in CouchDB (left running); not the admin
+# account the installer uses
+delete_couchdb_data() {
+    for db in $(couch GET /_all_dbs | tr -d '[]"' | tr , '\n' | grep '^regency_' || true); do
+        couch DELETE "/$db" >/dev/null
+    done
+    couch GET /_users/_all_docs |
+        grep -o '"id":"org.couchdb.user:regency-[^"]*","key":"[^"]*","value":{"rev":"[^"]*"' |
+        sed 's/"id":"\([^"]*\)".*"rev":"\([^"]*\)"/\1?rev=\2/' |
+        while read -r doc; do couch DELETE "/_users/$doc" >/dev/null; done
+}
+
+# regency's accounts, queues, streams and exchanges in RabbitMQ (left
+# running); not the admin account the installer uses
+delete_rabbitmq_data() {
+    admin="$(env_get RABBITMQ_ADMIN_USER)"; admin="${admin:-$RABBITMQ_ADMIN}"
+    for u in $(rmq rabbitmqctl -q list_users --no-table-headers | awk '$1 ~ /^regency-/ {print $1}'); do
+        [ "$u" = "$admin" ] || rmq rabbitmqctl -q delete_user "$u" >/dev/null
+    done
+    for q in $(rmq rabbitmqctl -q list_queues name --no-table-headers |
+            grep -E '^(regency|scheduler|runner|sourcesync|notifier)\.' || true); do
+        rmq rabbitmqctl -q delete_queue "$q" >/dev/null
+    done
+    pw="$(env_get RABBITMQ_ADMIN_PASSWORD)"
+    for x in $(rmq rabbitmqctl -q list_exchanges name --no-table-headers | grep '^regency\.' || true); do
+        printf 'user = "%s:%s"\n' "$admin" "$pw" |
+            curl -fsS -o /dev/null --max-time 10 -K - -X DELETE "http://127.0.0.1:15672/api/exchanges/%2F/$x"
+    done
+}
+
+# ------------------------------------------------- data of an earlier installation
+
+# CouchDB holds regency's data but its secrets (bootstrap admin password,
+# keys, CA) are gone: regencyctl init keeps the earlier accounts, so the
+# admin password generated now would not sign in. Ask what to do with it.
+handle_earlier_data() {
+    as_root test -e "$SECRETS_DIR/bootstrap-admin" && return 0
+    [ "$(couch_status /regency_users)" = 200 ] || return 0
+    echo
+    warn "CouchDB still holds the data of an earlier regency installation (hosts, assignments,"
+    echo "         job history, accounts...), but its secrets ($SECRETS_DIR) are gone." >&2
+    choice="$DATA_CHOICE"
+    if [ -z "$choice" ]; then
+        echo
+        echo "  Reuse it (default): everything comes back, except what depended on the lost"
+        echo "  secrets:"
+        echo "    - the admin password stays the earlier installation's;"
+        echo "    - second factors (2FA) cannot be checked any more: an admin resets them"
+        echo "      (if admin had one, choose Delete);"
+        echo "    - regops agents enroll again, hosts authorize the new runner SSH key,"
+        echo "      browsers and agents trust the new CA."
+        echo "  Delete it: start from scratch (regency's databases, accounts and queues in"
+        echo "  CouchDB and RabbitMQ are deleted for good)."
+        echo
+        if has_tty; then
+            while [ -z "$choice" ]; do
+                case "$(ask "Reuse the earlier data? [R]euse / [d]elete: ")" in
+                    ""|r|R|reuse|Reuse) choice=reuse ;;
+                    d|D|delete|Delete) choice=delete ;;
+                    *) echo "Answer r (reuse) or d (delete)." ;;
+                esac
+            done
+        else
+            choice=reuse
+            warn "no terminal to ask on: reusing it (run again with --delete-data to start from scratch)."
+        fi
+    fi
+    if [ "$choice" = delete ]; then
+        say "Deleting the earlier installation's data"
+        as_root systemctl stop regency-all-in-one >/dev/null 2>&1 || true
+        delete_couchdb_data
+        delete_rabbitmq_data
+        env_unset EARLIER_DATA
+    else
+        say "Reusing the earlier installation's data"
+        env_set EARLIER_DATA reused
+    fi
+}
+
+# ---------------------------------------------------------------- uninstall
+
+remove_regency_package() { # <purge: 0|1>
+    pkg_installed regency-all-in-one || return 0
+    if [ "$FAMILY" = deb ]; then
+        if [ "$1" = 1 ]; then apt_get purge regency-all-in-one >/dev/null
+        else apt_get remove regency-all-in-one >/dev/null; fi
+    else
+        as_root dnf -q -y remove regency-all-in-one >/dev/null
+        if [ "$1" = 0 ]; then
+            # rpm saves edited configuration files aside: put them back
+            as_root sh -c 'for f in /etc/regency/*.rpmsave; do
+                [ -e "$f" ] && mv -f "$f" "${f%.rpmsave}"; done; true'
+        fi
+    fi
+}
+
+uninstall_keep_data() {
+    if pkg_installed regency-all-in-one; then
+        say "Removing regency (its configuration, secrets and data are kept)"
+        remove_regency_package 0
+    else
+        say "regency-all-in-one is not installed"
+    fi
+    echo
+    say "regency is removed. Kept:"
+    echo "  /etc/regency        configuration (RabbitMQ and CouchDB admin credentials included)"
+    echo "  /var/lib/regency    secrets, CA, runner SSH key, Git clones"
+    echo "  RabbitMQ, CouchDB   still running, with regency's data"
+    echo
+    echo "  Back:             run the installer again (same data, same admin password)"
+    echo "  Delete for good:  curl -fsSL https://github.com/$REPO/releases/latest/download/install.sh | sh -s -- --uninstall --delete-data"
+}
+
+remove_rabbitmq() {
+    as_root systemctl disable --now rabbitmq-server >/dev/null 2>&1 || true
+    if [ "$FAMILY" = deb ]; then
+        erlang="$(dpkg-query -W -f='${Package} ${Status}\n' 'erlang-*' 2>/dev/null |
+            awk '/ok installed/ {print $1}' | tr '\n' ' ')"
+        # shellcheck disable=SC2086
+        apt_get purge rabbitmq-server $erlang >/dev/null
+        as_root rm -f /etc/apt/sources.list.d/rabbitmq.list /usr/share/keyrings/com.rabbitmq.team.gpg
+    else
+        as_root dnf -q -y remove rabbitmq-server erlang >/dev/null
+        as_root rm -f /etc/yum.repos.d/rabbitmq.repo
+    fi
+    as_root rm -rf /var/lib/rabbitmq /etc/rabbitmq /var/log/rabbitmq
+    as_root userdel rabbitmq >/dev/null 2>&1 || true
+    as_root groupdel rabbitmq >/dev/null 2>&1 || true
+}
+
+remove_couchdb() {
+    as_root systemctl disable --now couchdb >/dev/null 2>&1 || true
+    if [ "$FAMILY" = deb ]; then
+        echo PURGE | as_root debconf-communicate couchdb >/dev/null 2>&1 || true
+        apt_get purge couchdb >/dev/null
+        as_root rm -f /etc/apt/sources.list.d/couchdb.list /usr/share/keyrings/couchdb-archive-keyring.gpg
+    else
+        as_root dnf -q -y remove couchdb >/dev/null
+        as_root rm -f /etc/yum.repos.d/couchdb.repo
+    fi
+    # /opt/couchdb/data is a link to /var/lib/couchdb
+    as_root rm -rf /opt/couchdb /var/lib/couchdb /var/log/couchdb /etc/couchdb
+    as_root userdel couchdb >/dev/null 2>&1 || true
+    as_root groupdel couchdb >/dev/null 2>&1 || true
+}
+
+uninstall_delete_data() {
+    # 1 = installed by this script (its own configuration file is there),
+    # 0 = there before it, 2 = not installed
+    OWN_RABBITMQ=0; OWN_COUCHDB=0
+    as_root test -e /etc/rabbitmq/conf.d/90-regency.conf && OWN_RABBITMQ=1
+    as_root test -e /opt/couchdb/etc/local.d/90-regency.ini && OWN_COUCHDB=1
+    pkg_installed rabbitmq-server || OWN_RABBITMQ=2
+    pkg_installed couchdb || OWN_COUCHDB=2
+    echo
+    echo "This deletes, for good:"
+    echo "  - regency: its package, /etc/regency, /var/lib/regency (secrets, CA, runner SSH key)"
+    case "$OWN_RABBITMQ" in
+        1) echo "  - RabbitMQ, installed by regency's installer, with all its data" ;;
+        0) echo "  - regency's accounts, queues and exchanges in RabbitMQ (kept running)" ;;
+    esac
+    case "$OWN_COUCHDB" in
+        1) echo "  - CouchDB, installed by regency's installer, with all its data" ;;
+        0) echo "  - regency's databases and accounts in CouchDB (kept running)" ;;
+    esac
+    echo "Managed hosts keep authorizing the runner's SSH key (the line ending with"
+    echo "regency-runner-default in their authorized_keys); regops agents keep running."
+    echo
+    if [ "$ASSUME_YES" = 0 ]; then
+        has_tty || die "no terminal to confirm on: add --yes to delete everything."
+        [ "$(ask "Type 'delete' to go on: ")" = delete ] || die "nothing deleted."
+    fi
+
+    as_root systemctl disable --now regency-all-in-one >/dev/null 2>&1 || true
+    COUCHDB_USER="$(env_get COUCHDB_ADMIN_USER)"
+    COUCHDB_PASSWORD="$(env_get COUCHDB_ADMIN_PASSWORD)"
+    if [ "$OWN_RABBITMQ" = 0 ]; then
+        say "Deleting regency's accounts, queues and exchanges in RabbitMQ"
+        if [ -n "$(env_get RABBITMQ_ADMIN_PASSWORD)" ]; then
+            delete_rabbitmq_data
+            # the admin account added by the installer, last (used above)
+            admin="$(env_get RABBITMQ_ADMIN_USER)"; admin="${admin:-$RABBITMQ_ADMIN}"
+            if [ "$admin" = "$RABBITMQ_ADMIN" ]; then
+                rmq rabbitmqctl -q delete_user "$admin" >/dev/null 2>&1 || true
+            fi
+        else
+            warn "no RabbitMQ admin credentials in $ENV_FILE: regency's RabbitMQ objects are left (see Uninstall in the docs)."
+        fi
+    fi
+    if [ "$OWN_COUCHDB" = 0 ]; then
+        say "Deleting regency's databases and accounts in CouchDB"
+        if [ -n "$COUCHDB_PASSWORD" ]; then
+            delete_couchdb_data
+            # the admin account added by the installer, last (used above)
+            if as_root test -e /opt/couchdb/etc/local.d/95-regency-admin.ini; then
+                couch DELETE "/_node/_local/_config/admins/$COUCHDB_USER" >/dev/null || true
+                as_root rm -f /opt/couchdb/etc/local.d/95-regency-admin.ini
+            fi
+        else
+            warn "no CouchDB admin credentials in $ENV_FILE: regency's databases are left (see Uninstall in the docs)."
+        fi
+    fi
+
+    say "Removing regency"
+    remove_regency_package 1
+    as_root rm -rf /var/lib/regency /etc/regency
+    as_root userdel regency >/dev/null 2>&1 || true
+    as_root groupdel regency >/dev/null 2>&1 || true
+    if [ "$OWN_RABBITMQ" = 1 ]; then
+        say "Removing RabbitMQ and its data"
+        remove_rabbitmq
+    fi
+    if [ "$OWN_COUCHDB" = 1 ]; then
+        say "Removing CouchDB and its data"
+        remove_couchdb
+    fi
+    [ "$FAMILY" = rpm ] || apt_get update >/dev/null
+    echo
+    say "regency and its data are deleted."
+}
+
 # ---------------------------------------------------------------- main
 
 main() {
@@ -711,6 +985,9 @@ main() {
     TLS_CERT="${REGENCY_TLS_CERT:-}"
     TLS_KEY="${REGENCY_TLS_KEY:-}"
     START=1
+    UNINSTALL=0
+    DATA_CHOICE=""
+    ASSUME_YES=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --version) [ $# -ge 2 ] || die "--version needs a value"; VERSION="$2"; shift 2 ;;
@@ -726,6 +1003,10 @@ main() {
             --tls-key) [ $# -ge 2 ] || die "--tls-key needs a file"; TLS_KEY="$2"; shift 2 ;;
             --tls-key=*) TLS_KEY="${1#*=}"; shift ;;
             --no-start) START=0; shift ;;
+            --reuse-data) DATA_CHOICE=reuse; shift ;;
+            --delete-data) DATA_CHOICE=delete; shift ;;
+            --uninstall) UNINSTALL=1; shift ;;
+            -y|--yes) ASSUME_YES=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown option: $1 (see --help)" ;;
         esac
@@ -748,6 +1029,15 @@ main() {
         case "$TLS_KEY" in /*) ;; *) TLS_KEY="$(pwd)/$TLS_KEY" ;; esac
     fi
     have curl || die "curl is required."
+    if [ "$UNINSTALL" = 1 ]; then
+        detect_system
+        setup_privileges
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "$TMP"' EXIT
+        trap 'exit 130' INT TERM
+        if [ "$DATA_CHOICE" = delete ]; then uninstall_delete_data; else uninstall_keep_data; fi
+        return
+    fi
 
     detect_system
     setup_privileges
@@ -767,6 +1057,7 @@ main() {
     install_rabbitmq
     configure_rabbitmq_admin
     install_couchdb
+    handle_earlier_data
     configure_regency
     if [ "$START" = 0 ]; then
         say "Installed. Start it with: sudo systemctl enable --now regency-all-in-one"
