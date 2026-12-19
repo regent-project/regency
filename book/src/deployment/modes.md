@@ -161,7 +161,8 @@ What to keep, and how to restore it:
 | Item | Where | Restore |
 |---|---|---|
 | CouchDB databases `regency_*` | CouchDB | from your backup (replication to a backup cluster, or file snapshots of every node: CouchDB stopped, its whole data directory) |
-| built-in CA key and certificate | `/var/lib/regency/tls` (all-in-one) or your secret store | put back before starting the agent gateway; else every agent-based host enrolls again |
+| built-in CA key and certificate | `/var/lib/regency/tls` (all-in-one) or your secret store | put back before starting the agent gateway and api; else every agent-based host enrolls again and browsers see a new certificate (all-in-one web UI) |
+| your own web UI certificate (all-in-one) | `/etc/regency/tls/web.pem`, `web.key` | put back, or install it again (`install.sh --tls-cert … --tls-key …`); else the generated certificate is served |
 | runner SSH key(s) | `[runner] ssh_key` | put back; else authorize the new public key on every host |
 | `api.session_key`, `api.mfa_seal_key` | secret references | put back; else every user signs in again / enrolls their second factor again |
 | enrollment key, bootstrap admin password, services' passwords | secret references | put back, or set new ones and run `regencyctl init` |

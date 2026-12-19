@@ -3,11 +3,15 @@
 //! as a localhost host, runs an Assess and follows the job to its end.
 //!
 //!   cargo run -p api --example smoke -- [http://127.0.0.1:8080]
+//!
+//! `https://` URLs: `REGENCY_CA_FILE=<ca.pem>` to trust a private CA.
+
+#[path = "common/client.rs"]
+mod client;
 
 use std::time::Duration;
 
 use futures::StreamExt;
-use regencylib::api::regency_client::RegencyClient;
 use regencylib::model::*;
 use regencylib::proto as api;
 use regent_sdk::DesiredState;
@@ -29,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
     let password = std::fs::read_to_string("dev/secrets/bootstrap-admin")?;
-    let mut client = RegencyClient::connect(url).await?;
+    let mut client = client::connect(&url).await?;
     let mut login = api::LoginRequest::new();
     login.set_username("admin");
     login.set_password(password.trim());

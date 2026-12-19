@@ -9,7 +9,7 @@
 #     over SSH; one third are agent-based hosts, each with its own regops agent
 #     running on "managed" and reporting to inference's agent gateway;
 #   - this machine: builds, deploys, drives both over SSH; you use the web UI
-#     from here (http://<inference>:8080).
+#     from here (https://<inference>:8080; its CA: dev/secrets/homelab-ca.pem).
 #
 # Steps:
 #   1. build the release binaries, the web client and the
@@ -812,6 +812,8 @@ pubkey=$(sed -n 's/.*PUBKEY \(ssh-ed25519 [A-Za-z0-9+\/=]* regency-dev-hosts\).*
 sed -n 's/^\[[^]]*\] *| //p' "$work/access.log" \
   | sed -n '/^CA-BEGIN$/,/^CA-END$/p' | sed '1d;$d' > "$work/ca.pem"
 grep -q "BEGIN CERTIFICATE" "$work/ca.pem" || die "the agent gateway's CA was not found in $logs/inference-access.log"
+# also the web UI's (HTTPS): kept for the drills, dev/rec and the examples
+mkdir -p dev/secrets && cp "$work/ca.pem" dev/secrets/homelab-ca.pem
 
 # the runner's key on "managed": from inference only, no forwarding; terminals
 # allowed (D34: raw REPL commands run in a pseudo-terminal)
@@ -848,12 +850,13 @@ $unresolved"
 fi
 
 # --- dataset (loaded from "managed": its files are written there) ---------------------
-url="http://$inference:8080"
+url="https://$inference:8080"
 for _ in $(seq 60); do
-  curl -fsS -o /dev/null --max-time 5 "$url/" && break
+  curl -fsS --cacert dev/secrets/homelab-ca.pem -o /dev/null --max-time 5 "$url/" && break
   sleep 2
 done
-curl -fsS -o /dev/null --max-time 5 "$url/" || die "inference's web UI does not answer at $url"
+curl -fsS --cacert dev/secrets/homelab-ca.pem -o /dev/null --max-time 5 "$url/" \
+  || die "inference's web UI does not answer at $url (HTTPS, CA dev/secrets/homelab-ca.pem)"
 if [[ $dataset == 1 ]]; then
   say "loading the dataset ($agentless hosts over SSH at $managed:22, $agents regops agents), from $managed"
   dataset_args=(--url "$url" --hosts "$agentless" --password-file /dev/stdin --single-pool
@@ -864,7 +867,7 @@ if [[ $dataset == 1 ]]; then
     dataset_args+=(--agent-gateway "https://$inference:8443" --ca-file "$remote/agents/ca.pem" --server-name regency)
   fi
   # the admin password goes through SSH's stdin, never on a command line
-  if ! m "$remote/bin/dataset" "${dataset_args[@]}" < dev/secrets/homelab-admin 2>&1 \
+  if ! m env REGENCY_CA_FILE="$remote/agents/ca.pem" "$remote/bin/dataset" "${dataset_args[@]}" < dev/secrets/homelab-admin 2>&1 \
       | tee -a "$logs/dataset.log"; then
     die "the dataset could not be loaded, see $logs/dataset.log"
   fi

@@ -2,7 +2,8 @@
 # regency all-in-one installer: turns this machine into a complete regency
 # (RabbitMQ + CouchDB + every regency service and the web UI, one systemd
 # unit). For trying regency, labs, small setups: one node, NOT highly
-# available, security level 1 (authenticated, clear text).
+# available, security level 1 (authenticated; HTTPS with a generated
+# certificate on the web UI and agent gateway, clear text on localhost).
 #
 #   curl -fsSL https://github.com/regent-project/regency/releases/latest/download/install.sh | sh
 #
@@ -14,6 +15,15 @@
 #   --admin-password <pw>     initial password of the web UI's `admin`, first
 #                             install only [REGENCY_ADMIN_PASSWORD]
 #                             (default: generated and printed once)
+#   --tls-names <n1,n2>       more names (DNS names, IP addresses) of the web
+#                             UI's certificate, e.g. a DNS entry made for this
+#                             machine [REGENCY_TLS_NAMES]; names given before
+#                             are kept, a new one renews the certificate
+#                             (same CA)
+#   --tls-cert <file>         your own certificate for the web UI (PEM: the
+#   --tls-key <file>          server certificate then its intermediates; the
+#                             key unencrypted), copied to /etc/regency/tls/
+#                             [REGENCY_TLS_CERT, REGENCY_TLS_KEY]
 #   --no-start                install and configure, do not start regency
 #   -h, --help
 #
@@ -33,10 +43,12 @@
 #   3. The regency-all-in-one package of the GitHub release; the admin
 #      credentials go into /etc/regency/all-in-one.env (root:regency, 0640),
 #      used only by `regencyctl init` at start.
-#   4. Starts regency-all-in-one and waits until the web UI answers on port
-#      8080 (port 8443: agent-gateway for regops agents). Hosts can be added at
-#      once (web UI: Hosts > Add host): the runner generated its SSH
-#      key, the agent gateway its certificate and CA.
+#   4. Starts regency-all-in-one and waits until it is ready: web UI on
+#      https://<machine>:8080 (port 8443: agent-gateway for regops agents),
+#      both with a certificate of regency's built-in CA, generated at first
+#      start (PLAIN_HTTP=true in /etc/regency/all-in-one.env for plain HTTP).
+#      Hosts can be added at once (web UI: Hosts > Add host): the runner
+#      generated its SSH key, the agent gateway its certificate and CA.
 
 # Everything runs from main(), called on the last line: a truncated download
 # runs nothing.
@@ -45,6 +57,8 @@ set -eu
 REPO="regent-project/regency"
 ENV_FILE="/etc/regency/all-in-one.env"
 SECRETS_DIR="/var/lib/regency/secrets"
+TLS_DIR="/var/lib/regency/tls"
+OWN_TLS_DIR="/etc/regency/tls"
 RABBITMQ_ADMIN="regency-admin"
 
 # ---------------------------------------------------------------- utilities
@@ -74,6 +88,14 @@ Options (environment variable in brackets):
   --package <file>        install this regency-all-in-one .deb/.rpm [REGENCY_PACKAGE]
   --admin-password <pw>   initial password of the web UI's `admin`, first install
                           only [REGENCY_ADMIN_PASSWORD] (default: generated, printed once)
+  --tls-names <n1,n2>     more names of the web UI's certificate (DNS names, IP
+                          addresses; comma separated) [REGENCY_TLS_NAMES]: names
+                          given before are kept, a new one renews the certificate
+                          (same CA, agents keep trusting it)
+  --tls-cert <file>       your own certificate for the web UI, with --tls-key:
+  --tls-key <file>        PEM chain (server certificate first) and unencrypted
+                          PEM key, copied to /etc/regency/tls/web.{pem,key}
+                          [REGENCY_TLS_CERT, REGENCY_TLS_KEY]
   --no-start              install and configure, do not start regency
   -h, --help
 
@@ -537,10 +559,57 @@ configure_regency() {
             env_set REGENCY_ADMIN_PASSWORD "$ADMIN_PASSWORD"
         fi
     fi
+    configure_tls_names
     as_root chown root:regency "$ENV_FILE"
     as_root chmod 0640 "$ENV_FILE"
     if as_root cat "$ENV_FILE" | cmp -s - "$TMP/env.before"; then ENV_CHANGED=0; else ENV_CHANGED=1; fi
+    install_own_certificate
     rm -f "$TMP/env.before"
+}
+
+# TLS_NAMES in the env file = the names it had + --tls-names; when one is new,
+# the server certificate is deleted: regency-aio signs a new one with the same
+# CA at the next start (the env file changed, so start_regency restarts it)
+configure_tls_names() {
+    [ -n "$TLS_NAMES" ] || return 0
+    current="$(env_get TLS_NAMES)"
+    merged="$current"
+    added=""
+    for name in $(printf '%s' "$TLS_NAMES" | tr ',' ' '); do
+        case ",$merged," in
+            *",$name,"*) ;;
+            *) merged="${merged:+$merged,}$name"; added="${added:+$added, }$name" ;;
+        esac
+    done
+    [ -n "$added" ] || return 0
+    say "Adding $added to the web UI's certificate"
+    env_set TLS_NAMES "$merged"
+    as_root rm -f "$TLS_DIR/agent-gateway.pem" "$TLS_DIR/agent-gateway.key"
+}
+
+# --tls-cert / --tls-key: copied where regency-aio looks for them at every
+# start; a changed certificate restarts regency
+install_own_certificate() {
+    [ -n "$TLS_CERT" ] || return 0
+    if have openssl; then
+        openssl x509 -in "$TLS_CERT" -noout 2>/dev/null ||
+            die "--tls-cert $TLS_CERT: not a PEM certificate."
+        openssl pkey -in "$TLS_KEY" -passin pass: -noout 2>/dev/null ||
+            die "--tls-key $TLS_KEY: not an unencrypted PEM private key."
+        cert_key="$(openssl x509 -in "$TLS_CERT" -noout -pubkey | openssl sha256)"
+        key_key="$(openssl pkey -in "$TLS_KEY" -passin pass: -pubout | openssl sha256)"
+        [ "$cert_key" = "$key_key" ] || die "--tls-key $TLS_KEY does not match the certificate $TLS_CERT."
+        openssl x509 -in "$TLS_CERT" -noout -checkend 0 >/dev/null ||
+            die "--tls-cert $TLS_CERT has expired."
+    fi
+    if as_root cmp -s "$TLS_CERT" "$OWN_TLS_DIR/web.pem" && as_root cmp -s "$TLS_KEY" "$OWN_TLS_DIR/web.key"; then
+        return 0
+    fi
+    say "Installing your certificate for the web UI in $OWN_TLS_DIR"
+    as_root install -d -m 0750 -o root -g regency "$OWN_TLS_DIR"
+    as_root install -m 0644 -o root -g regency "$TLS_CERT" "$OWN_TLS_DIR/web.pem"
+    as_root install -m 0640 -o root -g regency "$TLS_KEY" "$OWN_TLS_DIR/web.key"
+    ENV_CHANGED=1
 }
 
 start_regency() {
@@ -571,11 +640,20 @@ start_regency() {
 }
 
 summary() {
-    host="$(hostname -f 2>/dev/null || hostname)"
+    host=""
+    if as_root test -e "$OWN_TLS_DIR/web.pem" && have openssl; then
+        # the first DNS name of your certificate
+        host="$(as_root openssl x509 -in "$OWN_TLS_DIR/web.pem" -noout -ext subjectAltName 2>/dev/null |
+            tr ',' '\n' | sed -n 's/^ *DNS://p' | grep -v '^\*' | head -n 1 || true)"
+    fi
+    [ -n "$host" ] || host="$(env_get TLS_NAMES | cut -d , -f 1)"
+    [ -n "$host" ] || host="$(hostname -f 2>/dev/null || hostname)"
     echo
     say "regency is running."
     echo
-    echo "  Web UI:       http://$host:8080   (user: admin)"
+    scheme=https
+    [ "$(env_get PLAIN_HTTP)" = true ] && scheme=http
+    echo "  Web UI:       $scheme://$host:8080   (user: admin)"
     if [ "$FIRST_START" = 1 ]; then
         if [ -n "$ADMIN_PASSWORD" ]; then
             echo "  Password:     the one you chose (--admin-password)"
@@ -586,7 +664,7 @@ summary() {
     else
         echo "  Password:     unchanged (initial one in $SECRETS_DIR/bootstrap-admin)"
     fi
-    echo "  Add hosts:    http://$host:8080/hosts  (button \"Add host\")"
+    echo "  Add hosts:    $scheme://$host:8080/hosts  (button \"Add host\")"
     echo "                (over SSH: the runner's key to authorize; regops agents:"
     echo "                 enrollment token, CA and configuration, agent-gateway https://$host:8443)"
     echo
@@ -599,8 +677,28 @@ summary() {
         echo "    sudo firewall-cmd --permanent --add-port=8080/tcp --add-port=8443/tcp && sudo firewall-cmd --reload"
         echo
     fi
-    warn "this is a single-node setup at security level 1 (no TLS on port 8080):"
-    echo "         for trials and labs; keep ports 8080/8443 on a trusted network." >&2
+    if [ "$scheme" = https ] && as_root test -e "$OWN_TLS_DIR/web.pem"; then
+        echo "  Certificate:  yours ($OWN_TLS_DIR/web.pem)"
+        echo
+        warn "single-node setup at security level 1 (no SSH host key checks, localhost"
+        echo "         links in clear text): for trials and labs. See the docs' Security levels." >&2
+    elif [ "$scheme" = https ]; then
+        echo "  Certificate:  issued by regency's own CA ($TLS_DIR/ca.pem): your browser"
+        echo "                warns at the first visit. Check the fingerprint it shows:"
+        fp=""
+        if have openssl; then
+            fp="$(as_root openssl x509 -in "$TLS_DIR/agent-gateway.pem" -noout -fingerprint -sha256 2>/dev/null |
+                sed 's/.*=//' || true)"
+        fi
+        echo "                ${fp:-(install openssl to print it: openssl x509 -in $TLS_DIR/agent-gateway.pem -noout -fingerprint -sha256)}"
+        echo "                or import ca.pem into your browser / system trust store."
+        echo
+        warn "single-node setup at security level 1 (no SSH host key checks, localhost"
+        echo "         links in clear text): for trials and labs. See the docs' Security levels." >&2
+    else
+        warn "PLAIN_HTTP=true: the web UI is served WITHOUT TLS on port 8080; keep it on a"
+        echo "         trusted network or behind a TLS proxy." >&2
+    fi
 }
 
 # ---------------------------------------------------------------- main
@@ -609,6 +707,9 @@ main() {
     VERSION="${REGENCY_VERSION:-}"
     PACKAGE="${REGENCY_PACKAGE:-}"
     ADMIN_PASSWORD="${REGENCY_ADMIN_PASSWORD:-}"
+    TLS_NAMES="${REGENCY_TLS_NAMES:-}"
+    TLS_CERT="${REGENCY_TLS_CERT:-}"
+    TLS_KEY="${REGENCY_TLS_KEY:-}"
     START=1
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -618,6 +719,12 @@ main() {
             --package=*) PACKAGE="${1#*=}"; shift ;;
             --admin-password) [ $# -ge 2 ] || die "--admin-password needs a value"; ADMIN_PASSWORD="$2"; shift 2 ;;
             --admin-password=*) ADMIN_PASSWORD="${1#*=}"; shift ;;
+            --tls-names) [ $# -ge 2 ] || die "--tls-names needs a value"; TLS_NAMES="$2"; shift 2 ;;
+            --tls-names=*) TLS_NAMES="${1#*=}"; shift ;;
+            --tls-cert) [ $# -ge 2 ] || die "--tls-cert needs a file"; TLS_CERT="$2"; shift 2 ;;
+            --tls-cert=*) TLS_CERT="${1#*=}"; shift ;;
+            --tls-key) [ $# -ge 2 ] || die "--tls-key needs a file"; TLS_KEY="$2"; shift 2 ;;
+            --tls-key=*) TLS_KEY="${1#*=}"; shift ;;
             --no-start) START=0; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown option: $1 (see --help)" ;;
@@ -628,6 +735,17 @@ main() {
     esac
     if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -lt 8 ]; then
         die "the admin password must have at least 8 characters."
+    fi
+    TLS_NAMES="$(printf '%s' "$TLS_NAMES" | tr -d ' ' | tr 'A-Z' 'a-z')"
+    case "$TLS_NAMES" in
+        *[!a-z0-9.:,-]*) die "--tls-names: DNS names or IP addresses, comma separated (got '$TLS_NAMES')." ;;
+    esac
+    if [ -n "$TLS_CERT$TLS_KEY" ]; then
+        [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] || die "--tls-cert and --tls-key go together."
+        [ -r "$TLS_CERT" ] || die "--tls-cert: cannot read $TLS_CERT."
+        [ -r "$TLS_KEY" ] || die "--tls-key: cannot read $TLS_KEY."
+        case "$TLS_CERT" in /*) ;; *) TLS_CERT="$(pwd)/$TLS_CERT" ;; esac
+        case "$TLS_KEY" in /*) ;; *) TLS_KEY="$(pwd)/$TLS_KEY" ;; esac
     fi
     have curl || die "curl is required."
 

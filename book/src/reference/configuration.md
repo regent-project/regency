@@ -71,6 +71,7 @@ Templates with every key: `packaging/config/<service>.toml` in the repository.
 | `[api] listen` | `0.0.0.0:8080` | gRPC, gRPC-Web, web client |
 | `[api] tls_cert`, `tls_key` | — | terminate TLS (TLS 1.3 only at level 3) |
 | `[api] tls_offloaded` | false | TLS terminated by a proxy in front |
+| `[api] plain_http` | false | serve plain HTTP even with `tls_cert` / `tls_key` set (the all-in-one's `PLAIN_HTTP=true`); refused from level 2 unless `tls_offloaded` |
 | `[api] session_key` | required | signing key of sessions (≥ 32 bytes), shared by replicas |
 | `[api] mfa_seal_key` | required | key sealing the second factors' secrets (≥ 32 bytes), shared by replicas |
 | `[api] mfa_seal_key_id`, `mfa_seal_previous_keys` | `k1`, — | id of that key; earlier keys by id, still opening what they sealed |

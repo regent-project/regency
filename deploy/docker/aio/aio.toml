@@ -9,6 +9,11 @@
 #   COUCHDB_ADMIN_USER (default admin) / COUCHDB_ADMIN_PASSWORD
 #   REGENCY_ADMIN_PASSWORD: initial password of the bootstrap admin `admin`
 #     (generated and logged once when unset)
+#   TLS_NAMES: more names of the generated server certificate (comma
+#     separated; first start only)
+#   PLAIN_HTTP=true: web UI and API over plain HTTP instead of HTTPS
+#   TLS_CERT_FILE / TLS_KEY_FILE: your own certificate for the web UI
+#     (default /etc/regency/tls/web.pem and web.key, used when they exist)
 # State (secrets, TLS material, Git clones): /var/lib/regency (a volume in
 # the image).
 
@@ -36,10 +41,24 @@ announce = ["bootstrap-admin"]
 
 [prepare.tls]
 dir = "/var/lib/regency/tls"
-names = ["localhost", "regency"]
+# The server certificate of the agent gateway and api (HTTPS web UI),
+# generated once. TLS_NAMES: more names or addresses (comma
+# separated), e.g. the Docker host's name, a DNS alias.
+names = ["localhost", "regency", "${TLS_NAMES}"]
 # D25: also this machine's hostname, FQDN and IP addresses (in the image:
 # the container's; agents can still use server_name = "regency")
 local_names = true
+
+# The certificate api serves (web UI and API), chosen at every start: your
+# own when both files exist (PEM: certificate chain, unencrypted key;
+# TLS_CERT_FILE / TLS_KEY_FILE change where they are looked for), else the
+# generated one above. The agent gateway keeps the generated one: regops
+# agents trust the built-in CA.
+[prepare.web_tls]
+cert = "/var/lib/regency/tls/web.pem"
+key = "/var/lib/regency/tls/web.key"
+own_cert = "${TLS_CERT_FILE:-/etc/regency/tls/web.pem}"
+own_key = "${TLS_KEY_FILE:-/etc/regency/tls/web.key}"
 
 [[process]]
 name = "init"
@@ -81,10 +100,14 @@ REGENCY_HEALTH_LISTEN = "127.0.0.1:9098"
 REGENCY_RUNNER_SSH_KEY = "/var/lib/regency/secrets/runner-ansible-ssh-key"
 REGENCY_ANSIBLE_CONTENT_CACHE = "/var/lib/regency/ansible-cache"
 
+# HTTPS on port 8080 with the [prepare.tls] certificate; PLAIN_HTTP=true
+# serves plain HTTP instead (explicit opt-out, e.g. behind a TLS proxy)
 [[process]]
 name = "api"
 command = "/usr/bin/regency-api"
 args = ["--config", "/etc/regency/api.toml"]
+[process.env]
+REGENCY_API_PLAIN_HTTP = "${PLAIN_HTTP:-false}"
 
 [[process]]
 name = "agent-gateway"

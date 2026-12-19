@@ -3,7 +3,7 @@
 // Usage: node apply.mjs <url> <password file> <assignment>...
 import { open, close, waitIdle } from './lib.mjs';
 
-const [url = 'http://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin', ...names] = process.argv.slice(2);
+const [url = 'https://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin', ...names] = process.argv.slice(2);
 const s = await open({ url, passwordFile, outDir: new URL('../../target/rec/apply/', import.meta.url).pathname });
 const { page } = s;
 try {

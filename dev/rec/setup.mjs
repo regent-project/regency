@@ -5,11 +5,11 @@ import { readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const [url = 'http://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin'] = process.argv.slice(2);
+const [url = 'https://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin'] = process.argv.slice(2);
 const root = `${homedir()}/.cache/ms-playwright`;
 const chromiumDir = readdirSync(root).filter((d) => d.startsWith('chromium-')).sort().pop();
 const browser = await chromium.launch({ executablePath: join(root, chromiumDir, 'chrome-linux64', 'chrome') });
-const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, colorScheme: 'dark' });
+const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, colorScheme: 'dark', ignoreHTTPSErrors: true });
 
 await page.goto(url);
 await page.getByPlaceholder('Username').fill('admin');

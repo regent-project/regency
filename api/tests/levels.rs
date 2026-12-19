@@ -79,6 +79,114 @@ fn tempdir() -> std::path::PathBuf {
     dir
 }
 
+/// A CA and a server certificate for `localhost`; the `[api]` lines
+/// serving it.
+fn server_tls(dir: &std::path::Path) -> (rcgen::Certificate, String) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), ca_key).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let cert_path = write(dir, "api.pem", &cert.pem());
+    let key_path = write(dir, "api.key", &key.serialize_pem());
+    (
+        ca_cert,
+        format!("tls_cert = \"{cert_path}\"\ntls_key = {{ SecRef = \"{key_path}\" }}"),
+    )
+}
+
+/// Raw HTTP/1.1 request to api's port; the answer's head.
+async fn http_get(port: u16, path: &str) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: regency-server:{port}\r\n\r\n");
+    tcp.write_all(request.as_bytes()).await.ok()?;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut answer)).await;
+    let answer = String::from_utf8_lossy(&answer).to_string();
+    (!answer.is_empty()).then_some(answer)
+}
+
+#[tokio::test]
+async fn plain_http_on_the_tls_port_is_redirected() {
+    let dir = tempdir();
+    let (ca_cert, tls_lines) = server_tls(&dir);
+    let (config, port) = config(&dir, 1, &tls_lines);
+    let mut api = start(&config, port);
+    let mut answer = None;
+    for _ in 0..100 {
+        answer = http_get(port, "/hosts?state=failed").await;
+        if answer.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let answer = answer.expect("an answer to plain HTTP");
+    assert!(answer.starts_with("HTTP/1.1 308 "), "{answer}");
+    assert!(
+        answer.contains(&format!(
+            "\r\nLocation: https://regency-server:{port}/hosts?state=failed\r\n"
+        )),
+        "{answer}"
+    );
+    // and TLS still works on the same port
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(ca_cert.pem()))
+        .domain_name("localhost");
+    let channel = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect()
+        .await
+        .expect("api over TLS");
+    let me = RegencyClient::new(channel)
+        .who_am_i(api::WhoAmIRequest::new())
+        .await;
+    assert_eq!(me.unwrap_err().code(), tonic::Code::Unauthenticated);
+    api.child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_http_is_an_explicit_opt_out() {
+    let dir = tempdir();
+    let (_, tls_lines) = server_tls(&dir);
+    let extra = format!("{tls_lines}\nplain_http = true");
+    // refused where TLS is required
+    let (config2, _) = config(&dir, 2, &extra);
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_regency-api"))
+        .args(["--config", &config2])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("TLS is required"));
+    // served in clear text at level 1, certificate set or not
+    let (config1, port) = config(&dir, 1, &extra);
+    let mut api = start(&config1, port);
+    let mut client = None;
+    for _ in 0..100 {
+        if let Ok(c) = RegencyClient::connect(format!("http://127.0.0.1:{port}")).await {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let me = client
+        .expect("api over plain HTTP")
+        .who_am_i(api::WhoAmIRequest::new())
+        .await;
+    assert_eq!(me.unwrap_err().code(), tonic::Code::Unauthenticated);
+    api.child.kill().await.unwrap();
+}
+
 #[tokio::test]
 async fn level_2_refuses_to_start_without_tls() {
     let dir = tempdir();
@@ -120,22 +228,8 @@ async fn level_0_callers_are_the_bootstrap_admin() {
 #[tokio::test]
 async fn level_3_tls13_only_and_no_password_logins() {
     let dir = tempdir();
-    // a CA and a server certificate for 127.0.0.1
-    let ca_key = rcgen::KeyPair::generate().unwrap();
-    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert.pem(), ca_key).unwrap();
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-        .unwrap()
-        .signed_by(&key, &issuer)
-        .unwrap();
-    let cert_path = write(&dir, "api.pem", &cert.pem());
-    let key_path = write(&dir, "api.key", &key.serialize_pem());
-    let extra = format!(
-        "tls_cert = \"{cert_path}\"\ntls_key = {{ SecRef = \"{key_path}\" }}\nsession_ttl_sec = 3600"
-    );
+    let (ca_cert, tls_lines) = server_tls(&dir);
+    let extra = format!("{tls_lines}\nsession_ttl_sec = 3600");
     let (config, port) = config(&dir, 3, &extra);
     let mut api = start(&config, port);
 

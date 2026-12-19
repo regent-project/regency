@@ -34,8 +34,13 @@ journalctl -u regency-all-in-one -f
 ```
 
 At first start it generates the services' passwords, keys, a built-in CA and
-the agent gateway's certificate in `/var/lib/regency`, runs `regencyctl init`
-and starts every service. The web UI is on port 8080 (user `admin`; the
+a server certificate in `/var/lib/regency`, runs `regencyctl init`
+and starts every service. The web UI is on `https://<machine>:8080`, with
+that certificate ([HTTPS](../getting-started/quick-start.md#https); plain
+HTTP only with `PLAIN_HTTP=true` in the env file; a DNS name made for it
+later: [A DNS name for your server](../getting-started/quick-start.md#a-dns-name-for-your-server);
+your own certificate: [Your own certificate](../getting-started/quick-start.md#your-own-certificate))
+(user `admin`; the
 initial password is `REGENCY_ADMIN_PASSWORD` from the env file, or generated
 and logged once). Agent-based hosts reach the agent gateway on port 8443. It runs at
 security level 1; the configuration of each service is in

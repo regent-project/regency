@@ -130,7 +130,7 @@ Like `dev/run_homelab`, but with the managed hosts on a machine of their own:
 |---|---|---|
 | inference | `10.23.6.40` (Endpoint of the inventory, `--inference`) | regency all-in-one, RabbitMQ, CouchDB |
 | managed | `10.23.6.50` (`--managed`, `REGENCY_MANAGED`) | the dataset's hosts: SSH target of inference's runner, regops agents |
-| this machine | | build, deploy (reg), web browser on `http://<inference>:8080` |
+| this machine | | build, deploy (reg), web browser on `https://<inference>:8080` (CA: `dev/secrets/homelab-ca.pem`) |
 
 `dev/run_managed` builds and deploys to inference exactly like
 `dev/run_homelab`, then:

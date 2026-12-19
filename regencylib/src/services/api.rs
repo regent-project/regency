@@ -92,6 +92,11 @@ pub struct ApiSection {
     /// requirement of security level 2+, D19).
     #[serde(default)]
     pub tls_offloaded: bool,
+    /// Serve plain HTTP even though `tls_cert` / `tls_key` are set: the
+    /// explicit opt-out of the all-in-one's HTTPS
+    /// (`REGENCY_API_PLAIN_HTTP=true`).
+    #[serde(default)]
+    pub plain_http: bool,
     /// Signing key of session tokens, shared by every replica (>= 32 bytes).
     pub session_key: SecretReference,
     #[serde(default = "default_session_ttl")]
@@ -151,6 +156,13 @@ pub struct OidcProvider {
     pub groups_claim: String,
 }
 
+impl ApiSection {
+    /// Whether api terminates TLS itself.
+    pub fn serves_tls(&self) -> bool {
+        self.tls_cert.is_some() && self.tls_key.is_some() && !self.plain_http
+    }
+}
+
 fn default_listen() -> String {
     "0.0.0.0:8080".to_string()
 }
@@ -197,8 +209,8 @@ fn check_external(config: &Config) -> Result<(), String> {
     let mut v = Violations::default();
     if level >= Level::Encrypted {
         v.require(
-            (section.tls_cert.is_some() && section.tls_key.is_some()) || section.tls_offloaded,
-            "TLS is required: api.tls_cert + api.tls_key, or api.tls_offloaded = true behind a TLS proxy",
+            section.serves_tls() || section.tls_offloaded,
+            "TLS is required: api.tls_cert + api.tls_key (without api.plain_http), or api.tls_offloaded = true behind a TLS proxy",
         );
         for provider in &config.oidc {
             v.require(

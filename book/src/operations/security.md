@@ -129,7 +129,10 @@ scheduler and recorder have no external surface.
 
 ## Typical setups
 
-- **Trying regency** (all-in-one image, laptop): `internal = 0`, `external = 0`.
+- **Trying regency** (all-in-one image or package, as shipped): `internal =
+  1`, `external = 1`, with HTTPS on the web UI and agent gateway anyway
+  (certificate of the built-in CA, generated at first start; plain HTTP
+  only with `PLAIN_HTTP=true`).
 - **All-in-one exposed to a network:** `internal = 0` (everything inside one
   container), `external = 3` for api and agent gateway.
 - **Lab cluster:** `internal = 1`, `external = 1` (the `dev/` configurations).

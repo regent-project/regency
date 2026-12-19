@@ -21,13 +21,18 @@ export async function open({ url, passwordFile, outDir }) {
   const context = await browser.newContext({
     viewport: { width: WIDTH, height: HEIGHT },
     colorScheme: 'dark',
+    // the lab's all-in-one: HTTPS with its own CA (dev/secrets/homelab-ca.pem)
+    ignoreHTTPSErrors: true,
     recordVideo: { dir: outDir, size: { width: WIDTH, height: HEIGHT } },
   });
   const started = Date.now();
   const page = await context.newPage();
   await page.addInitScript(() => localStorage.setItem('regency.map.legend', 'folded'));
   // the server's clock, so that "x min ago" is right whatever this machine's clock says
-  const served = Date.parse((await fetch(url, { method: 'HEAD' })).headers.get('date'));
+  // through the page: Node's fetch does not know the lab's CA
+  const served = Date.parse(
+    (await context.request.head(url).catch(() => null))?.headers()['date'] ?? '',
+  );
   const skew = Number.isNaN(served) ? 0 : served - Date.now();
   if (Math.abs(skew) > 5000) {
     console.log(`clock: ${Math.round(skew / 1000)} s from the server's, the page uses the server's`);

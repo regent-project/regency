@@ -179,8 +179,12 @@ curl -fsSL https://github.com/regent-project/regency/releases/latest/download/in
   | sh -s -- --admin-password 'choose-a-password'
 ```
 
-Running it again is safe (it upgrades regency). This is a single-node setup
-for trying regency, without TLS: keep it on a trusted network. Prefer Docker
+Running it again is safe: it upgrades regency (see [upgrade](https://regent-project.github.io/regency/getting-started/quick-start.html#upgrade) and [uninstall](https://regent-project.github.io/regency/getting-started/quick-start.html#uninstall)). This is a single-node setup
+for trying regency: HTTPS with a certificate of regency's own CA (your
+browser warns at the first visit; the installer prints its fingerprint).
+Gave the machine a DNS name? Add it to the certificate with
+`sh -s -- --tls-names regency-srv.example.com`, or serve your own
+certificate with `--tls-cert <file> --tls-key <file>`. Prefer Docker
 or Kubernetes? See [deployment options](#deploy-it-your-way) below, or the
 [quick start](https://regent-project.github.io/regency/getting-started/quick-start.html).
 
@@ -188,7 +192,7 @@ or Kubernetes? See [deployment options](#deploy-it-your-way) below, or the
 
 | What | Address | Login |
 |---|---|---|
-| **Web UI** (and gRPC API) | `http://<machine>:8080` | `admin` / the password printed at the end (also in `/var/lib/regency/secrets/bootstrap-admin`) |
+| **Web UI** (and gRPC API) | `https://<machine>:8080` | `admin` / the password printed at the end (also in `/var/lib/regency/secrets/bootstrap-admin`) |
 | **regops agents** (agent-based hosts) | `https://<machine>:8443` | mTLS; built-in CA in `/var/lib/regency/tls/ca.pem` |
 | **RabbitMQ** management UI | `http://localhost:15672` | `RABBITMQ_ADMIN_USER` / `RABBITMQ_ADMIN_PASSWORD` |
 | **CouchDB** (Fauxton UI) | `http://localhost:5984/_utils` | `COUCHDB_ADMIN_USER` / `COUCHDB_ADMIN_PASSWORD` |

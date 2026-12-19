@@ -4,10 +4,14 @@
 //! and the separation from regular jobs checked.
 //!
 //!   cargo run -p api --example repl -- <api url> <admin password file> [agent host]
-//!   e.g. http://10.23.6.40:8080 dev/secrets/homelab-admin regops-as1-0014
+//!   e.g. https://10.23.6.40:8080 dev/secrets/homelab-admin regops-as1-0014
+//!   (with REGENCY_CA_FILE=dev/secrets/homelab-ca.pem)
 //!
 //! With an agent host (D51: its agent takes tasks), a Regent command goes
 //! through its channel and a raw one is refused (host unreachable).
+
+#[path = "common/client.rs"]
+mod client;
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -151,13 +155,13 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let url = args
         .next()
-        .unwrap_or_else(|| "http://10.23.6.40:8080".into());
+        .unwrap_or_else(|| "https://10.23.6.40:8080".into());
     let password_file = args
         .next()
         .unwrap_or_else(|| "dev/secrets/homelab-admin".into());
     let agent_host = args.next();
     let password = std::fs::read_to_string(&password_file)?;
-    let mut client = RegencyClient::connect(url).await?;
+    let mut client = client::connect(&url).await?;
     let mut login = api::LoginRequest::new();
     login.set_username("admin");
     login.set_password(password.trim());

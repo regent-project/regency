@@ -2,7 +2,7 @@
 // Usage: node delete-assignment.mjs <source/name> [url] [password file]
 import { open, close } from './lib.mjs';
 
-const [reference, url = 'http://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin'] = process.argv.slice(2);
+const [reference, url = 'https://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin'] = process.argv.slice(2);
 const s = await open({ url, passwordFile, outDir: new URL('../../target/rec/delete/', import.meta.url).pathname });
 const { page } = s;
 try {

@@ -28,6 +28,14 @@ restart_jitter_sec = 0
 
 [api]
 listen = "0.0.0.0:8080"
+# HTTPS, with a copy made by regency-aio at every start ([prepare.web_tls]
+# in aio.toml): your own certificate when /etc/regency/tls/web.pem and
+# web.key exist, else the one generated at first start (built-in CA,
+# /var/lib/regency/tls/ca.pem; also the agent gateway's). Plain HTTP only
+# when asked for: PLAIN_HTTP=true in /etc/regency/all-in-one.env or the
+# container's environment (regency-aio passes it as api.plain_http).
+tls_cert = "/var/lib/regency/tls/web.pem"
+tls_key = { SecRef = "/var/lib/regency/tls/web.key" }
 session_key = { SecRef = "/var/lib/regency/secrets/session-key" }
 mfa_seal_key = { SecRef = "/var/lib/regency/secrets/mfa-seal-key" }
 bootstrap_admin = "admin"

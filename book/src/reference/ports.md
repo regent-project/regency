@@ -2,7 +2,7 @@
 
 | Port | Service | Who connects |
 |---|---|---|
-| 8080 | api: API (gRPC, gRPC-Web) and web client | users, API clients (usually through a TLS proxy or ingress) |
+| 8080 | api: API (gRPC, gRPC-Web) and web client | users, API clients (TLS terminated by api, e.g. the all-in-one, or by a proxy or ingress) |
 | 8443 (packages: 9443) | agent gateway: gRPC over mTLS | regops agents |
 | 9090 (or per service) | health and metrics | probes, Prometheus — private network only |
 | 5672 / 5671 | RabbitMQ AMQP / AMQPS | every service |

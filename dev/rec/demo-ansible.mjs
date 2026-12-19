@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { open, close, darkTheme, waitIdle } from './lib.mjs';
 
 const [
-  url = 'http://10.23.6.40:8080',
+  url = 'https://10.23.6.40:8080',
   passwordFile = '../secrets/homelab-admin',
   name = `frontend-${Date.now() % 10000}`,
 ] = process.argv.slice(2);

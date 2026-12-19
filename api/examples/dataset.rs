@@ -49,6 +49,9 @@
 //! on some of them. No assignment selects them for Ansible: the Ansible demo
 //! creates it in the web UI.
 
+#[path = "common/client.rs"]
+mod client;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -599,7 +602,7 @@ async fn main() -> anyhow::Result<()> {
     let args = args()?;
     let password = std::fs::read_to_string(&args.password_file)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.password_file))?;
-    let mut client = RegencyClient::connect(args.url.clone()).await?;
+    let mut client = client::connect(&args.url).await?;
     let mut login = api::LoginRequest::new();
     login.set_username("admin");
     login.set_password(password.trim());

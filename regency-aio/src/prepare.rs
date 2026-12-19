@@ -1,7 +1,7 @@
 //! First-start preparation of the all-in-one image: random secrets (service
 //! account passwords, session and enrollment keys, bootstrap admin password)
-//! and the agent gateway's TLS material (a built-in CA and a server certificate
-//! signed by it). Existing files are never overwritten, so a volume on the
+//! and the TLS material (a built-in CA and a server certificate signed by it,
+//! served by the agent gateway and by api's HTTPS port). Existing files are never overwritten, so a volume on the
 //! state directory keeps them across restarts.
 
 use std::collections::BTreeMap;
@@ -30,13 +30,28 @@ pub struct Prepare {
     #[serde(default)]
     pub announce: Vec<String>,
     pub tls: Option<TlsPrepare>,
+    pub web_tls: Option<WebTlsPrepare>,
+}
+
+/// `[prepare.web_tls]`: the certificate api serves, chosen at every start:
+/// the user's own when `own_cert` / `own_key` exist, else the generated
+/// server certificate of `[prepare.tls]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebTlsPrepare {
+    /// Where api reads its certificate chain and key (written here).
+    pub cert: String,
+    pub key: String,
+    /// The user's own certificate chain and key (PEM; `${VAR}` expanded).
+    pub own_cert: String,
+    pub own_key: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsPrepare {
     pub dir: String,
-    /// DNS names of the agent gateway's server certificate.
+    /// DNS names of the server certificate (agent gateway and api).
     pub names: Vec<String>,
     /// D25: also put this machine's hostname, FQDN and IP addresses in it,
     /// so that regops agents on other machines can reach it by any of them.
@@ -102,6 +117,73 @@ pub fn run(prepare: &Prepare) -> Result<(), String> {
     if let Some(tls) = &prepare.tls {
         prepare_tls(tls)?;
     }
+    if let (Some(web), Some(tls)) = (&prepare.web_tls, &prepare.tls) {
+        prepare_web_tls(web, tls)?;
+    }
+    Ok(())
+}
+
+fn prepare_web_tls(web: &WebTlsPrepare, tls: &TlsPrepare) -> Result<(), String> {
+    let (own_cert, own_key) = (
+        PathBuf::from(expand(&web.own_cert)),
+        PathBuf::from(expand(&web.own_key)),
+    );
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let (cert, key, own) = match (own_cert.exists(), own_key.exists()) {
+        (true, true) => {
+            let (cert, key) = (read(&own_cert)?, read(&own_key)?);
+            if !String::from_utf8_lossy(&cert).contains("-----BEGIN CERTIFICATE-----") {
+                return Err(format!("{}: no PEM certificate", own_cert.display()));
+            }
+            if !String::from_utf8_lossy(&key).contains("PRIVATE KEY-----") {
+                return Err(format!(
+                    "{}: no unencrypted PEM private key",
+                    own_key.display()
+                ));
+            }
+            (cert, key, true)
+        }
+        (false, false) => {
+            let dir = PathBuf::from(&tls.dir);
+            (
+                read(&dir.join("agent-gateway.pem"))?,
+                read(&dir.join("agent-gateway.key"))?,
+                false,
+            )
+        }
+        (true, false) => {
+            return Err(format!(
+                "{} exists without {}",
+                own_cert.display(),
+                own_key.display()
+            ));
+        }
+        (false, true) => {
+            return Err(format!(
+                "{} exists without {}",
+                own_key.display(),
+                own_cert.display()
+            ));
+        }
+    };
+    let (dest_cert, dest_key) = (PathBuf::from(&web.cert), PathBuf::from(&web.key));
+    for path in [&dest_cert, &dest_key] {
+        if path.exists() {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+        }
+    }
+    write_private(&dest_key, &key)
+        .map_err(|e| format!("cannot write {}: {e}", dest_key.display()))?;
+    std::fs::write(&dest_cert, &cert)
+        .map_err(|e| format!("cannot write {}: {e}", dest_cert.display()))?;
+    if own {
+        info!(cert = %own_cert.display(), "web UI and API: your own certificate");
+    } else {
+        info!("web UI and API: the generated certificate (built-in CA)");
+    }
     Ok(())
 }
 
@@ -110,23 +192,44 @@ fn prepare_tls(tls: &TlsPrepare) -> Result<(), String> {
     let dir = PathBuf::from(&tls.dir);
     let (ca_cert, ca_key) = (dir.join("ca.pem"), dir.join("ca.key"));
     let (cert, key) = (dir.join("agent-gateway.pem"), dir.join("agent-gateway.key"));
-    if ca_cert.exists() && cert.exists() {
+    if cert.exists() && key.exists() {
         return Ok(());
     }
     let err = |e: rcgen::Error| e.to_string();
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
     let now = time::OffsetDateTime::now_utc();
-    let ca_keypair = KeyPair::generate().map_err(err)?;
-    let mut ca_params = CertificateParams::default();
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "regency all-in-one CA");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    ca_params.not_before = now - time::Duration::hours(1);
-    ca_params.not_after = now + time::Duration::days(i64::from(tls.days));
-    let ca = ca_params.self_signed(&ca_keypair).map_err(err)?;
+    // an existing CA signs the new certificate: enrolled agents keep trusting it
+    let (ca_pem, ca_keypair) = if ca_cert.exists() && ca_key.exists() {
+        let keypair = KeyPair::from_pem(&read(&ca_key)?).map_err(err)?;
+        (read(&ca_cert)?, keypair)
+    } else {
+        let ca_keypair = KeyPair::generate().map_err(err)?;
+        let mut ca_params = CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "regency all-in-one CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params.not_before = now - time::Duration::hours(1);
+        ca_params.not_after = now + time::Duration::days(i64::from(tls.days));
+        let ca = ca_params.self_signed(&ca_keypair).map_err(err)?;
+        for path in [&ca_cert, &ca_key] {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+            }
+        }
+        write_private(&ca_key, ca_keypair.serialize_pem().as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", ca_key.display()))?;
+        std::fs::write(&ca_cert, ca.pem())
+            .map_err(|e| format!("cannot write {}: {e}", ca_cert.display()))?;
+        info!(dir = %dir.display(), "built-in CA generated");
+        (ca.pem(), ca_keypair)
+    };
 
-    let mut names = tls.names.clone();
+    let mut names = configured_names(&tls.names);
     if tls.local_names {
         for name in local_names() {
             if !names.contains(&name) {
@@ -143,25 +246,39 @@ fn prepare_tls(tls: &TlsPrepare) -> Result<(), String> {
     );
     params.not_before = now - time::Duration::hours(1);
     params.not_after = now + time::Duration::days(i64::from(tls.days));
-    let ca_key_pem = ca_keypair.serialize_pem();
-    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.pem(), ca_keypair).map_err(err)?;
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, ca_keypair).map_err(err)?;
     let server = params.signed_by(&server_keypair, &issuer).map_err(err)?;
-
-    for (path, content, private) in [
-        (&ca_cert, ca.pem(), false),
-        (&ca_key, ca_key_pem, true),
-        (&cert, server.pem(), false),
-        (&key, server_keypair.serialize_pem(), true),
-    ] {
-        let result = if private {
-            write_private(path, content.as_bytes())
-        } else {
-            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(path, content.as_bytes()))
-        };
-        result.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    for path in [&cert, &key] {
+        if path.exists() {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+        }
     }
-    info!(dir = %dir.display(), names = ?names, "agent gateway TLS material generated (built-in CA)");
+    write_private(&key, server_keypair.serialize_pem().as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", key.display()))?;
+    std::fs::write(&cert, server.pem())
+        .map_err(|e| format!("cannot write {}: {e}", cert.display()))?;
+    info!(dir = %dir.display(), names = ?names, "server certificate generated (agent gateway and api, built-in CA)");
     Ok(())
+}
+
+/// `names` with `${VAR}` expanded, a value holding several names (comma or
+/// space separated) split, empty ones dropped.
+fn configured_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names.iter().flat_map(|n| {
+        expand(n)
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    }) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// This machine's hostname, FQDN and IP addresses (best effort: what cannot
@@ -267,6 +384,69 @@ mod tests {
     }
 
     #[test]
+    fn configured_names_expand_and_split() {
+        // SAFETY: test-local variable names
+        unsafe {
+            std::env::set_var("AIO_TEST_NAMES", "regency.example.com, 10.0.0.5 localhost");
+            std::env::remove_var("AIO_TEST_NO_NAMES");
+        }
+        let names = configured_names(&[
+            "localhost".into(),
+            "${AIO_TEST_NAMES}".into(),
+            "${AIO_TEST_NO_NAMES}".into(),
+        ]);
+        assert_eq!(names, ["localhost", "regency.example.com", "10.0.0.5"]);
+    }
+
+    #[test]
+    fn the_web_certificate_is_the_users_own_when_given() {
+        let dir = std::env::temp_dir().join(format!("aio-web-{}", random_secret()));
+        let tls = TlsPrepare {
+            dir: dir.join("tls").display().to_string(),
+            names: vec!["localhost".into()],
+            local_names: false,
+            days: 30,
+        };
+        let web = WebTlsPrepare {
+            cert: dir.join("tls/web.pem").display().to_string(),
+            key: dir.join("tls/web.key").display().to_string(),
+            own_cert: dir.join("own/web.pem").display().to_string(),
+            own_key: dir.join("own/web.key").display().to_string(),
+        };
+        let prepare = Prepare {
+            secrets_dir: None,
+            secrets: vec![],
+            from_env: BTreeMap::new(),
+            announce: vec![],
+            tls: Some(tls),
+            web_tls: Some(web),
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        run(&prepare).unwrap();
+        assert_eq!(read("tls/web.pem"), read("tls/agent-gateway.pem"));
+        assert_eq!(read("tls/web.key"), read("tls/agent-gateway.key"));
+
+        std::fs::create_dir_all(dir.join("own")).unwrap();
+        let own = "-----BEGIN CERTIFICATE-----\nown\n-----END CERTIFICATE-----\n";
+        std::fs::write(dir.join("own/web.pem"), own).unwrap();
+        assert!(run(&prepare).unwrap_err().contains("without"));
+        std::fs::write(
+            dir.join("own/web.key"),
+            "-----BEGIN PRIVATE KEY-----\nk\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        run(&prepare).unwrap();
+        assert_eq!(read("tls/web.pem"), own);
+        assert!(read("tls/web.key").contains("BEGIN PRIVATE KEY"));
+
+        // removed: back to the generated one
+        std::fs::remove_dir_all(dir.join("own")).unwrap();
+        run(&prepare).unwrap();
+        assert_eq!(read("tls/web.pem"), read("tls/agent-gateway.pem"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn secrets_and_tls_are_generated_once() {
         let dir = std::env::temp_dir().join(format!("aio-prepare-{}", random_secret()));
         let prepare = Prepare {
@@ -280,6 +460,7 @@ mod tests {
                 local_names: true,
                 days: 30,
             }),
+            web_tls: None,
         };
         run(&prepare).unwrap();
         let first = std::fs::read_to_string(dir.join("secrets/a")).unwrap();
@@ -309,6 +490,26 @@ mod tests {
         );
         assert!(sans.len() >= 2 + local_names().len().min(1), "{sans:?}");
         assert!(dir.join("tls/ca.key").exists());
+
+        let ca = std::fs::read_to_string(dir.join("tls/ca.pem")).unwrap();
+        let ca_key = std::fs::read_to_string(dir.join("tls/ca.key")).unwrap();
+        std::fs::remove_file(dir.join("tls/agent-gateway.pem")).unwrap();
+        std::fs::remove_file(dir.join("tls/agent-gateway.key")).unwrap();
+        run(&prepare).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("tls/ca.pem")).unwrap(), ca);
+        let renewed = std::fs::read_to_string(dir.join("tls/agent-gateway.pem")).unwrap();
+        assert_ne!(renewed, pem);
+        let (_, ca_der) = x509_parser::pem::parse_x509_pem(ca.as_bytes()).unwrap();
+        let (_, renewed_der) = x509_parser::pem::parse_x509_pem(renewed.as_bytes()).unwrap();
+        let (ca_cert, renewed_cert) = (
+            ca_der.parse_x509().unwrap(),
+            renewed_der.parse_x509().unwrap(),
+        );
+        assert_eq!(renewed_cert.issuer(), ca_cert.subject());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("tls/ca.key")).unwrap(),
+            ca_key
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -14,6 +14,7 @@ mod evidence;
 mod ldap;
 mod live;
 mod mfa;
+mod redirect;
 mod repl;
 mod scim;
 mod teamwork;
@@ -329,7 +330,7 @@ async fn run(
         rabbitmq: config.common.rabbitmq.clone(),
         secrets: secrets.clone(),
         cancels: tokio::sync::Mutex::new(None),
-        secure_cookies: section.tls_cert.is_some() || section.tls_offloaded,
+        secure_cookies: section.serves_tls() || section.tls_offloaded,
         enrollment_keys,
         shutdown: cancel.clone(),
         rpcs: counter(
@@ -376,7 +377,12 @@ async fn run(
         .accept_http1(true)
         .layer(cors)
         .add_routes(routes);
-    if let (Some(cert), Some(key)) = (&section.tls_cert, &section.tls_key) {
+    if section.plain_http && (section.tls_cert.is_some() || section.tls_key.is_some()) {
+        warn!("api.plain_http is set: api.tls_cert / api.tls_key ignored, serving plain HTTP");
+    }
+    if let (Some(cert), Some(key), false) =
+        (&section.tls_cert, &section.tls_key, section.plain_http)
+    {
         // own rustls acceptor: TLS 1.3 only at security level 3 (D19)
         let chain_pem =
             std::fs::read(cert).map_err(|e| anyhow::anyhow!("cannot read {cert}: {e}"))?;
@@ -417,6 +423,10 @@ async fn run(
                 };
                 let (acceptor, tx) = (acceptor.clone(), tx.clone());
                 tokio::spawn(async move {
+                    if !redirect::is_tls(&tcp).await {
+                        redirect::to_https(tcp).await;
+                        return;
+                    }
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
                     {
                         Ok(Ok(stream)) => {

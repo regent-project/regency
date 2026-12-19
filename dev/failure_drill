@@ -30,7 +30,8 @@ privilege="${REGENCY_INFERENCE_PRIVILEGE:-SudoRs}"
 inference="${REGENCY_INFERENCE:-10.23.6.40}"
 managed="${REGENCY_MANAGED:-10.23.6.50}"
 managed_user="${REGENCY_MANAGED_USER:-managed}"
-url="http://$inference:8080"
+url="https://$inference:8080"
+ca=dev/secrets/homelab-ca.pem   # written by dev/run_managed
 remote=/tmp/regency-dev
 logs=dev/logs
 mkdir -p "$logs" /tmp/drill
@@ -157,7 +158,7 @@ preflight() {
   say "preflight"
   [[ -x target/release/regencyctl ]] || die "no target/release/regencyctl: run dev/run_managed first"
   [[ -s dev/secrets/homelab-admin ]] || die "no dev/secrets/homelab-admin"
-  rc login "$url" --name drill --username admin --password-stdin --plaintext < dev/secrets/homelab-admin > /dev/null \
+  rc login "$url" --name drill --username admin --password-stdin --ca-file "$root/$ca" < dev/secrets/homelab-admin > /dev/null \
     || die "regencyctl could not sign in to $url"
   ok "regencyctl signed in to $url"
   local out

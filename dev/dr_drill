@@ -26,7 +26,8 @@ privilege="${REGENCY_INFERENCE_PRIVILEGE:-SudoRs}"
 inference="${REGENCY_INFERENCE:-10.23.6.40}"
 managed="${REGENCY_MANAGED:-10.23.6.50}"
 managed_user="${REGENCY_MANAGED_USER:-managed}"
-url="http://$inference:8080"
+url="https://$inference:8080"
+ca=dev/secrets/homelab-ca.pem   # written by dev/run_managed (the CA is restored with the rest)
 remote=/tmp/regency-dev
 logs=dev/logs
 mkdir -p "$logs" /tmp/drill
@@ -72,7 +73,7 @@ inf() {
 }
 
 login() {
-  rc login "$url" --name drill --username admin --password-stdin --plaintext < dev/secrets/homelab-admin > /dev/null
+  rc login "$url" --name drill --username admin --password-stdin --ca-file "$root/$ca" < dev/secrets/homelab-admin > /dev/null
 }
 
 # what must survive: names of every kind, and one old job
@@ -145,7 +146,7 @@ for u in regency rabbitmq couchdb; do
 done
 systemctl daemon-reload
 ls /root/regency-dr' | sed 's/^/  /'
-check "regency no longer answers" bash -c "! curl -fsS -o /dev/null --max-time 5 $url/"
+check "regency no longer answers" bash -c "! curl -fsS -k -o /dev/null --max-time 5 $url/"
 
 # --- 3. fresh install ------------------------------------------------------------------
 # dev/run_managed authorizes the new runner key and hands the new CA to the
@@ -156,7 +157,8 @@ m bash -c 'set -e; d=$1/dr-saved; rm -rf "$d"; mkdir -p "$d"
 say "installing again (dev/run_managed --no-build --no-dataset; output in $logs/dr-install.log)"
 dev/run_managed --no-build --no-dataset > "$logs/dr-install.log" 2>&1 \
   || die "the new install failed, see $logs/dr-install.log"
-check "a fresh regency answers" curl -fsS -o /dev/null --max-time 5 "$url/"
+# a fresh install has a new CA: answering is all that matters here
+check "a fresh regency answers" curl -fsS -k -o /dev/null --max-time 5 "$url/"
 check "the old admin password does not work on the fresh install" eval '! login'
 m bash -c 'set -e; d=$1/dr-saved
   cat "$d/authorized_keys" > ~/.ssh/authorized_keys; cp "$d/ca.pem" "$1/agents/ca.pem"' bash "$remote"
@@ -190,7 +192,7 @@ fi
 read -r restored_at old_job < /tmp/drill/dr-restored
 say "checking"
 # a few tries only: every refused sign-in counts towards the lockout
-for _ in $(seq 60); do curl -fsS -o /dev/null --max-time 5 "$url/" && break; sleep 5; done
+for _ in $(seq 60); do curl -fsS --cacert "$ca" -o /dev/null --max-time 5 "$url/" && break; sleep 5; done
 for _ in 1 2; do sleep 20; login 2>/dev/null && break; done
 check "the old admin password works again" login
 for _ in $(seq 36); do all_ready && break; sleep 5; done

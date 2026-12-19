@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { open, close } from './lib.mjs';
 
-const [action = 'disable', url = 'http://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin'] = process.argv.slice(2);
+const [action = 'disable', url = 'https://10.23.6.40:8080', passwordFile = '../secrets/homelab-admin'] = process.argv.slice(2);
 const label = action === 'enable' ? 'Enable' : 'Disable';
 const s = await open({ url, passwordFile, outDir: new URL('../../target/rec/schedules/', import.meta.url).pathname });
 const { page } = s;

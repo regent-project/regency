@@ -10,6 +10,8 @@ bugs. Compatibility guarantees come with 1.0.
 
 - **Helm** (chart not released yet; from a clone): `helm upgrade regency deploy/helm/regency`;
   `regencyctl init` runs again as a hook.
+- **One-line install** (all-in-one on one machine): run the installer
+  again, see [Quick start → Upgrade](../getting-started/quick-start.md#upgrade).
 - **Packages:** upgrade the packages; each service restarts itself
   (systemd). Run `regencyctl init` after upgrading `regencyctl`.
 - **Images:** change the tags, restart.

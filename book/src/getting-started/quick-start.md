@@ -7,7 +7,8 @@ One command gives you a complete regency on one machine, in either form:
 - **with Docker**: the **all-in-one image** (every regency service and the
   web UI in one container) plus single-node RabbitMQ and CouchDB.
 
-> Both are for trying regency: one node, plain HTTP, generated secrets. See
+> Both are for trying regency: one node, generated secrets, HTTPS with a
+> certificate from regency's own CA (see [HTTPS](#https) below). See
 > [Deployment](../deployment/overview.md) for production.
 
 ## On a Linux machine: one-line install
@@ -33,7 +34,8 @@ The script:
    `/etc/regency/all-in-one.env` (readable by root and the `regency`
    group; only `regencyctl init` uses them);
 4. starts `regency-all-in-one` and waits until it is ready, then prints the
-   web UI's address and the generated password of `admin` (shown once).
+   web UI's address, the generated password of `admin` (shown once) and
+   the fingerprint of the web UI's certificate.
 
 Options go after `sh -s --`:
 
@@ -47,6 +49,8 @@ curl -fsSL https://github.com/regent-project/regency/releases/latest/download/in
 | `--version <x.y.z>` | `REGENCY_VERSION` | release to install (default: the latest) |
 | `--package <file>` | `REGENCY_PACKAGE` | install this `regency-all-in-one` `.deb`/`.rpm` instead of downloading one |
 | `--admin-password <pw>` | `REGENCY_ADMIN_PASSWORD` | initial password of `admin` (first install only) |
+| `--tls-cert <file>`, `--tls-key <file>` | `REGENCY_TLS_CERT`, `REGENCY_TLS_KEY` | your own certificate for the web UI; see [Your own certificate](#your-own-certificate) |
+| `--tls-names <n1,n2>` | `REGENCY_TLS_NAMES` | more names (DNS names, IP addresses) for the web UI's certificate, e.g. the DNS entry you make for this machine; see [A DNS name for your server](#a-dns-name-for-your-server) |
 | `--no-start` | | install and configure only |
 
 Running it again is safe: it keeps the generated credentials and upgrades
@@ -56,19 +60,10 @@ enables the RabbitMQ plugins and adds its own admin accounts (for CouchDB,
 give an existing one with `COUCHDB_ADMIN_USER` / `COUCHDB_ADMIN_PASSWORD`
 if you prefer).
 
-Then continue with [Log in](#log-in): <http://your-machine:8080>.
+Then continue with [Log in](#log-in): <https://your-machine:8080>.
 Logs: `journalctl -u regency-all-in-one -f`.
 
-To remove it:
-
-```bash
-sudo systemctl disable --now regency-all-in-one
-sudo apt purge regency-all-in-one    # or: sudo dnf remove regency-all-in-one
-sudo rm -rf /var/lib/regency /etc/regency
-# RabbitMQ and CouchDB too, if nothing else uses them (their data stays in
-# /var/lib/rabbitmq and /opt/couchdb/data unless you delete it):
-sudo apt purge rabbitmq-server couchdb   # or: sudo dnf remove rabbitmq-server couchdb
-```
+To upgrade it later or remove it: [Upgrade](#upgrade), [Uninstall](#uninstall).
 
 ## With Docker
 
@@ -111,20 +106,306 @@ Follow it with `docker compose -f deploy/compose/quickstart.yaml logs -f regency
 (one JSON object per line). Without `REGENCY_ADMIN_PASSWORD`, a random
 password is generated and printed **once** in these logs (`bootstrap-admin`).
 
+## HTTPS
+
+At first start, regency generates its own CA and one server certificate
+signed by it, used by the web UI and API (port 8080) and by the agent
+gateway (port 8443). The certificate names `localhost`, `regency`, the
+machine's hostname, FQDN and IP addresses (in Docker: the container's),
+plus the names in `TLS_NAMES` (comma separated: a DNS alias, the Docker
+host's name).
+
+Your browser does not know that CA, so it warns at the first visit. Either
+check the certificate's SHA-256 fingerprint (printed by the installer, or
+`openssl x509 -in /var/lib/regency/tls/agent-gateway.pem -noout -fingerprint -sha256`)
+against the one the browser shows, or import `/var/lib/regency/tls/ca.pem`
+into your browser or system trust store. A plain `http://` address on port
+8080 is redirected to `https://`.
+
+To serve the web UI with a certificate from your own CA instead, see
+[Your own certificate](#your-own-certificate).
+
+### A DNS name for your server
+
+The usual way to keep a trial: create a VM, run the one-line install, then
+add a DNS entry for it in your DNS server, e.g. `regency-srv.example.com`
+pointing at the VM's address. Nothing else is needed for users to reach
+regency at <https://regency-srv.example.com:8080>: regency answers on any
+name, and *Hosts → Add host* gives regops agents a configuration for the
+name in the browser's address bar.
+
+The browser then warns for two reasons, both behind the same "proceed
+anyway" page: it does not know regency's CA, and the certificate, generated
+before the DNS entry existed, does not hold `regency-srv.example.com`.
+Importing `ca.pem` alone does not silence the second one: add the name to
+the certificate. Either way below, the new certificate is signed by the
+same CA and keeps every name it had (enrolled regops agents keep working),
+and regency restarts once.
+
+**With the installer** (at the first install, or by running it again on an
+installed machine; it also upgrades regency to the latest release unless
+you give `--version`):
+
+```bash
+curl -fsSL https://github.com/regent-project/regency/releases/latest/download/install.sh \
+  | sh -s -- --tls-names regency-srv.example.com
+```
+
+Names given in earlier runs are kept; give several at once with commas
+(`--tls-names regency-srv.example.com,regency.example.com`). The summary
+then shows `https://regency-srv.example.com:8080`.
+
+**By hand** (package installed without the script, or without upgrading):
+
+```bash
+# names, comma separated (keep those already there)
+sudoedit /etc/regency/all-in-one.env        # TLS_NAMES=regency-srv.example.com
+sudo rm /var/lib/regency/tls/agent-gateway.pem /var/lib/regency/tls/agent-gateway.key
+sudo systemctl restart regency-all-in-one
+```
+
+With Docker, set `TLS_NAMES` in the container's environment
+(`TLS_NAMES=regency-srv.example.com docker compose -f deploy/compose/quickstart.yaml up -d`),
+delete the same two files in the `regency` volume
+(`docker compose -f deploy/compose/quickstart.yaml exec regency rm /var/lib/regency/tls/agent-gateway.pem /var/lib/regency/tls/agent-gateway.key`)
+and restart the container.
+
+Then, to get rid of the warning altogether, have your users' browsers (or
+your machines' trust stores) trust `/var/lib/regency/tls/ca.pem`, or serve
+[your own certificate](#your-own-certificate) for that name instead (no
+`--tls-names` needed then).
+
+### Your own certificate
+
+With a certificate from your company's CA, or a public one (Let's
+Encrypt…), browsers show no warning at all. It is used for the **web UI
+and API** (port 8080). The agent gateway (port 8443) keeps the generated
+certificate: browsers never see it, and regops agents are configured to
+trust regency's CA (*Hosts → Add host* gives it to them).
+
+What you need, on the regency machine:
+
+- the certificate in PEM, the server certificate first, then its
+  intermediate CA certificates (the "full chain");
+- its private key in PEM, **unencrypted** (RSA or ECDSA);
+- in the certificate, the names your users type (e.g.
+  `regency-srv.example.com`).
+
+regency looks for them at every start as `/etc/regency/tls/web.pem` and
+`/etc/regency/tls/web.key`: when both exist they are served, when neither
+does the generated certificate is (one without the other stops the start,
+logged).
+
+**At installation**, give them to the installer (paths on the machine):
+
+```bash
+curl -fsSL https://github.com/regent-project/regency/releases/latest/download/install.sh \
+  | sh -s -- --tls-cert ./regency-srv.pem --tls-key ./regency-srv.key
+```
+
+It checks that the key matches the certificate and that the certificate has
+not expired (when `openssl` is installed), copies both to `/etc/regency/tls/`
+and shows your certificate's name in its summary.
+
+**Afterwards**, either run the installer again with the same two options
+(it restarts regency when the files changed; it also upgrades regency
+unless you give `--version`), or copy them by hand:
+
+```bash
+sudo install -d -m 0750 -o root -g regency /etc/regency/tls
+sudo install -m 0644 -o root -g regency regency-srv.pem /etc/regency/tls/web.pem
+sudo install -m 0640 -o root -g regency regency-srv.key /etc/regency/tls/web.key
+sudo systemctl restart regency-all-in-one
+```
+
+**Renewing** is the same: new files, then a restart. With certbot, a
+deploy hook does it at each renewal:
+
+```bash
+sudo certbot certonly --standalone -d regency-srv.example.com \
+  --deploy-hook 'install -m 0644 -o root -g regency "$RENEWED_LINEAGE/fullchain.pem" /etc/regency/tls/web.pem &&
+                 install -m 0640 -o root -g regency "$RENEWED_LINEAGE/privkey.pem" /etc/regency/tls/web.key &&
+                 systemctl restart regency-all-in-one'
+```
+
+(`--standalone` needs port 80 free on the machine for the challenge.)
+
+**Back to the generated certificate:** delete both files and restart.
+
+**With Docker**, mount them into the container, readable by its user
+(uid 10001), and restart it:
+
+```yaml
+# compose.override.yaml, next to deploy/compose/quickstart.yaml
+services:
+  regency:
+    volumes:
+      - ./regency-srv.pem:/etc/regency/tls/web.pem:ro
+      - ./regency-srv.key:/etc/regency/tls/web.key:ro
+```
+
+```bash
+docker compose -f deploy/compose/quickstart.yaml -f compose.override.yaml up -d
+```
+
+`TLS_CERT_FILE` / `TLS_KEY_FILE` in the container's environment change
+where it looks for them (e.g. secrets mounted under `/run/secrets`).
+
+**Plain HTTP** only when you ask for it: `PLAIN_HTTP=true` in
+`/etc/regency/all-in-one.env` (then `sudo systemctl restart
+regency-all-in-one`) or in the container's environment
+(`PLAIN_HTTP=true docker compose … up -d`), e.g. behind a reverse proxy
+that terminates TLS. Passwords and sessions then cross the network in
+clear text.
+
 ## Log in
 
-Open <http://localhost:8080> and log in as `admin`. The **Live view**
+Open <https://localhost:8080> (or your machine's name) and log in as
+`admin`. The **Live view**
 shows your fleet, empty for now. Regency is already able to manage hosts
 both ways: **Hosts → Add host** gives the runner's public key to
 authorize on hosts reached over SSH, and everything a regops agent needs
 (enrollment token, CA certificate, its `[Regency]` configuration). Continue
 with [First steps](first-steps.md).
 
-## Stop, reset
+## Upgrade
+
+Read the release notes first (the GitHub release `v<version>`): before
+1.0, a minor release (0.x.0) may ask you to do something, see
+[Upgrades](../operations/upgrades.md). Downgrading is not supported: to go
+back, restore a backup ([Disaster recovery](../deployment/modes.md#disaster-recovery)),
+so take one first if the instance matters to you.
+
+### On a Linux machine
+
+Run the one-line install again. It upgrades regency to the latest release
+(or to `--version <x.y.z>`), and nothing else:
 
 ```bash
-docker compose -f deploy/compose/quickstart.yaml down       # keeps data
-docker compose -f deploy/compose/quickstart.yaml down -v    # deletes everything
+curl -fsSL https://github.com/regent-project/regency/releases/latest/download/install.sh | sh
+```
+
+- The new package is checked against the release's `SHA256SUMS`, then
+  installed over the old one; `regency-all-in-one` restarts by itself
+  (services stop gracefully, at most about 30 s: runs in progress are
+  cancelled between two steps, their jobs show it) and the script waits
+  until it is ready again.
+- Everything generated or configured is kept: data, secrets, the `admin`
+  password, the CA and certificates (agents and browsers see no change),
+  your own certificate, `/etc/regency/all-in-one.env`. Configuration files
+  in `/etc/regency/` that you edited are kept as they are (the new
+  version's are installed next to them only when you have not); the release
+  notes say when an edited file needs a change.
+- Options you give again (`--tls-names`, `--tls-cert`, `--tls-key`) apply as
+  on a first install; options of earlier runs stay in effect.
+- RabbitMQ and CouchDB are **not** upgraded by the script: they get the
+  updates of their own repositories with the system's (`apt upgrade`,
+  `dnf upgrade`). For a new RabbitMQ minor or major version, follow
+  RabbitMQ's upgrade notes (feature flags) before upgrading.
+
+Without the script (a machine without Internet access, for example),
+download `regency-all-in-one` from the release page and install it the same
+way: `sudo apt install ./regency-all-in-one_<version>-1_amd64.deb` or
+`sudo dnf install ./regency-all-in-one-<version>-1.x86_64.rpm`.
+
+The running version: *Administration → Services* in the web UI, or
+`dpkg -s regency-all-in-one | grep Version` (`rpm -q regency-all-in-one`).
+
+### With Docker
+
+```bash
+docker compose -f deploy/compose/quickstart.yaml pull
+docker compose -f deploy/compose/quickstart.yaml up -d
+```
+
+With `REGENCY_AIO_IMAGE` set to a version, change it to the new one first.
+The `regency` volume keeps data, secrets and certificates.
+
+## Uninstall
+
+### On a Linux machine
+
+This removes regency, its data and its keys for good: agents and browsers
+will not trust a new installation's CA, and every regops agent enrolls
+again. Back up first if you may come back
+([Disaster recovery](../deployment/modes.md#disaster-recovery)).
+
+**1. regency itself** (RabbitMQ and CouchDB keep running):
+
+```bash
+sudo apt purge regency-all-in-one        # or: sudo dnf remove regency-all-in-one
+sudo rm -rf /var/lib/regency /etc/regency
+sudo userdel regency; sudo groupdel regency 2>/dev/null || true
+```
+
+Removing the package stops `regency-all-in-one`. `/var/lib/regency` holds
+the secrets, the CA, the runner's SSH key and Git clones; `/etc/regency` the
+configuration, the RabbitMQ and CouchDB admin credentials written by the
+installer and your own certificate, if any. Your managed hosts still
+authorize the runner's SSH key: remove its line from their
+`authorized_keys` (it ends with `regency-runner-default`, or
+`regency-runner-ansible`). On agent-based hosts, remove regops:
+`sudo apt purge regops` (or `sudo dnf remove regops`), then
+`sudo rm -rf /etc/regops /var/lib/regops`.
+
+**2. RabbitMQ and CouchDB**, when the installer installed them on a machine
+that has no other use for them:
+
+```bash
+sudo systemctl disable --now rabbitmq-server couchdb
+# Debian, Ubuntu
+echo PURGE | sudo debconf-communicate couchdb >/dev/null
+sudo apt purge rabbitmq-server couchdb 'erlang-*'
+sudo rm -f /etc/apt/sources.list.d/rabbitmq.list /etc/apt/sources.list.d/couchdb.list \
+  /usr/share/keyrings/com.rabbitmq.team.gpg /usr/share/keyrings/couchdb-archive-keyring.gpg
+sudo apt update
+# RHEL and compatibles, Fedora
+sudo dnf remove rabbitmq-server couchdb erlang
+sudo rm -f /etc/yum.repos.d/rabbitmq.repo /etc/yum.repos.d/couchdb.repo
+# both: their data, configuration, logs and accounts
+sudo rm -rf /var/lib/rabbitmq /etc/rabbitmq /var/log/rabbitmq \
+  /opt/couchdb /var/lib/couchdb /var/log/couchdb /etc/couchdb
+for u in rabbitmq couchdb; do sudo userdel "$u" 2>/dev/null; sudo groupdel "$u" 2>/dev/null; done
+```
+
+If **RabbitMQ or CouchDB were already there** (the installer reused them),
+keep them and remove only what regency created there, before step 1 (the
+admin credentials are in `/etc/regency/all-in-one.env`):
+
+```bash
+# RabbitMQ: accounts regency-*, queues and streams, exchanges regency.*
+for u in $(sudo rabbitmqctl -q list_users --no-table-headers | awk '$1 ~ /^regency-/ {print $1}'); do
+  sudo rabbitmqctl delete_user "$u"; done
+for q in $(sudo rabbitmqctl -q list_queues name --no-table-headers | grep -E '^(regency|scheduler|runner|sourcesync|notifier)\.'); do
+  sudo rabbitmqctl delete_queue "$q"; done
+for x in $(sudo rabbitmqctl -q list_exchanges name --no-table-headers | grep '^regency\.'); do
+  curl -fsS -u "<admin>:<password>" -X DELETE "http://localhost:15672/api/exchanges/%2F/$x"; done
+# CouchDB: databases regency_*, accounts regency-* (CouchDB admin account)
+c="http://<admin>:<password>@localhost:5984"
+for db in $(curl -fsS "$c/_all_dbs" | tr -d '[]"' | tr , '\n' | grep '^regency_'); do
+  curl -fsS -X DELETE "$c/$db"; done
+for id in $(curl -fsS "$c/_users/_all_docs" | grep -o '"id":"org.couchdb.user:regency-[^"]*","key":"[^"]*","value":{"rev":"[^"]*"' \
+    | sed 's/"id":"\([^"]*\)".*"rev":"\([^"]*\)"/\1?rev=\2/'); do
+  curl -fsS -X DELETE "$c/_users/$id"; done
+# the CouchDB admin account the installer added, if it did (last: $c may use it)
+if sudo test -e /opt/couchdb/etc/local.d/95-regency-admin.ini; then
+  curl -fsS -X DELETE "$c/_node/_local/_config/admins/regency-admin"
+  sudo rm /opt/couchdb/etc/local.d/95-regency-admin.ini
+fi
+```
+
+With regency in its own RabbitMQ virtual host (`[rabbitmq] vhost`, see
+[Using a RabbitMQ or CouchDB you already run](../deployment/modes.md#using-a-rabbitmq-or-couchdb-you-already-run)),
+`sudo rabbitmqctl delete_vhost <vhost>` replaces the queues and exchanges
+part. The RabbitMQ admin account the installer added (`regency-admin`)
+goes with the accounts loop.
+
+### With Docker
+
+```bash
+docker compose -f deploy/compose/quickstart.yaml down       # stop, keeps data
+docker compose -f deploy/compose/quickstart.yaml down -v    # deletes everything (volumes)
+docker image rm ghcr.io/regent-project/regency-aio:latest rabbitmq:4.1-management couchdb:3.5
 ```
 
 ## What runs inside
@@ -140,6 +421,8 @@ docker compose -f deploy/compose/quickstart.yaml down -v    # deletes everything
 | notifier | 9097 |
 | runner (pool `ansible`, when ansible-core is installed) | 9098 |
 
-The services run at security level 1 (authenticated, no TLS) inside and
-outside. Raise the outside level with `REGENCY_SECURITY_EXTERNAL` once you
-put TLS in front (see [Security levels](../operations/security.md)).
+The services run at security level 1 (authenticated) inside and outside:
+the web UI and agent gateway use TLS, but nothing requires it, the links to
+RabbitMQ and CouchDB are in clear text (on localhost with the installer)
+and SSH host keys are not checked. Raising the levels is described in
+[Security levels](../operations/security.md).

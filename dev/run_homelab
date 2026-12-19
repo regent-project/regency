@@ -258,9 +258,9 @@ EOF
   fi
 fi
 
-# --- the agent gateway's CA (agents) -------------------------------------------------
+# --- the built-in CA (web UI over HTTPS, agents) --------------------------------------
 agents_root=/tmp/regency-dev/agents
-if (( agents > 0 )); then
+{
   mkdir -p "$agents_root"
   cat > "$work/ca.yaml" <<EOF
 Attributes:
@@ -277,15 +277,17 @@ EOF
     | sed -n '/^CA-BEGIN$/,/^CA-END$/p' | sed '1d;$d' > "$work/ca.pem"
   grep -q "BEGIN CERTIFICATE" "$work/ca.pem" || die "the agent gateway's CA was not found in $logs/homelab-ca.log"
   cp "$work/ca.pem" "$agents_root/ca.pem"
-fi
+  mkdir -p dev/secrets && cp "$work/ca.pem" dev/secrets/homelab-ca.pem
+}
 
 # --- dataset --------------------------------------------------------------------
-url="http://$homelab:8080"
+url="https://$homelab:8080"
 for _ in $(seq 60); do
-  curl -fsS -o /dev/null --max-time 5 "$url/" && break
+  curl -fsS --cacert dev/secrets/homelab-ca.pem -o /dev/null --max-time 5 "$url/" && break
   sleep 2
 done
-curl -fsS -o /dev/null --max-time 5 "$url/" || die "the homelab's web UI does not answer at $url"
+curl -fsS --cacert dev/secrets/homelab-ca.pem -o /dev/null --max-time 5 "$url/" \
+  || die "the homelab's web UI does not answer at $url (HTTPS, CA dev/secrets/homelab-ca.pem)"
 if [[ $dataset == 1 ]]; then
   say "loading the dataset ($agentless hosts over SSH at $self:22, $agents regops agents)"
   host_keys=()
@@ -294,7 +296,7 @@ if [[ $dataset == 1 ]]; then
   if (( agents > 0 )); then
     agent_args+=(--agent-gateway "https://$homelab:8443" --ca-file "$agents_root/ca.pem" --server-name regency)
   fi
-  target/release/examples/dataset --url "$url" --hosts "$agentless" \
+  REGENCY_CA_FILE=dev/secrets/homelab-ca.pem target/release/examples/dataset --url "$url" --hosts "$agentless" \
     --password-file dev/secrets/homelab-admin --single-pool \
     --ssh "$self:22" --ssh-user "$USER" --ssh-key /var/lib/regency/secrets/dev-hosts-ssh-key \
     "${host_keys[@]}" "${agent_args[@]}" 2>&1 | tee -a "$logs/dataset.log"
