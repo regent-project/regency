@@ -192,8 +192,8 @@ pub struct Targets {
 /// The hosts the selector matches, plus the clicked ones, among `hosts`
 /// (`sources`: each host's definitions' sources). Excluded: hosts defined
 /// differently by several sources (D11), and agent-based hosts without a
-/// definition unless their agent takes tasks (D51), which raw commands never
-/// reach (no end message for them in the channel yet).
+/// definition unless their agent takes tasks (D51) and, for raw commands,
+/// raw commands too (`accept_raw`).
 pub fn targets(
     hosts: &BTreeMap<String, api::HostSummary>,
     sources: &BTreeMap<String, Vec<String>>,
@@ -221,18 +221,19 @@ pub fn targets(
             continue;
         }
         if !sources.contains_key(&host.host_id) {
-            if kind == Kind::Raw {
-                out.excluded.push((
-                    host.host_id.clone(),
-                    "agent-based: raw commands do not reach agents yet",
-                ));
-            } else if host.agent_channel.starts_with("tasks") {
-                out.selected.push(host.host_id.clone());
-            } else {
+            let accepts = |what: &str| host.agent_channel.split(", ").any(|a| a == what);
+            if !accepts("tasks") {
                 out.excluded.push((
                     host.host_id.clone(),
                     "agent-based: its agent takes no task from regency",
                 ));
+            } else if kind == Kind::Raw && !accepts("raw") {
+                out.excluded.push((
+                    host.host_id.clone(),
+                    "agent-based: its agent takes no raw command (accept_raw)",
+                ));
+            } else {
+                out.selected.push(host.host_id.clone());
             }
         } else if host.conflicting {
             out.excluded.push((
@@ -2506,6 +2507,8 @@ mod tests {
             host("web-02", true, ""),
             host("agent-01", false, ""),
             host("agent-02", false, "tasks"),
+            host("agent-03", false, "tasks, raw"),
+            host("agent-04", false, "raw"),
         ]
         .into();
         let sources: BTreeMap<String, Vec<String>> = [
@@ -2515,11 +2518,11 @@ mod tests {
         .into();
         let web = r#"{role="web"}"#;
         let t = targets(&hosts, &sources, web, &BTreeSet::new(), Kind::Regent);
-        assert_eq!(t.selected, ["agent-02", "web-01"]);
-        assert_eq!(t.excluded.len(), 2);
-        let t = targets(&hosts, &sources, web, &BTreeSet::new(), Kind::Raw);
-        assert_eq!(t.selected, ["web-01"]);
+        assert_eq!(t.selected, ["agent-02", "agent-03", "web-01"]);
         assert_eq!(t.excluded.len(), 3);
+        let t = targets(&hosts, &sources, web, &BTreeSet::new(), Kind::Raw);
+        assert_eq!(t.selected, ["agent-03", "web-01"]);
+        assert_eq!(t.excluded.len(), 4);
         let t = targets(
             &hosts,
             &sources,

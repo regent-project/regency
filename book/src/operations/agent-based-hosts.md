@@ -75,6 +75,7 @@ reach (only outbound 443 open, behind NAT, in another network zone).
 state_source = "Regency"   # default "Git"
 accept_tasks = true        # run Assess / Apply jobs and ad hoc runs sent by regency
 task_concurrency = 4
+accept_raw = false         # run the REPL's raw shell commands (needs accept_tasks)
 ```
 
 - **State.** The agent keeps a stream open to the agent gateway, which
@@ -93,7 +94,12 @@ task_concurrency = 4
   scheduler); one whose connection drops before the job reaches it fails
   at once (*host unreachable*, recorded, not retried). The host panel shows what its agent accepts
   (*Channel*).
-- REPL *Raw* commands do not reach agent-based hosts yet.
+- **Raw commands.** With `accept_raw` too (regops 0.21.0 and later), the
+  REPL's *Raw* commands reach the host the same way: each line runs as
+  typed, in a terminal, as the user regops runs as (`regops` with the
+  packages, with the sudo rights you give it), without the host lock.
+  Who may send them is decided in regency (the `repl.raw` permission).
+  Leave it off on hosts where nobody should get a shell from regency.
 - The drift warning concerns agents applying their own Git repository;
   those taking their state from regency get none.
 - A state the agent cannot read (sent by a newer regency) is kept as it was

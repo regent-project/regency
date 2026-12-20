@@ -22,6 +22,7 @@ use regencylib::topology::{EX_AGENTS, EX_LIFECYCLE, EX_OUTCOMES};
 use regencylib::validate::reject_inline_secrets;
 use regent_sdk::engine::EngineSettings;
 use regent_sdk::hosts::live::RunLog;
+use regent_sdk::hosts::raw::RawExit;
 use regent_sdk::task::{Mode, RegentTaskReport};
 use regent_sdk::{RawResult, RegentError};
 use tokio_util::sync::CancellationToken;
@@ -593,18 +594,6 @@ impl Executor {
             output_bytes: 0,
             terminal_refused: false,
         };
-        // D51: the channel has no message for a raw command's result yet
-        if header.route == Route::Agent {
-            let result = RawResult {
-                outcome: Err(RegentError::HostUnreachable(
-                    "raw commands do not reach agent-based hosts yet".to_string(),
-                )),
-                ..refused(String::new())
-            };
-            return self
-                .finish_raw(header, &result, &repl::Output::new(0), "unreachable")
-                .await;
-        }
         // D9 and D19, as for every task
         let refusal = reject_inline_secrets(&envelope.host)
             .and_then(|()| regencylib::security::check_host(self.host_level, &envelope.host));
@@ -618,6 +607,9 @@ impl Executor {
         let Some(_running) = self.cancels.start(&key, token.clone()) else {
             return self.skip_cancelled(header, "repl").await;
         };
+        if header.route == Route::Agent {
+            return self.run_raw_on_agent(&envelope, token).await;
+        }
         if let Err(e) = self
             .lifecycle(
                 header,
@@ -679,6 +671,178 @@ impl Executor {
         );
         self.finish_raw(header, &result, &output, &summary.compliance)
             .await
+    }
+
+    /// D51 + D34: a raw command of an agent-based host, run by its agent.
+    /// Its output and end (`RawOutput`, `RawDone`) come back on the replies
+    /// queue and make the same report as over SSH. Never handed back to the
+    /// queue: when the end cannot be known, the report says so.
+    async fn run_raw_on_agent(
+        &self,
+        envelope: &RawTaskEnvelope,
+        token: CancellationToken,
+    ) -> Handled {
+        let header = &envelope.header;
+        let key = header.job_id.clone();
+        let started_at = chrono::Utc::now();
+        let ended = |outcome: Result<RawExit, RegentError>, received: u64| RawResult {
+            host_id: header.host_id.clone(),
+            started_at,
+            finished_at: chrono::Utc::now(),
+            outcome,
+            stopped: None,
+            output_bytes: received,
+            terminal_refused: false,
+        };
+        let limit = self.run_log_limit.repl_output();
+        let message = regencylib::agent::run_raw(&key, &envelope.line, &envelope.options, limit);
+        let mut answers = self.agents.register(&key);
+        let _registered = Unregister(&self.agents, &key);
+        let sent = async {
+            let bytes = regencylib::agent::encode(&message)?;
+            let properties =
+                regencylib::agent::properties(&header.host_id, Some(&self.instance), None)?;
+            self.publisher
+                .publish(EX_AGENTS, &header.host_id, &bytes, properties)
+                .await
+                .map_err(|e| match e {
+                    AmqpError::Unroutable {
+                        exchange: _,
+                        routing_key: _,
+                    } => UNROUTABLE.to_string(),
+                    other => other.to_string(),
+                })
+        };
+        let mut output = repl::Output::new(limit as usize);
+        let mut received = 0u64;
+        match sent.await {
+            Ok(()) => {}
+            Err(e) if e == UNROUTABLE => {
+                info!("agent-based host not connected");
+                let result = ended(
+                    Err(RegentError::HostUnreachable(
+                        regencylib::agent::NOT_CONNECTED.to_string(),
+                    )),
+                    received,
+                );
+                return self
+                    .finish_raw(header, &result, &output, "unreachable")
+                    .await;
+            }
+            Err(e) => {
+                // not sent: it cannot have run
+                warn!(error = %e, "cannot send the REPL command to its agent, handing it back");
+                return Handled::Requeue;
+            }
+        }
+        info!(line = %envelope.line, "REPL command sent to its agent");
+        self.metrics.running.inc();
+        let _running = Running(&self.metrics.running);
+        let forwarder = self
+            .live
+            .clone()
+            .map(|link| RawForwarder::spawn(link, key.clone(), header.host_id.clone()));
+        let wait = envelope.options.timeout + envelope.options.interrupt_grace + AGENT_RAW_MARGIN;
+        let deadline = tokio::time::sleep(wait);
+        tokio::pin!(deadline);
+        let mut cancel_sent = false;
+        let mut last_seq = 0u64;
+        let (result, label) = loop {
+            let answer = tokio::select! {
+                answer = answers.recv() => answer,
+                _ = token.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    self.send_cancel(&header.host_id, &key).await;
+                    if self.cancels.is_cancelled(&key) {
+                        continue;
+                    }
+                    warn!("runner stopping: REPL command interrupted on its agent");
+                    let result = ended(
+                        Err(RegentError::FailureToRunCommand(
+                            "interrupted: the runner stopped before the command ended".to_string(),
+                        )),
+                        received,
+                    );
+                    break (result, "interrupted".to_string());
+                }
+                _ = &mut deadline => {
+                    warn!(wait_sec = wait.as_secs(), "no end from the agent");
+                    let result = ended(
+                        Err(RegentError::HostUnreachable(
+                            "the host's agent did not say how the command ended (connection lost?): outcome unknown"
+                                .to_string(),
+                        )),
+                        received,
+                    );
+                    break (result, "unknown".to_string());
+                }
+            };
+            let Some(answer) = answer else {
+                let result = ended(
+                    Err(RegentError::HostUnreachable(
+                        "stopped waiting for the host's agent: outcome unknown".to_string(),
+                    )),
+                    received,
+                );
+                break (result, "unknown".to_string());
+            };
+            if answer.has_raw_output() {
+                let chunk = answer.raw_output();
+                if chunk.seq() <= last_seq {
+                    continue;
+                }
+                last_seq = chunk.seq();
+                received += chunk.data().len() as u64;
+                output.push(chunk.data());
+                if let Some((forwarder, _)) = &forwarder {
+                    forwarder.push(chunk.data());
+                }
+            } else if answer.has_raw_done() {
+                let mut result = match RawResult::from_proto(&answer.raw_done().result().to_owned()) {
+                    Ok(result) => result,
+                    Err(e) => ended(
+                        Err(RegentError::AnyOtherError(format!(
+                            "the agent's result is unreadable: {e}"
+                        ))),
+                        received,
+                    ),
+                };
+                result.host_id = header.host_id.clone();
+                let summary = regencylib::model::HostState::of_raw(&result);
+                break (result, summary.compliance);
+            } else if answer.has_accepted() {
+                if let Err(e) = self
+                    .lifecycle(header, JobState::Running, Some("agent".to_string()))
+                    .await
+                {
+                    warn!(error = %e, "cannot publish RUNNING");
+                }
+            } else if answer.has_refused() {
+                let refused = answer.refused();
+                let message = refused.message().to_string();
+                warn!(reason = %message, "REPL command refused by the agent");
+                let outcome = if message == regencylib::agent::NOT_CONNECTED {
+                    RegentError::HostUnreachable(message)
+                } else {
+                    RegentError::WrongInitialization(format!(
+                        "refused by the host's agent ({:?}): {message}",
+                        refused.reason()
+                    ))
+                };
+                break (ended(Err(outcome), received), "refused".to_string());
+            }
+        };
+        if let Some((forwarder, task)) = forwarder {
+            drop(forwarder);
+            let _ = task.await;
+        }
+        info!(
+            duration_ms = (result.finished_at - result.started_at).num_milliseconds(),
+            result = %label,
+            output_bytes = result.output_bytes,
+            "REPL command finished on its agent"
+        );
+        self.finish_raw(header, &result, &output, &label).await
     }
 
     async fn finish_raw(
@@ -816,6 +980,9 @@ impl Executor {
 }
 
 const UNROUTABLE: &str = "unroutable";
+/// Beyond a raw command's time limit and interrupt grace, how long the
+/// runner waits for its agent's `RawDone`.
+const AGENT_RAW_MARGIN: Duration = Duration::from_secs(30);
 
 struct Unregister<'a>(&'a crate::agents::Waiters, &'a str);
 

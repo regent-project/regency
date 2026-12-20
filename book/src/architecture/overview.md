@@ -1,14 +1,31 @@
 # Architecture overview
 
 ```text
-commands (UI/API) → api → RabbitMQ[commands] → scheduler / recorder
-schedules (CouchDB) → scheduler → RabbitMQ[tasks] → runner ⇄ agentless hosts (SSH/SSHOQ)
-                                                              ↓
-agent-based hosts (regops) → gRPC → agent gateway → RabbitMQ[reports] → recorder → CouchDB
-                                                                                ↓ _changes
-                                                  web UI ⇐ gRPC-Web stream ⇐ api (filters)
+Commands
+  web UI / API → api → RabbitMQ[commands]
+                              ↓
+                scheduler (runs) / recorder (writes)
 
-runner → RabbitMQ[agents] → agent gateway ⇄ agent-based hosts (their desired state, jobs)
+Jobs
+  scheduler (schedules from CouchDB, runs)
+      ↓
+  RabbitMQ[tasks]
+      ↓
+  runner ── SSH / SSHOQ ──→ agentless hosts
+      ↓
+  RabbitMQ[agents] → agent gateway ⇄ agent-based hosts
+                                     (regops: desired
+                                      state, jobs)
+
+Reports and live view
+  agent-based hosts (regops)
+      ↓ gRPC, mTLS
+  agent gateway ─┐
+  runner ────────┴→ RabbitMQ[reports] → recorder
+                                           ↓
+                                        CouchDB
+                                           ↓ _changes
+  web UI ⇐ gRPC-Web stream ⇐ api (filters) ┘
 ```
 
 Three rules shape everything:

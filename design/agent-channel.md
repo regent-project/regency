@@ -205,9 +205,11 @@ that one. Proposal: **the broker's bindings are the registry.**
 
 - Raw commands use `RunRaw`. regops runs them with the SDK's
   `ManagedHost::run_raw` on localhost (PTY, no host lock).
-- Output: regops sends `RawOutput` chunks on the channel. The agent gateway
-  publishes them as `ReplOutputBatch` on `regency.live` (D34), and the raw
-  result goes as a report through `ReportRun`.
+- Output: regops sends `RawOutput` chunks on the channel, then `RawDone`
+  (the SDK's `RawResult`: exit, stop, output size, terminal refused). The
+  agent gateway forwards both to the runner on `regency.agents.replies`;
+  the runner feeds the live view (`ReplOutputBatch` on `regency.live`) and
+  builds the report as for SSH (see the implementation notes, 0.17.0).
 - Regent / Ansible REPL tasks are `RunTask`s with the REPL key and marker.
 - `accepts_raw` is separate from `accepts_tasks` (a site may allow
   assignments but no shell).
@@ -332,14 +334,46 @@ Steps 2–6, against the published regent-sdk 0.31.0:
   Assess. An assignment it cannot decode keeps its previous state and is
   reported as `StateNotUnderstood` (key
   `state:{host}:{assignment}:{revision}`).
-- **SDK gap: raw REPL output has no end message.** `RawOutput` carries the
-  bytes, but nothing carries a raw command's exit code, time-out or
-  "terminal refused" (`RawResult`). Until the SDK adds one (e.g. a
-  `RawDone { key, exit_code, timed_out, terminal_refused, truncated }`),
-  raw REPL commands are refused for agent-based hosts on both sides (the
-  runner records `HostUnreachable`, regops refuses `RunRaw` with
-  `NOT_ALLOWED`); `accept_raw` is read but not honoured.
+- ~~**SDK gap: raw REPL output has no end message.**~~ Closed in regent-sdk
+  0.32.0 / regops 0.21.0 / regency 0.17.0 (below).
 - Tested by `agent-gateway/tests/agent_gateway.rs` (state stream, channel
   announcement, a task forwarded and answered, header kept on its report,
   unbound once closed), `runner/tests/runner.rs` (unroutable agent task) and
   regops' `the_state_and_the_tasks_come_from_regency`. Not run on the lab.
+
+## Implementation notes (regency 0.17.0, regent-sdk 0.32.0, regops 0.21.0)
+
+Raw REPL commands through the channel (user, 2026-12-20).
+
+- **SDK:** `AgentMessage.raw_done = 6`, `RawDone { key, RawResult result }`
+  (the existing `RawResult` message: "reuse types"). A separate message, not
+  a field of `Done`: `Done` means "the report is confirmed", and a raw
+  command has no report from the agent.
+- **regops:** `accept_raw` honoured; `Hello.accepts_raw` from it. A raw
+  command runs on localhost (`ManagedHost::run_raw`: PTY, no host lock, no
+  task slot), output forwarded in chunks of at most 32 KiB, up to
+  `RunRaw.output_max_bytes` (counted beyond, not sent), then `RawDone`.
+  Raw keys are remembered for 24 h (a duplicate is dropped) but never
+  listed in `recently_done` (that would announce a report). Nothing is
+  spooled; a `RawDone` that cannot be sent is lost (the runner then reports
+  an unknown outcome). `accept_raw` without `accept_tasks` logs a warning:
+  the scheduler routes only to agents accepting tasks.
+- **Agent gateway:** unchanged; `agent::answer_key` knows `RawDone`.
+- **Runner** (`run_raw_on_agent`): `RunRaw` (`agent::run_raw`: line with
+  its working directory, time limit, PTY size, `repl_output_max_bytes`)
+  published like a task, without the task-header AMQP header. Answers:
+  `Accepted` → `RUNNING`; `RawOutput` (in `seq` order, repeats dropped) →
+  the report's output and the live view; `RawDone` → the report
+  (`finish_raw`, as over SSH); `Refused` → refused report. Unroutable →
+  *host unreachable*. No end within time limit + interrupt grace + 30 s,
+  or the runner stopping (a `Cancel` is sent) → a report saying the outcome
+  is unknown, with the output received. Never requeued once sent; a
+  redelivery is refused as before. It holds a REPL slot
+  (`repl_concurrency`).
+- **Scheduler:** unchanged. A host whose agent does not accept raw
+  commands is still routed to it and its agent refuses (`NOT_ALLOWED`),
+  recorded as refused: the scheduler publishes no reports, so checking
+  `accepts_raw` there would drop the command silently. The web client
+  excludes such hosts up front (`repl::targets`, from
+  `HostSummary.agent_channel`).
+

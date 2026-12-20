@@ -34,8 +34,12 @@ every one can run several replicas, and losing one never loses work.
 ## Agentless and agent-based hosts
 
 ```text
-agentless:  scheduler ─▶ RabbitMQ ─▶ runner ──SSH/SSHOQ──▶ host
-agent-based:  host (regops, pulls Git) ──gRPC/mTLS──▶ agent gateway ─▶ RabbitMQ
+agentless:
+  scheduler ─▶ RabbitMQ ─▶ runner ──SSH/SSHOQ──▶ host
+
+agent-based:
+  host (regops, pulls Git) ──gRPC/mTLS──▶ agent gateway
+    ─▶ RabbitMQ
 ```
 
 Both produce exactly the same report format, so the rest of regency never

@@ -163,6 +163,72 @@ REPL commands never get in the way of regular jobs:
   lock at most 10 s, then reports *host busy*. A regular job arriving while
   a REPL Apply holds the lock waits for it.
 
+## Agent-based hosts
+
+A host managed by [regops](agent-based-hosts.md) can take *Regent*,
+*Ansible* and *Raw* REPL commands.
+
+When you send a command, regency picks a route for each host:
+
+- **Over SSH / SSHOQ**: the host has a host definition with a connection.
+  This is the route for every agentless host, and for an agent-based host
+  that also has such a definition.
+- **Through its agent**: the host has no such definition, and its regops
+  takes tasks from regency (`accept_tasks = true` in its `[Regency]`
+  section, off by default). The host has no inbound port to open: regops
+  keeps a connection open to the agent gateway (gRPC, mutual TLS, outbound
+  443), and the command comes back down that connection.
+
+```text
+REPL panel → api → scheduler (picks a route per host)
+                       ↓
+              RabbitMQ[REPL queue]
+                       ↓
+                    runner
+         ┌─────────────┴─────────────┐
+    SSH / SSHOQ               through its agent
+         ↓                           ↓
+  agentless host             RabbitMQ[agents]
+                                     ↓
+                    agent gateway (holding the host)
+                                     ⇅ channel opened by
+                                     ⇅ regops (mTLS, outbound)
+                    regops: runs the attribute,
+                    module or raw command
+                                     ↓ report, kept on
+                                     ↓ disk until sent
+                              agent gateway
+                     ┌───────────────┴──────────────┐
+          RabbitMQ[agents.replies]          RabbitMQ[reports]
+                     ↓                              ↓
+           runner ("done";            recorder → CouchDB
+           raw: output, end)                  ↓
+                                        results panel
+```
+
+- The runner neither connects to the host nor holds the agent's
+  connection. It hands the command to the agent gateway, through the
+  broker, and waits for regops' answer. regops runs the command on the
+  host itself, under the host lock like any Regent or Ansible command.
+- The result looks the same whichever route a host took: the same groups,
+  dots and history.
+- Hosts that can be reached neither over SSH nor through their agent (no
+  connection, `accept_tasks` off, agent not connected) are crossed out (⊘)
+  in the targets. If an agent loses its connection after you send the
+  command, that host fails straight away with *host unreachable*. The
+  failure is recorded and the command isn't retried.
+- **Raw commands** go through the agent when its regops also accepts them
+  (`accept_raw = true`, off by default, regops 0.21.0 or later). regops
+  runs the line in a terminal as the user it runs as, without the host
+  lock, and sends its output back as it comes, then how it ended (exit
+  status, time limit, interrupt). These go back to the runner on
+  `RabbitMQ[agents.replies]`, the left branch above. The runner makes the
+  report itself, as over SSH: nothing goes through regops' disk spool.
+  In raw mode, agent-based hosts whose agent doesn't accept raw commands
+  are crossed out (⊘) with the reason. If the agent never says how a
+  command ended (connection lost), the result says the outcome is unknown
+  and keeps the output received so far. A raw command is never run twice.
+
 ## History and permissions
 
 Every command is kept with the jobs, in the same monthly databases and with

@@ -148,6 +148,26 @@ pub fn run_task(
     Ok(message)
 }
 
+/// The `RunRaw` of a raw REPL command for an agent-based host (D34): the
+/// line already holds its working directory ([`crate::repl::line_in`]).
+pub fn run_raw(
+    key: &str,
+    line: &str,
+    options: &regent_sdk::hosts::raw::RawOptions,
+    output_max_bytes: u64,
+) -> GatewayMessage {
+    let mut raw = regent_sdk::proto::RunRaw::new();
+    raw.set_key(key);
+    raw.set_command(line);
+    raw.set_timeout_ms(u64::try_from(options.timeout.as_millis()).unwrap_or(u64::MAX));
+    raw.set_output_max_bytes(output_max_bytes);
+    raw.set_rows(u32::from(options.pty.rows));
+    raw.set_cols(u32::from(options.pty.cols));
+    let mut message = GatewayMessage::new();
+    message.set_run_raw(raw);
+    message
+}
+
 pub fn cancel(key: &str) -> GatewayMessage {
     let mut cancel = regent_sdk::proto::Cancel::new();
     cancel.set_key(key);
@@ -166,6 +186,8 @@ pub fn answer_key(message: &AgentMessage) -> Option<String> {
         Some(message.done().key().to_string())
     } else if message.has_raw_output() {
         Some(message.raw_output().key().to_string())
+    } else if message.has_raw_done() {
+        Some(message.raw_done().key().to_string())
     } else {
         None
     }
@@ -299,6 +321,27 @@ mod tests {
             Some(header.created_at.timestamp_millis())
         );
         assert_eq!(work_key(&cancel("k")).as_deref(), Some("k"));
+    }
+
+    #[test]
+    fn a_raw_command_travels_with_its_limits_and_its_end_names_it() {
+        let options = regent_sdk::hosts::raw::RawOptions {
+            pty: regent_sdk::hosts::raw::PtySize { cols: 120, rows: 40 },
+            timeout: std::time::Duration::from_secs(60),
+            interrupt_grace: std::time::Duration::from_secs(5),
+        };
+        let message = run_raw("repl:s1:c1:web-01", "cd -- /etc && ls", &options, 4096);
+        assert_eq!(work_key(&message).as_deref(), Some("repl:s1:c1:web-01"));
+        let raw = message.run_raw();
+        assert_eq!(raw.command().to_string(), "cd -- /etc && ls");
+        assert_eq!(raw.timeout_ms(), 60_000);
+        assert_eq!(raw.output_max_bytes(), 4096);
+        assert_eq!((raw.cols(), raw.rows()), (120, 40));
+        let mut done = regent_sdk::proto::RawDone::new();
+        done.set_key("repl:s1:c1:web-01");
+        let mut answer = AgentMessage::new();
+        answer.set_raw_done(done);
+        assert_eq!(answer_key(&answer).as_deref(), Some("repl:s1:c1:web-01"));
     }
 
     #[test]

@@ -8,51 +8,33 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.16.1
+# Release v0.17.0
 
-**regent-sdk 0.31.2**: `Become: !Sudo` fixes in the Regent engine's
-attributes, and how to keep secret files where the runner can read them.
+**Raw REPL commands reach agent-based hosts** (regent-sdk 0.32.0, regops
+0.21.0): a host managed by regops with `accept_tasks = true` and
+`accept_raw = true` takes the REPL's raw shell commands through its agent
+connection, like hosts reached over SSH.
 
 Upgrading: scheduler and runners must run the same version (a runner
 refuses tasks built with another regent-sdk and records why), so upgrade
-them together; the all-in-one does.
+them together; the all-in-one does. Hosts need regops 0.21.0 with
+`accept_raw = true`; older agents keep refusing raw commands (recorded as
+refused by the host's agent).
 
 ## scheduler
 
-- Built with regent-sdk 0.31.2 (its tasks carry that version).
+- Built with regent-sdk 0.32.0 (its tasks carry that version).
 
 ## runner
 
-Built with regent-sdk 0.31.2, which fixes the Regent engine's attributes
-with `Become`:
-
-- `Apt` `SystemUpToDate`: an Assess lists the packages an Apply would
-  upgrade (`packages` in the host page's pending remediations, and in an
-  Apply's run log), so an Assess alone tells what is pending.
-- `Become: !Sudo` on hosts reached over SSH or SSHOQ **with a password**:
-  every privileged command failed (sudo was not given the password). It
-  works now; hosts reached with an SSH key still need passwordless sudo
-  for their login user.
-- When sudo refuses to run a command, the job shows sudo's own message
-  (e.g. "sudo: interactive authentication is required") instead of a
-  missing command ("Service management commands (systemctl) are not
-  available").
-- `Apt` `SystemUpToDate` checks for updates with the attribute's `Become`:
-  its assessment failed with "Permission denied" unless the login user was
-  root.
-- Attributes that read the host without `Become` while their remediation
-  wrote with it are fixed: `LineInFile` on a file only root can read (never
-  compliant, the line appended again at every Apply), `Cron` (the crontab
-  of the wrong user read: rewritten at every Apply), `AptRepo` / `DnfRepo`
-  with a repository file only root can read, `Ollama`, `Onnx`.
-- `AptRepo` writes `/etc/apt/sources.list.d/<Filename>.list` or
-  `.sources` as documented (it wrote a file named `Filename` in the login
-  user's home directory, never read by apt). Switching a repository's
-  format removes the other file; `Absent` removes both. `CacheUpToDate:
-  true` no longer keeps it non-compliant. A `Filename` with the extension,
-  or `Present` without `Format`, now fails the job with the reason. Hosts
-  where it already ran keep the stray file in the login user's home
-  directory: remove it.
+- A raw REPL command for an agent-based host is sent to its agent (through
+  the agent gateway) instead of being recorded as *host unreachable*. Its
+  output reaches the live view as it comes and its report is the same as
+  over SSH (exit status, time limit, interrupt, no terminal). A host not
+  connected fails at once (*host unreachable*); when the agent never says
+  how the command ended (connection lost), the report says the outcome is
+  unknown, with the output received so far. A raw command is never run
+  twice.
 
 ## recorder
 
@@ -64,7 +46,8 @@ No change.
 
 ## agent-gateway
 
-No change.
+- Forwards the end of agents' raw commands (`RawDone`) to the runner that
+  sent them.
 
 ## sourcesync
 
@@ -80,17 +63,13 @@ No change.
 
 ## frontend
 
-No change.
+- REPL, raw mode: agent-based hosts whose agent accepts raw commands are
+  targets; the others are listed as excluded with the reason (*takes no
+  task from regency*, *takes no raw command (accept_raw)*).
 
 ## all-in-one
 
-- Every change above (regent-sdk 0.31.2).
-- Book: *Where the runner can read files* (Deployment → Packages): the
-  services' `/tmp` is their own and home directories are hidden, so a
-  `files` secret (a credential's SSH key or password) under `/tmp` or
-  `/home` fails with "No such file or directory" although it exists; keep
-  them under `/etc/regency/host-secrets/`, readable by `regency`. Also in
-  *First steps* and *Troubleshooting*.
-- Book: the Regent engine's attribute categories link to the attribute
-  reference (regent-sdk's API documentation, every attribute with its
-  parameters and a YAML example).
+- Every change above.
+- Book: *REPL → Agent-based hosts* describes both routes and the flow of a
+  command through an agent; *Agent-based hosts* documents `accept_raw`;
+  narrower flow schemas in the architecture overview and concepts pages.

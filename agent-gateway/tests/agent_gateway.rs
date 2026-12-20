@@ -592,6 +592,69 @@ external = 1
         regencylib::agent::answer_key(&reply).as_deref(),
         Some(key.as_str())
     );
+    // a raw REPL command: forwarded, its output then its end go back to the
+    // runner, in order
+    let raw_key = unique("repl:s:c:web-01:");
+    let raw = regencylib::agent::run_raw(
+        &raw_key,
+        "uptime",
+        &regent_sdk::hosts::raw::RawOptions::default(),
+        1024,
+    );
+    channel
+        .basic_publish(
+            regencylib::topology::EX_AGENTS.into(),
+            "web-01".into(),
+            lapin::options::BasicPublishOptions {
+                mandatory: true,
+                ..Default::default()
+            },
+            &regencylib::agent::encode(&raw).unwrap(),
+            regencylib::agent::properties("web-01", Some(&runner), None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let forwarded = tokio::time::timeout(Duration::from_secs(10), from_gateway.next())
+        .await
+        .unwrap()
+        .expect("raw command forwarded")
+        .unwrap();
+    assert_eq!(forwarded.run_raw().key().to_string(), raw_key);
+    assert_eq!(forwarded.run_raw().command().to_string(), "uptime");
+    let mut output = regent_sdk::proto::RawOutput::new();
+    output.set_key(raw_key.as_str());
+    output.set_seq(1);
+    output.set_data(b"up 3 days\r\n".as_slice());
+    let mut answer = regent_sdk::proto::AgentMessage::new();
+    answer.set_raw_output(output);
+    to_gateway.send(answer).await.unwrap();
+    let now = chrono::Utc::now();
+    let result = regent_sdk::hosts::raw::RawResult {
+        host_id: "web-01".to_string(),
+        started_at: now,
+        finished_at: now,
+        outcome: Ok(regent_sdk::hosts::raw::RawExit::Status(0)),
+        stopped: None,
+        output_bytes: 11,
+        terminal_refused: false,
+    };
+    let mut done = regent_sdk::proto::RawDone::new();
+    done.set_key(raw_key.as_str());
+    done.set_result(result.to_proto());
+    let mut answer = regent_sdk::proto::AgentMessage::new();
+    answer.set_raw_done(done);
+    to_gateway.send(answer).await.unwrap();
+    let reply = next_reply(&mut replies).await;
+    assert_eq!(reply.raw_output().key().to_string(), raw_key);
+    assert_eq!(reply.raw_output().data(), b"up 3 days\r\n");
+    let reply = next_reply(&mut replies).await;
+    assert_eq!(reply.raw_done().key().to_string(), raw_key);
+    let back =
+        regent_sdk::hosts::raw::RawResult::from_proto(&reply.raw_done().result().to_owned())
+            .unwrap();
+    assert_eq!(back.outcome.unwrap(), regent_sdk::hosts::raw::RawExit::Status(0));
     // once the channel is closed, work for the host is unroutable
     drop(to_gateway);
     drop(from_gateway);
