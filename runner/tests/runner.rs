@@ -18,6 +18,7 @@ use regent_sdk::hosts::live::{LiveEvent, LiveUpdate};
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::transports::{Connection, TargetUser};
 use regent_sdk::task::{Mode, RegentTask};
+use tokio::io::AsyncBufReadExt;
 
 const PARTITIONS: u32 = 4;
 
@@ -187,9 +188,18 @@ apply_partitions = {PARTITIONS}
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_regency-runner"))
         .args(["--config", config_path.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let (log_lines, mut seen) = tokio::sync::watch::channel(Vec::<String>::new());
+    let mut runner_log = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = runner_log.next_line().await {
+            println!("{line}");
+            log_lines.send_modify(|lines| lines.push(line));
+        }
+    });
     // wait until ready (control stream followed, partitions owned)
     let mut ready = false;
     for _ in 0..100 {
@@ -219,9 +229,19 @@ apply_partitions = {PARTITIONS}
     .await
     .expect("cancel publish timeout")
     .unwrap();
-    // the runner learns it through the regency.control stream: give a slow
-    // machine time to deliver it before the task is queued
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // the runner learns it through the regency.control stream: queue the task
+    // only once it has
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        seen.wait_for(|lines| {
+            lines.iter().any(|line| {
+                line.contains("cancellation requested") && line.contains(cancelled_key.as_str())
+            })
+        }),
+    )
+    .await
+    .expect("the runner never read the cancellation")
+    .unwrap();
 
     let publisher = Publisher::new(&connection).await.unwrap();
     let assess_key = unique("run:c:");
