@@ -1,7 +1,7 @@
 //! Turning resolved hosts into published tasks (D4, D9, D16), shared by
 //! schedules and `run` commands.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,13 +12,14 @@ use regencylib::amqp::Publisher;
 use regencylib::assignment::{Assignments, Effective};
 use regencylib::hashing::bucket;
 use regencylib::messages::{JobState, LifecycleEvent, SCHEMA_VERSION, TaskEnvelope, TaskHeader};
-use regencylib::model::HostPause;
+use regencylib::model::{HostPause, Remediations};
 use regencylib::repl::{self, RawTaskEnvelope, ReplAction, ReplRequest};
 use regencylib::selector::{DefaultPools, ResolvedHost};
 use regencylib::topology::{self, EX_LIFECYCLE, EX_TASKS, TopologyConfig};
 use regencylib::validate::reject_inline_secrets;
 use regent_sdk::RawOptions;
 use regent_sdk::engine::{EngineKind, EngineState};
+use regent_sdk::runbook::{Runbook, RunbookCall};
 use regent_sdk::task::{Mode, RegentTask};
 use tracing::{debug, warn};
 
@@ -35,8 +36,10 @@ pub enum Body<'a> {
         scope: Option<&'a BTreeSet<String>>,
     },
     /// An ad hoc raw state, the same for every host, whatever its engine
-    /// (D33: allowed, history only).
-    AdHoc(&'a EngineState),
+    /// (D33: allowed, history only), with the runbooks it names (D63).
+    AdHoc(&'a EngineState, &'a [Runbook]),
+    /// D64: a runbook run on its own on every host (an Apply, history only).
+    Runbook(&'a RunbookCall, &'a [Runbook]),
 }
 
 /// One task to publish: a host and what it checks.
@@ -48,6 +51,9 @@ struct Item<'a> {
     state: EngineState,
     /// (assignment, revision); `None` for an ad hoc state.
     checked: Option<(String, String)>,
+    runbooks: Vec<Runbook>,
+    /// D64: the runbook run on its own instead of `state`.
+    call: Option<RunbookCall>,
 }
 
 /// What to build for every host.
@@ -70,6 +76,8 @@ pub struct Plan<'a> {
     pub pauses: HashMap<String, HostPause>,
     /// D45: an Apply confirmed on paused hosts.
     pub ignore_pause: bool,
+    /// D63: host id → assignment (`""`: whole state) → failure counts.
+    pub remediations: HashMap<String, BTreeMap<String, Remediations>>,
 }
 
 pub struct Dispatcher {
@@ -151,7 +159,7 @@ impl Dispatcher {
     fn items<'t>(&self, targets: &'t [ResolvedHost], plan: &Plan<'_>) -> Vec<Item<'t>> {
         let mut items = Vec::new();
         let (assignments, scope) = match &plan.body {
-            Body::AdHoc(state) => {
+            Body::AdHoc(state, runbooks) => {
                 return targets
                     .iter()
                     .map(|target| Item {
@@ -159,13 +167,30 @@ impl Dispatcher {
                         pool: self.pool_for(target, state),
                         state: (*state).clone(),
                         checked: None,
+                        runbooks: runbooks.to_vec(),
+                        call: None,
+                    })
+                    .collect();
+            }
+            Body::Runbook(call, runbooks) => {
+                // runbooks run on any host, whatever its engine (D63)
+                return targets
+                    .iter()
+                    .map(|target| Item {
+                        target,
+                        pool: target.pool.clone(),
+                        state: EngineState::Embedded(regent_sdk::DesiredState::new()),
+                        checked: None,
+                        runbooks: runbooks.to_vec(),
+                        call: Some((*call).clone()),
                     })
                     .collect();
             }
             Body::Assignments { assignments, scope } => (*assignments, *scope),
         };
         // the same for every host (D30), composed once
-        let mut finals: HashMap<String, Option<(EngineState, String)>> = HashMap::new();
+        let mut finals: HashMap<String, Option<(EngineState, String, Vec<Runbook>)>> =
+            HashMap::new();
         for target in targets {
             // D33: assignments of another engine are never run on the host
             for assignment in assignments.incompatible(&target.labels) {
@@ -203,15 +228,21 @@ impl Dispatcher {
                 let entry = finals.entry(assignment.clone()).or_insert_with(|| {
                     assignments
                         .final_state(&assignment)
+                        .and_then(|(state, revision)| {
+                            let runbooks = assignments.runbooks().for_state(&state)?;
+                            Ok((state, revision, runbooks))
+                        })
                         .inspect_err(|reason| warn!(assignment, reason, "assignment skipped"))
                         .ok()
                 });
-                if let Some((state, revision)) = entry {
+                if let Some((state, revision, runbooks)) = entry {
                     items.push(Item {
                         target,
                         pool: self.pool_for(target, state),
                         state: state.clone(),
                         checked: Some((assignment, revision.clone())),
+                        runbooks: runbooks.clone(),
+                        call: None,
                     });
                 }
             }
@@ -327,6 +358,7 @@ impl Dispatcher {
                         assignment: None,
                         engine: EngineKind::Embedded,
                         repl: Some(info.clone()),
+                        runbook: None,
                         ignore_pause: false,
                         route: target.route,
                     },
@@ -389,10 +421,31 @@ impl Dispatcher {
             pool,
             state: desired_state,
             checked,
+            runbooks,
+            call,
         } = item;
         let key = (plan.key)(&target.host_id, checked.as_ref().map(|(a, _)| a.as_str()));
-        let task = RegentTask::from(target.builder.clone(), desired_state, plan.mode)
-            .with_idempotency_key(key.clone());
+        let task = match call {
+            Some(call) => RegentTask::runbook(target.builder.clone(), call, runbooks),
+            None => {
+                let task = RegentTask::from(target.builder.clone(), desired_state, plan.mode)
+                    .with_runbooks(runbooks);
+                // D63: counts of earlier Applies; an ad hoc state has none
+                match &checked {
+                    Some((assignment, _)) if plan.mode == Mode::Apply => {
+                        let history = plan
+                            .remediations
+                            .get(&target.host_id)
+                            .and_then(|by| by.get(assignment.as_str()))
+                            .map(|r| r.history.clone())
+                            .unwrap_or_default();
+                        task.with_remediation_history(history)
+                    }
+                    Some(_) | None => task,
+                }
+            }
+        }
+        .with_idempotency_key(key.clone());
         // D9, again at the scheduler
         if let Err(reason) = reject_inline_secrets(&task) {
             warn!(host_id = %target.host_id, job_id = %key, reason, "task not built");

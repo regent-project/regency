@@ -363,7 +363,7 @@ impl Executor {
         };
         let message = match regencylib::agent::run_task(
             header,
-            envelope.task.state(),
+            &envelope.task,
             self.live.is_some(),
             self.run_log_limit.get(),
         ) {
@@ -798,7 +798,8 @@ impl Executor {
                     forwarder.push(chunk.data());
                 }
             } else if answer.has_raw_done() {
-                let mut result = match RawResult::from_proto(&answer.raw_done().result().to_owned()) {
+                let mut result = match RawResult::from_proto(&answer.raw_done().result().to_owned())
+                {
                     Ok(result) => result,
                     Err(e) => ended(
                         Err(RegentError::AnyOtherError(format!(

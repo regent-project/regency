@@ -36,6 +36,7 @@ pub mod process;
 pub mod recurrence;
 pub mod repl;
 pub mod rollout;
+pub mod runbooks;
 pub mod secretproviders;
 pub mod security;
 pub mod selector;

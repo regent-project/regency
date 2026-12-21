@@ -489,16 +489,17 @@ external = 1
         assignment: None,
         engine: regent_sdk::engine::EngineKind::Embedded,
         repl: None,
+        runbook: None,
         ignore_pause: false,
         route: regencylib::messages::Route::Agent,
     };
-    let task = regencylib::agent::run_task(
-        &header,
-        &regent_sdk::engine::EngineState::Embedded(regent_sdk::state::DesiredState::new()),
-        false,
-        0,
+    let regent_task = regent_sdk::task::RegentTask::from(
+        regent_sdk::hosts::managed_host::ManagedHostBuilder::new("web-01", "localhost", None),
+        regent_sdk::state::DesiredState::new(),
+        Mode::Assess,
     )
-    .unwrap();
+    .with_idempotency_key(key.clone());
+    let task = regencylib::agent::run_task(&header, &regent_task, false, 0).unwrap();
     // the gateway binds the host's id once the channel is open
     let mut forwarded = None;
     for _ in 0..50 {
@@ -651,10 +652,12 @@ external = 1
     assert_eq!(reply.raw_output().data(), b"up 3 days\r\n");
     let reply = next_reply(&mut replies).await;
     assert_eq!(reply.raw_done().key().to_string(), raw_key);
-    let back =
-        regent_sdk::hosts::raw::RawResult::from_proto(&reply.raw_done().result().to_owned())
-            .unwrap();
-    assert_eq!(back.outcome.unwrap(), regent_sdk::hosts::raw::RawExit::Status(0));
+    let back = regent_sdk::hosts::raw::RawResult::from_proto(&reply.raw_done().result().to_owned())
+        .unwrap();
+    assert_eq!(
+        back.outcome.unwrap(),
+        regent_sdk::hosts::raw::RawExit::Status(0)
+    );
     // once the channel is closed, work for the host is unroutable
     drop(to_gateway);
     drop(from_gateway);

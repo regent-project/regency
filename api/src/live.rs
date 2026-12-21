@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use regencylib::proto as api;
 use regent_sdk::hosts::live::{AttributeVerdict, LiveEvent, LiveUpdate};
+use regent_sdk::runbook::RunFrom;
 use tokio::sync::broadcast;
 use tracing::debug;
 
@@ -25,6 +26,23 @@ const MAX_JOBS: usize = 20_000;
 pub struct Converter {
     names: HashMap<usize, String>,
     current: Option<usize>,
+}
+
+fn set_verdict(entry: &mut api::LiveEntry, verdict: &AttributeVerdict) {
+    let (name, text, count) = match verdict {
+        AttributeVerdict::Compliant => ("compliant", String::new(), 0),
+        AttributeVerdict::NonCompliant { remediations } => {
+            ("non_compliant", String::new(), *remediations as u64)
+        }
+        AttributeVerdict::NonCompliantFatal { details } => {
+            ("non_compliant_fatal", details.clone(), 0)
+        }
+        AttributeVerdict::Failed { error } => ("failed", error.clone(), 0),
+        _ => ("unknown", String::new(), 0),
+    };
+    entry.set_verdict(name);
+    entry.set_text(text);
+    entry.set_count(count);
 }
 
 impl Converter {
@@ -45,21 +63,18 @@ impl Converter {
             }
             LiveEvent::AttributeAssessed { index: i, verdict } => {
                 index = Some(*i);
-                let (name, text, count) = match verdict {
-                    AttributeVerdict::Compliant => ("compliant", String::new(), 0),
-                    AttributeVerdict::NonCompliant { remediations } => {
-                        ("non_compliant", String::new(), *remediations as u64)
-                    }
-                    AttributeVerdict::NonCompliantFatal { details } => {
-                        ("non_compliant_fatal", details.clone(), 0)
-                    }
-                    AttributeVerdict::Failed { error } => ("failed", error.clone(), 0),
-                    _ => ("unknown", String::new(), 0),
-                };
-                entry.set_verdict(name);
-                entry.set_text(text);
-                entry.set_count(count);
+                set_verdict(&mut entry, verdict);
                 "attribute_assessed"
+            }
+            LiveEvent::AttributeRechecked { index: i, verdict } => {
+                index = Some(*i);
+                set_verdict(&mut entry, verdict);
+                "attribute_rechecked"
+            }
+            LiveEvent::RemediationLimitReached { index: i, limit } => {
+                index = Some(*i);
+                entry.set_text(serde_json::to_string(limit).unwrap_or_default());
+                "remediation_limit_reached"
             }
             LiveEvent::RemediationStarted {
                 index: i,
@@ -127,23 +142,44 @@ impl Converter {
                 }
                 "step_finished"
             }
-            // D46: an action (same index space as attributes)
-            LiveEvent::ActionStarted {
-                index: i,
-                name,
-                operation,
+            // D63: a runbook, remediating an attribute or on its own (D64)
+            LiveEvent::RunbookStarted {
+                attribute,
+                runbook,
+                from,
             } => {
-                self.names.insert(*i, name.clone());
-                self.current = Some(*i);
-                index = Some(*i);
-                entry.set_text(serde_json::to_string(operation).unwrap_or_default());
-                "action_started"
+                if attribute.is_some() {
+                    index = *attribute;
+                }
+                entry.set_text(runbook.as_str());
+                entry.set_verdict(match from {
+                    RunFrom::Host => "host",
+                    RunFrom::Runner => "runner",
+                });
+                "runbook_started"
             }
-            LiveEvent::ActionFinished { index: i, outcome } => {
-                index = Some(*i);
-                entry.set_verdict(outcome.as_str());
-                entry.set_text(serde_json::to_string(outcome).unwrap_or_default());
-                "action_finished"
+            LiveEvent::RunbookActionStarted { action, name } => {
+                entry.set_count(*action as u64);
+                entry.set_text(name.as_str());
+                "runbook_action_started"
+            }
+            LiveEvent::RunbookActionFinished {
+                action,
+                exit_code,
+                continued,
+            } => {
+                entry.set_count(*action as u64);
+                if let Some(code) = exit_code {
+                    entry.set_return_code(*code);
+                }
+                if *continued {
+                    entry.set_verdict("continued");
+                }
+                "runbook_action_finished"
+            }
+            LiveEvent::RunbookFinished { exit_code } => {
+                entry.set_return_code(*exit_code);
+                "runbook_finished"
             }
             LiveEvent::Cancelled => "cancelled",
             LiveEvent::Dropped { updates } => {

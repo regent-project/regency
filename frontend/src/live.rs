@@ -151,6 +151,15 @@ pub fn remediation_succeeded(entry: &api::LiveEntry) -> bool {
     }
 }
 
+/// `(3 failures since …)` from a `remediation_limit_reached` entry's limit.
+fn limit_text(json: &str) -> String {
+    let limit: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    match limit.get("failures").and_then(serde_json::Value::as_u64) {
+        Some(failures) => format!("({failures} failed remediations in a row)"),
+        None => String::new(),
+    }
+}
+
 /// How one entry reads in a log: its CSS class and text.
 pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
     match entry.kind.as_str() {
@@ -221,35 +230,51 @@ pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
             };
             (class, text)
         }
-        // D46: actions (a skipped one has no `action_started`)
-        "action_started" => (
-            "step attr",
+        // D63: the re-check after a remediation, the remediation limit
+        "attribute_rechecked" => match entry.verdict.as_str() {
+            "compliant" => ("step ok", "  ✓ re-checked: compliant".to_string()),
+            "non_compliant" | "non_compliant_fatal" => (
+                "step bad",
+                "  ✗ re-checked: still not compliant".to_string(),
+            ),
+            "failed" => ("step bad", format!("  ✗ re-check failed: {}", entry.text)),
+            other => ("step", format!("  ? re-check: {other}")),
+        },
+        "remediation_limit_reached" => (
+            "step warn",
             format!(
-                "▸ #{} action {}",
-                entry.attribute_index + 1,
-                entry.attribute
+                "  ■ not remediated: limit reached {}",
+                limit_text(&entry.text)
             ),
         ),
-        "action_finished" => {
-            let at = format!("#{} action {}", entry.attribute_index + 1, entry.attribute);
-            let at = at.trim_end();
-            match entry.verdict.as_str() {
-                "ran" => ("step ok", "  ✓ ran".to_string()),
-                "ran_allowed_failure" => ("step warn", "  ✗ failed (errors ignored)".to_string()),
-                "ran_failed" => (
-                    "step bad",
-                    format!("  ✗ failed: {}", short_json(&entry.text)),
-                ),
-                "would_run" => ("step warn", format!("▸ {at}: would run at an Apply")),
-                "not_triggered" => ("step", format!("▸ {at}: not triggered")),
-                "not_reached" => (
-                    "step",
-                    format!("▸ {at}: not reached (the run stopped before)"),
-                ),
-                "cancelled" => ("step warn", format!("▸ {at}: cancelled")),
-                _ => ("step", format!("▸ {at}: ?")),
-            }
-        }
+        // D63: runbooks (an attribute's remediation, or a runbook task)
+        "runbook_started" => (
+            "step remediation",
+            format!(
+                "  ⚙ runbook {}{}",
+                entry.text,
+                if entry.verdict == "runner" {
+                    " (on the runner)"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        "runbook_action_started" => (
+            "step",
+            format!("    ▸ action {} {}", entry.count + 1, entry.text),
+        ),
+        "runbook_action_finished" => match (entry.return_code, entry.verdict.as_str()) {
+            (Some(0), _) => ("rc ok", "    ↳ exit 0".to_string()),
+            (Some(code), "continued") => ("rc warn", format!("    ↳ exit {code}, continued")),
+            (Some(code), _) => ("rc bad", format!("    ↳ exit {code}")),
+            (None, _) => ("rc bad", "    ↳ could not run".to_string()),
+        },
+        "runbook_finished" => match entry.return_code {
+            Some(0) => ("step ok", "  ⚙ runbook succeeded".to_string()),
+            Some(code) => ("step bad", format!("  ⚙ runbook failed (exit {code})")),
+            None => ("step bad", "  ⚙ runbook failed".to_string()),
+        },
         "cancelled" => ("step warn", "■ cancelled".to_string()),
         "dropped" => (
             "step warn",
@@ -520,8 +545,7 @@ impl LastRun {
         name: &str,
     ) -> Option<(&'static str, Vec<api::LiveEntry>)> {
         let found = match self.attributes.get(&(index as i64)) {
-            // a skipped action's entries carry no name (D46)
-            Some((ran, entries)) if ran == name || ran.is_empty() => Some(entries),
+            Some((ran, entries)) if ran == name => Some(entries),
             _ => {
                 let mut same = self.attributes.values().filter(|(ran, _)| ran == name);
                 match (same.next(), same.next()) {
@@ -546,18 +570,11 @@ impl LastRun {
 /// `fixed` (Apply), `non_compliant`, `fix_failed`, `cannot_fix`, `failed`
 /// (the assessment itself), `cancelled` or `unknown`.
 pub fn attribute_report(job: i32, entries: &[api::LiveEntry], cancelled: bool) -> &'static str {
-    // D46: an action's part in the run
-    if let Some(finished) = entries.iter().find(|e| e.kind == "action_finished") {
-        return match finished.verdict.as_str() {
-            "ran" => "action_ran",
-            "ran_allowed_failure" => "action_failed_ignored",
-            "ran_failed" => "action_failed",
-            "would_run" => "action_would_run",
-            "not_triggered" => "action_not_triggered",
-            "not_reached" => "action_not_reached",
-            "cancelled" => "cancelled",
-            _ => "unknown",
-        };
+    if entries
+        .iter()
+        .any(|e| e.kind == "remediation_limit_reached")
+    {
+        return "limit_reached";
     }
     let reach = job == api::Mode::Apply as i32;
     let verdict = entries
@@ -568,6 +585,11 @@ pub fn attribute_report(job: i32, entries: &[api::LiveEntry], cancelled: bool) -
         .iter()
         .filter(|e| e.kind == "remediation_started")
         .count();
+    // D63: the re-check decides whether the remediation worked
+    let recheck = entries
+        .iter()
+        .find(|e| e.kind == "attribute_rechecked")
+        .map(|e| e.verdict.as_str());
     let finished = entries.iter().filter(|e| e.kind == "remediation_finished");
     let (done, refused) = finished.fold((0, 0), |(done, refused), e| {
         if remediation_succeeded(e) {
@@ -584,6 +606,7 @@ pub fn attribute_report(job: i32, entries: &[api::LiveEntry], cancelled: bool) -
         Some("non_compliant_fatal") => "cannot_fix",
         Some("non_compliant") if !reach => "non_compliant",
         Some("non_compliant") if refused > 0 => "fix_failed",
+        Some("non_compliant") if recheck.is_some_and(|v| v != "compliant") => "fix_failed",
         Some("non_compliant") if started > 0 && done == started => "fixed",
         Some("non_compliant") if cancelled => "cancelled",
         Some("non_compliant") => "non_compliant",
@@ -602,12 +625,7 @@ pub fn report_label(report: &str) -> &'static str {
         "failed" => "Check failed",
         "cancelled" => "Cancelled",
         "not_checked" => "Not checked",
-        "action_ran" => "Ran",
-        "action_failed" => "Failed",
-        "action_failed_ignored" => "Failed (ignored)",
-        "action_would_run" => "Would run",
-        "action_not_triggered" => "Not triggered",
-        "action_not_reached" => "Not reached",
+        "limit_reached" => "Limit reached",
         _ => "Unknown",
     }
 }
@@ -698,33 +716,63 @@ mod tests {
     }
 
     #[test]
-    fn actions_read_in_logs_and_reports() {
-        let started = entry("action_started");
-        assert_eq!(describe(&started).1, "▸ #3 action nginx");
-        let finished = |verdict: &str| api::LiveEntry {
-            verdict: verdict.into(),
-            ..entry("action_finished")
-        };
-        assert_eq!(
-            describe(&finished("ran")),
-            ("step ok", "  ✓ ran".to_string())
-        );
-        assert_eq!(describe(&finished("ran_failed")).0, "step bad");
-        let skipped = api::LiveEntry {
-            attribute: String::new(),
-            ..finished("not_triggered")
-        };
-        assert_eq!(describe(&skipped).1, "▸ #3 action: not triggered");
+    fn rechecks_limits_and_runbooks_read_in_logs_and_reports() {
         let apply = api::Mode::Apply as i32;
+        let assessed = api::LiveEntry {
+            verdict: "non_compliant".into(),
+            count: 1,
+            ..entry("attribute_assessed")
+        };
+        let rechecked = |verdict: &str| api::LiveEntry {
+            verdict: verdict.into(),
+            ..entry("attribute_rechecked")
+        };
+        let started = entry("remediation_started");
+        let finished = api::LiveEntry {
+            text: r#"{"Success":{"details":null}}"#.into(),
+            ..entry("remediation_finished")
+        };
+        let ran = [
+            assessed.clone(),
+            started.clone(),
+            finished.clone(),
+            rechecked("non_compliant"),
+        ];
+        assert_eq!(attribute_report(apply, &ran, false), "fix_failed");
+        let ran = [assessed.clone(), started, finished, rechecked("compliant")];
+        assert_eq!(attribute_report(apply, &ran, false), "fixed");
+        let limited = api::LiveEntry {
+            text: r#"{"limit":3,"failures":3,"since":"2026-12-21T00:00:00Z"}"#.into(),
+            ..entry("remediation_limit_reached")
+        };
         assert_eq!(
-            attribute_report(apply, &[started, finished("ran_failed")], false),
-            "action_failed"
+            describe(&limited).1,
+            "  ■ not remediated: limit reached (3 failed remediations in a row)"
         );
         assert_eq!(
-            attribute_report(apply, &[finished("would_run")], false),
-            "action_would_run"
+            attribute_report(apply, &[assessed, limited], false),
+            "limit_reached"
         );
-        assert_eq!(report_label("action_not_triggered"), "Not triggered");
+        let runbook = api::LiveEntry {
+            text: "recycle".into(),
+            verdict: "runner".into(),
+            ..entry("runbook_started")
+        };
+        assert_eq!(describe(&runbook).1, "  ⚙ runbook recycle (on the runner)");
+        let action = api::LiveEntry {
+            return_code: Some(2),
+            verdict: "continued".into(),
+            ..entry("runbook_action_finished")
+        };
+        assert_eq!(
+            describe(&action),
+            ("rc warn", "    ↳ exit 2, continued".to_string())
+        );
+        let done = api::LiveEntry {
+            return_code: Some(0),
+            ..entry("runbook_finished")
+        };
+        assert_eq!(describe(&done).0, "step ok");
     }
 
     #[test]

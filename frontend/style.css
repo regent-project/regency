@@ -209,7 +209,8 @@ td:has(> button) { white-space: nowrap; width: 1%; text-align: right; }
 .badge { --tone: var(--unknown); display: inline-block; padding: .1rem .6rem; border-radius: 3px; font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap; color: color-mix(in srgb, var(--tone), var(--ink) var(--ink-mix)); background: color-mix(in srgb, var(--tone) 12%, var(--panel)); border: 1px solid transparent; }
 .badge.compliant, .badge.remediated, .badge.COMPLETED { --tone: var(--ok); }
 .badge.non_compliant, .badge.failed, .badge.error, .badge.FAILED { --tone: var(--bad); margin: 0; }
-.badge.failed-actions { --tone: var(--warn); margin: 0; }
+.badge.state-note { --tone: var(--warn); margin: 0; }
+.badge.state-note.info { --tone: var(--muted); }
 /* cancelled: neutral grey with an amber outline (B1: not the family of Apply or of errors) */
 .badge.cancelled, .badge.CANCELLED, .badge.CANCELLING, .badge.EXPIRED { --tone: var(--unknown); border-color: color-mix(in srgb, var(--warn) 70%, var(--panel)); }
 /* D33: nothing to change found, some steps not checked: compliant colour, hatched */
@@ -459,7 +460,6 @@ button.small { font-size: 12px; padding: .05rem .45rem; }
 /* attribute builder (forms from regent-sdk's schema) */
 .builder { display: flex; flex-direction: column; gap: .6rem; }
 .b-attribute { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .8rem .7rem; margin: 0; background: var(--canvas); }
-.b-attribute.b-action { border-style: dashed; }
 .b-attribute > legend { display: flex; align-items: center; gap: .5rem; padding: 0 .3rem; font-weight: 600; color: var(--fg-strong); }
 .b-field, .b-choice, .b-group { display: flex; flex-direction: column; gap: .2rem; margin: .35rem 0; }
 .b-head { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; }
@@ -532,7 +532,7 @@ textarea.code { min-height: 14rem; }
 .live-log .attr { color: var(--fg-strong); font-weight: 600; margin-top: .2rem; }
 .live-log .ok, .live-log .rc.ok { color: var(--ok); }
 .live-log .bad, .live-log .rc.bad { color: var(--bad); }
-.live-log .warn { color: var(--warn); }
+.live-log .warn, .live-log .rc.warn { color: var(--warn); }
 .live-log .remediation { color: var(--warn); }
 .live-log .cmd { color: var(--fg-strong); }
 .live-log .out { color: var(--muted); }
@@ -692,10 +692,7 @@ table.run-jobs td:last-child { text-align: right; }
 /* last known state: each attribute coloured with its report in the last job */
 .attributes > li[class*="run-"] { box-shadow: inset 3px 0 0 var(--tone); }
 .run-compliant, .run-fixed { --tone: var(--ok); }
-.run-action_ran { --tone: var(--ok); }
-.run-action_failed { --tone: var(--bad); }
-.run-action_failed_ignored, .run-action_would_run { --tone: var(--warn); }
-.run-action_not_triggered, .run-action_not_reached { --tone: var(--muted); }
+.run-limit_reached { --tone: var(--warn); }
 .attributes .step-kind { flex: none; font-size: 11px; padding: 0 .4rem; border-radius: 3px; border: 1px dashed var(--line); color: var(--muted); }
 .run-non_compliant, .run-fix_failed, .run-cannot_fix, .run-failed { --tone: var(--bad); }
 .run-cancelled { --tone: var(--warn); }
@@ -1200,3 +1197,13 @@ td.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .credential-editor label { display: flex; flex-direction: column; gap: .4rem; font-size: 14px; font-weight: 500; color: var(--fg); }
 .credential-editor label input, .credential-editor label select { font-weight: 400; }
 .card .toolbar h2 { margin: 0; }
+
+/* D64: runbooks and the code editor */
+.code-editor:empty { display: none; }
+.code-editor { margin: .25rem 0 .5rem; }
+.runbook-action { margin: .5rem 0; }
+.runbook-action .form-row { display: flex; flex-direction: row; align-items: flex-end; flex-wrap: wrap; gap: .75rem; max-width: none; }
+.runbook-action .spacer { flex: 1; }
+label.upload { cursor: pointer; }
+label.upload input[type=file] { display: none; }
+p.warning { color: var(--warn); margin: .25rem 0; }

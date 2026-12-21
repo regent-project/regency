@@ -14,7 +14,8 @@
 | a host is "conflicting" | two sources define it differently: align them |
 | an agent-based host gets no job, or its job ends in "host unreachable" | its agent has no open channel to an agent gateway: regops' `[Regency] accept_tasks`, its logs, the host's *Channel* line on the map |
 | an agent-based host applies nothing from regency | regops' `[Regency] state_source = "Regency"`, the assignments selecting it, `/var/lib/regops/state.json` (last state kept) |
-| a job shows "completed with failed actions" | the run log: an action failed (it never changes compliance); `IgnoreErrors: true` silences it |
+| a host shows *limit reached* | an attribute's remediation failed 3 times in a row (its `RemediationLimit`): Apply no longer touches it. Fix the cause (run log of the failed Applies), then *Reset* under *Failed remediations* on the host page |
+| a host shows *needs a runner* | an attribute names a `From: Runner` runbook, but the host was applied by its agent alone (regops): run it through regency's runners instead |
 | a regops host does not appear | the agent gateway's logs (certificate identity, pending fingerprint), regops' spool |
 | a central configuration is not applied | **Administration → Services**: "config refused" shows the reason; keys set in files are pinned |
 | messages in `regency.dead.parked` | messages that kept failing; the recorder logs say why |

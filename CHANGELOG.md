@@ -8,68 +8,114 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.17.0
+# Release v0.18.0
 
-**Raw REPL commands reach agent-based hosts** (regent-sdk 0.32.0, regops
-0.21.0): a host managed by regops with `accept_tasks = true` and
-`accept_raw = true` takes the REPL's raw shell commands through its agent
-connection, like hosts reached over SSH.
+**Runbooks** (regent-sdk 0.34.0, D63, D64): desired states hold attributes
+only, each one assessable; what has no built-in fix is remediated by a
+**runbook** it names (`Remediate: !Runbook { Name, Inputs }`), then checked
+again. Runbooks are catalog items (the new *Runbooks* page with a code
+editor, or a Git source's `runbooks/`), named uniquely across the fleet,
+and can be run on their own on selected hosts. An attribute whose
+remediation failed 3 times in a row is left alone (*limit reached*) until
+someone resets its count on the host page.
 
-Upgrading: scheduler and runners must run the same version (a runner
-refuses tasks built with another regent-sdk and records why), so upgrade
-them together; the all-in-one does. Hosts need regops 0.21.0 with
-`accept_raw = true`; older agents keep refusing raw commands (recorded as
-refused by the host's agent).
+**Clean break.** regent-sdk 0.33.0 removed D46's actions and `Exec`:
+desired states with `Action:` steps, `OnChange`, `RunOnAssess`,
+`IgnoreErrors` or `!Exec` no longer load (Git sources report them as
+errors, the catalog's stored ones are unreadable). Rewrite them:
+
+- a reload or restart after a change → `ReloadOn` / `RestartOn` on the
+  `Service` attribute;
+- a guarded command (`Exec` with `Unless` / `Creates`) → a check
+  (`CommandCheck`, `HttpCheck`, `TcpCheck`, `ProbeCheck`) remediated by a
+  runbook;
+- an unconditional command → a runbook, run on demand.
+
+Upgrading: every service at once (the task format changed: a runner
+refuses tasks of another regent-sdk and records why); the all-in-one does.
+Agent-based hosts need regops 0.22.0 or later. `failed_actions` is gone
+from the API (fields reserved); the frontend and `regencyctl` of this
+release use the new `notes` (limit reached, needs a runner, runbooks run).
 
 ## scheduler
 
-- Built with regent-sdk 0.32.0 (its tasks carry that version).
+- Built with regent-sdk 0.34.0. Tasks carry the runbooks their attributes
+  name and, for an Apply, the host's remediation failure counts for that
+  assignment (read from host docs).
+- A state naming a runbook that does not exist, or that two sources define
+  differently, makes its hosts invalid (no task, reason logged); the
+  runbooks' revisions are part of the assignment's revision.
+- `run` commands may run a runbook on its own (`runbook`): one Apply task
+  per selected host, key `run:{command}:{host}`, pauses respected; refused
+  (logged) when the runbook is unknown or ambiguous.
 
 ## runner
 
-- A raw REPL command for an agent-based host is sent to its agent (through
-  the agent gateway) instead of being recorded as *host unreachable*. Its
-  output reaches the live view as it comes and its report is the same as
-  over SSH (exit status, time limit, interrupt, no terminal). A host not
-  connected fails at once (*host unreachable*); when the agent never says
-  how the command ended (connection lost), the report says the outcome is
-  unknown, with the output received so far. A raw command is never run
-  twice.
+- Runs runbooks (embedded engine): remediations, runbook tasks, re-checks
+  and the remediation limit, from regent-sdk 0.34.0. Agent-based hosts get
+  the runbooks through their channel.
 
 ## recorder
 
-No change.
+- Reports and jobs carry the runbook of a runbook run (`runbook`); reports
+  keep the remediation failure counts, and host docs the newest counts per
+  assignment (`remediations`).
+- New command `host.reset_remediations` (all of a host's counts, one
+  assignment's or one attribute's).
+- Catalog items of type `runbook`.
 
 ## api
 
-No change.
+- `RunNow` takes `runbook` (name + inputs as JSON, checked against the
+  runbook's declared inputs): an Apply needing `runbook.run` besides D47's
+  rights; change freeze, paused hosts, approvals and tickets as for any
+  Apply.
+- New RPC `ResetRemediations` (`apply.unattended` on the host, audited).
+- Saving a runbook needs `runbook.edit` on its source and is refused when
+  another source defines the same name differently; deleting the last
+  definition of a runbook still named by desired states is refused.
+- `HostSummary.remediations` (failure counts), `JobSummary.runbook`;
+  `StateNotes` replace `failed_actions` (limit reached, needs a runner,
+  runbooks run, the runbook run's summary). `GetAttributeSchema` no longer
+  returns an action schema.
+- Live view: re-checks, limits reached and runbook steps (started, each
+  action, finished).
+- Cedar: actions `runbook.run` (enforcer and admin templates) and
+  `runbook.edit` (admin).
 
 ## agent-gateway
 
-- Forwards the end of agents' raw commands (`RawDone`) to the runner that
-  sent them.
+- Agents' state stream and channel tasks carry the runbooks their states
+  name (regops 0.22.0+ runs them).
 
 ## sourcesync
 
-No change.
+- Reads `runbooks/<name>.yaml` (name = file name; scripts given as `File`
+  relative to `runbooks/` are stored inline; optional `Description`).
 
 ## notifier
 
-No change.
+- New events `host_remediated`, `remediation_limit_reached` and
+  `misconfigured_remediation` (a `From: Runner` runbook on a host applied
+  by its agent alone); `action_failed` is gone.
 
 ## regencyctl
 
-No change.
+- `run apply --runbook <name> --input key=value…`; MCP tool `run_runbook`.
 
 ## frontend
 
-- REPL, raw mode: agent-based hosts whose agent accepts raw commands are
-  targets; the others are listed as excluded with the reason (*takes no
-  task from regency*, *takes no raw command (accept_raw)*).
+- *Runbooks* page: list (where it runs, actions, inputs, desired states
+  naming it), editor (scripts in CodeMirror 6 with the interpreter's
+  syntax, paste or upload; Service, IIS pool and other actions; typed
+  inputs), run dialog built from the declared inputs, history in Jobs
+  (`runbook:<name>`). Windows PowerShell 5.1 and cmd scripts are flagged.
+- Host page: *Failed remediations* with *Reset*; marks *limit reached*,
+  *needs a runner*, *runbook*; the desired state explorer shows which
+  runbook remediates an attribute.
+- Live view and run logs show re-checks, limits and runbook steps.
+- The ad hoc builder lost its action forms.
 
 ## all-in-one
 
-- Every change above.
-- Book: *REPL → Agent-based hosts* describes both routes and the flow of a
-  command through an agent; *Agent-based hosts* documents `accept_raw`;
-  narrower flow schemas in the architecture overview and concepts pages.
+- Ships the code editor bundle with the web client.

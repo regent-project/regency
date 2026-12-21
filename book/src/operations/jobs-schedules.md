@@ -16,6 +16,17 @@ per assignment run (one for a hand-written attribute); follow them
 in **Jobs** (live, last 24 hours), where queued and running jobs can be
 **cancelled**.
 
+A **runbook** can also be run on its own: *Runbooks* page, **Run…**
+(hosts by id or labels, its inputs, a reason), `regencyctl run apply
+--runbook <name> --input key=value`, or `RunNow` with `runbook`. It is an
+Apply (exclusive host lock, change freeze, paused hosts, approvals as for
+any Apply) and needs the `runbook.run` permission besides the Apply rights
+(`apply.unattended`, or `apply.request` for an approval). Its jobs are
+history only (never a host's colour); find them in **Jobs** with
+`runbook:<name>`. Runbooks are created and edited on the *Runbooks* page
+(scripts in a code editor, pasted or uploaded; permission `runbook.edit`
+on their source) or in a Git source's `runbooks/`.
+
 An Apply of an assignment, or an Apply schedule, can also go **in
 waves**: a few hosts first, then more, stopping by itself on failures
 ([Apply in waves](waves.md)).

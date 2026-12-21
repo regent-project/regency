@@ -88,6 +88,9 @@ pub struct TaskHeader {
     /// issuer).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_pause: bool,
+    /// D64: the runbook a runbook task runs on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
     /// D51: how the runner reaches the host.
     #[serde(default, skip_serializing_if = "Route::is_direct")]
     pub route: Route,
@@ -157,6 +160,7 @@ impl TaskEnvelope {
                 engine: task.engine(),
                 repl: None,
                 ignore_pause: false,
+                runbook: task.runbook_run().map(|call| call.name.clone()),
                 route: Route::Direct,
             },
             task,
@@ -178,14 +182,14 @@ impl TaskEnvelope {
         self
     }
 
-    /// What the task checks (D23, D30): an assignment's final state at its
-    /// revision, or an ad hoc attribute (`None`).
     /// D51: reach the host through its agent channel.
     pub fn routed(mut self, route: Route) -> Self {
         self.header.route = route;
         self
     }
 
+    /// What the task checks (D23, D30): an assignment's final state at its
+    /// revision, or an ad hoc attribute or runbook run (`None`).
     pub fn checking(mut self, checked: Option<(String, String)>) -> Self {
         self.header.ad_hoc = checked.is_none();
         let (assignment, revision) = checked.unzip();
@@ -254,6 +258,9 @@ pub fn set_checked(envelope: &mut crate::proto::ReportEnvelope, header: &TaskHea
     envelope.set_ad_hoc(header.ad_hoc);
     if let Some(repl) = &header.repl {
         envelope.set_repl(repl_to_proto(repl));
+    }
+    if let Some(runbook) = &header.runbook {
+        envelope.set_runbook(runbook.as_str());
     }
 }
 
@@ -328,6 +335,7 @@ pub struct DecodedRaw {
 }
 
 /// Any report on `regency.reports`.
+#[allow(clippy::large_enum_variant)] // one per delivery, moved once
 pub enum Decoded {
     Task(DecodedReport),
     Raw(DecodedRaw),
@@ -383,6 +391,8 @@ pub struct DecodedReport {
     pub run_log_bytes: Option<Vec<u8>>,
     /// D34: a REPL command's report.
     pub repl: Option<crate::repl::ReplInfo>,
+    /// D64: a runbook run's report (its runbook).
+    pub runbook: Option<String>,
 }
 
 /// Attach a run's log (regent-sdk `RunLog`, D24) to its report envelope.
@@ -419,6 +429,7 @@ pub fn decode_report(bytes: &[u8]) -> Result<DecodedReport, MessageError> {
         assignment: Some(envelope.assignment().to_string()).filter(|a| !a.is_empty()),
         run_log_bytes: Some(envelope.run_log().to_vec()).filter(|b| !b.is_empty()),
         repl: repl_from_proto(&envelope),
+        runbook: Some(envelope.runbook().to_string()).filter(|r| !r.is_empty()),
     })
 }
 
@@ -489,6 +500,9 @@ pub struct LifecycleEvent {
     /// D34: copied from a REPL job's task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repl: Option<crate::repl::ReplInfo>,
+    /// D64: copied from a runbook run's task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
 }
 
 impl LifecycleEvent {
@@ -511,6 +525,7 @@ impl LifecycleEvent {
             mode: job,
             details: None,
             repl: None,
+            runbook: None,
         }
     }
 
@@ -525,6 +540,7 @@ impl LifecycleEvent {
             header.mode,
         );
         event.repl = header.repl.clone();
+        event.runbook = header.runbook.clone();
         event
     }
 
@@ -638,6 +654,10 @@ pub struct RunCommand {
     /// D59: the issuer's groups, for the rollout's checks before each wave.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub author_groups: Vec<String>,
+    /// D64: run this runbook on every selected host (an Apply under the
+    /// exclusive lock, history only; then `ad_hoc` is unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<regent_sdk::RunbookCall>,
 }
 
 impl RunCommand {
@@ -666,8 +686,12 @@ impl RunCommand {
         if let Some(selector) = selector {
             parts.push(format!("selector {selector}"));
         }
+        let runbook;
         let what = if self.repl.is_some() {
             "repl"
+        } else if let Some(call) = &self.runbook {
+            runbook = format!("runbook {}", call.name);
+            runbook.as_str()
         } else if self.ad_hoc.is_some() {
             "ad hoc"
         } else {
@@ -677,6 +701,35 @@ impl RunCommand {
             }
         };
         format!("{what}: {}", parts.join("; "))
+    }
+}
+
+/// D63: the body of `host.reset_remediations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetRemediations {
+    pub host_id: String,
+    /// `None`: every assignment of the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
+    /// `None`: every attribute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute: Option<String>,
+    /// When api accepted it: Applies started before it lose to it.
+    pub at: DateTime<Utc>,
+}
+
+impl ResetRemediations {
+    /// e.g. `web-01 git/web "app answers"` (audit log).
+    pub fn target(&self) -> String {
+        let mut target = self.host_id.clone();
+        if let Some(assignment) = &self.assignment {
+            target.push(' ');
+            target.push_str(assignment);
+        }
+        if let Some(attribute) = &self.attribute {
+            target.push_str(&format!(" {attribute:?}"));
+        }
+        target
     }
 }
 
@@ -731,6 +784,10 @@ pub enum CommandBody {
     HostPause(crate::model::HostPause),
     #[serde(rename = "host.resume")]
     HostResume { host_id: String },
+    /// D63: forget a host's remediation failure counts (all of them, an
+    /// assignment's, or one attribute's), so that Apply remediates again.
+    #[serde(rename = "host.reset_remediations")]
+    HostResetRemediations(ResetRemediations),
     #[serde(rename = "catalog.upsert")]
     CatalogUpsert(CatalogItem),
     #[serde(rename = "catalog.delete")]
@@ -871,6 +928,7 @@ impl CommandBody {
             CommandBody::HostAgentChannel(_) => "host.agent_channel",
             CommandBody::HostPause(_) => "host.pause",
             CommandBody::HostResume { host_id: _ } => "host.resume",
+            CommandBody::HostResetRemediations(_) => "host.reset_remediations",
             CommandBody::CatalogUpsert(_) => "catalog.upsert",
             CommandBody::CatalogDelete { .. } => "catalog.delete",
             CommandBody::SourceRefresh { .. } => "source.refresh",
@@ -942,6 +1000,7 @@ impl CommandBody {
             | CommandBody::HostApproveCert { .. }
             | CommandBody::HostPause(_)
             | CommandBody::HostResume { host_id: _ }
+            | CommandBody::HostResetRemediations(_)
             | CommandBody::CatalogUpsert(_)
             | CommandBody::CatalogDelete { .. }
             | CommandBody::UserUpsert(_)
@@ -977,6 +1036,7 @@ impl CommandBody {
             CommandBody::HostAgentChannel(channel) => channel.host_id.clone(),
             CommandBody::HostPause(pause) => pause.host_id.clone(),
             CommandBody::HostResume { host_id } => host_id.clone(),
+            CommandBody::HostResetRemediations(reset) => reset.target(),
             CommandBody::CatalogUpsert(item) => item.doc_id(),
             CommandBody::CatalogDelete {
                 doc_id,

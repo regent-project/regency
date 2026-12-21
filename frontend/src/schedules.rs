@@ -72,6 +72,7 @@ fn run_now(session: Session, schedule: api::Schedule) {
             confirm_paused: false,
             reason: String::new(),
             waves: schedule.waves.clone().filter(|_| apply),
+            runbook: None,
         };
         spawn_local(async move {
             match crate::team::run_now(session, request).await {

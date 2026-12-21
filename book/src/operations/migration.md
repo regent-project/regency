@@ -78,8 +78,8 @@ cron) maps to Regent attributes one to one:
 | `file_line` | `file.line` / `file.replace` | `line` (cookbook) | `LineInFile` |
 | `user`, `group` | `user.present`, `group.present` | `user`, `group` | `User`, `Group` |
 | `cron` | `cron.present` | `cron` | `Cron` |
-| `exec` + `unless` / `creates` | `cmd.run` + `unless` / `creates` | `execute` + `not_if` / `creates` | `Exec` |
-| `notify` → `exec { refreshonly }`, service restart | `onchanges`, `watch` | `notifies` | an **action** (`OnChange`) |
+| `exec` + `unless` / `creates` | `cmd.run` + `unless` / `creates` | `execute` + `not_if` / `creates` | a check (`CommandCheck`, `HttpCheck`…) remediated by a **runbook** (`Remediate: !Runbook`) |
+| `notify` / `subscribe` → service restart | `onchanges`, `watch` | `notifies` | `ReloadOn` / `RestartOn` on the `Service` attribute |
 
 Write the base first, Assess it next to the old tool, then move one role at
 a time. Hiera / pillar / attribute values become either host variables

@@ -1549,6 +1549,7 @@ external = 1
         result: None,
         details: BTreeMap::new(),
         repl: None,
+        runbook: None,
         terminal_refused: false,
     };
     let mut docs: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();

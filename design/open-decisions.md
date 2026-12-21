@@ -21,6 +21,7 @@ Rules:
 |---|---|---|---|
 | TODO-32 | SAML: which XML signature implementation | 3 | M |
 | TODO-33 | Raw secrets stored by regency (amends D9) | 2 | L |
+| TODO-34 | Runbook triggers (D63) | 2 | M |
 
 Priority 1 = the review's first gaps to close; 5 = only if an audience
 asks for it. New features keep being added meanwhile (no feature freeze,
@@ -29,6 +30,28 @@ user, 2026-12-10).
 ---
 
 ## G. Identity
+
+### TODO-34 — Runbook triggers (D63)
+- **Origin:** D63 (user, 2026-12-20): runbooks are a new catalog category;
+  an attribute's remediation can trigger one (decided). Other triggers
+  "can be another property of regency to add", left open here. Design:
+  `regent-sdk/design/runbooks.md`.
+- **Decided (D64, 2026-12-21):** **ad hoc** runs on a host selection (UI,
+  `regencyctl`, MCP), with `runbook.run` + D47 (`apply.unattended`, or an
+  approval request). The rest below stays open.
+- **Question:** what else may start a runbook, and with which rights?
+- **Proposal:**
+  - **schedules** (D16 recurrence, D50 on-change), like Assess / Apply
+    schedules, author re-checked at fire time (D12);
+  - **wave hooks** (D59): pre / post runbooks per host (the undecided
+    drain hooks, GPU / HPC with D58 labels);
+  - **incoming webhooks** from monitoring (Alertmanager, Grafana,
+    PagerDuty): an api endpoint with its own token per hook, mapping the
+    alert's labels to a host selection and inputs; rate-limited;
+  - **notifier events** (D38) as triggers (e.g. `host_failed`) — or kept
+    out, to avoid loops between remediation and notification.
+  Each trigger keys its job `rb:{trigger}:{runbook}:{host}` (once per
+  trigger, D4/D8 dedup).
 
 ### TODO-32 — SAML: which XML signature implementation
 D53 decided SAML sign-in; it is not implemented because checking a SAML

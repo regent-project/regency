@@ -23,8 +23,8 @@ use regencylib::model::{
     outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
-    APPLY_REQUEST, Authorizer, DecisionCache, HOST_PAUSE, Principal, PrincipalKind, Resource,
-    TEMPLATES, job_action,
+    APPLY_REQUEST, Authorizer, DecisionCache, HOST_PAUSE, Principal, PrincipalKind, RUNBOOK_EDIT,
+    RUNBOOK_RUN, Resource, TEMPLATES, job_action,
 };
 use regencylib::proto as api;
 use regencylib::selector::{DefaultPools, HostSelector, resolve_with_agents};
@@ -820,6 +820,8 @@ impl Api {
             CatalogBody::CollectorStatus(d) => Resource::Source(d.source_id.clone()),
             // D61: in its source
             CatalogBody::Credential(d) => Resource::Source(d.source_id.clone()),
+            // D64: in its source
+            CatalogBody::Runbook(d) => Resource::Source(d.source_id.clone()),
         }
     }
 
@@ -923,7 +925,8 @@ impl Api {
                             | CatalogBody::SourceRevision(_)
                             | CatalogBody::Labels(_)
                             | CatalogBody::CollectorStatus(_)
-                            | CatalogBody::Credential(_) => false,
+                            | CatalogBody::Credential(_)
+                            | CatalogBody::Runbook(_) => false,
                         });
                     if !git {
                         return Err(Status::failed_precondition(format!(
@@ -947,7 +950,8 @@ impl Api {
             | CatalogBody::Inventory(_)
             | CatalogBody::Hostdef(_)
             | CatalogBody::Assignment(_)
-            | CatalogBody::Credential(_) => Ok(()),
+            | CatalogBody::Credential(_)
+            | CatalogBody::Runbook(_) => Ok(()),
         }
     }
 
@@ -3343,11 +3347,8 @@ impl Regency for Api {
             let schema = SCHEMA.get_or_init(|| {
                 serde_json::to_string(&regent_sdk::schema::attribute()).unwrap_or_default()
             });
-            static ACTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            let action = ACTION.get_or_init(crate::convert::action_schema);
             let mut response = api::GetAttributeSchemaResponse::new();
             response.set_schema_json(schema.as_str());
-            response.set_action_schema_json(action.as_str());
             response.set_sdk_version(regent_sdk::VERSION);
             Ok(Response::new(response))
         }
@@ -3529,6 +3530,23 @@ impl Regency for Api {
             if selector.is_empty() {
                 return Err(Status::invalid_argument("the host selector is empty"));
             }
+            // D64: a runbook on its own, its inputs checked now
+            let runbook = if message.has_runbook() {
+                if job != regent_sdk::task::Mode::Apply {
+                    return Err(Status::invalid_argument("a runbook run is an Apply"));
+                }
+                if message.has_waves() || !message.ad_hoc_yaml().to_string().trim().is_empty() {
+                    return Err(Status::invalid_argument(
+                        "a runbook run takes no ad hoc state and no waves",
+                    ));
+                }
+                Some(runbook_call_from(
+                    message.runbook(),
+                    self.view.assignments().runbooks(),
+                )?)
+            } else {
+                None
+            };
             // D59: only an Apply of assignments goes in waves
             let waves = if message.has_waves() {
                 if job != regent_sdk::task::Mode::Apply {
@@ -3554,7 +3572,7 @@ impl Regency for Api {
                     ))
                 })?;
                 match &state {
-                    CatalogState::Embedded(state) if state.steps.is_empty() => {
+                    CatalogState::Embedded(state) if state.attributes.is_empty() => {
                         return Err(Status::invalid_argument("no attribute to run"));
                     }
                     CatalogState::Embedded(_) => {}
@@ -3583,7 +3601,7 @@ impl Regency for Api {
                     "the selector matches no runnable host",
                 ));
             }
-            if ad_hoc.is_none() {
+            if ad_hoc.is_none() && runbook.is_none() {
                 let assignments = self.view.assignments();
                 let ready = resolution.targets.iter().any(|t| {
                     matches!(
@@ -3639,6 +3657,12 @@ impl Regency for Api {
                 }
                 ApplyPath::Request
             };
+            if runbook.is_some() {
+                let refused = denied(&[RUNBOOK_RUN]);
+                if !refused.is_empty() {
+                    return Err(self.refused(&caller, RUNBOOK_RUN, format!("{refused:?}")));
+                }
+            }
             // D45: paused hosts only when the caller confirms (and may
             // pause them)
             let paused: Vec<(String, HostPause)> = if job == regent_sdk::task::Mode::Apply {
@@ -3678,6 +3702,7 @@ impl Regency for Api {
                 mode: job,
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: None,
+                runbook,
                 ignore_pause: !paused.is_empty(),
                 author_groups: if waves.is_some() {
                     caller.principal.groups.clone()
@@ -4349,6 +4374,37 @@ impl Regency for Api {
         .pipe(|r| self.done("ResumeHost", started, r))
     }
 
+    async fn reset_remediations(
+        &self,
+        request: Request<api::ResetRemediationsRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let message = request.get_ref();
+            let host_id = message.host_id().to_string();
+            require(&host_id, "host_id")?;
+            // D63: a reset lets the next Apply remediate again
+            self.allow(&caller, APPLY_UNATTENDED, &self.host_resource(&host_id))?;
+            let optional = |value: String| (!value.is_empty()).then_some(value);
+            let reset = regencylib::messages::ResetRemediations {
+                host_id,
+                assignment: optional(message.assignment().to_string()),
+                attribute: optional(message.attribute().to_string()),
+                at: chrono::Utc::now(),
+            };
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::HostResetRemediations(reset),
+            )
+            .await
+        }
+        .instrument(rpc_span("ResetRemediations"))
+        .await
+        .pipe(|r| self.done("ResetRemediations", started, r))
+    }
+
     async fn approve_certificate(
         &self,
         request: Request<api::ApproveCertificateRequest>,
@@ -4409,6 +4465,16 @@ impl Regency for Api {
                 }
             }
             self.allow(&caller, "catalog.upsert", &self.catalog_resource(&item))?;
+            // D64: names are unique fleet-wide
+            if let CatalogBody::Runbook(def) = &item.body {
+                self.allow(&caller, RUNBOOK_EDIT, &self.catalog_resource(&item))?;
+                if let Some(other) = self.view.assignments().runbooks().clashing_with(def) {
+                    return Err(Status::failed_precondition(format!(
+                        "runbook {other} already has this name with another content \
+                         (names are unique fleet-wide)"
+                    )));
+                }
+            }
             let mut item = item;
             if let CatalogBody::Source(source) = &mut item.body {
                 self.stamp_source_sync(&caller, source)?;
@@ -4440,6 +4506,40 @@ impl Regency for Api {
                 .catalog_item(&doc_id)
                 .ok_or_else(|| Status::not_found("no such catalog item"))?;
             self.allow(&caller, "catalog.delete", &self.catalog_resource(&item))?;
+            // D64: the last definition of a runbook stays while states name it
+            if let CatalogBody::Runbook(def) = &item.body {
+                self.allow(&caller, RUNBOOK_EDIT, &self.catalog_resource(&item))?;
+                let assignments = self.view.assignments();
+                let defined = assignments
+                    .runbooks()
+                    .iter()
+                    .filter(|other| other.name() == def.name())
+                    .count();
+                let users: Vec<String> = self
+                    .view
+                    .catalog_items()
+                    .into_iter()
+                    .filter_map(|(_, item)| match item.body {
+                        CatalogBody::DesiredState(state) => Some(state),
+                        _ => None,
+                    })
+                    .filter(|state| match &state.state {
+                        CatalogState::Embedded(embedded) => {
+                            embedded.runbook_names().iter().any(|n| n == def.name())
+                        }
+                        CatalogState::Ansible(_) => false,
+                    })
+                    .map(|state| format!("{}/{}", state.source_id, state.name))
+                    .collect();
+                if defined <= 1 && !users.is_empty() {
+                    return Err(Status::failed_precondition(format!(
+                        "runbook {} is named by {} desired state(s): {}",
+                        def.name(),
+                        users.len(),
+                        users.join(", ")
+                    )));
+                }
+            }
             // D61: a credential named by hosts stays until they leave it
             if let CatalogBody::Credential(credential) = &item.body {
                 let reference = credential.reference();
@@ -4868,6 +4968,7 @@ impl Regency for Api {
                 mode,
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: Some(repl_request),
+                runbook: None,
                 ignore_pause: false,
                 waves: None,
                 author_groups: Vec::new(),

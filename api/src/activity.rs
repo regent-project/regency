@@ -472,6 +472,7 @@ mod tests {
             result: None,
             details: Map::new(),
             repl: None,
+            runbook: None,
             terminal_refused: false,
         }
     }

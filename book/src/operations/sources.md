@@ -21,6 +21,9 @@ A **source** is where catalog items come from:
   assignments/
     base.yaml
     web.yaml
+  runbooks/             # optional, see below
+    recycle-myapp.yaml
+    scripts/dump.ps1
   schedules/            # optional, see below
   policies/             # optional, see below
   roles/                # Ansible roles (optional, see Automation engines)
@@ -90,7 +93,31 @@ An assignment with the same `Priority` and name as another source's
 cannot be ordered against it: it is reported as an error and not synced
 until one of them changes.
 
-Files end in `.yaml` or `.yml`; subdirectories are ignored. Files in a
+A runbook ([regent-sdk](../concepts/regent-sdk.md#remediation-re-check-and-runbooks))
+is named after its file, which must match its `Name`; an optional
+`Description` is shown in the UI. A script may sit in its own file, given
+relative to `runbooks/` and stored inline when synced:
+
+```yaml
+# runbooks/recycle-myapp.yaml
+Name: recycle-myapp
+Description: recycle the pool when the app hangs
+From: Host
+Inputs:
+  pool: { Type: String, Required: true }
+Actions:
+  - Detail: !IisAppPool { Name: MyAppPool, Do: Recycle }
+  - Name: dump the state
+    Detail: !Script { Interpreter: Pwsh, File: scripts/dump.ps1 }
+```
+
+Runbook names are unique across the fleet: an attribute finds its runbook
+by name, whatever the source. Two sources defining the same name
+differently make every desired state naming it unusable (its hosts are
+flagged, no task) until they agree.
+
+Files end in `.yaml` or `.yml`; subdirectories are ignored (except
+`runbooks/`, whose scripts may sit in subfolders). Files in a
 former layout (hosts listed in `inventories/`, an `inventories/` folder of
 selectors, assignments with `Inventory` or `Hosts`) are reported as
 errors, and like any file error they never delete what the source defined

@@ -1327,8 +1327,7 @@ fn RegentForm(
         };
         let response = response.into_inner();
         if let Ok(root) = serde_json::from_str::<Value>(&response.schema_json) {
-            let action = serde_json::from_str::<Value>(&response.action_schema_json).ok();
-            let loaded = Schema::new(root).with_action(action);
+            let loaded = Schema::new(root);
             let _ = data.try_set(Value::Array(vec![loaded.blank_for(loaded.root())]));
             let _ = schema.try_set(Some(Arc::new(loaded)));
         }

@@ -179,6 +179,13 @@ pub struct RunArgs {
     /// Hand-written attributes (YAML file) run once instead (history only).
     #[arg(long)]
     pub ad_hoc: Option<String>,
+    /// D64: run this runbook on its own instead (apply only).
+    #[arg(long, conflicts_with_all = ["ad_hoc", "waves"])]
+    pub runbook: Option<String>,
+    /// A runbook input, `NAME=VALUE` (VALUE read as JSON when it is, e.g.
+    /// `3`, `true`, `["a","b"]`, else as text); repeatable.
+    #[arg(long = "input", requires = "runbook")]
+    pub inputs: Vec<String>,
     /// D59: Apply in waves, e.g. `1,5,25%`.
     #[arg(long)]
     pub waves: Option<String>,
@@ -1203,6 +1210,16 @@ async fn run_now(client: &mut Client, args: RunArgs, globals: &Globals) -> anyho
     if waves.is_some() && !apply {
         return Err(exit(EXIT_USAGE, "only an Apply goes in waves"));
     }
+    if args.runbook.is_some() && !apply {
+        return Err(exit(EXIT_USAGE, "a runbook runs with apply"));
+    }
+    let runbook = match &args.runbook {
+        Some(name) => Some(api::RunbookRun {
+            name: name.clone(),
+            inputs_json: runbook_inputs(&args.inputs)?,
+        }),
+        None => None,
+    };
     let ad_hoc_yaml = match &args.ad_hoc {
         Some(path) => std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?,
         None => String::new(),
@@ -1225,6 +1242,7 @@ async fn run_now(client: &mut Client, args: RunArgs, globals: &Globals) -> anyho
         reason: args.reason.clone(),
         confirm_paused: args.confirm_paused,
         waves,
+        runbook,
     };
     let accepted = start_run(client, request, interactive() && !globals.yes).await?;
     if accepted.pending_approval {
@@ -1249,6 +1267,23 @@ async fn run_now(client: &mut Client, args: RunArgs, globals: &Globals) -> anyho
         globals.output,
     )
     .await
+}
+
+/// `NAME=VALUE` pairs as a JSON object (empty without any).
+fn runbook_inputs(pairs: &[String]) -> anyhow::Result<String> {
+    if pairs.is_empty() {
+        return Ok(String::new());
+    }
+    let mut inputs = serde_json::Map::new();
+    for pair in pairs {
+        let (name, value) = pair
+            .split_once('=')
+            .ok_or_else(|| exit(EXIT_USAGE, format!("--input {pair}: expected NAME=VALUE")))?;
+        let value = serde_json::from_str(value)
+            .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+        inputs.insert(name.to_string(), value);
+    }
+    Ok(serde_json::Value::Object(inputs).to_string())
 }
 
 const TERMINAL: [&str; 4] = ["COMPLETED", "CANCELLED", "EXPIRED", "FAILED"];
@@ -1509,6 +1544,8 @@ mod tests {
             selector: None,
             pool: None,
             ad_hoc: None,
+            runbook: None,
+            inputs: Vec::new(),
             waves: Some("1, 5,25%".into()),
             max_failures: Some("10%".into()),
             pause: Some("10m".into()),

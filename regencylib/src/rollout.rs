@@ -886,11 +886,12 @@ mod tests {
                 compliance: c.to_string(),
                 items: Vec::new(),
                 error: None,
-                failed_actions: Vec::new(),
+                notes: crate::model::StateNotes::default(),
             }),
             details: BTreeMap::new(),
             repl: None,
             terminal_refused: false,
+            runbook: None,
         }
     }
 

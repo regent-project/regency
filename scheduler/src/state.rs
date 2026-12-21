@@ -9,7 +9,7 @@ use regencylib::assignment::Assignments;
 use regencylib::couch::{Change, Couch, Since, follow};
 use regencylib::model::{
     AssignmentDef, CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, HostDef,
-    HostPause, PolicyDoc, Schedule,
+    HostPause, PolicyDoc, Remediations, Schedule,
 };
 use regencylib::policy::Authorizer;
 use regencylib::telemetry::Health;
@@ -29,6 +29,8 @@ struct Inner {
     freeze: Option<regencylib::collab::ChangeFreeze>,
     /// D51: agent-based hosts (host docs' agent part and channel).
     agents: std::collections::BTreeMap<String, regencylib::selector::AgentHost>,
+    /// D63: host id → assignment (or `""`) → remediation failure counts.
+    remediations: HashMap<String, std::collections::BTreeMap<String, Remediations>>,
 }
 
 #[derive(Clone)]
@@ -157,6 +159,14 @@ impl State {
                 let field = |name: &str| doc.and_then(|d| d.get(name)).cloned();
                 let report = field("agent").and_then(|v| serde_json::from_value(v).ok());
                 let channel = field("channel").and_then(|v| serde_json::from_value(v).ok());
+                match field("remediations").and_then(|v| serde_json::from_value(v).ok()) {
+                    Some(remediations) => {
+                        inner.remediations.insert(host_id.to_string(), remediations);
+                    }
+                    None => {
+                        inner.remediations.remove(host_id);
+                    }
+                }
                 match report {
                     Some(report) => {
                         inner.agents.insert(
@@ -239,6 +249,13 @@ impl State {
     /// D51: agent-based hosts.
     pub fn agents(&self) -> std::collections::BTreeMap<String, regencylib::selector::AgentHost> {
         self.inner.read().expect("state lock").agents.clone()
+    }
+
+    /// D63: every host's remediation failure counts, per assignment.
+    pub fn remediations(
+        &self,
+    ) -> HashMap<String, std::collections::BTreeMap<String, Remediations>> {
+        self.inner.read().expect("state lock").remediations.clone()
     }
 
     /// Assignments and desired states at their latest revision (D11, D23).

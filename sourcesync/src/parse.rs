@@ -16,6 +16,10 @@
 //!   `DesiredStates` (names of this source or `<source>/<name>`, base
 //!   first, last wins; `DesiredState` for one) and `Priority` (integer,
 //!   default 0: order among a host's assignments, lower first).
+//! - `runbooks/<name>.yaml` (D63, D64): a regent-sdk runbook whose `Name`
+//!   is the file's name, plus an optional `Description`; a script's `File`
+//!   is relative to `runbooks/` (e.g. `scripts/dump.ps1`) and stored
+//!   inline. Runbook names are unique fleet-wide.
 //! - `inventories/` is gone (D29): its files are errors.
 //! - D50, only when the source turns them on (`sync`):
 //!   `schedules/<name>.yaml` (`Assignment`, `Mode`, one of `Every` /
@@ -31,7 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 use regencylib::labels::LabelSelector;
 use regencylib::model::{
     AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef, HostDef, PolicyDoc,
-    Schedule, Waiver,
+    RunbookDef, Schedule, Waiver, relative_path,
 };
 use regencylib::policy::Authorizer;
 use regencylib::recurrence::{Recurrence, parse_duration};
@@ -39,17 +43,19 @@ use regencylib::validate::reject_inline_secrets;
 use regent_sdk::engine::EngineKind;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::transports::Connection;
+use regent_sdk::runbook::Runbook;
 use regent_sdk::task::Mode;
 use yaml_serde::Value;
 
 /// Folders holding regency's own files.
-const REGENCY_FOLDERS: [&str; 6] = [
+const REGENCY_FOLDERS: [&str; 7] = [
     "hosts",
     "inventories",
     "desired_states",
     "assignments",
     "schedules",
     "policies",
+    "runbooks",
 ];
 
 /// A file of the tree: path relative to the source's `path`, content.
@@ -147,6 +153,57 @@ fn parse_assignment(source_id: &str, name: &str, text: &str) -> Result<Assignmen
                 reason: entry.reason,
             })
             .collect(),
+    };
+    def.validate()?;
+    Ok(def)
+}
+
+/// `runbooks/<name>.yaml` (D64): its scripts' `File`s read from `files`
+/// (relative to `runbooks/`) into `Inline`.
+fn parse_runbook(
+    source_id: &str,
+    name: &str,
+    text: &str,
+    files: &[File],
+) -> Result<RunbookDef, String> {
+    let mut mapping: yaml_serde::Mapping = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
+    let description: Option<String> = take(&mut mapping, "Description")?;
+    let mut runbook: Runbook =
+        yaml_serde::from_value(Value::Mapping(mapping)).map_err(|e| e.to_string())?;
+    if runbook.name != name {
+        return Err(format!(
+            "Name {:?} must be the file's name ({name})",
+            runbook.name
+        ));
+    }
+    let mut form = serde_json::to_value(&runbook).map_err(|e| e.to_string())?;
+    if let Some(actions) = form["Actions"].as_array_mut() {
+        for action in actions {
+            let Some(script) = action["Detail"]["Script"].as_object_mut() else {
+                continue;
+            };
+            let Some(file) = script.remove("File") else {
+                continue;
+            };
+            let file = file.as_str().unwrap_or_default().to_string();
+            if !relative_path(&file) {
+                return Err(format!("script {file:?}: a path inside runbooks/"));
+            }
+            let path = format!("runbooks/{}", file.trim_start_matches("./"));
+            let content = files
+                .iter()
+                .find(|f| f.path == path)
+                .ok_or_else(|| format!("script {file} not found ({path})"))?;
+            let content = std::str::from_utf8(&content.content)
+                .map_err(|_| format!("script {file}: not UTF-8"))?;
+            script.insert("Inline".to_string(), content.into());
+        }
+    }
+    runbook = serde_json::from_value(form).map_err(|e| e.to_string())?;
+    let def = RunbookDef {
+        source_id: source_id.to_string(),
+        runbook,
+        description: description.unwrap_or_default(),
     };
     def.validate()?;
     Ok(def)
@@ -252,6 +309,11 @@ pub fn parse(
                     name: name.to_string(),
                     state,
                 }))),
+                Err(e) => errors.push(format!("{}: {e}", file.path)),
+            }
+        } else if let Some(name) = stem(&file.path, "runbooks") {
+            match parse_runbook(source_id, name, text, files) {
+                Ok(def) => items.push(item(CatalogBody::Runbook(def))),
                 Err(e) => errors.push(format!("{}: {e}", file.path)),
             }
         } else if let Some(name) = stem(&file.path, "assignments") {
@@ -548,6 +610,48 @@ mod tests {
                 .iter()
                 .any(|e| e.starts_with("policies/broken.cedar"))
         );
+    }
+
+    #[test]
+    fn runbooks_load_their_scripts() {
+        let files = [
+            file(
+                "runbooks/recycle.yaml",
+                "Name: recycle\nDescription: Dump, then recycle\nFrom: Host\nActions:\n  - Detail: !Script { Interpreter: Sh, File: scripts/dump.sh }\n",
+            ),
+            file("runbooks/scripts/dump.sh", "echo dump\n"),
+            file(
+                "runbooks/misnamed.yaml",
+                "Name: other\nFrom: Host\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",
+            ),
+            file(
+                "runbooks/missing.yaml",
+                "Name: missing\nFrom: Runner\nActions:\n  - Detail: !Script { Interpreter: Sh, File: nowhere.sh }\n",
+            ),
+            file(
+                "runbooks/escape.yaml",
+                "Name: escape\nFrom: Host\nActions:\n  - Detail: !Script { Interpreter: Sh, File: ../secrets.sh }\n",
+            ),
+        ];
+        let (items, errors) = parse("git", "sha1", &files, None);
+        let runbooks: Vec<&RunbookDef> = items
+            .iter()
+            .filter_map(|item| match &item.body {
+                CatalogBody::Runbook(def) => Some(def),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runbooks.len(), 1, "{errors:?}");
+        assert_eq!(runbooks[0].description, "Dump, then recycle");
+        let form = serde_json::to_value(&runbooks[0].runbook).unwrap();
+        assert_eq!(
+            form["Actions"][0]["Detail"]["Script"]["Inline"],
+            "echo dump\n"
+        );
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("must be the file's name")));
+        assert!(errors.iter().any(|e| e.contains("nowhere.sh not found")));
+        assert!(errors.iter().any(|e| e.contains("a path inside runbooks/")));
     }
 
     #[test]

@@ -95,6 +95,10 @@ fn paths(name: &str) -> &'static str {
         }
         "search" => r#"<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>"#,
         "download" => r#"<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M4.5 19.5h15"/>"#,
+        // a page with a play mark: runbooks (D63)
+        "runbook" => {
+            r#"<path d="M6.5 3.5h8l4 4v12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z"/><path d="M14.5 3.5v4h4"/><path d="m10 11.5 4.5 3-4.5 3z"/>"#
+        }
         "warning" => r#"<path d="M12 4 21 19.5H3z"/><path d="M12 10v4M12 17h.01"/>"#,
         _ => "",
     }

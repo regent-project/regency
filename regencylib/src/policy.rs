@@ -26,6 +26,9 @@
 //!   `freeze.bypass` (Apply at once during a change freeze) is granted by
 //!   no shipped role, not even admins: a stored policy gives it (e.g. to
 //!   CI service accounts).
+//!   D64: `runbook.run` (a runbook run on its own on a host, with the
+//!   Apply rights of D47) for enforcers and admins; `runbook.edit` (writing
+//!   runbooks: code run on hosts, on their source) for admins only.
 //!   D54: group `agents` (AI agents): read, Assess, comment, and Apply only
 //!   as a request (`apply.request`). Principals carry `kind` (`human`,
 //!   `ci`, `agent`, `integration`) for policy conditions.
@@ -61,7 +64,7 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ),
     (
         "builtin-enforcer",
-        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"host.pause", Action::"apply.unattended", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
+        r#"permit(principal in Group::"enforcers", action in [Action::"read", Action::"activity.read", Action::"repl.read_raw", Action::"assess", Action::"host.pause", Action::"apply.unattended", Action::"runbook.run", Action::"cancel", Action::"repl.run", Action::"comment.write", Action::"view.share"], resource);"#,
     ),
     (
         "builtin-agent",
@@ -451,6 +454,9 @@ pub const APPLY_REQUEST: &str = "apply.request";
 pub const FREEZE_BYPASS: &str = "freeze.bypass";
 /// D45
 pub const HOST_PAUSE: &str = "host.pause";
+/// D64
+pub const RUNBOOK_RUN: &str = "runbook.run";
+pub const RUNBOOK_EDIT: &str = "runbook.edit";
 
 #[cfg(test)]
 mod tests {
@@ -477,6 +483,10 @@ mod tests {
         assert!(authz.is_authorized(&operator, "assess", &h));
         assert!(!authz.is_authorized(&operator, "apply.unattended", &h));
         assert!(authz.is_authorized(&enforcer, "apply.unattended", &h));
+        assert!(!authz.is_authorized(&operator, RUNBOOK_RUN, &h));
+        assert!(authz.is_authorized(&enforcer, RUNBOOK_RUN, &h));
+        let source = Resource::Source("git".into());
+        assert!(!authz.is_authorized(&enforcer, RUNBOOK_EDIT, &source));
         assert!(!authz.is_authorized(&enforcer, "apply.request", &h));
         assert!(!authz.is_authorized(&enforcer, "freeze.bypass", &Resource::Settings));
         // D34: the REPL's engine modes follow assess / apply; raw is admin only

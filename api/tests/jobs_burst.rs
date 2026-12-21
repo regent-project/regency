@@ -39,6 +39,7 @@ fn job_doc(id: &str, origin: &str, state: JobState) -> JobDoc {
         result: None,
         details: Default::default(),
         repl: None,
+        runbook: None,
         terminal_refused: false,
     }
 }

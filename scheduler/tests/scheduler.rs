@@ -257,6 +257,7 @@ apply_partitions = 2
             mode: Mode::Apply,
             pool: None,
             repl: None,
+            runbook: None,
             ignore_pause: false,
             waves: None,
             author_groups: Vec::new(),
@@ -329,6 +330,7 @@ apply_partitions = 2
             mode: Mode::Apply,
             pool: None,
             repl: None,
+            runbook: None,
             ignore_pause: false,
             waves: Some(regencylib::rollout::WavePlan::with_sizes("1").unwrap()),
             author_groups: Vec::new(),
@@ -353,7 +355,7 @@ apply_partitions = 2
         compliance: "remediated".to_string(),
         items: Vec::new(),
         error: None,
-        failed_actions: Vec::new(),
+        notes: regencylib::model::StateNotes::default(),
     });
     put(&couch, &jobs, &job_doc_id(&job_id), &job).await;
     let second_wave = tasks_of(&mut tasks, &rollout_id, 30).await;

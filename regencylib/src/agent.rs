@@ -10,6 +10,8 @@
 use chrono::{DateTime, Utc};
 use regent_sdk::engine::EngineState;
 use regent_sdk::proto::{AgentMessage, DesiredStateUpdate, GatewayMessage};
+use regent_sdk::runbook::Runbook;
+use regent_sdk::task::RegentTask;
 
 use crate::assignment::{Assignments, Effective};
 use crate::hashing::stable_hash;
@@ -29,8 +31,9 @@ pub const HEADER_TASK: &str = "task_header";
 pub struct HostStateUpdate {
     /// Hash of everything below: the host is up to date when it holds it.
     pub effective_revision: String,
-    /// (assignment, revision, final state), by assignment.
-    pub assignments: Vec<(String, String, EngineState)>,
+    /// (assignment, revision, final state, the runbooks it calls), by
+    /// assignment.
+    pub assignments: Vec<(String, String, EngineState, Vec<Runbook>)>,
     pub pause: Option<HostPause>,
     pub run_log_max_bytes: u64,
 }
@@ -71,12 +74,14 @@ impl HostStateUpdate {
         let mut states = Vec::new();
         for reference in references {
             let (state, revision) = final_state(&reference)?;
-            states.push((reference, revision, state));
+            // D64: the runbooks are part of the revision already
+            let runbooks = assignments.runbooks().for_state(&state)?;
+            states.push((reference, revision, state, runbooks));
         }
         let pause = pause.filter(|p| p.is_active(Utc::now()));
         let mut fingerprint: Vec<String> = states
             .iter()
-            .map(|(reference, revision, _)| format!("{reference}@{revision}"))
+            .map(|(reference, revision, _, _)| format!("{reference}@{revision}"))
             .collect();
         if let Some(pause) = &pause {
             fingerprint.push(format!(
@@ -98,12 +103,16 @@ impl HostStateUpdate {
     pub fn to_proto(&self) -> Result<DesiredStateUpdate, String> {
         let mut update = DesiredStateUpdate::new();
         update.set_effective_revision(self.effective_revision.as_str());
-        for (reference, revision, state) in &self.assignments {
+        for (reference, revision, state, runbooks) in &self.assignments {
             let mut assignment = regent_sdk::proto::AssignmentState::new();
             assignment.set_assignment(reference.as_str());
             assignment.set_revision(revision.as_str());
             assignment
                 .set_engine_state_json(serde_json::to_string(state).map_err(|e| e.to_string())?);
+            if !runbooks.is_empty() {
+                assignment
+                    .set_runbooks_json(serde_json::to_string(runbooks).map_err(|e| e.to_string())?);
+            }
             update.assignments_mut().push(assignment);
         }
         if let Some(pause) = &self.pause {
@@ -118,10 +127,11 @@ impl HostStateUpdate {
     }
 }
 
-/// The `RunTask` of a task for an agent-based host.
+/// The `RunTask` of a task for an agent-based host, with the runbooks it
+/// needs (D64).
 pub fn run_task(
     header: &TaskHeader,
-    state: &EngineState,
+    regent_task: &RegentTask,
     live: bool,
     run_log_max_bytes: u64,
 ) -> Result<GatewayMessage, String> {
@@ -137,7 +147,19 @@ pub fn run_task(
     if let Some(revision) = &header.state_revision {
         task.set_revision(revision.as_str());
     }
-    task.set_engine_state_json(serde_json::to_string(state).map_err(|e| e.to_string())?);
+    match regent_task.runbook_run() {
+        Some(call) => {
+            task.set_runbook_json(serde_json::to_string(call).map_err(|e| e.to_string())?)
+        }
+        None => task.set_engine_state_json(
+            serde_json::to_string(regent_task.state()).map_err(|e| e.to_string())?,
+        ),
+    }
+    if !regent_task.runbooks().is_empty() {
+        task.set_runbooks_json(
+            serde_json::to_string(regent_task.runbooks()).map_err(|e| e.to_string())?,
+        );
+    }
     task.set_created_at(header.created_at.timestamp_millis());
     task.set_ad_hoc(header.ad_hoc);
     task.set_repl(header.repl.is_some());
@@ -262,8 +284,8 @@ pub fn header(properties: &lapin::BasicProperties, name: &str) -> Option<Vec<u8>
 }
 
 /// Origin (D10) of a job from its key (`run:{command}:…`,
-/// `rec:{schedule}:…`, `chg:{schedule}:…`, `repl:{session}:…`), for a report
-/// whose task header the agent gateway does not hold (another replica sent
+/// `rec:{schedule}:…`, `chg:{schedule}:…`, `repl:{session}:…`), for a
+/// report whose task header the agent gateway does not hold (another replica sent
 /// the task); `None` for an agent's own pass.
 pub fn origin_of_key(key: &str) -> Option<&str> {
     let (prefix, rest) = key.split_once(':')?;
@@ -300,10 +322,13 @@ mod tests {
             engine: regent_sdk::engine::EngineKind::Embedded,
             repl: None,
             ignore_pause: false,
+            runbook: None,
             route: Route::Agent,
         };
+        let builder = regent_sdk::ManagedHostBuilder::new("web-01", "localhost", None);
         let state = EngineState::Embedded(regent_sdk::DesiredState::new());
-        let message = run_task(&header, &state, true, 1024).unwrap();
+        let task = RegentTask::from(builder.clone(), state.clone(), Mode::Apply);
+        let message = run_task(&header, &task, true, 1024).unwrap();
         assert_eq!(work_key(&message).as_deref(), Some("run:c1:web-01:git/web"));
         let task = message.run_task();
         assert_eq!(task.mode(), "Apply");
@@ -321,12 +346,36 @@ mod tests {
             Some(header.created_at.timestamp_millis())
         );
         assert_eq!(work_key(&cancel("k")).as_deref(), Some("k"));
+        assert!(task.runbooks_json().is_empty());
+
+        // D64: a runbook run carries its call and its runbook
+        let runbook = Runbook::from_yaml(
+            "Name: recycle\nFrom: Host\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",
+        )
+        .unwrap();
+        let task = RegentTask::runbook(
+            builder,
+            regent_sdk::RunbookCall::new("recycle"),
+            vec![runbook],
+        );
+        let message = run_task(&header, &task, false, 0).unwrap();
+        let task = message.run_task();
+        assert!(task.engine_state_json().is_empty());
+        let call: regent_sdk::RunbookCall =
+            serde_json::from_str(&task.runbook_json().to_string()).unwrap();
+        assert_eq!(call.name, "recycle");
+        let runbooks: Vec<Runbook> =
+            serde_json::from_str(&task.runbooks_json().to_string()).unwrap();
+        assert_eq!(runbooks[0].name, "recycle");
     }
 
     #[test]
     fn a_raw_command_travels_with_its_limits_and_its_end_names_it() {
         let options = regent_sdk::hosts::raw::RawOptions {
-            pty: regent_sdk::hosts::raw::PtySize { cols: 120, rows: 40 },
+            pty: regent_sdk::hosts::raw::PtySize {
+                cols: 120,
+                rows: 40,
+            },
             timeout: std::time::Duration::from_secs(60),
             interrupt_grace: std::time::Duration::from_secs(5),
         };

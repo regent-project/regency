@@ -390,6 +390,7 @@ pub async fn fire(
         progress: &|| watchdog.tick(),
         pauses: state.pauses_for(schedule.mode, false),
         ignore_pause: false,
+        remediations: state.remediations(),
     };
     let published = dispatcher.dispatch(&targets, &plan).await?;
     info!(

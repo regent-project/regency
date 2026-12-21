@@ -344,6 +344,7 @@ mod wire {
                 timeout_sec: 120,
             }),
             ignore_pause: false,
+            runbook: None,
             route: crate::messages::Route::Direct,
         }
     }

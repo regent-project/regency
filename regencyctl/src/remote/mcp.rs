@@ -40,6 +40,12 @@ fn tools() -> Vec<Value> {
     let mut apply = targets.clone();
     apply["reason"] =
         json!({ "type": "string", "description": "why: shown to the people asked to approve" });
+    let mut runbook = apply.clone();
+    runbook["runbook"] = json!({ "type": "string", "description": "the runbook's name" });
+    runbook["inputs"] = json!({
+        "type": "object",
+        "description": "its inputs, name → value (string, number, bool, list of strings)"
+    });
     vec![
         tool(
             "whoami",
@@ -96,6 +102,12 @@ fn tools() -> Vec<Value> {
             "Apply hosts' desired state (changes hosts). Allowed only by this principal's policies: with apply.request it waits for a person's approval.",
             apply,
             &["reason"],
+        ),
+        tool(
+            "run_runbook",
+            "Run a runbook on hosts (changes hosts, an Apply). Needs runbook.run besides the Apply rights; with apply.request it waits for a person's approval.",
+            runbook,
+            &["reason", "runbook"],
         ),
     ]
 }
@@ -229,7 +241,7 @@ async fn call(client: &mut Client, name: &str, arguments: &Value) -> anyhow::Res
                     .join("\n"),
             )
         }
-        "run_assess" | "run_apply" => {
+        "run_assess" | "run_apply" | "run_runbook" => {
             let selector = host_selector(
                 &strings(arguments, "hosts"),
                 &strings(arguments, "assignments"),
@@ -241,7 +253,18 @@ async fn call(client: &mut Client, name: &str, arguments: &Value) -> anyhow::Res
             {
                 anyhow::bail!("say which hosts: assignments, hosts or selector");
             }
-            let apply = name == "run_apply";
+            let apply = name != "run_assess";
+            let runbook = string(arguments, "runbook").map(|name| api::RunbookRun {
+                name,
+                inputs_json: arguments
+                    .get("inputs")
+                    .filter(|inputs| !inputs.is_null())
+                    .map(Value::to_string)
+                    .unwrap_or_default(),
+            });
+            if name == "run_runbook" && runbook.is_none() {
+                anyhow::bail!("say which runbook");
+            }
             let request = api::RunNowRequest {
                 command_id: command_id("mcp"),
                 selector: Some(selector),
@@ -256,6 +279,7 @@ async fn call(client: &mut Client, name: &str, arguments: &Value) -> anyhow::Res
                 reason: string(arguments, "reason").unwrap_or_default(),
                 confirm_paused: false,
                 waves: None,
+                runbook,
             };
             let accepted = start_run(client, request, false).await?;
             json!({
@@ -354,7 +378,7 @@ mod tests {
     #[test]
     fn every_tool_has_an_object_schema() {
         let tools = tools();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         for tool in &tools {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));

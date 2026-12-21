@@ -39,6 +39,7 @@ pub async fn handle(
         if let Some(plan) = &run.waves
             && run.mode == Mode::Apply
             && run.ad_hoc.is_none()
+            && run.runbook.is_none()
         {
             return match crate::rollouts::start_run(
                 state, dispatcher, rollouts, &command, run, plan,
@@ -63,11 +64,16 @@ pub async fn handle(
         .await
         {
             Ok(published) => {
-                info!(published, ad_hoc = run.ad_hoc.is_some(), "run expanded");
+                info!(
+                    published,
+                    ad_hoc = run.ad_hoc.is_some(),
+                    runbook = run.runbook.as_ref().map(|call| call.name.as_str()),
+                    "run expanded"
+                );
                 Handled::Ack
             }
             Err(RunError::Refused(reason)) => {
-                warn!(reason, "ad hoc run refused");
+                warn!(reason, "run refused");
                 Handled::Ack
             }
             Err(RunError::Broker(e)) => {
@@ -112,9 +118,20 @@ pub async fn expand_run(
             Some(Ok(state)) => Some(state),
             None => None,
         };
-        let body = match &ad_hoc {
-            Some(ad_hoc) => Body::AdHoc(ad_hoc),
-            None => Body::Assignments {
+        // D63, D64: the runbooks named, found by name whatever their source
+        let runbooks = match (&run.runbook, &ad_hoc) {
+            (Some(call), _) => assignments
+                .runbooks()
+                .get(&call.name)
+                .map(|r| vec![r.clone()]),
+            (None, Some(state)) => assignments.runbooks().for_state(state),
+            (None, None) => Ok(Vec::new()),
+        }
+        .map_err(RunError::Refused)?;
+        let body = match (&run.runbook, &ad_hoc) {
+            (Some(call), _) => Body::Runbook(call, &runbooks),
+            (None, Some(ad_hoc)) => Body::AdHoc(ad_hoc, &runbooks),
+            (None, None) => Body::Assignments {
                 assignments: &assignments,
                 scope: (!scope.is_empty()).then_some(&scope),
             },
@@ -151,6 +168,7 @@ pub async fn expand_run(
             progress: &|| {},
             pauses: state.pauses_for(run.mode, run.ignore_pause),
             ignore_pause: run.ignore_pause,
+            remediations: state.remediations(),
         };
         dispatcher
             .dispatch(&targets, &plan)

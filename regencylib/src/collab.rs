@@ -255,14 +255,20 @@ pub enum EventKind {
     RolloutWaiting,
     /// D59: every wave of a rollout ran.
     RolloutCompleted,
-    /// D46: a job completed with failed actions (errors not ignored).
-    ActionFailed,
+    /// D63: an Apply remediated a host.
+    HostRemediated,
+    /// D63: an attribute was left non-compliant: its remediation limit was
+    /// reached.
+    RemediationLimitReached,
+    /// D63: an attribute was left non-compliant: its runbook runs `From:
+    /// Runner` and no runner took part.
+    MisconfiguredRemediation,
     /// D39: a test message asked by an admin (never subscribed to).
     Test,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 13] = [
+    pub const ALL: [EventKind; 15] = [
         EventKind::JobFailed,
         EventKind::HostNonCompliant,
         EventKind::HostFailed,
@@ -275,7 +281,9 @@ impl EventKind {
         EventKind::RolloutStopped,
         EventKind::RolloutWaiting,
         EventKind::RolloutCompleted,
-        EventKind::ActionFailed,
+        EventKind::HostRemediated,
+        EventKind::RemediationLimitReached,
+        EventKind::MisconfiguredRemediation,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -292,7 +300,9 @@ impl EventKind {
             EventKind::RolloutStopped => "rollout_stopped",
             EventKind::RolloutWaiting => "rollout_waiting",
             EventKind::RolloutCompleted => "rollout_completed",
-            EventKind::ActionFailed => "action_failed",
+            EventKind::HostRemediated => "host_remediated",
+            EventKind::RemediationLimitReached => "remediation_limit_reached",
+            EventKind::MisconfiguredRemediation => "misconfigured_remediation",
             EventKind::Test => "test",
         }
     }
@@ -316,7 +326,9 @@ impl EventKind {
             EventKind::RolloutStopped => "Rollout stopped",
             EventKind::RolloutWaiting => "Rollout waiting for Continue",
             EventKind::RolloutCompleted => "Rollout completed",
-            EventKind::ActionFailed => "Actions failed",
+            EventKind::HostRemediated => "Host remediated",
+            EventKind::RemediationLimitReached => "Remediation limit reached",
+            EventKind::MisconfiguredRemediation => "Runbook needs a runner",
             EventKind::Test => "Test message",
         }
     }
@@ -329,7 +341,8 @@ impl EventKind {
             | EventKind::HostOffline
             | EventKind::RolloutStopped => "error",
             EventKind::HostNonCompliant
-            | EventKind::ActionFailed
+            | EventKind::RemediationLimitReached
+            | EventKind::MisconfiguredRemediation
             | EventKind::CertPending
             | EventKind::PauseExpired
             | EventKind::RolloutWaiting => "warning",
@@ -337,6 +350,7 @@ impl EventKind {
             | EventKind::ApprovalRequested
             | EventKind::HostPaused
             | EventKind::RolloutCompleted
+            | EventKind::HostRemediated
             | EventKind::Test => "info",
         }
     }
@@ -570,7 +584,12 @@ impl ApprovalDoc {
 pub fn is_activity(action: &str, target: &str) -> bool {
     matches!(
         action,
-        "run" | "cancel" | "source.refresh" | "host.delete" | "host.approve_cert"
+        "run"
+            | "cancel"
+            | "source.refresh"
+            | "host.delete"
+            | "host.approve_cert"
+            | "host.reset_remediations"
     ) || ["schedule.", "catalog.", "comment.", "approval."]
         .iter()
         .any(|prefix| action.starts_with(prefix))
@@ -643,6 +662,7 @@ mod tests {
                 ignore_pause: false,
                 waves: None,
                 author_groups: Vec::new(),
+                runbook: None,
             },
             summary: String::new(),
             hosts: Vec::new(),

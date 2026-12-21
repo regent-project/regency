@@ -11,6 +11,7 @@ use chrono::{DateTime, Datelike, Months, Utc};
 use regent_sdk::engine::ansible::AnsibleLayer;
 use regent_sdk::engine::{EngineInfo, EngineKind};
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
+use regent_sdk::runbook::{RemediationHistory, Runbook};
 use regent_sdk::secrets::SecretReference;
 use regent_sdk::state::DesiredState;
 use regent_sdk::state::compliance::ManagedHostStatus;
@@ -166,6 +167,9 @@ pub struct JobDoc {
     /// D34: a raw command's host refused the pseudo-terminal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_refused: bool,
+    /// D64: a runbook run on its own: the runbook (never a host's state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
 }
 
 impl JobDoc {
@@ -184,6 +188,7 @@ impl JobDoc {
             details: BTreeMap::new(),
             repl: event.repl.clone(),
             terminal_refused: false,
+            runbook: event.runbook.clone(),
         };
         if let Some(details) = &event.details {
             doc.details.insert(event.state, details.clone());
@@ -223,6 +228,7 @@ impl JobDoc {
             details: BTreeMap::new(),
             repl: None,
             terminal_refused: false,
+            runbook: None,
         }
     }
 
@@ -250,6 +256,7 @@ impl JobDoc {
             details: BTreeMap::new(),
             repl: doc.repl.clone(),
             terminal_refused: doc.raw.as_ref().is_some_and(|raw| raw.terminal_refused),
+            runbook: doc.runbook.clone(),
         }
     }
 
@@ -312,6 +319,7 @@ impl JobDoc {
             details,
             repl: self.repl.clone().or_else(|| other.repl.clone()),
             terminal_refused: self.terminal_refused || other.terminal_refused,
+            runbook: self.runbook.clone().or_else(|| other.runbook.clone()),
         }
     }
 }
@@ -373,10 +381,50 @@ pub struct HostState {
     pub items: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// D46: actions that ran and failed, their errors not ignored: the run
-    /// "completed with failed actions" (compliance unchanged).
+    /// D63: what an Apply left aside, and a runbook task's runbook.
+    #[serde(default, skip_serializing_if = "StateNotes::is_empty")]
+    pub notes: StateNotes,
+}
+
+/// D63: per-attribute outcomes of an Apply worth showing next to its state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateNotes {
+    /// Attributes not remediated: their remediation limit was reached.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failed_actions: Vec<String>,
+    pub limit_reached: Vec<String>,
+    /// Attributes not remediated: their runbook runs `From: Runner` and no
+    /// runner took part (a regops pass).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<String>,
+    /// Attributes remediated by a runbook.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbooks: Vec<String>,
+    /// A runbook task (D64): its runbook's one-line summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
+}
+
+impl StateNotes {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn of_status(status: &ManagedHostStatus) -> Self {
+        let mut notes = Self::default();
+        for report in status.attributes() {
+            if report.remediation_limit_reached.is_some() {
+                notes.limit_reached.push(report.name.clone());
+            }
+            if report.refused.is_some() {
+                notes.refused.push(report.name.clone());
+            }
+            if report.runbook.is_some() {
+                notes.runbooks.push(report.name.clone());
+            }
+        }
+        notes.runbook = status.runbook().map(|report| report.summary());
+        notes
+    }
 }
 
 impl HostState {
@@ -385,7 +433,7 @@ impl HostState {
             compliance: "unknown".to_string(),
             items: Vec::new(),
             error: None,
-            failed_actions: Vec::new(),
+            notes: StateNotes::default(),
         }
     }
 
@@ -395,7 +443,7 @@ impl HostState {
                 compliance: "error".to_string(),
                 items: Vec::new(),
                 error: Some(error.to_string()),
-                failed_actions: Vec::new(),
+                notes: StateNotes::default(),
             },
             Ok(status) => {
                 let compliance = if status.is_cancelled() {
@@ -441,11 +489,7 @@ impl HostState {
                     compliance: compliance.to_string(),
                     items,
                     error: None,
-                    failed_actions: status
-                        .failed_actions()
-                        .into_iter()
-                        .map(|action| action.name.clone())
-                        .collect(),
+                    notes: StateNotes::of_status(status),
                 }
             }
         }
@@ -491,6 +535,13 @@ pub struct ReportDoc {
     /// D34: a raw REPL command's end (its output: attachment `output.bin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<RawSummary>,
+    /// D64: a runbook run on its own: the runbook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
+    /// D63: the remediation failure counts an Apply returned (the next
+    /// Apply's input, kept on the host doc per assignment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_history: Option<RemediationHistory>,
 }
 
 /// Attachment holding a raw REPL command's output bytes, as received (D34).
@@ -556,7 +607,7 @@ impl HostState {
             compliance: compliance.to_string(),
             items: Vec::new(),
             error,
-            failed_actions: Vec::new(),
+            notes: StateNotes::default(),
         }
     }
 }
@@ -585,6 +636,8 @@ impl ReportDoc {
             run_log: None,
             engine: None,
             repl: Some(raw.repl.clone()),
+            runbook: None,
+            remediation_history: None,
             raw: Some(RawSummary {
                 exit_status: match &result.outcome {
                     Ok(regent_sdk::RawExit::Status(status)) => Some(*status),
@@ -632,6 +685,11 @@ impl ReportDoc {
             engine: result.engine().cloned(),
             repl: None,
             raw: None,
+            runbook: None,
+            remediation_history: result
+                .host_status()
+                .and_then(|status| status.remediation_history())
+                .cloned(),
         }
     }
 }
@@ -708,6 +766,36 @@ pub struct HostDoc {
     /// D51: what the host's agent channel accepts, as of its last opening.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<AgentChannel>,
+    /// D63: remediation failure counts per assignment ([`WHOLE_STATE`] for
+    /// a regops pass of its own repository), from the latest Apply or a
+    /// manual reset. Kept through retention (a state, not history).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remediations: BTreeMap<String, Remediations>,
+}
+
+/// D63: the remediation failure counts of one assignment on one host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Remediations {
+    pub history: RemediationHistory,
+    /// Start of the Apply that returned them, or time of the reset: Applies
+    /// never overlap on a host (exclusive lock, D4), so the latest start
+    /// wins, and a reset wins over an Apply that started before it.
+    pub started_at: DateTime<Utc>,
+    /// Who reset them (`host.reset_remediations`); `None` from an Apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_by: Option<String>,
+}
+
+impl Remediations {
+    /// The newer of two (commutative, idempotent).
+    fn newest(a: &Self, b: &Self) -> Self {
+        let key = |r: &Self| (r.started_at, serde_json::to_string(r).ok());
+        if key(b) > key(a) {
+            b.clone()
+        } else {
+            a.clone()
+        }
+    }
 }
 
 /// D51: an agent-based host's channel, announced by the agent gateway when
@@ -884,6 +972,7 @@ impl HostDoc {
             agent: None,
             assignments: BTreeMap::new(),
             channel: None,
+            remediations: BTreeMap::new(),
         }
     }
 
@@ -921,6 +1010,20 @@ impl HostDoc {
                     mode: doc.mode,
                     report: report.clone(),
                     cleared: false,
+                },
+            );
+        }
+        // D63: the next Apply's counts; ad hoc runs do not count
+        if let Some(history) = &doc.remediation_history
+            && doc.mode == Mode::Apply
+            && !doc.ad_hoc
+        {
+            host.remediations.insert(
+                doc.assignment.clone().unwrap_or_default(),
+                Remediations {
+                    history: history.clone(),
+                    started_at: doc.started_at,
+                    reset_by: None,
                 },
             );
         }
@@ -1010,6 +1113,16 @@ impl HostDoc {
                 merged
             },
             channel: AgentChannel::newest(&self.channel, &other.channel),
+            remediations: {
+                let mut merged = self.remediations.clone();
+                for (assignment, counts) in &other.remediations {
+                    merged
+                        .entry(assignment.clone())
+                        .and_modify(|current| *current = Remediations::newest(current, counts))
+                        .or_insert_with(|| counts.clone());
+                }
+                merged
+            },
         }
     }
 
@@ -1679,6 +1792,49 @@ impl CredentialDef {
     }
 }
 
+/// D63/D64: `runbook:{source_id}:{name}`, actions run on a host (an
+/// attribute's remediation, or an ad hoc run). Names are unique fleet-wide
+/// ([`crate::runbooks`]); scripts are stored inline (sourcesync reads a
+/// script's `File`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunbookDef {
+    pub source_id: String,
+    pub runbook: Runbook,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+impl RunbookDef {
+    pub fn name(&self) -> &str {
+        &self.runbook.name
+    }
+
+    /// `{source_id}/{name}`.
+    pub fn reference(&self) -> String {
+        format!("{}/{}", self.source_id, self.runbook.name)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let name = &self.runbook.name;
+        if name.is_empty() || name.contains(['/', ':']) {
+            return Err("runbook name must be non-empty, without '/' or ':'".to_string());
+        }
+        self.runbook.check().map_err(|e| e.to_string())?;
+        let form = serde_json::to_value(&self.runbook).unwrap_or_default();
+        let unloaded = form["Actions"].as_array().is_some_and(|actions| {
+            actions
+                .iter()
+                .any(|action| action["Detail"]["Script"].get("File").is_some())
+        });
+        if unloaded {
+            return Err(format!(
+                "runbook {name}: a script's File must be loaded into Inline"
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn credential_doc_id(reference: &str) -> Option<String> {
     split_ref(reference).map(|(source, name)| format!("credential:{source}:{name}"))
 }
@@ -1853,7 +2009,7 @@ impl<'de> Deserialize<'de> for CatalogState {
                     "Embedded" => CatalogState::Embedded(map.next_value()?),
                     "Ansible" => CatalogState::Ansible(map.next_value()?),
                     "Attributes" => CatalogState::Embedded(DesiredState {
-                        steps: map.next_value()?,
+                        attributes: map.next_value()?,
                     }),
                     other => return Err(de::Error::unknown_variant(other, VARIANTS)),
                 };
@@ -2028,6 +2184,8 @@ pub enum CatalogBody {
     CollectorStatus(CollectorStatus),
     /// D61: a named secret reference hosts log in with.
     Credential(CredentialDef),
+    /// D63/D64: a runbook.
+    Runbook(RunbookDef),
 }
 
 /// D58: `labels:{source_id}:{host_id}`, written by recorder from
@@ -2143,6 +2301,7 @@ impl CatalogItem {
             }
             CatalogBody::CollectorStatus(d) => name_ok("source id", &d.source_id),
             CatalogBody::Credential(d) => d.validate(),
+            CatalogBody::Runbook(d) => d.validate(),
             CatalogBody::Hostdef(d) => {
                 name_ok("host id", &d.host_id)?;
                 if let Some(credential) = &d.credential
@@ -2178,6 +2337,7 @@ impl CatalogItem {
             CatalogBody::Labels(d) => &d.source_id,
             CatalogBody::CollectorStatus(d) => &d.source_id,
             CatalogBody::Credential(d) => &d.source_id,
+            CatalogBody::Runbook(d) => &d.source_id,
         }
     }
 
@@ -2192,6 +2352,7 @@ impl CatalogItem {
             CatalogBody::Labels(d) => collected_labels_doc_id(&d.source_id, &d.host_id),
             CatalogBody::CollectorStatus(d) => collector_status_doc_id(&d.source_id),
             CatalogBody::Credential(d) => format!("credential:{}:{}", d.source_id, d.name),
+            CatalogBody::Runbook(d) => format!("runbook:{}:{}", d.source_id, d.runbook.name),
         }
     }
 }
@@ -3125,7 +3286,7 @@ mod tests {
                 compliance: compliance.to_string(),
                 items: vec![],
                 error: None,
-                failed_actions: Vec::new(),
+                notes: StateNotes::default(),
             };
             doc.state_at = Some(at(t));
             doc.last_assess = Some(ReportRef {
@@ -3295,7 +3456,7 @@ mod d30_tests {
                     compliance: compliance.into(),
                     items: Vec::new(),
                     error: None,
-                    failed_actions: Vec::new(),
+                    notes: StateNotes::default(),
                 },
                 at,
                 revision: Some(format!("{assignment}@{t}")),

@@ -271,6 +271,48 @@ fn git_owned(
     Ok(())
 }
 
+/// D63: forget remediation failure counts (all, one assignment's, or one
+/// attribute's), as of `reset.at`: an Apply started after it still wins.
+async fn reset_remediations(
+    couch: &Couch,
+    issuer: &str,
+    reset: &regencylib::messages::ResetRemediations,
+) -> Result<(), CommandError> {
+    let id = host_doc_id(&reset.host_id);
+    let Some(stored) = couch.get::<HostDoc>(DB_STATE, &id).await? else {
+        info!(host_id = %reset.host_id, "no remediation count to reset: unknown host");
+        return Ok(());
+    };
+    let mut doc = HostDoc::empty(&reset.host_id, reset.at);
+    for (assignment, counts) in stored.doc.remediations {
+        if reset
+            .assignment
+            .as_ref()
+            .is_some_and(|only| only != &assignment)
+        {
+            continue;
+        }
+        let mut history = counts.history;
+        match &reset.attribute {
+            Some(attribute) => history.reset(attribute),
+            None => history = Default::default(),
+        }
+        doc.remediations.insert(
+            assignment,
+            regencylib::model::Remediations {
+                history,
+                started_at: reset.at,
+                reset_by: Some(issuer.to_string()),
+            },
+        );
+    }
+    couch
+        .merge_upsert(DB_STATE, &id, &doc, HostDoc::merge)
+        .await?;
+    info!(host_id = %reset.host_id, target = %reset.target(), "remediation counts reset");
+    Ok(())
+}
+
 pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError> {
     let issuer = command.issued_by.as_str();
     match &command.body {
@@ -355,6 +397,9 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             if put_if_changed(couch, DB_ORDERS, &pause_doc_id(&pause.host_id), pause).await? {
                 info!(host_id = %pause.host_id, until = ?pause.until, "host paused");
             }
+        }
+        CommandBody::HostResetRemediations(reset) => {
+            reset_remediations(couch, issuer, reset).await?
         }
         CommandBody::HostResume { host_id } => {
             if delete_doc(couch, DB_ORDERS, &pause_doc_id(host_id)).await? {

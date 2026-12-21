@@ -34,12 +34,16 @@ fn live_task(host: &str, key: &str) -> TaskEnvelope {
         "localhost",
         Some(Connection::Localhost(TargetUser::current_user())),
     );
-    let state = DesiredState::from_raw_yaml(
-        "Attributes:\n  - Name: hello\n    Always: true\n    Action: !Command\n      Cmd: \"echo 'hello from regency'\"\n",
+    let runbook = regent_sdk::Runbook::from_yaml(
+        "Name: hello\nFrom: Host\nActions:\n  - Detail: !Command { Cmd: \"echo 'hello from regency'\" }\n",
     )
     .unwrap();
-    // Apply: an Assess does not run an action
-    let task = RegentTask::from(builder, state, Mode::Apply).with_idempotency_key(key);
+    let task = RegentTask::runbook(
+        builder,
+        regent_sdk::RunbookCall::new("hello"),
+        vec![runbook],
+    )
+    .with_idempotency_key(key);
     TaskEnvelope::new(task, chrono::Utc::now(), "c-test")
 }
 
@@ -426,18 +430,19 @@ apply_partitions = {PARTITIONS}
         .await;
 }
 
-/// An Apply that takes about a second (its action sleeps).
+/// An Apply that takes about a second (a runbook that sleeps).
 fn slow_apply(host: &str, key: &str) -> TaskEnvelope {
     let builder = ManagedHostBuilder::new(
         host,
         "localhost",
         Some(Connection::Localhost(TargetUser::current_user())),
     );
-    let state = DesiredState::from_raw_yaml(
-        "Attributes:\n  - Name: nap\n    Always: true\n    Action: !Command\n      Cmd: \"sleep 1\"\n",
+    let runbook = regent_sdk::Runbook::from_yaml(
+        "Name: nap\nFrom: Host\nActions:\n  - Detail: !Command { Cmd: 'sleep 1' }\n",
     )
     .unwrap();
-    let task = RegentTask::from(builder, state, Mode::Apply).with_idempotency_key(key);
+    let task = RegentTask::runbook(builder, regent_sdk::RunbookCall::new("nap"), vec![runbook])
+        .with_idempotency_key(key);
     TaskEnvelope::new(task, chrono::Utc::now(), "c-test")
 }
 

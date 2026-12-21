@@ -1074,7 +1074,7 @@ pub fn SavedViews(
 
 // ---------------------------------------------------------------- notifications
 
-const EVENTS: [(&str, &str); 13] = [
+const EVENTS: [(&str, &str); 15] = [
     ("job_failed", "A job failed"),
     ("host_non_compliant", "A host became non-compliant"),
     ("host_failed", "A host failed (error)"),
@@ -1087,7 +1087,15 @@ const EVENTS: [(&str, &str); 13] = [
     ("rollout_stopped", "A rollout stopped"),
     ("rollout_waiting", "A rollout waits for Continue"),
     ("rollout_completed", "A rollout completed"),
-    ("action_failed", "A job completed with failed actions"),
+    ("host_remediated", "An Apply remediated a host"),
+    (
+        "remediation_limit_reached",
+        "An attribute reached its remediation limit",
+    ),
+    (
+        "misconfigured_remediation",
+        "A runbook needed a runner (regops pass)",
+    ),
 ];
 
 fn split_list(text: &str) -> Vec<String> {

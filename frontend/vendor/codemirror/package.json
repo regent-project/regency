@@ -1,0 +1,18 @@
+{
+  "name": "regency-codemirror",
+  "private": true,
+  "description": "CodeMirror 6 bundle of the regency web client (D64); built by build.sh, output committed",
+  "dependencies": {
+    "codemirror": "6.0.2",
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-python": "6.2.1",
+    "@codemirror/lang-yaml": "6.1.4",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/legacy-modes": "6.5.5",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -29,14 +29,16 @@ fn token_credentials(
     }
 }
 
-/// Folders of a source read by sourcesync (one level, files only).
-const FOLDERS: [&str; 6] = [
+/// Folders of a source read by sourcesync (one level, files only; D64:
+/// `runbooks` recursively, for the scripts runbooks name).
+const FOLDERS: [&str; 7] = [
     "hosts",
     "inventories",
     "desired_states",
     "assignments",
     "schedules",
     "policies",
+    "runbooks",
 ];
 
 /// Fetch `branch` of `url` into `dir` (bare), returning the commit sha and
@@ -122,7 +124,13 @@ pub fn fetch(
             continue;
         };
         if let Ok(dir_tree) = entry.object().map_err(|e| e.to_string())?.try_into_tree() {
-            collect(&repo, &dir_tree, dir_name, false, &mut files)?;
+            collect(
+                &repo,
+                &dir_tree,
+                dir_name,
+                dir_name == "runbooks",
+                &mut files,
+            )?;
         }
     }
     if let Some(inventory) = inventory.map(|i| i.trim_matches('/')) {

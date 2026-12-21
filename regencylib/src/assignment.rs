@@ -19,7 +19,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use regent_sdk::Step;
 use regent_sdk::engine::ansible::{AnsibleLayer, AnsibleSource, AnsibleState};
 use regent_sdk::engine::{EngineKind, EngineState};
 use regent_sdk::state::DesiredState;
@@ -32,6 +31,7 @@ use crate::model::{
     AnsibleDesiredState, AssignmentDef, CatalogBody, CatalogItem, CatalogState, DesiredStateDef,
     SourceDef, SourceKind, Waiver, ambiguity_message,
 };
+use crate::runbooks::Runbooks;
 
 /// One layer of an effective state: a desired state of an assignment's
 /// stack.
@@ -70,7 +70,7 @@ pub struct Warning {
 #[derive(Debug, Clone)]
 pub struct Composition {
     pub state: DesiredState,
-    /// One per step of `state` (attribute or action).
+    /// One per attribute of `state`.
     pub blame: Vec<Blame>,
     pub warnings: Vec<Warning>,
     /// D49: attributes left out by the assignment's `exclude`.
@@ -214,6 +214,8 @@ pub struct Assignments {
     assignments: BTreeMap<String, (AssignmentDef, String)>,
     states: HashMap<String, (DesiredStateDef, String)>,
     sources: HashMap<String, ContentSource>,
+    /// D64: runbooks, by name (unique fleet-wide).
+    runbooks: Runbooks,
 }
 
 impl Assignments {
@@ -247,6 +249,9 @@ impl Assignments {
                         .or_insert_with(empty)
                         .commit = Some(item.revision.clone());
                 }
+                CatalogBody::Runbook(def) => {
+                    this.runbooks.insert(def.clone(), item.revision.clone());
+                }
                 CatalogBody::Hostdef(_)
                 | CatalogBody::Inventory(_)
                 | CatalogBody::Labels(_)
@@ -255,6 +260,11 @@ impl Assignments {
             }
         }
         this
+    }
+
+    /// D64: the catalog's runbooks.
+    pub fn runbooks(&self) -> &Runbooks {
+        &self.runbooks
     }
 
     pub fn get(&self, reference: &str) -> Option<&AssignmentDef> {
@@ -396,14 +406,26 @@ impl Assignments {
             .ok_or_else(|| format!("unknown assignment {reference}"))?;
         let mut fingerprint = vec![format!("{reference}@{revision}")];
         let mut contents = BTreeSet::new();
+        let mut runbooks = BTreeSet::new();
         for state in &def.desired_states {
             let (state_def, state_revision) = self.states.get(state).ok_or_else(|| {
                 format!("assignment {reference} refers to unknown desired state {state}")
             })?;
             fingerprint.push(format!("{state}@{state_revision}"));
-            if let Some(ansible) = state_def.state.as_ansible() {
-                contents.insert(ansible.content_source(&state_def.source_id).to_string());
+            match &state_def.state {
+                CatalogState::Ansible(ansible) => {
+                    contents.insert(ansible.content_source(&state_def.source_id).to_string());
+                }
+                CatalogState::Embedded(embedded) => runbooks.extend(embedded.runbook_names()),
             }
+        }
+        // D64: a runbook's edit changes what the assignment runs
+        for name in runbooks {
+            fingerprint.extend(
+                self.runbooks
+                    .fingerprint(&name)
+                    .map_err(|why| format!("assignment {reference}: {why}"))?,
+            );
         }
         for content in contents {
             let commit = self.content_commit(&content)?;
@@ -716,7 +738,7 @@ fn content(attribute: &Attribute) -> Option<Value> {
 /// Add up the final states of a host's assignments, in order (D29):
 /// identical attributes once, conflicts as errors.
 fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<String>> {
-    let mut steps: Vec<Step> = Vec::new();
+    let mut attributes: Vec<Attribute> = Vec::new();
     let mut blame: Vec<Blame> = Vec::new();
     let mut warnings = Vec::new();
     let mut contents: Vec<Option<Value>> = Vec::new();
@@ -724,21 +746,14 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
     let mut waived = Vec::new();
     for (assignment, composition) in compositions {
         waived.extend(composition.waived);
-        let earlier = steps.len();
-        let mut position = Vec::with_capacity(composition.state.steps.len());
-        for (step, mut why) in composition.state.steps.into_iter().zip(composition.blame) {
-            let attribute = match step {
-                Step::Attribute(attribute) => attribute,
-                action @ Step::Action(_) => {
-                    // D46: actions are never merged nor in conflict
-                    why.assignment = assignment.clone();
-                    position.push(steps.len());
-                    steps.push(action);
-                    blame.push(why);
-                    contents.push(None);
-                    continue;
-                }
-            };
+        let earlier = attributes.len();
+        let mut position = Vec::with_capacity(composition.state.attributes.len());
+        for (attribute, mut why) in composition
+            .state
+            .attributes
+            .into_iter()
+            .zip(composition.blame)
+        {
             let own = content(&attribute);
             if let Some(same) = (0..earlier).find(|&i| own.is_some() && contents[i] == own) {
                 blame[same].also_in.push(assignment.clone());
@@ -747,7 +762,7 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
             }
             let name = attribute.name.as_deref().filter(|n| !n.is_empty());
             let clash = (0..earlier).find_map(|i| {
-                let other = steps[i].as_attribute()?;
+                let other = &attributes[i];
                 let what = if name.is_some() && other.name.as_deref() == name {
                     format!("attribute {}", name.unwrap_or_default())
                 } else {
@@ -776,15 +791,15 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
                     "{what} is set by {} ({}) and differently by {assignment} ({}){diff}",
                     blame[i].assignment,
                     label(other, i),
-                    label(&attribute, steps.len()),
+                    label(&attribute, attributes.len()),
                 ))
             });
             if let Some(clash) = clash {
                 conflicts.push(clash);
             }
             why.assignment = assignment.clone();
-            position.push(steps.len());
-            steps.push(Step::Attribute(attribute));
+            position.push(attributes.len());
+            attributes.push(attribute);
             blame.push(why);
             contents.push(own);
         }
@@ -798,7 +813,7 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
     if !conflicts.is_empty() {
         return Err(conflicts);
     }
-    let state = DesiredState { steps };
+    let state = DesiredState { attributes };
     Ok(Composition {
         state,
         blame,
@@ -809,33 +824,18 @@ fn add_up(compositions: Vec<(String, Composition)>) -> Result<Composition, Vec<S
 
 /// Compose a stack of desired states, base first (last wins).
 pub fn compose(stack: &[(&str, &DesiredState)]) -> Composition {
-    let mut result: Vec<(Step, Blame)> = Vec::new();
+    let mut result: Vec<(Attribute, Blame)> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut warnings = Vec::new();
     for (origin, state) in stack {
-        for step in &state.steps {
-            let attribute = match step {
-                Step::Attribute(attribute) => attribute,
-                // D46: an action keeps its place, never overridden
-                Step::Action(_) => {
-                    result.push((
-                        step.clone(),
-                        Blame {
-                            origin: origin.to_string(),
-                            ..Blame::default()
-                        },
-                    ));
-                    continue;
-                }
-            };
+        for attribute in &state.attributes {
             let named = attribute.name.as_ref().filter(|n| !n.is_empty());
             match named.and_then(|n| by_name.get(n).copied()) {
                 Some(position) => {
                     let (previous, blame) = &result[position];
                     let mut overrides = blame.overrides.clone();
                     overrides.push(blame.origin.clone());
-                    let (before, after) =
-                        (previous.as_attribute().and_then(nature), nature(attribute));
+                    let (before, after) = (nature(previous), nature(attribute));
                     if before != after {
                         warnings.push(Warning {
                             message: format!(
@@ -849,7 +849,7 @@ pub fn compose(stack: &[(&str, &DesiredState)]) -> Composition {
                         });
                     }
                     result[position] = (
-                        Step::Attribute(attribute.clone()),
+                        attribute.clone(),
                         Blame {
                             origin: origin.to_string(),
                             overrides,
@@ -862,7 +862,7 @@ pub fn compose(stack: &[(&str, &DesiredState)]) -> Composition {
                         by_name.insert(name.clone(), result.len());
                     }
                     result.push((
-                        Step::Attribute(attribute.clone()),
+                        attribute.clone(),
                         Blame {
                             origin: origin.to_string(),
                             ..Blame::default()
@@ -872,9 +872,11 @@ pub fn compose(stack: &[(&str, &DesiredState)]) -> Composition {
             }
         }
     }
-    let steps: Vec<Step> = result.iter().map(|(step, _)| step.clone()).collect();
-    warnings.extend(suspected_conflicts(&steps, |i| result[i].1.origin.as_str()));
-    let state = DesiredState { steps };
+    let attributes: Vec<Attribute> = result.iter().map(|(a, _)| a.clone()).collect();
+    warnings.extend(suspected_conflicts(&attributes, |i| {
+        result[i].1.origin.as_str()
+    }));
+    let state = DesiredState { attributes };
     Composition {
         state,
         blame: result.into_iter().map(|(_, blame)| blame).collect(),
@@ -899,11 +901,8 @@ pub fn waive(composition: Composition, assignment: &str, exclude: &[Waiver]) -> 
     let mut kept_blame = Vec::new();
     let mut position = Vec::with_capacity(blame.len());
     let mut found = BTreeSet::new();
-    for (step, why) in state.steps.into_iter().zip(blame) {
-        let name = step
-            .as_attribute()
-            .and_then(|a| a.name.as_deref())
-            .unwrap_or_default();
+    for (attribute, why) in state.attributes.into_iter().zip(blame) {
+        let name = attribute.name.as_deref().unwrap_or_default();
         match exclude.iter().find(|w| !name.is_empty() && w.rule == name) {
             Some(waiver) => {
                 found.insert(waiver.rule.clone());
@@ -916,8 +915,8 @@ pub fn waive(composition: Composition, assignment: &str, exclude: &[Waiver]) -> 
                 position.push(None);
             }
             None => {
-                position.push(Some(kept.steps.len()));
-                kept.steps.push(step);
+                position.push(Some(kept.attributes.len()));
+                kept.attributes.push(attribute);
                 kept_blame.push(why);
             }
         }
@@ -979,9 +978,7 @@ fn target(nature: &str, detail: &Value) -> Option<String> {
         "Hostname" => Some(String::new()),
         "LineInFile" => Some(format!("{} in {}", field("Line")?, field("FilePath")?)),
         "Template" => field("Destination"),
-        // a restart or reload goes with a running state: not the same thing
-        "Service" if detail.get("Action").is_some() => Some(format!("{} (action)", field("Name")?)),
-        "Debug" | "Ping" | "Command" => None,
+        "Debug" | "Ping" | "HttpCheck" | "TcpCheck" | "CommandCheck" | "ProbeCheck" => None,
         _ => ["Name", "Package", "FilePath", "Destination", "Path"]
             .into_iter()
             .find_map(field),
@@ -1035,32 +1032,32 @@ fn label(attribute: &Attribute, position: usize) -> String {
 }
 
 /// Attributes of one final state that likely contradict each other.
-fn suspected_conflicts<'a>(steps: &[Step], origin: impl Fn(usize) -> &'a str) -> Vec<Warning> {
-    let forms: Vec<Option<(String, Value, String)>> = steps
+fn suspected_conflicts<'a>(
+    attributes: &[Attribute],
+    origin: impl Fn(usize) -> &'a str,
+) -> Vec<Warning> {
+    let forms: Vec<Option<(String, Value, String)>> = attributes
         .iter()
-        .map(|step| {
-            let json = serde_json::to_value(step.as_attribute()?).ok()?;
+        .map(|attribute| {
+            let json = serde_json::to_value(attribute).ok()?;
             let (nature, detail) = json.get("Detail")?.as_object()?.iter().next()?;
             let target = target(nature, detail)?;
             Some((nature.clone(), detail.clone(), target))
         })
         .collect();
     let mut warnings = Vec::new();
-    for i in 0..steps.len() {
+    for i in 0..attributes.len() {
         let Some((nature, detail, target)) = &forms[i] else {
             continue;
         };
-        for j in i + 1..steps.len() {
+        for j in i + 1..attributes.len() {
             let Some((other_nature, other_detail, other_target)) = &forms[j] else {
                 continue;
             };
             if nature != other_nature || target != other_target {
                 continue;
             }
-            let (Some(a), Some(b)) = (steps[i].as_attribute(), steps[j].as_attribute()) else {
-                continue;
-            };
-            let (a, b) = (label(a, i), label(b, j));
+            let (a, b) = (label(&attributes[i], i), label(&attributes[j], j));
             let what = if target.is_empty() {
                 nature.clone()
             } else {
@@ -1170,16 +1167,9 @@ pub fn drift(final_state: &DesiredState, applied: &Value) -> Option<String> {
         .attributes()
         .filter_map(|a| serde_json::to_value(a).ok())
         .collect();
-    // D46: actions are no state, never a drift
     let got: Vec<Value> = applied["Attributes"]
         .as_array()
-        .map(|steps| {
-            steps
-                .iter()
-                .filter(|step| step.get("Action").is_none())
-                .cloned()
-                .collect()
-        })
+        .cloned()
         .unwrap_or_default();
     let name = |v: &Value| {
         v["Name"]
@@ -1364,7 +1354,7 @@ mod tests {
             .collect();
         assert_eq!(waived, [("motd", "s/base"), ("typo", "")]);
         let (final_state, _) = assignments.final_state("s/base").unwrap();
-        assert_eq!(embedded_state(&final_state).steps.len(), 1);
+        assert_eq!(embedded_state(&final_state).attributes.len(), 1);
         let mut bad = match &items[0].body {
             CatalogBody::Assignment(def) => def.clone(),
             _ => unreachable!(),

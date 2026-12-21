@@ -27,6 +27,7 @@ pub const SECTIONS: &[(&str, &[NavEntry])] = &[
             entry("/hosts", "server", "Hosts"),
             entry("/states", "clipboard", "States"),
             entry("/assignments", "layers", "Assignments"),
+            entry("/runbooks", "runbook", "Runbooks"),
         ],
     ),
     (
@@ -275,7 +276,14 @@ mod tests {
         let hrefs: Vec<_> = arranged(menu, &order).iter().map(|e| e.href).collect();
         assert_eq!(
             hrefs,
-            ["/hosts", "/", "/attention", "/states", "/assignments"]
+            [
+                "/hosts",
+                "/",
+                "/attention",
+                "/states",
+                "/assignments",
+                "/runbooks"
+            ]
         );
     }
 
@@ -288,7 +296,14 @@ mod tests {
         let menu_order: Vec<_> = arranged(menu, &order).iter().map(|e| e.href).collect();
         assert_eq!(
             menu_order,
-            ["/", "/hosts", "/attention", "/states", "/assignments"]
+            [
+                "/",
+                "/hosts",
+                "/attention",
+                "/states",
+                "/assignments",
+                "/runbooks"
+            ]
         );
         assert_eq!(moved(&order, menu, "/", -1), order);
     }

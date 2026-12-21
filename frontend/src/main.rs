@@ -6,6 +6,7 @@ mod builder;
 mod canvas;
 mod catalog;
 mod client;
+mod code;
 mod columns;
 mod config;
 mod credentials;
@@ -40,6 +41,7 @@ mod pause;
 mod prefs;
 mod providers;
 mod repl;
+mod runbooks;
 mod runs;
 mod secrets;
 mod sidebar;
@@ -363,6 +365,7 @@ fn App() -> impl IntoView {
                         // D29: inventories are gone, assignments select their hosts
                         <Route path=path!("/inventories") view=catalog::AssignmentsConfig />
                         <Route path=path!("/states") view=catalog::DesiredStatesConfig />
+                        <Route path=path!("/runbooks") view=runbooks::RunbooksPage />
                         <Route path=path!("/assignments") view=catalog::AssignmentsConfig />
                         <Route path=path!("/jobs") view=pages::Jobs />
                         <Route path=path!("/activity") view=team::ActivityPage />

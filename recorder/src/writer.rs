@@ -133,6 +133,15 @@ impl Writer {
         fresh.ad_hoc = decoded.ad_hoc;
         fresh.assignment = decoded.assignment.clone();
         fresh.repl = decoded.repl.clone();
+        // D64: from the task header, else (a header another gateway replica
+        // held) from the runbook task's status
+        fresh.runbook = decoded.runbook.clone().or_else(|| {
+            decoded
+                .result
+                .host_status()
+                .and_then(|status| status.runbook())
+                .map(|report| report.runbook.clone())
+        });
         let mut attachments: Vec<(&str, &str, &[u8])> = vec![(
             OUTCOME_ATTACHMENT,
             "application/x-protobuf",

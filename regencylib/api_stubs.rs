@@ -76,6 +76,7 @@ pub fn stubs() {
         .method(method("delete_host", "DeleteHost", "DeleteHostRequest", "Accepted", false))
         .method(method("pause_host", "PauseHost", "PauseHostRequest", "Accepted", false))
         .method(method("resume_host", "ResumeHost", "ResumeHostRequest", "Accepted", false))
+        .method(method("reset_remediations", "ResetRemediations", "ResetRemediationsRequest", "Accepted", false))
         .method(method("approve_certificate", "ApproveCertificate", "ApproveCertificateRequest", "Accepted", false))
         .method(method("upsert_catalog_item", "UpsertCatalogItem", "UpsertCatalogItemRequest", "Accepted", false))
         .method(method("delete_catalog_item", "DeleteCatalogItem", "DeleteCatalogItemRequest", "Accepted", false))

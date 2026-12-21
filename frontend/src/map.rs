@@ -2881,6 +2881,7 @@ pub fn Map() -> impl IntoView {
                 confirm_paused: false,
                 reason: String::new(),
                 waves: plan,
+                runbook: None,
             };
             let kept_id = request.command_id.clone();
             let result = match crate::team::run_now(session, request).await {
@@ -4054,7 +4055,7 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
             <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
             {crate::pages::label_lines(&host.labels)}
         </dl>
-        {crate::pages::failed_actions_mark(&host.failed_actions)}
+        {crate::pages::notes_mark(host.notes.as_ref())}
         {(!host.error.is_empty()).then(|| view! { <p class="error">{host.error.clone()}</p> })}
     }
 }

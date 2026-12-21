@@ -101,6 +101,8 @@ service Regency {
   // D45: pause / resume Apply on a host (Cedar action host.pause)
   rpc PauseHost(PauseHostRequest) returns (Accepted);
   rpc ResumeHost(ResumeHostRequest) returns (Accepted);
+  // D63: forget remediation failure counts (needs apply.unattended)
+  rpc ResetRemediations(ResetRemediationsRequest) returns (Accepted);
   rpc ApproveCertificate(ApproveCertificateRequest) returns (Accepted);
   rpc UpsertCatalogItem(UpsertCatalogItemRequest) returns (Accepted);
   rpc DeleteCatalogItem(DeleteCatalogItemRequest) returns (Accepted);
@@ -526,10 +528,34 @@ message HostSummary {
   repeated string incompatible_assignments = 33;
   // D45: Apply paused on the host (unset = not paused).
   HostPauseInfo pause = 34;
-  repeated string failed_actions = 35;  // D46: of its latest report
+  reserved 35;
+  reserved "failed_actions";  // D46's actions are gone (D63)
   // D51: what its agent accepts over its channel ("tasks", "tasks, raw");
   // empty = no channel announced.
   string agent_channel = 36;
+  StateNotes notes = 37;  // D63: of its latest report
+  // D63: attributes whose remediation failed on the last Applies (the
+  // remediation limit counts them), per assignment
+  repeated RemediationCount remediations = 38;
+}
+
+message RemediationCount {
+  string assignment = 1;  // empty: reports of the whole state
+  string attribute = 2;
+  uint32 failures = 3;
+  int64 since = 4;        // Unix ms: first failure of the series
+}
+
+// D63: what an Apply left aside, and a runbook task's runbook.
+message StateNotes {
+  // Attributes not remediated: their remediation limit was reached.
+  repeated string limit_reached = 1;
+  // Attributes not remediated: `From: Runner` runbook, no runner took part.
+  repeated string refused = 2;
+  // Attributes remediated by a runbook.
+  repeated string runbooks = 3;
+  // A runbook task (D64): its runbook's one-line summary.
+  string runbook = 4;
 }
 
 // D45: why and until when Apply is paused on a host.
@@ -559,7 +585,9 @@ message AssignmentStatus {
   string job_id = 6;        // job of that report
   string job_month = 7;
   string error = 8;
-  repeated string failed_actions = 9;  // D46, as JobSummary's
+  reserved 9;
+  reserved "failed_actions";  // D63
+  StateNotes notes = 10;
 }
 
 message WatchHostsRequest {
@@ -591,9 +619,10 @@ message JobSummary {
   // D34: a raw command's host refused the pseudo-terminal: it ran without
   // one (as `ssh -t` does); only known over SSH
   bool terminal_refused = 13;
-  // D46: actions that ran and failed (errors not ignored): "completed with
-  // failed actions", compliance unchanged
-  repeated string failed_actions = 14;
+  reserved 14;
+  reserved "failed_actions";  // D63
+  StateNotes notes = 15;
+  string runbook = 16;  // D64: a runbook run on its own: its runbook
 }
 
 message WatchJobsRequest {
@@ -641,7 +670,9 @@ message ReportSummary {
   bool ad_hoc = 10;         // D23: history only, never the host's state
   string state_revision = 11; // effective state revision checked (D23)
   RunLogInfo run_log = 12;    // D24: absent when no log was kept
-  repeated string failed_actions = 13;  // D46, as JobSummary's
+  reserved 13;
+  reserved "failed_actions";  // D63
+  StateNotes notes = 14;
 }
 
 // ------------------------------------------------------------ live (D24)
@@ -653,28 +684,36 @@ message LiveEntry {
   Mode mode = 3;
   uint64 seq = 4;              // order within the run (from 1)
   int64 at = 5;                // Unix ms
-  // attribute_started, attribute_assessed, remediation_started,
-  // remediation_finished, command_started, output, command_finished,
-  // step_started, step_finished (D33), action_started, action_finished
-  // (D46), cancelled, dropped, raw_output (D34), unknown (from a newer
-  // regent-sdk)
+  // attribute_started, attribute_assessed, attribute_rechecked (D63),
+  // remediation_started, remediation_finished, remediation_limit_reached
+  // (D63), command_started, output, command_finished, step_started,
+  // step_finished (D33), runbook_started, runbook_action_started,
+  // runbook_action_finished, runbook_finished (D63), cancelled, dropped,
+  // raw_output (D34), unknown (from a newer regent-sdk)
   string kind = 6;
   int64 attribute_index = 7;   // attribute (or step, D33) being handled; -1 if none
   string attribute = 8;        // its name (a step's: `role : task`)
   uint64 exec_id = 9;          // command, on command_* and output
-  // command_started: the command; output: the line; attribute_assessed: the
-  // details or error; remediation_*: the remediation / report (SDK JSON);
-  // step_finished: {"change": Remediation, "outcome": ...} (SDK JSON), if any
-  // action_started: the operation (SDK JSON); action_finished: its outcome
-  // (SDK JSON), `verdict` = ran, ran_failed, would_run, not_triggered…
+  // command_started: the command; output: the line; attribute_assessed /
+  // attribute_rechecked: the details or error; remediation_*: the
+  // remediation / report (SDK JSON); step_finished: {"change": Remediation,
+  // "outcome": ...} (SDK JSON), if any; remediation_limit_reached: the
+  // limit (SDK JSON); runbook_started: the runbook's name;
+  // runbook_action_started: the action's name
   string text = 10;
   string stream = 11;          // output: stdout / stderr
   // compliant, non_compliant, non_compliant_fatal, failed; step_finished:
   // regent-sdk StepStatus (ok, changed, would_change, failed,
-  // failed_ignored, skipped, skipped_in_check, unreachable)
+  // failed_ignored, skipped, skipped_in_check, unreachable);
+  // runbook_started: host / runner; runbook_action_finished: continued
+  // (failed, ContinueOnError) or empty
   string verdict = 12;
-  uint64 count = 13;           // non_compliant: remediations; dropped: updates lost
-  optional int64 return_code = 14;  // command_finished; absent if it could not run
+  // non_compliant: remediations; dropped: updates lost; runbook_action_*:
+  // the action's position (from 0)
+  uint64 count = 13;
+  // command_finished, runbook_action_finished: absent if it could not run;
+  // runbook_finished: the runbook's exit code
+  optional int64 return_code = 14;
   // D34, kind `raw_output`: a raw REPL command's terminal bytes, as received
   // (`seq` numbers these chunks per job).
   bytes data = 15;
@@ -835,9 +874,8 @@ message GetAttributeSchemaRequest {}
 message GetAttributeSchemaResponse {
   string schema_json = 1;
   string sdk_version = 2;
-  // D46: an action's schema (`$ref` to `Action`, with its `$defs`); empty
-  // from an api before 0.13.0
-  string action_schema_json = 3;
+  reserved 3;
+  reserved "action_schema_json";  // D46's actions are gone (D63)
 }
 
 // One attribute, a list of attributes or a desired state, as YAML (the
@@ -956,6 +994,17 @@ message RunNowRequest {
   bool confirm_paused = 9;
   // D59: apply the hosts in waves (Apply only; unset = all at once)
   WavePlan waves = 10;
+  // D64: run this runbook on its own on every selected host instead (an
+  // Apply, history only; needs runbook.run besides D47's Apply rights)
+  RunbookRun runbook = 11;
+}
+
+// D64: a runbook named fleet-wide and its inputs.
+message RunbookRun {
+  string name = 1;
+  // JSON object, input name → value (string, number, bool, list of
+  // strings, or a secret reference `{"SecRef": …, "Provider": …}`)
+  string inputs_json = 2;
 }
 
 message CancelJobRequest {
@@ -994,6 +1043,13 @@ message PauseHostRequest {
 message ResumeHostRequest {
   string command_id = 1;
   string host_id = 2;
+}
+
+message ResetRemediationsRequest {
+  string command_id = 1;
+  string host_id = 2;
+  string assignment = 3;  // empty: every assignment
+  string attribute = 4;   // empty: every attribute
 }
 
 message ApproveCertificateRequest {

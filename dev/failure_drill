@@ -121,24 +121,14 @@ pick_hosts() {
   mapfile -t agents < <(jq -r '.[] | select(.host_id | startswith("regops-")) | .host_id' "$work/hosts.json" | sort)
 }
 
-# slow_state FILE SECONDS TAG [SECOND_TAG]: an ad hoc Apply writing its tag
-# on "managed" (one line per execution), then sleeping
+# slow_state FILE SECONDS TAG [SECOND_TAG]: the arguments of an Apply
+# running the dataset's runbook drill-mark (D64): its tag written on
+# "managed" (one line per execution), a pause, then the second tag (a second
+# action); read back with $(<FILE) (no spaces in them)
 slow_state() {
   {
-    echo "- Name: drill $3"
-    echo "  Become: !None"
-    echo "  Timeout: 5m"
-    echo "  Detail: !Exec"
-    echo "    Unless: \"false\""
-    echo "    Cmd: mkdir -p $remote/drill && echo $3 >> $remote/drill/$3 && sleep $2"
-    if [[ -n ${4:-} ]]; then
-      echo "- Name: drill $4"
-      echo "  Become: !None"
-      echo "  Timeout: 5m"
-      echo "  Detail: !Exec"
-      echo "    Unless: \"false\""
-      echo "    Cmd: mkdir -p $remote/drill && echo $4 >> $remote/drill/$4"
-    fi
+    echo "--runbook drill-mark --input dir=$remote --input tag=$3 --input seconds=$2"
+    if [[ -n ${4:-} ]]; then echo "--input then=$4"; fi
   } > "$1"
 }
 marks() { m_sh 'f=$1/drill/$2; [ -f "$f" ] && wc -l < "$f" || echo 0' "$remote" "$1"; }
@@ -220,7 +210,7 @@ scenario_runner() {
   local hosts=("${agentless[@]:3:4}") args=() h run jobs
   for h in "${hosts[@]}"; do args+=(--host "$h"); done
   slow_state "$work/slow.yaml" 30 runner-kill
-  run=$(start_run apply --ad-hoc "$work/slow.yaml" "${args[@]}")
+  run=$(start_run apply $(<"$work/slow.yaml") "${args[@]}")
   [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
   echo "  run $run"
   if ! wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"'; then
@@ -248,7 +238,7 @@ broker_or_db() {
   local hosts=("${agentless[@]:7:5}") args=() h run jobs
   for h in "${hosts[@]}"; do args+=(--host "$h"); done
   slow_state "$work/slow-$name.yaml" 20 "restart-$name"
-  run=$(start_run apply --ad-hoc "$work/slow-$name.yaml" "${args[@]}")
+  run=$(start_run apply $(<"$work/slow-$name.yaml") "${args[@]}")
   [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
   echo "  run $run"
   wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"' || echo "  (not all RUNNING: $(summary "$(run_jobs "$run")"))"
@@ -289,7 +279,7 @@ scenario_network() {
   local hosts=("${agentless[@]:12:4}") args=() h run jobs before after
   for h in "${hosts[@]}"; do args+=(--host "$h"); done
   slow_state "$work/slow-net.yaml" 30 network-cut
-  run=$(start_run apply --ad-hoc "$work/slow-net.yaml" "${args[@]}")
+  run=$(start_run apply $(<"$work/slow-net.yaml") "${args[@]}")
   [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
   echo "  run $run"
   wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"' || echo "  (not all RUNNING: $(summary "$(run_jobs "$run")"))"
@@ -343,7 +333,7 @@ scenario_cancel() {
   local hosts=("${agentless[@]:16:2}") args=() h run jobs
   for h in "${hosts[@]}"; do args+=(--host "$h"); done
   slow_state "$work/slow-cancel.yaml" 20 cancel-first cancel-second
-  run=$(start_run apply --ad-hoc "$work/slow-cancel.yaml" "${args[@]}")
+  run=$(start_run apply $(<"$work/slow-cancel.yaml") "${args[@]}")
   [[ -n $run ]] || { bad "the Apply was not accepted"; return; }
   echo "  run $run"
   wait_jobs "$run" "${#hosts[@]}" 120 '.state == "RUNNING"' || { bad "not RUNNING: $(summary "$(run_jobs "$run")")"; return; }
@@ -356,7 +346,7 @@ scenario_cancel() {
   else
     bad "not ended 120 s after the cancel: $(summary "$(run_jobs "$run")")"
   fi
-  check "the second attribute never ran" test "$(marks cancel-second)" = 0
+  check "the second action never ran" test "$(marks cancel-second)" = 0
   check "the host locks are free" locks_free "${hosts[@]}"
 }
 
@@ -366,7 +356,7 @@ scenario_pause() {
   rc -y host pause "$h" --reason "failure drill" --for 30m 2>&1 | sed 's/^/  /'
   sleep 5
   slow_state "$work/paused.yaml" 1 paused-refused
-  out=$(rc -y run apply --ad-hoc "$work/paused.yaml" --host "$h" 2>&1) || code=$?
+  out=$(rc -y run apply $(<"$work/paused.yaml") --host "$h" 2>&1) || code=$?
   echo "  $out"
   check "an Apply on the paused host is refused without --confirm-paused (exit $code)" test "$code" = 5
   code=0
@@ -377,9 +367,9 @@ scenario_pause() {
   # an Apply queued behind another one when the pause comes: skipped by the runner
   slow_state "$work/pause-a.yaml" 30 pause-first
   slow_state "$work/pause-b.yaml" 1 pause-queued
-  a=$(start_run apply --ad-hoc "$work/pause-a.yaml" --host "$h")
+  a=$(start_run apply $(<"$work/pause-a.yaml") --host "$h")
   wait_jobs "$a" 1 120 '.state == "RUNNING"' || { bad "the first Apply never ran: $(summary "$(run_jobs "$a")")"; return; }
-  b=$(start_run apply --ad-hoc "$work/pause-b.yaml" --host "$h")
+  b=$(start_run apply $(<"$work/pause-b.yaml") --host "$h")
   [[ -n $b ]] || { bad "the queued Apply was not accepted"; return; }
   sleep 3
   rc -y host pause "$h" --reason "failure drill (queued)" --for 30m 2>&1 | sed 's/^/  /'

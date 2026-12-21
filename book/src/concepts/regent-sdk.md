@@ -19,7 +19,7 @@ each category below links to its part):
 | [package](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/package/index.html) | apt, yum/dnf, pacman, repositories |
 | [utilities](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/utilities/index.html) | line in file, templates (Tera), ping, debug |
 | [network](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/network/index.html) | iptables, DNS, DHCP |
-| [shell](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/shell/index.html) | guarded commands (`Exec`: `Unless` / `Creates`) |
+| [probe](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/probe/index.html) | is it answering: `HttpCheck`, `TcpCheck`, `CommandCheck`, `ProbeCheck` (groups of probes) |
 | [containers](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/container/index.html), [GPU](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/gpu/index.html), [observability](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/observability/index.html), [AI](https://docs.rs/regent-sdk/latest/regent_sdk/state/attribute/ai/index.html) | Docker/Podman/Apptainer, NVIDIA drivers, Fluent Bit, OpenTelemetry Collector, Grafana Alloy, Ollama… |
 
 Desired states are written in YAML (or built in Rust). YAML uses tags for
@@ -41,13 +41,24 @@ Attributes:
         Position: !InsertAfter EOF
 ```
 
-## Actions
+## Remediation, re-check and runbooks
 
-Next to attributes, a desired state holds **actions**: commands with no
-check, run because something changed (like Puppet's `refreshonly` exec,
-Ansible's handlers or Salt's `onchanges`). Rule of thumb: what later steps
-depend on is state (an attribute); what reacts to a change (reload,
-restart, cache flush) is an action.
+A desired state holds **attributes only**: everything in it can be
+assessed. How an Apply remediates an attribute:
+
+- with the attribute's **built-in logic** (install the package, write the
+  line), or with a **runbook** it names (`Remediate: !Runbook { Name: …,
+  Inputs: … }`), for what has no built-in fix;
+- then the attribute is **checked again** (`Recheck`, on by default): the
+  attribute's check decides whether the host is fixed, however the runbook
+  went;
+- after **3 failed remediations** in a row (`RemediationLimit`, `0` = no
+  limit), the next Applies leave the attribute non-compliant without
+  touching it, and say so (*limit reached*), until someone resets the
+  count (host page, *Failed remediations*).
+
+A service reloads or restarts after a change declaratively, like Puppet's
+`subscribe`:
 
 ```yaml
 Attributes:
@@ -58,22 +69,59 @@ Attributes:
       Line: !Raw "client_max_body_size 20m;"
       State: !Present
         Position: !InsertAfter EOF
-  - Name: reload nginx
+  - Name: nginx
     Become: !Sudo
-    OnChange: [nginx config]     # the default trigger: earlier attributes remediated in this run
-    Action: !Command
-      Cmd: systemctl reload nginx
+    Detail: !Service
+      Name: nginx
+      State: Started
+      ReloadOn: [nginx config]   # reloaded when "nginx config" was remediated in this Apply
 ```
 
-- An action runs only on Apply, when one of its `OnChange` attributes was
-  remediated in the same run (`Always: true` runs it on every Apply;
-  `RunOnAssess: true` lets it run in Assess too).
-- Its result never changes the host's compliance and the run always goes
-  on; a failed action is shown on the job and the host (*failed actions*)
-  and can be notified, unless it has `IgnoreErrors: true`.
-- A command that must be checked belongs in the `Exec` attribute
-  (`Cmd` with `Unless: <check command>` or `Creates: <path>`): assessed,
-  and a failure counts like any remediation failure.
+An application that hangs without stopping is found by a probe and fixed
+by a runbook:
+
+```yaml
+Attributes:
+  - Name: myapp answers
+    Become: !Sudo
+    Detail: !HttpCheck { Url: 'http://localhost/myapp/health', Status: [200] }
+    Remediate: !Runbook
+      Name: recycle-myapp
+      Inputs: { pool: MyAppPool }
+```
+
+A **runbook** holds **actions only** (scripts, service and IIS pool
+operations, HTTP calls): no check, no idempotency of its own, run once per
+trigger. It says where it runs (`From: Host` or `From: Runner`, mandatory),
+declares typed inputs (`String`, `Number`, `Bool`, `List`, `Secret`), and
+its scripts get them as environment variables (`REGENT_INPUT_<NAME>`,
+`REGENT_HOST_ID`, `REGENT_ATTRIBUTE`, `REGENT_CHECK_OUTPUT`…) and as a JSON
+file (`REGENT_CONTEXT_FILE`). Success is the exit code; the first failing
+line of a script stops it (`|| true` where you want otherwise), the first
+failing action stops the runbook (`ContinueOnError: true` per action).
+
+```yaml
+Name: recycle-myapp
+From: Host
+Inputs:
+  pool: { Type: String, Required: true }
+Actions:
+  - Name: recycle
+    Detail: !IisAppPool { Name: MyAppPool, Do: Recycle }
+  - Name: log it
+    Detail: !Script
+      Interpreter: Pwsh
+      Inline: Write-Output "recycled $env:REGENT_INPUT_POOL on $env:REGENT_HOST_ID"
+```
+
+Interpreters: `Sh`, `Bash`, `Pwsh` (PowerShell 7.3+), `PowerShell`
+(Windows PowerShell 5.1), `Python`, `Cmd`. `Cmd` and Windows PowerShell 5.1
+cannot stop at every failing line: prefer `Pwsh`.
+
+In regency, runbooks are catalog items (the *Runbooks* page, or a Git
+source's `runbooks/` folder), named uniquely across the fleet, and can also
+be run on their own on selected hosts (see
+[Running jobs and schedules](../operations/jobs-schedules.md)).
 
 ## Assess and Apply
 
@@ -82,7 +130,7 @@ regent-sdk works in two modes:
 - **Assess** — a read-only compliance check. Each attribute compares the host
   with its desired state and lists the *remediations* that would be needed.
   Nothing is changed.
-- **Apply** — assess, then apply the remediations, and verify them. A host
+- **Apply** — assess, then apply the remediations, and check them again. A host
   that is already compliant is left untouched.
 
 Operations are **idempotent** wherever possible: applying to a compliant host
@@ -115,7 +163,7 @@ carrying a plaintext credential is refused.
 A **task** (`RegentTask`) bundles one host, one desired state and a mode
 (Assess or Apply). It can be serialized, sent to a worker and run there; it
 always returns an **report** (`RegentTaskReport`): the compliance status,
-the remediations or actions done, and any error. regency is, at heart, a
+the remediations done (and the runbooks run), and any error. regency is, at heart, a
 distributed system that moves tasks to runners and reports back to a
 database.
 

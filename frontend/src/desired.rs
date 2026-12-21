@@ -176,58 +176,45 @@ pub fn job_label(job: i32) -> &'static str {
     }
 }
 
-/// D46: a step of a desired state that is an action (no check, never
-/// compliance), not an attribute.
-pub fn is_action(step: &Value) -> bool {
-    step.get("Action").is_some()
+/// D63: the runbook remediating an attribute (`Remediate: !Runbook`), or
+/// its liveness' (`OnFailure: !Runbook`).
+pub fn runbook_of(attribute: &Value) -> Option<String> {
+    let remediate = attribute["Remediate"]["Runbook"]["Name"].as_str();
+    let liveness = attribute["Detail"]
+        .as_object()
+        .and_then(|detail| detail.values().next())
+        .and_then(|inner| inner["Liveness"]["OnFailure"]["Runbook"]["Name"].as_str());
+    remediate.or(liveness).map(str::to_string)
 }
 
-/// D46: when an action runs, in words.
-pub fn action_trigger(action: &Value) -> String {
-    let mut text = if action["Always"].as_bool() == Some(true) {
-        "runs every time".to_string()
-    } else {
-        match action["OnChange"]
-            .as_array()
-            .filter(|names| !names.is_empty())
-        {
-            Some(names) => format!(
-                "runs when {} changed",
-                names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            None => "runs when an earlier attribute changed".to_string(),
-        }
-    };
-    if action["RunOnAssess"].as_bool() == Some(true) {
-        text.push_str(", Assess included");
+/// D63: how an Apply treats an attribute beyond its built-in remediation,
+/// in words (empty when it is all defaults).
+pub fn remediation_notes(attribute: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(runbook) = runbook_of(attribute) {
+        notes.push(format!("remediated by runbook {runbook}"));
     }
-    if action["IgnoreErrors"].as_bool() == Some(true) {
-        text.push_str(", errors ignored");
+    match attribute["RemediationLimit"].as_u64() {
+        Some(0) => notes.push("no remediation limit".to_string()),
+        Some(limit) => notes.push(format!("remediation limit: {limit}")),
+        None => {}
     }
-    text
+    if attribute["Recheck"].as_bool() == Some(false) {
+        notes.push("no re-check after remediation".to_string());
+    }
+    if let Some(retries) = attribute["Retries"].as_u64().filter(|r| *r > 0) {
+        let delay = attribute["Delay"]
+            .as_str()
+            .map(|d| format!(", {d} apart"))
+            .unwrap_or_default();
+        notes.push(format!("{retries} retries{delay}"));
+    }
+    notes
 }
 
-/// D46: some action of the state runs during an Assess (`RunOnAssess`).
-pub fn assess_runs_commands(steps: &[Value]) -> bool {
-    steps.iter().any(|step| {
-        is_action(step)
-            && step["Always"].as_bool() == Some(true)
-            && step["RunOnAssess"].as_bool() == Some(true)
-    })
-}
-
-/// Attribute type (the `Detail` variant, or an action's `Action`) and its
-/// user-defined name.
+/// Attribute type (the `Detail` variant) and its user-defined name.
 pub fn attribute_title(attribute: &Value) -> (String, Option<String>) {
-    let detail = if is_action(attribute) {
-        &attribute["Action"]
-    } else {
-        &attribute["Detail"]
-    };
+    let detail = &attribute["Detail"];
     let kind = match detail {
         Value::Object(map) => map.keys().next().cloned(),
         Value::String(s) => Some(s.clone()),
@@ -442,6 +429,7 @@ pub fn HostStateExplorer(
                 confirm_paused: false,
                 reason: String::new(),
                 waves: None,
+                runbook: None,
             };
             let text = match crate::team::run_now(session, request).await {
                 Ok(_) => format!("{} accepted", job_label(job as i32)),
@@ -635,15 +623,12 @@ pub fn DesiredStateView(
                                 .and_then(|run| run.attribute(i, name.as_deref().unwrap_or(&kind)))
                         })
                     });
-                    let action = is_action(attribute);
+                    let runbook = runbook_of(attribute);
                     let class = ran
                         .as_ref()
                         .map(|(report, _)| format!("run-{report}"))
-                        .into_iter()
-                        .chain(action.then(|| "step-action".to_string()))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let detail = match &attribute[if action { "Action" } else { "Detail" }] {
+                        .unwrap_or_default();
+                    let detail = match &attribute["Detail"] {
                         Value::Object(map) if map.len() == 1 => {
                             map.values().next().cloned().unwrap_or_default()
                         }
@@ -658,9 +643,7 @@ pub fn DesiredStateView(
                     if let Some(timeout) = attribute["Timeout"].as_str() {
                         extra.push(format!("timeout: {timeout}"));
                     }
-                    if action {
-                        extra.push(action_trigger(attribute));
-                    }
+                    extra.extend(remediation_notes(attribute));
                     let pill = ran.as_ref().map(|(report, _)| view! {
                         <span class=format!("run-pill run-{report}") title="Report in the last job">{report_label(report)}</span>
                     });
@@ -676,7 +659,7 @@ pub fn DesiredStateView(
                             <details prop:open=move || open.get()>
                                 <summary>
                                     <span class="index">{i + 1}</span>
-                                    {action.then(|| view! { <span class="step-kind" title="An action: no check, it runs when triggered and never changes compliance">"action"</span> })}
+                                    {runbook.map(|name| view! { <span class="step-kind" title="Remediated by this runbook (D63)">{format!("runbook {name}")}</span> })}
                                     <span class="attr-type">{kind}</span>
                                     <span class="attr-name">{name.unwrap_or_default()}</span>
                                     {pill}
@@ -746,23 +729,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn actions_say_when_they_run() {
-        let reload = json!({"Name": "reload", "Action": {"Service": {"Name": "nginx", "Do": "Reload"}},
-            "OnChange": ["nginx config"]});
-        assert!(is_action(&reload));
+    fn remediation_notes_say_what_differs() {
+        let hung = json!({"Name": "app answers", "Become": "None",
+            "Detail": {"HttpCheck": {"Url": "http://localhost/health"}},
+            "Remediate": {"Runbook": {"Name": "recycle"}},
+            "RemediationLimit": 5, "Recheck": false, "Retries": 2, "Delay": "10s"});
+        assert_eq!(runbook_of(&hung).as_deref(), Some("recycle"));
         assert_eq!(
-            attribute_title(&reload),
-            ("Service".to_string(), Some("reload".to_string()))
+            remediation_notes(&hung),
+            [
+                "remediated by runbook recycle",
+                "remediation limit: 5",
+                "no re-check after remediation",
+                "2 retries, 10s apart"
+            ]
         );
-        assert_eq!(action_trigger(&reload), "runs when nginx config changed");
-        let probe = json!({"Action": {"Command": {"Cmd": "true"}}, "Always": true,
-            "RunOnAssess": true, "IgnoreErrors": true});
-        assert_eq!(
-            action_trigger(&probe),
-            "runs every time, Assess included, errors ignored"
-        );
-        assert!(assess_runs_commands(&[reload.clone(), probe]));
-        assert!(!assess_runs_commands(&[reload]));
+        let pool = json!({"Detail": {"IisAppPool": {"Name": "app",
+            "Liveness": {"OnFailure": {"Runbook": {"Name": "dump"}}}}}});
+        assert_eq!(runbook_of(&pool).as_deref(), Some("dump"));
+        assert!(remediation_notes(&json!({"Detail": {"Debug": {}}})).is_empty());
     }
     use serde_json::json;
 

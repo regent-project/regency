@@ -50,6 +50,9 @@ message ReportEnvelope {
   string job_id = 13;
   bytes output = 14;
   bool output_truncated = 15;
+  // D64: a runbook run on its own (`RegentTask::runbook`): the runbook's
+  // name (never the host's state, like `ad_hoc`).
+  string runbook = 16;
 }
 
 // D34: who ran what, in which REPL session.

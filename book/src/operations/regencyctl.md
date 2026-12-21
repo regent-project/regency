@@ -66,6 +66,7 @@ regencyctl run assess --assignment demo/web
 regencyctl run apply --assignment demo/web --wait
 regencyctl run apply -l role=web --waves 1,10%,50% --max-failures 0 --pause 10m
 regencyctl run assess --host web-01 --ad-hoc attribute.yaml
+regencyctl run apply --host web-01 --runbook recycle-myapp --input pool=MyAppPool
 regencyctl cancel <job id>
 regencyctl cancel --run <command id>
 regencyctl host pause web-01 --reason "hotfix in progress" --for 4h
@@ -116,8 +117,9 @@ the *agents* group, see [AI agents and safety](../paths/ai-agents.md)):
 ```
 
 Tools: `whoami`, `list_hosts`, `describe_host`, `list_assignments`,
-`list_jobs`, `get_run_log`, `run_assess`, `run_apply`. `run_apply`
-requires a reason. It runs at once only if the token's policies grant
+`list_jobs`, `get_run_log`, `run_assess`, `run_apply`, `run_runbook`
+(a runbook by name with its inputs; also needs `runbook.run`).
+`run_apply` and `run_runbook` require a reason. It runs at once only if the token's policies grant
 `apply.unattended`. With `apply.request` only (the *agents* template),
 the Apply becomes an approval request that a person must approve. The
 server adds nothing to what the token may do: every call goes through

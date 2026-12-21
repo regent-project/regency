@@ -392,8 +392,37 @@ fn doc_id(body: &CatalogBody) -> String {
         CatalogBody::Labels(l) => format!("labels:{}:{}", l.source_id, l.host_id),
         CatalogBody::CollectorStatus(c) => format!("collector:{}", c.source_id),
         CatalogBody::Credential(c) => format!("credential:{}:{}", c.source_id, c.name),
+        CatalogBody::Runbook(r) => format!("runbook:{}:{}", r.source_id, r.name()),
     }
 }
+
+/// D64: what `dev/failure_drill` runs on hosts: a line per run in
+/// `<dir>/drill/<tag>` (counted by the drill), then a pause; a second tag
+/// written by a second action (cancellation stops between actions).
+const DRILL_RUNBOOK: &str = r#"---
+Name: drill-mark
+From: Host
+Timeout: 5m
+Inputs:
+  dir: { Type: String, Required: true }
+  tag: { Type: String, Required: true }
+  seconds: { Type: Number, Default: 0 }
+  then: { Type: String }
+Actions:
+  - Name: mark
+    Detail: !Script
+      Interpreter: Sh
+      Inline: |
+        mkdir -p "$REGENT_INPUT_DIR/drill"
+        echo "$REGENT_INPUT_TAG" >> "$REGENT_INPUT_DIR/drill/$REGENT_INPUT_TAG"
+        sleep "$REGENT_INPUT_SECONDS"
+  - Name: second mark
+    Detail: !Script
+      Interpreter: Sh
+      Inline: |
+        [ -n "${REGENT_INPUT_THEN:-}" ] || exit 0
+        echo "$REGENT_INPUT_THEN" >> "$REGENT_INPUT_DIR/drill/$REGENT_INPUT_THEN"
+"#;
 
 /// What runners need from the sshd of the hosts they reach (agentless hosts
 /// only: regops agents are never reached over SSH).
@@ -645,6 +674,12 @@ async fn main() -> anyhow::Result<()> {
                 .into(),
         }));
     }
+    items.push(CatalogBody::Runbook(RunbookDef {
+        source_id: SOURCE.into(),
+        runbook: regent_sdk::Runbook::from_yaml(DRILL_RUNBOOK)
+            .map_err(|e| anyhow::anyhow!("runbook drill-mark: {e:?}"))?,
+        description: "dev/failure_drill: marks a run on the host".into(),
+    }));
     for (name, selector, priority, states) in ASSIGNMENTS {
         items.push(CatalogBody::Assignment(AssignmentDef {
             source_id: SOURCE.into(),

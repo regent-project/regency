@@ -5,9 +5,9 @@ use regencylib::model::{CatalogState, HostDoc, JobDoc, ReportDoc, Schedule};
 use regencylib::proto as api;
 use regencylib::recurrence::Recurrence;
 use regencylib::selector::HostSelector;
+use regent_sdk::Attribute;
 use regent_sdk::state::DesiredState;
 use regent_sdk::task::Mode;
-use regent_sdk::{Step, Trigger};
 use tonic::Status;
 
 pub fn selector_from(message: api::HostSelectorView<'_>) -> HostSelector {
@@ -38,6 +38,30 @@ pub fn selector_checked(message: api::HostSelectorView<'_>) -> Result<HostSelect
         );
     }
     Ok(selector)
+}
+
+/// D64: a runbook run's call, its runbook known (once fleet-wide) and its
+/// inputs fitting the runbook's declarations.
+pub fn runbook_call_from(
+    run: api::RunbookRunView<'_>,
+    runbooks: &regencylib::runbooks::Runbooks,
+) -> Result<regent_sdk::RunbookCall, Status> {
+    let name = run.name().to_string();
+    if name.is_empty() {
+        return Err(Status::invalid_argument("the runbook has no name"));
+    }
+    let runbook = runbooks.get(&name).map_err(Status::failed_precondition)?;
+    let json = run.inputs_json().to_string();
+    let given = if json.trim().is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_str(&json)
+            .map_err(|e| Status::invalid_argument(format!("runbook inputs (JSON): {e}")))?
+    };
+    let inputs = runbook
+        .resolve_inputs(&given)
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    Ok(regent_sdk::RunbookCall { name, inputs })
 }
 
 pub fn mode_from(kind: api::Mode) -> Result<Mode, Status> {
@@ -103,8 +127,16 @@ pub fn host_summary(doc: &HostDoc, meta: &HostMeta) -> api::HostSummary {
     summary.set_first_seen(ms(doc.first_seen));
     summary.set_last_seen(ms(doc.last_seen));
     summary.set_error(doc.state.error.clone().unwrap_or_default());
-    for name in &doc.state.failed_actions {
-        summary.failed_actions_mut().push(name.as_str());
+    summary.set_notes(notes_to(&doc.state.notes));
+    for (assignment, counts) in &doc.remediations {
+        for (attribute, count) in counts.history.iter() {
+            let mut entry = api::RemediationCount::new();
+            entry.set_assignment(assignment.as_str());
+            entry.set_attribute(attribute.as_str());
+            entry.set_failures(count.failures);
+            entry.set_since(count.since.timestamp_millis());
+            summary.remediations_mut().push(entry);
+        }
     }
     summary.set_items_json(serde_json::to_string(&doc.state.items).unwrap_or_default());
     if let Some(r) = &doc.last_assess {
@@ -217,9 +249,7 @@ pub fn assignment_status(
     if let Some(own) = doc.assignments.get(assignment) {
         status.set_compliance(own.state.compliance.as_str());
         status.set_error(own.state.error.clone().unwrap_or_default());
-        for name in &own.state.failed_actions {
-            status.failed_actions_mut().push(name.as_str());
-        }
+        status.set_notes(notes_to(&own.state.notes));
         if !own.cleared {
             status.set_state_at(ms(own.at));
             status.set_state_revision(own.revision.as_deref().unwrap_or_default());
@@ -296,52 +326,16 @@ pub fn ad_hoc_state_from_yaml(yaml: &str) -> Result<CatalogState, String> {
 pub fn ad_hoc_from_yaml(yaml: &str) -> Result<DesiredState, String> {
     // the error reported is the one of the form the YAML looks like
     let shape: yaml_serde::Value = yaml_serde::from_str(yaml).map_err(|e| e.to_string())?;
-    let steps = if shape.is_sequence() {
-        yaml_serde::from_str::<Vec<Step>>(yaml).map_err(|e| e.to_string())?
+    let attributes = if shape.is_sequence() {
+        yaml_serde::from_str::<Vec<Attribute>>(yaml).map_err(|e| e.to_string())?
     } else if shape.get("Attributes").is_some() {
         yaml_serde::from_str::<DesiredState>(yaml)
             .map_err(|e| e.to_string())?
-            .steps
+            .attributes
     } else {
-        vec![yaml_serde::from_str::<Step>(yaml).map_err(|e| e.to_string())?]
+        vec![yaml_serde::from_str::<Attribute>(yaml).map_err(|e| e.to_string())?]
     };
-    Ok(DesiredState {
-        steps: run_lone_actions(steps),
-    })
-}
-
-/// D46, ad hoc runs: an action on its default trigger (a change of any
-/// earlier attribute) with no attribute before it could never run; it runs
-/// every time instead, as typed.
-fn run_lone_actions(steps: Vec<Step>) -> Vec<Step> {
-    let mut seen_attribute = false;
-    steps
-        .into_iter()
-        .map(|step| match step {
-            Step::Attribute(attribute) => {
-                seen_attribute = true;
-                Step::Attribute(attribute)
-            }
-            Step::Action(action) => match action.trigger() {
-                Trigger::OnChange(names) if names.is_empty() && !seen_attribute => {
-                    Step::Action(action.always())
-                }
-                Trigger::OnChange(_) | Trigger::Always => Step::Action(action),
-            },
-        })
-        .collect()
-}
-
-/// D46: the schema of an action, from the SDK's desired state schema (its
-/// `$defs` hold `Action` next to `Attribute`): the builder's action forms.
-pub fn action_schema() -> String {
-    let state = serde_json::to_value(regent_sdk::schema::desired_state()).unwrap_or_default();
-    match state.get("$defs") {
-        Some(defs) if defs.get("Action").is_some() => {
-            serde_json::json!({"$ref": "#/$defs/Action", "$defs": defs}).to_string()
-        }
-        _ => String::new(),
-    }
+    Ok(DesiredState { attributes })
 }
 
 /// Input of the attribute builder (D23 ad hoc): YAML as written by hand,
@@ -354,11 +348,11 @@ pub enum AttributesInput<'a> {
 /// Attributes in both forms, read and written by the SDK: `(yaml, json)`,
 /// each a list of attributes. JSON is a list or a single attribute.
 pub fn convert_attributes(input: AttributesInput) -> Result<(String, String), String> {
-    let attributes: Vec<Step> = match input {
-        AttributesInput::Yaml(yaml) => ad_hoc_from_yaml(yaml)?.steps,
-        AttributesInput::Json(json) => match serde_json::from_str::<Vec<Step>>(json) {
+    let attributes: Vec<Attribute> = match input {
+        AttributesInput::Yaml(yaml) => ad_hoc_from_yaml(yaml)?.attributes,
+        AttributesInput::Json(json) => match serde_json::from_str::<Vec<Attribute>>(json) {
             Ok(list) => list,
-            Err(list_error) => match serde_json::from_str::<Step>(json) {
+            Err(list_error) => match serde_json::from_str::<Attribute>(json) {
                 Ok(one) => vec![one],
                 Err(_) => return Err(list_error.to_string()),
             },
@@ -381,9 +375,7 @@ pub fn job_summary(doc: &JobDoc) -> api::JobSummary {
     if let Some(result) = &doc.result {
         summary.set_compliance(result.compliance.as_str());
         summary.set_error(result.error.clone().unwrap_or_default());
-        for name in &result.failed_actions {
-            summary.failed_actions_mut().push(name.as_str());
-        }
+        summary.set_notes(notes_to(&result.notes));
     }
     if let Some(report) = &doc.report {
         summary.set_report_month(report.month.as_str());
@@ -393,7 +385,30 @@ pub fn job_summary(doc: &JobDoc) -> api::JobSummary {
         summary.set_repl(crate::repl::info_to(repl));
     }
     summary.set_terminal_refused(doc.terminal_refused);
+    summary.set_runbook(doc.runbook.clone().unwrap_or_default());
     summary
+}
+
+/// D63 notes of a state.
+pub fn notes_to(notes: &regencylib::model::StateNotes) -> api::StateNotes {
+    let regencylib::model::StateNotes {
+        limit_reached,
+        refused,
+        runbooks,
+        runbook,
+    } = notes;
+    let mut out = api::StateNotes::new();
+    for name in limit_reached {
+        out.limit_reached_mut().push(name.as_str());
+    }
+    for name in refused {
+        out.refused_mut().push(name.as_str());
+    }
+    for name in runbooks {
+        out.runbooks_mut().push(name.as_str());
+    }
+    out.set_runbook(runbook.as_deref().unwrap_or_default());
+    out
 }
 
 pub fn report_summary(doc: &ReportDoc, month: &str) -> api::ReportSummary {
@@ -406,9 +421,7 @@ pub fn report_summary(doc: &ReportDoc, month: &str) -> api::ReportSummary {
     summary.set_finished_at(ms(doc.finished_at));
     summary.set_compliance(doc.state.compliance.as_str());
     summary.set_error(doc.state.error.clone().unwrap_or_default());
-    for name in &doc.state.failed_actions {
-        summary.failed_actions_mut().push(name.as_str());
-    }
+    summary.set_notes(notes_to(&doc.state.notes));
     summary.set_month(month);
     summary.set_ad_hoc(doc.ad_hoc);
     summary.set_state_revision(doc.state_revision.as_deref().unwrap_or_default());
@@ -653,32 +666,6 @@ mod tests {
         assert!(!error.contains("expected struct Attribute"), "{error}");
     }
 
-    #[test]
-    fn the_action_schema_comes_from_the_sdk() {
-        let schema: serde_json::Value = serde_json::from_str(&action_schema()).unwrap();
-        assert_eq!(schema["$ref"], "#/$defs/Action");
-        let action = &schema["$defs"]["Action"];
-        assert!(action["properties"].get("Action").is_some(), "{action}");
-        assert!(action["properties"].get("OnChange").is_some(), "{action}");
-    }
-
-    #[test]
-    fn a_lone_ad_hoc_action_runs_every_time() {
-        let state = ad_hoc_from_yaml("Name: restart\nAction: !Command\n  Cmd: echo hi\n").unwrap();
-        let action = state.actions().next().unwrap();
-        assert_eq!(action.trigger(), Trigger::Always);
-        let state = ad_hoc_from_yaml(
-            "- Name: motd\n  Become: !None\n  Detail: !Debug\n    Msg: hi\n- Name: restart\n  Action: !Command\n    Cmd: echo hi\n",
-        )
-        .unwrap();
-        let action = state.actions().next().unwrap();
-        assert_eq!(
-            action.trigger(),
-            Trigger::OnChange(Vec::new()),
-            "after an attribute: as written"
-        );
-    }
-
     /// D30 upgrade: a whole-state check counts for an assignment never
     /// checked alone, even once another assignment was, while the effective
     /// revision is unchanged.
@@ -691,7 +678,7 @@ mod tests {
                 compliance: compliance.into(),
                 items: Vec::new(),
                 error: None,
-                failed_actions: Vec::new(),
+                notes: regencylib::model::StateNotes::default(),
             },
             at: chrono::Utc.timestamp_opt(t, 0).unwrap(),
             revision: Some(revision.into()),
@@ -748,6 +735,9 @@ mod tests {
         let attributes =
             ad_hoc_state_from_yaml("Name: motd\nBecome: !None\nDetail: !Debug\n  Msg: hi\n")
                 .unwrap();
-        assert_eq!(attributes.as_embedded().map(|s| s.steps.len()), Some(1));
+        assert_eq!(
+            attributes.as_embedded().map(|s| s.attributes.len()),
+            Some(1)
+        );
     }
 }

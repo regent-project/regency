@@ -257,15 +257,43 @@ pub fn badge(state: String) -> impl IntoView {
     view! { <span class=class>{humanize(&state)}</span> }
 }
 
-/// D46: a job "completed with failed actions" (its compliance is unchanged).
-pub fn failed_actions_mark(names: &[String]) -> Option<impl IntoView + use<>> {
-    (!names.is_empty()).then(|| {
+/// D63: what an Apply left aside (remediation limit, runbook needing a
+/// runner), and a runbook task's runbook.
+pub fn notes_mark(notes: Option<&api::StateNotes>) -> Option<impl IntoView + use<>> {
+    let notes = notes?;
+    let mut marks = Vec::new();
+    if !notes.limit_reached.is_empty() {
         let title = format!(
-            "Completed with failed actions: {} (compliance unchanged)",
-            names.join(", ")
+            "Not remediated, remediation limit reached: {}",
+            notes.limit_reached.join(", ")
         );
-        view! { <span class="badge failed-actions" title=title>"actions failed"</span> }
-    })
+        marks.push(
+            view! { <span class="badge state-note" title=title>"limit reached"</span> }.into_any(),
+        );
+    }
+    if !notes.refused.is_empty() {
+        let title = format!(
+            "Not remediated, their runbook runs From: Runner and no runner took part: {}",
+            notes.refused.join(", ")
+        );
+        marks.push(
+            view! { <span class="badge state-note" title=title>"needs a runner"</span> }.into_any(),
+        );
+    }
+    if !notes.runbooks.is_empty() {
+        let title = format!("Remediated by a runbook: {}", notes.runbooks.join(", "));
+        marks.push(
+            view! { <span class="badge state-note info" title=title>"runbook"</span> }.into_any(),
+        );
+    }
+    if !notes.runbook.is_empty() {
+        let title = notes.runbook.clone();
+        marks.push(
+            view! { <span class="badge state-note info" title=title>"runbook run"</span> }
+                .into_any(),
+        );
+    }
+    (!marks.is_empty()).then_some(marks)
 }
 
 /// A state as shown in a pill: `NOT_COMPLIANT` / `non_compliant` → `Not compliant`.
@@ -723,6 +751,7 @@ pub fn Hosts() -> impl IntoView {
                     confirm_paused: false,
                     reason: String::new(),
                     waves: None,
+                    runbook: None,
                 };
                 match crate::team::run_now(session, request).await {
                     Ok(_) => {
@@ -1371,10 +1400,11 @@ pub fn HostPage() -> impl IntoView {
             let approve = approve.clone();
             view! {
                 <dl>
-                    <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} {failed_actions_mark(&host.failed_actions)} " " <span class="muted">{host.error.clone()}</span></dd>
+                    <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} {notes_mark(host.notes.as_ref())} " " <span class="muted">{host.error.clone()}</span></dd>
                     <dt>"Assignments"</dt><dd>{assignments_line(&host)}{assignment_states(&host)}</dd>
                     <dt title="Each day of the last 30: compliant (tall green) or not, against its assignments">"Last 30 days"</dt>
                     <dd><crate::evidence::ComplianceTrend host_id=host.host_id.clone() /></dd>
+                    {crate::runbooks::remediation_lines(&host)}
                     {engine_lines(&host)}
                     {agent_lines(&host)}
                     <dt>"Last report"</dt><dd>{crate::ux::when(host.state_at)}</dd>
@@ -1436,7 +1466,7 @@ pub fn HostPage() -> impl IntoView {
                             <tr class:expanded=open>
                                 <td>{crate::ux::when(report.finished_at)}</td>
                                 <td>{job_label(report.mode)} {report.ad_hoc.then(|| view! { <span class="tag" title="Ad hoc attribute: kept in history, does not set the host's state">"ad hoc"</span> })}</td>
-                                <td>{badge(report.compliance.clone())} {failed_actions_mark(&report.failed_actions)} " " <span class="muted">{report.error.clone()}</span></td>
+                                <td>{badge(report.compliance.clone())} {notes_mark(report.notes.as_ref())} " " <span class="muted">{report.error.clone()}</span></td>
                                 <td class="muted">{report.origin.clone()}</td>
                                 <td><button aria-expanded=move || open.get().to_string() on:click=move |_| toggle(job_id.clone(), month.clone())>
                                     {move || if open.get() { "Hide" } else { "Details" }}</button>
@@ -1716,13 +1746,14 @@ pub fn Jobs() -> impl IntoView {
             let shown = (state.is_empty() || j.state == state)
                 && (words.is_empty() || {
                     let hay = format!(
-                        "{} {} {} {} {} {}",
+                        "{} {} {} {} {} {} runbook:{}",
                         j.host_id,
                         j.origin,
                         j.state,
                         j.compliance,
                         j.error,
-                        job_label(j.mode)
+                        job_label(j.mode),
+                        j.runbook
                     )
                     .to_lowercase();
                     words.iter().all(|w| hay.contains(w.as_str()))
@@ -1882,7 +1913,7 @@ pub fn Jobs() -> impl IntoView {
                                     "host" => view! { <td><a href=format!("/hosts/{}", job.host_id)>{job.host_id.clone()}</a></td> }.into_any(),
                                     "job" => view! { <td>{job_label(job.mode)}</td> }.into_any(),
                                     "state" => view! { <td>{badge(job.state.clone())}</td> }.into_any(),
-                                    "result" => view! { <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} {failed_actions_mark(&job.failed_actions)} " " <span class="muted">{job.error.clone()}</span></td> }.into_any(),
+                                    "result" => view! { <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} {notes_mark(job.notes.as_ref())} " " <span class="muted">{job.error.clone()}</span></td> }.into_any(),
                                     "origin" => view! { <td class="muted">{origin_label(&job.origin)}</td> }.into_any(),
                                     "updated" => view! { <td>{crate::ux::when(job.updated_at)}</td> }.into_any(),
                                     "job_id" => view! { <td class="muted small"><code>{job.job_id.clone()}</code></td> }.into_any(),

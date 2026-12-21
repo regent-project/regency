@@ -43,6 +43,17 @@ action "catalog.upsert", "catalog.delete" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Source, Assignment, Host, DesiredState],
 };
+// D64: writing runbooks (code run on hosts), on the source owning them
+action "runbook.edit" appliesTo {
+  principal: [User, ServiceAccount],
+  resource: [Source],
+};
+// D64: running a runbook on its own on a host (with apply.unattended, or
+// as a request with apply.request, D47)
+action "runbook.run" appliesTo {
+  principal: [User, ServiceAccount],
+  resource: [Host],
+};
 action "source.refresh" appliesTo {
   principal: [User, ServiceAccount],
   resource: [Source],

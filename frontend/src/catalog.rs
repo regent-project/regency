@@ -353,17 +353,14 @@ fn state_summary(item: &Value) -> String {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let actions = steps
+            let mut text = format!("{} attribute(s)", steps.len());
+            let runbooks: std::collections::BTreeSet<String> = steps
                 .iter()
-                .filter(|s| crate::desired::is_action(s))
-                .count();
-            let mut text = format!("{} attribute(s)", steps.len() - actions);
-            if actions > 0 {
-                text.push_str(&format!(", {actions} action(s)"));
-            }
-            // D46: its Assess is not read-only
-            if crate::desired::assess_runs_commands(&steps) {
-                text.push_str(" · Assess runs commands");
+                .filter_map(crate::desired::runbook_of)
+                .collect();
+            if !runbooks.is_empty() {
+                let names: Vec<String> = runbooks.into_iter().collect();
+                text.push_str(&format!(" · runbooks {}", names.join(", ")));
             }
             text
         }
@@ -643,7 +640,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                     </label>
                 </div>
                 <Show when=is_ansible fallback=move || view! {
-                    <label>"Attributes and actions (regent-sdk YAML: a list, or a whole desired state)"
+                    <label>"Attributes (regent-sdk YAML: a list, or a whole desired state)"
                         <textarea class="yaml" rows="18" spellcheck="false" placeholder=STATE_PLACEHOLDER
                             prop:readonly=read_only
                             prop:value=move || form.get().map(|f| f.yaml).unwrap_or_default()
@@ -1525,6 +1522,7 @@ fn run_now(session: Session, message: Message, selector: api::HostSelector, job:
             confirm_paused: false,
             reason: String::new(),
             waves: None,
+            runbook: None,
         };
         let result = crate::team::run_now(session, request)
             .await
