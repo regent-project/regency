@@ -112,6 +112,7 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # --- checks -------------------------------------------------------------------
 command -v reg >/dev/null || die "reg not found (cargo install --path ../reg)"
+reg --help 2>/dev/null | grep -q -- --runbook || die "reg 0.13.0 or later needed, for runbook runs (cargo install --path ../reg)"
 [[ -f $inventory ]] || die "no homelab inventory at $inventory (--inventory)"
 inventory="$(cd "$(dirname "$inventory")" && pwd)/$(basename "$inventory")"
 if [[ -z $homelab ]]; then
@@ -144,17 +145,20 @@ if [[ $dataset == 1 && ! -s dev/secrets/homelab-admin ]]; then
   die "the web UI's admin password goes in dev/secrets/homelab-admin (the initial one is in /var/lib/regency/secrets/bootstrap-admin on the homelab)"
 fi
 
-# reg on the homelab: STATE_FILE LOG_FILE; fails unless compliance is reached
-# (reg exits 0 either way)
+# reg on the homelab: RUNBOOK_FILE LOG_FILE (runbook named as the file);
+# fails unless it succeeded on every host
 reg_homelab() {
   # from the inventory's directory: its relative paths (credentials) are
   # relative to where reg starts
   local log
   log="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
-  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$1" -m apply) > "$log" 2>&1 || true
-  if ! grep -q "Desired state applied" "$2" || grep -q "Failed to apply the desired state" "$2"; then
+  local runbooks
+  runbooks=$(mktemp -d -p "$work")
+  cp "$1" "$runbooks/"
+  (cd "$(dirname "$inventory")" && reg -i "$inventory" -r "$runbooks" --runbook "$(basename "$1" .yaml)" -m apply) > "$log" 2>&1 || true
+  if ! grep -q "Runbook succeeded" "$2" || grep -qE "Runbook failed|Runbook not run" "$2"; then
     sed 's/\x1b\[[0-9;]*m//g' "$2" | grep -E '^\[|ERROR' | tail -n 30 >&2
-    die "reg could not apply $(basename "$1") on the homelab (full output: $2)"
+    die "reg could not run $(basename "$1" .yaml) on the homelab (full output: $2)"
   fi
 }
 
@@ -211,12 +215,14 @@ if [[ $deploy == 1 ]]; then
   # replaces the package even at the same version (apt would skip it), then
   # the installer sets up RabbitMQ, CouchDB and regency, or resumes
   cat > "$work/deploy.yaml" <<EOF
-Attributes:
+Name: deploy
+From: Host
+Timeout: 1230s
+Actions:
   - Name: regency dev build is installed
     Become: !$privilege
     Timeout: 20m
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: |
         set -e
         d=\$(mktemp -d); trap 'rm -rf "\$d"' EXIT
@@ -230,8 +236,7 @@ Attributes:
   - Name: the runner has an SSH key for the dev hosts
     Become: !$privilege
     Timeout: 30s
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: |
         set -e
         k=/var/lib/regency/secrets/dev-hosts-ssh-key
@@ -263,12 +268,14 @@ agents_root=/tmp/regency-dev/agents
 {
   mkdir -p "$agents_root"
   cat > "$work/ca.yaml" <<EOF
-Attributes:
+Name: ca
+From: Host
+Timeout: 30s
+Actions:
   - Name: the agent gateway's CA certificate is shown
     Become: !$privilege
     Timeout: 30s
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: echo CA-BEGIN; cat /var/lib/regency/tls/ca.pem; echo CA-END
 EOF
   reg_homelab "$work/ca.yaml" "$logs/homelab-ca.log"

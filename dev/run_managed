@@ -546,6 +546,7 @@ fi
 
 # --- checks -------------------------------------------------------------------
 command -v reg >/dev/null || die "reg not found (cargo install --path ../reg)"
+reg --help 2>/dev/null | grep -q -- --runbook || die "reg 0.13.0 or later needed, for runbook runs (cargo install --path ../reg)"
 [[ -f $inventory ]] || die "no inference inventory at $inventory (--inventory)"
 inventory="$(cd "$(dirname "$inventory")" && pwd)/$(basename "$inventory")"
 if [[ -z $inference ]]; then
@@ -598,17 +599,20 @@ if [[ $wipe == 1 ]]; then
   fi
 fi
 
-# reg on inference: STATE_FILE LOG_FILE; fails unless compliance is reached
-# (reg exits 0 either way)
+# reg on inference: RUNBOOK_FILE LOG_FILE (runbook named as the file);
+# fails unless it succeeded on every host
 reg_inference() {
   # from the inventory's directory: its relative paths (credentials) are
   # relative to where reg starts
   local log
   log="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
-  (cd "$(dirname "$inventory")" && reg -i "$inventory" -s "$1" -m apply) > "$log" 2>&1 || true
-  if ! grep -q "Desired state applied" "$2" || grep -q "Failed to apply the desired state" "$2"; then
+  local runbooks
+  runbooks=$(mktemp -d -p "$work")
+  cp "$1" "$runbooks/"
+  (cd "$(dirname "$inventory")" && reg -i "$inventory" -r "$runbooks" --runbook "$(basename "$1" .yaml)" -m apply) > "$log" 2>&1 || true
+  if ! grep -q "Runbook succeeded" "$2" || grep -qE "Runbook failed|Runbook not run" "$2"; then
     sed 's/\x1b\[[0-9;]*m//g' "$2" | grep -E '^\[|ERROR' | tail -n 30 >&2
-    die "reg could not apply $(basename "$1") on inference (full output: $2)"
+    die "reg could not run $(basename "$1" .yaml) on inference (full output: $2)"
   fi
 }
 
@@ -661,12 +665,14 @@ if [[ $wipe == 1 ]]; then
   # the dataset makes some host directories read-only (drift)
   m sh -c 'chmod -R u+w /tmp/regency-dev 2>/dev/null; rm -rf /tmp/regency-dev'
   cat > "$work/wipe.yaml" <<'EOF'
-Attributes:
+Name: wipe
+From: Host
+Timeout: 10m
+Actions:
   - Name: regency, RabbitMQ and CouchDB are gone
     Become: !PRIVILEGE
     Timeout: 10m
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: |
         set -e
         export DEBIAN_FRONTEND=noninteractive
@@ -715,12 +721,14 @@ if [[ $deploy == 1 ]]; then
   # replaces the package even at the same version (apt would skip it), then
   # the installer sets up RabbitMQ, CouchDB and regency, or resumes
   cat > "$work/deploy.yaml" <<EOF
-Attributes:
+Name: deploy
+From: Host
+Timeout: 20m
+Actions:
   - Name: regency dev build is installed
     Become: !$privilege
     Timeout: 20m
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: |
         set -e
         d=\$(mktemp -d); trap 'rm -rf "\$d"' EXIT
@@ -761,12 +769,14 @@ fi
 # directory only)
 if [[ $wipe == 1 || ( $dataset == 1 && ! -s dev/secrets/homelab-admin ) ]]; then
   cat > "$work/password.yaml" <<EOF
-Attributes:
+Name: password
+From: Host
+Timeout: 30s
+Actions:
   - Name: the initial admin password is shown
     Become: !$privilege
     Timeout: 30s
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: echo PW-BEGIN; cat /var/lib/regency/secrets/bootstrap-admin; echo; echo PW-END
 EOF
   reg_inference "$work/password.yaml" "$work/password.log"
@@ -784,12 +794,14 @@ fi
 # --- inference's runner key and CA ---------------------------------------------------
 # every time (cheap), so that --no-deploy also works with a fresh "managed"
 cat > "$work/access.yaml" <<EOF
-Attributes:
+Name: access
+From: Host
+Timeout: 1m
+Actions:
   - Name: the runner has an SSH key for the dev hosts
     Become: !$privilege
     Timeout: 30s
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: |
         set -e
         k=/var/lib/regency/secrets/dev-hosts-ssh-key
@@ -799,8 +811,7 @@ Attributes:
   - Name: the agent gateway's CA certificate is shown
     Become: !$privilege
     Timeout: 30s
-    Detail: !Exec
-      Unless: "false"
+    Detail: !Command
       Cmd: echo CA-BEGIN; cat /var/lib/regency/tls/ca.pem; echo CA-END
 EOF
 say "fetching inference's runner key and CA (reg; output in $logs/inference-access.log)"
