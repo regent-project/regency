@@ -180,10 +180,19 @@ impl Agents {
             .expect("agents lock")
             .get(&host_id)
             .map(|c| c.tx.clone());
+        // D65: the runner's answer to a `From: Runner` runbook of a task
+        // already here; the task's record (who to answer, its header) stays
+        let answers_runbook = message.has_runner_runbook_done();
         let sent = match tx {
             Some(tx) => tx.send(Ok(message)).await.is_ok(),
             None => false,
         };
+        if answers_runbook {
+            if !sent {
+                debug!(host_id, job_id = %key, "runbook answer for a host no longer connected here");
+            }
+            return;
+        }
         let Some(reply_to) = reply_to else {
             return;
         };

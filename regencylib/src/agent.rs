@@ -160,6 +160,9 @@ pub fn run_task(
             serde_json::to_string(regent_task.runbooks()).map_err(|e| e.to_string())?,
         );
     }
+    if let Some(history) = remediation_history_json(regent_task)? {
+        task.set_remediation_history_json(history);
+    }
     task.set_created_at(header.created_at.timestamp_millis());
     task.set_ad_hoc(header.ad_hoc);
     task.set_repl(header.repl.is_some());
@@ -167,6 +170,34 @@ pub fn run_task(
     task.set_run_log_max_bytes(run_log_max_bytes);
     let mut message = GatewayMessage::new();
     message.set_run_task(task);
+    Ok(message)
+}
+
+/// The task's remediation counts (D63), sent to the agent so it uses
+/// regency's instead of its own (D65). `RegentTask` has no getter for them:
+/// read from its serde form (same SDK on both sides, D20).
+fn remediation_history_json(regent_task: &RegentTask) -> Result<Option<String>, String> {
+    let value = serde_json::to_value(regent_task).map_err(|e| e.to_string())?;
+    match value.get("remediation_history") {
+        Some(history) if !history.is_null() => serde_json::to_string(history)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Some(_) | None => Ok(None),
+    }
+}
+
+/// The runner's answer to an agent's `RunnerRunbook` (D65).
+pub fn runner_runbook_done(
+    key: &str,
+    request_id: u64,
+    report: &regent_sdk::runbook::RunbookReport,
+) -> Result<GatewayMessage, String> {
+    let mut done = regent_sdk::proto::RunnerRunbookDone::new();
+    done.set_key(key);
+    done.set_request_id(request_id);
+    done.set_report_json(serde_json::to_string(report).map_err(|e| e.to_string())?);
+    let mut message = GatewayMessage::new();
+    message.set_runner_runbook_done(done);
     Ok(message)
 }
 
@@ -210,6 +241,8 @@ pub fn answer_key(message: &AgentMessage) -> Option<String> {
         Some(message.raw_output().key().to_string())
     } else if message.has_raw_done() {
         Some(message.raw_done().key().to_string())
+    } else if message.has_runner_runbook() {
+        Some(message.runner_runbook().key().to_string())
     } else {
         None
     }
@@ -223,6 +256,8 @@ pub fn work_key(message: &GatewayMessage) -> Option<String> {
         Some(message.run_raw().key().to_string())
     } else if message.has_cancel() {
         Some(message.cancel().key().to_string())
+    } else if message.has_runner_runbook_done() {
+        Some(message.runner_runbook_done().key().to_string())
     } else {
         None
     }
@@ -367,6 +402,66 @@ mod tests {
         let runbooks: Vec<Runbook> =
             serde_json::from_str(&task.runbooks_json().to_string()).unwrap();
         assert_eq!(runbooks[0].name, "recycle");
+        assert!(task.remediation_history_json().is_empty());
+    }
+
+    #[test]
+    fn an_apply_carries_regencys_remediation_counts() {
+        let header = TaskHeader {
+            schema_version: SCHEMA_VERSION,
+            sdk_version: regent_sdk::VERSION.to_string(),
+            job_id: "rec:s1:r1:7:web-01".to_string(),
+            host_id: "web-01".to_string(),
+            mode: Mode::Apply,
+            created_at: Utc::now(),
+            origin: "s1".to_string(),
+            state_revision: Some("r1".to_string()),
+            ad_hoc: false,
+            assignment: Some("git/web".to_string()),
+            engine: regent_sdk::engine::EngineKind::Embedded,
+            repl: None,
+            ignore_pause: false,
+            runbook: None,
+            route: Route::Agent,
+        };
+        let mut history = regent_sdk::runbook::RemediationHistory::new();
+        history.failed("app-pool-alive", Utc::now());
+        let task = RegentTask::from(
+            regent_sdk::ManagedHostBuilder::new("web-01", "localhost", None),
+            EngineState::Embedded(regent_sdk::DesiredState::new()),
+            Mode::Apply,
+        )
+        .with_remediation_history(history.clone());
+        let message = run_task(&header, &task, false, 0).unwrap();
+        let sent: regent_sdk::runbook::RemediationHistory =
+            serde_json::from_str(&message.run_task().remediation_history_json().to_string())
+                .unwrap();
+        assert_eq!(
+            sent.get("app-pool-alive").map(|c| c.failures),
+            history.get("app-pool-alive").map(|c| c.failures)
+        );
+    }
+
+    #[test]
+    fn a_runner_runbook_and_its_answer_name_their_task() {
+        let mut request = regent_sdk::proto::RunnerRunbook::new();
+        request.set_key("run:c1:web-01:git/web");
+        request.set_request_id(3);
+        let mut asked = AgentMessage::new();
+        asked.set_runner_runbook(request);
+        assert_eq!(answer_key(&asked).as_deref(), Some("run:c1:web-01:git/web"));
+        let report = regent_sdk::runbook::RunbookReport::refused(
+            "purge",
+            regent_sdk::runbook::RunFrom::Runner,
+            regent_sdk::runbook::RunbookTrigger::Direct,
+            "not in the task",
+        );
+        let done = runner_runbook_done("run:c1:web-01:git/web", 3, &report).unwrap();
+        assert_eq!(work_key(&done).as_deref(), Some("run:c1:web-01:git/web"));
+        assert_eq!(done.runner_runbook_done().request_id(), 3);
+        let back: regent_sdk::runbook::RunbookReport =
+            serde_json::from_str(&done.runner_runbook_done().report_json().to_string()).unwrap();
+        assert_eq!(back.runbook, "purge");
     }
 
     #[test]

@@ -238,6 +238,21 @@ own (`dev/failure_drill runner cancel`):
 It signs in with `regencyctl` (context under `/tmp/drill/cfg`), writes
 `dev/logs/drill-*.log` and exits with the number of failed checks.
 
+### Runbook checks: `api/examples/runbooks.rs`
+
+Once `dev/run_managed` has deployed (agents running), it exercises
+runbooks end to end on two agentless hosts and two agents: `From: Host`
+and `From: Runner` remediations (through the agent channel too), the
+remediation limit and its reset, ad hoc runs with inputs, cancel, pause,
+change freeze approval, a runbook schedule, a webhook, the Git source's
+`demo-hello`, and the catalog guards. It cleans up after itself.
+
+```bash
+cargo build -p api --example runbooks
+REGENCY_CA_FILE=dev/secrets/homelab-ca.pem target/debug/examples/runbooks \
+  https://10.23.6.40:8080 dev/secrets/homelab-admin managed@10.23.6.50
+```
+
 ### Disaster recovery drill: `dev/dr_drill --yes`
 
 Follows the book's disaster recovery runbook (`deployment/modes.md`) on

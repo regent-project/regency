@@ -95,7 +95,7 @@ runbook there".
 
 ## Implementation notes (2026-12-22, regency 0.19.0, on regent-sdk 0.34.0)
 
-§1 and §2 are implemented; §3 waits for regent-sdk 0.35.0's publication.
+§1 and §2 are implemented; §3 is in regency 0.20.0 (below).
 
 - **Schedules:** `Schedule.{selector, runbook}` (`targets()`, `validate()`:
   exactly one of assignment / selector, a selector only for a runbook,
@@ -125,3 +125,28 @@ runbook there".
   for `RestartOn` / `ReloadOn` / `Liveness` (the builder already had them:
   it follows the SDK's schema). Structured per-probe results still wait for
   the SDK (`check_output` is text).
+
+## Implementation notes (2026-12-22, regency 0.20.0, on regent-sdk 0.35.0)
+
+§3 as designed:
+
+- `regencylib::agent::run_task` copies the task's counts (the SDK has no
+  getter: read from its serde form, field `remediation_history`) into
+  `RunTask.remediation_history_json`; `runner_runbook_done` builds the
+  answer; `answer_key` / `work_key` know `RunnerRunbook` /
+  `RunnerRunbookDone`.
+- Gateway: a `RunnerRunbook` goes to the runner holding the task like any
+  answer; a `RunnerRunbookDone` goes to the host's channel without touching
+  the task's `Work` entry (the runner's reply queue and header stay), and is
+  dropped (logged) when the host is no longer connected to this replica.
+- Runner (`run_on_agent`): each request runs concurrently with the task
+  (`RegentTask::run_runner_runbook` on the task it sent, under a child of
+  the task's cancellation token, live updates on `regency.live`), its answer
+  sent back through `regency.agents`. An unreadable request gets a refused
+  report.
+- regops 0.24.0 asks for them (`RunnerDelegate` over the channel; refused
+  when the channel is not open or closes, or when the task is cancelled
+  first) and uses regency's counts for channel Applies; passes keep
+  `remediations.json` and refuse `From: Runner`.
+- An agent gateway older than 0.20.0 drops `RunnerRunbook` silently: the
+  runbook then waits until the task is cancelled.

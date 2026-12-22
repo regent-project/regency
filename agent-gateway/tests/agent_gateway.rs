@@ -553,6 +553,47 @@ external = 1
         regencylib::agent::answer_key(&reply).as_deref(),
         Some(key.as_str())
     );
+    // D65: a `From: Runner` runbook goes to the runner, its answer back to
+    // the agent, and the task's record (header) is left as it was
+    let mut asked = regent_sdk::proto::RunnerRunbook::new();
+    asked.set_key(key.as_str());
+    asked.set_request_id(1);
+    asked.set_request_json(r#"{"RunId":"x","Runbook":"purge"}"#);
+    let mut answer = regent_sdk::proto::AgentMessage::new();
+    answer.set_runner_runbook(asked);
+    to_gateway.send(answer).await.unwrap();
+    let reply = next_reply(&mut replies).await;
+    assert!(reply.has_runner_runbook());
+    assert_eq!(reply.runner_runbook().request_id(), 1);
+    let report = regent_sdk::runbook::RunbookReport::refused(
+        "purge",
+        regent_sdk::runbook::RunFrom::Runner,
+        regent_sdk::runbook::RunbookTrigger::Direct,
+        "test",
+    );
+    let done = regencylib::agent::runner_runbook_done(&key, 1, &report).unwrap();
+    channel
+        .basic_publish(
+            regencylib::topology::EX_AGENTS.into(),
+            "web-01".into(),
+            lapin::options::BasicPublishOptions {
+                mandatory: true,
+                ..Default::default()
+            },
+            &regencylib::agent::encode(&done).unwrap(),
+            regencylib::agent::properties("web-01", Some(&runner), None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let forwarded = tokio::time::timeout(Duration::from_secs(10), from_gateway.next())
+        .await
+        .unwrap()
+        .expect("runbook answer forwarded")
+        .unwrap();
+    assert_eq!(forwarded.runner_runbook_done().request_id(), 1);
+    assert_eq!(forwarded.runner_runbook_done().key().to_string(), key);
     // regops pushes the task's report before its Done: the report keeps the
     // runner's header (origin)
     let now = chrono::Utc::now();

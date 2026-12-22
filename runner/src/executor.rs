@@ -408,9 +408,17 @@ impl Executor {
         let deadline = tokio::time::sleep(self.agent_wait);
         tokio::pin!(deadline);
         let mut cancel_sent = false;
+        // D65: `From: Runner` runbooks the agent asks this runner to run
+        let mut runbooks = futures::stream::FuturesUnordered::new();
         loop {
             let answer = tokio::select! {
                 answer = answers.recv() => answer,
+                Some(reply) = futures::StreamExt::next(&mut runbooks), if !runbooks.is_empty() => {
+                    if let Some(reply) = reply {
+                        self.send_to_agent(&header.host_id, &reply, "runbook report").await;
+                    }
+                    continue;
+                }
                 _ = token.cancelled(), if !cancel_sent => {
                     if !self.cancels.is_cancelled(&key) {
                         // runner stopping: the agent goes on, a redelivery
@@ -463,6 +471,12 @@ impl Executor {
                 };
                 warn!(reason = %message, "task refused by the agent");
                 return self.finish(header, &result, None, job, "refused").await;
+            } else if answer.has_runner_runbook() {
+                runbooks.push(self.runner_runbook(
+                    &envelope.task,
+                    answer.runner_runbook().to_owned(),
+                    token.child_token(),
+                ));
             } else if answer.has_done() {
                 info!("task done by its agent");
                 self.metrics.tasks.with_label_values(&[job, "agent"]).inc();
@@ -472,8 +486,18 @@ impl Executor {
     }
 
     async fn send_cancel(&self, host_id: &str, key: &str) {
+        self.send_to_agent(host_id, &regencylib::agent::cancel(key), "cancel")
+            .await;
+    }
+
+    async fn send_to_agent(
+        &self,
+        host_id: &str,
+        message: &regent_sdk::proto::GatewayMessage,
+        what: &str,
+    ) {
         let sent = async {
-            let bytes = regencylib::agent::encode(&regencylib::agent::cancel(key))?;
+            let bytes = regencylib::agent::encode(message)?;
             let properties = regencylib::agent::properties(host_id, Some(&self.instance), None)?;
             self.publisher
                 .publish(EX_AGENTS, host_id, &bytes, properties)
@@ -481,8 +505,58 @@ impl Executor {
                 .map_err(|e| e.to_string())
         };
         match sent.await {
-            Ok(()) => info!("cancel sent to the agent"),
-            Err(e) => warn!(error = %e, "cannot send the cancel to the agent"),
+            Ok(()) => info!(what, "sent to the agent"),
+            Err(e) => warn!(what, error = %e, "cannot send to the agent"),
+        }
+    }
+
+    /// D65: the runner's part of a split run. What runs comes from the task
+    /// this runner sent (the SDK refuses anything else); the answer goes back
+    /// to the agent, which re-checks the attribute itself.
+    async fn runner_runbook(
+        &self,
+        task: &regent_sdk::task::RegentTask,
+        asked: regent_sdk::proto::RunnerRunbook,
+        cancel: CancellationToken,
+    ) -> Option<regent_sdk::proto::GatewayMessage> {
+        let key = asked.key().to_string();
+        let report = match serde_json::from_str::<regent_sdk::runbook::RunnerRunbookRequest>(
+            &asked.request_json().to_string(),
+        ) {
+            Ok(request) => {
+                info!(runbook = %request.runbook, "runbook asked by the agent, run on this runner");
+                let (sink, collector) = match &self.live {
+                    Some(link) => {
+                        let (sink, collector) = regencylib::live::start(Some(link.clone()), 0);
+                        (Some(sink), Some(collector))
+                    }
+                    None => (None, None),
+                };
+                let report = task
+                    .run_runner_runbook(&request, Some(self.secrets.get()), sink, cancel)
+                    .await;
+                if let Some(collector) = collector {
+                    let _ = collector.await;
+                }
+                report
+            }
+            Err(e) => {
+                warn!(error = %e, "unreadable runbook request from the agent");
+                regent_sdk::runbook::RunbookReport::refused(
+                    "",
+                    regent_sdk::runbook::RunFrom::Runner,
+                    regent_sdk::runbook::RunbookTrigger::Direct,
+                    format!("unreadable request: {e}"),
+                )
+            }
+        };
+        info!(runbook = %report.runbook, succeeded = report.succeeded(), "runbook run for the agent");
+        match regencylib::agent::runner_runbook_done(&key, asked.request_id(), &report) {
+            Ok(message) => Some(message),
+            Err(e) => {
+                error!(error = %e, "runbook report not encodable for the agent");
+                None
+            }
         }
     }
 

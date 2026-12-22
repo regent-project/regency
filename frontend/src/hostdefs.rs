@@ -225,12 +225,22 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 <p class="muted">"No definition: regency does not connect to this host (a regops agent may still report it)."</p>
             })
         }
-        <For each=mine.clone() key=|d| (d.doc_id.clone(), str_of(&d.item, "revision")) let:entry>
+        <For
+            each={
+                let mine = mine.clone();
+                move || mine().into_iter().map(|d| {
+                    let kind = kind_of(&str_of(&d.item, "source_id"));
+                    (d, kind)
+                }).collect::<Vec<_>>()
+            }
+            key=|(d, kind)| (d.doc_id.clone(), str_of(&d.item, "revision"), kind.clone())
+            let:row>
             {
+                let (entry, kind) = row;
                 let item = entry.item.clone();
                 let source_id = str_of(&item, "source_id");
-                let kind = kind_of(&source_id);
-                let editable = kind != "git";
+                // unknown until the sources are loaded: read-only meanwhile
+                let editable = kind != "git" && kind != "?";
                 let builder = &item["builder"];
                 let connection = if builder["Connection"].is_null() {
                     "—".to_string()

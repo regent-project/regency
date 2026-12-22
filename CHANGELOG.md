@@ -8,89 +8,76 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.19.0
+# Release v0.20.0
 
-**Runbook triggers** (D65): besides an attribute's remediation and runs by
-hand, a runbook can now run **on a schedule** and **when monitoring
-alerts** (incoming webhooks from Alertmanager, Grafana or any tool posting
-JSON).
+**`From: Runner` runbooks on agent-based hosts** (D65, regent-sdk 0.35.0):
+a task regency sends to a regops agent over its channel (`accept_tasks`)
+now runs the `From: Runner` runbooks it names on the runner that sent it,
+instead of refusing them, whatever started the task (an Apply's
+remediation, a runbook run, a schedule, a webhook). The runner runs only
+what its own task holds; the agent only says which runbook of the task and
+what the attribute's check found. Remediation limits of agent-based hosts
+now use regency's counts (*Failed remediations* on the host page, *Reset*),
+as for agentless hosts.
 
-- **Runbook schedules:** on the Schedules page, *Job* → *Runbook*: a
-  runbook, its inputs, and its hosts (an assignment's, or a label
-  selection). It is an Apply like any runbook run (`runbook.run` and
-  `apply.unattended` checked when saved and at each firing; paused hosts,
-  change freeze). Git sources: `Runbook:` and `Selector:` in
-  `schedules/*.yaml`.
-- **Webhooks:** the Runbooks page's new *Webhooks* tab (or `regencyctl
-  hook create|rotate|delete`), permission `hook.manage` (admins). Monitoring
-  posts to `POST /hooks/v1/<id>` with a bearer token (shown once); each
-  firing alert's host, if it is in the webhook's label selection, gets one
-  runbook run per cooldown window, made as the person who saved the
-  webhook (their rights checked at every call; an approval request when
-  they only have `apply.request`).
-- **Notification rules** can limit *Host remediated* to some attributes.
-- Hosts whose last Apply left an attribute aside because its runbook
-  needs a runner are marked on the map (a red **R**) and listed in *Needs
-  attention*.
-- The desired-state explorer shows `RestartOn`, `ReloadOn` and `Liveness`.
+Needs regops 0.24.0 on the hosts for both; older agents keep refusing
+`From: Runner` runbooks and counting locally.
 
-Upgrading: rolling, no data change. recorder binds `hook.*` on its
-commands queue (an added binding, declared at its start).
+Upgrading: rolling, no data change. regent-sdk 0.35.0: tasks are read with
+the same SDK only (D20), so runners and schedulers of 0.19.0 and 0.20.0
+refuse each other's tasks during the upgrade (recorded as errors). Upgrade
+agent gateways together with runners: a 0.19.0 gateway drops a 0.24.0
+agent's runbook requests (the runbook then waits until the task is
+cancelled).
 
 ## scheduler
 
-- Runbook schedules: hosts from an assignment or a label selector, the
-  runbook and its inputs resolved at each firing (a firing whose runbook is
-  gone or whose inputs no longer fit is skipped and logged), the author
-  re-checked for `runbook.run`.
+No change (regent-sdk 0.35.0).
 
 ## runner
 
-No change.
+- Answers an agent's request to run a `From: Runner` runbook of the task it
+  sent (`RegentTask::run_runner_runbook`), concurrently with the task, under
+  the task's cancellation, with its live output; the answer goes back
+  through the agent gateway.
+- Tasks sent to agents carry the host's remediation counts.
 
 ## recorder
 
-- `hook.upsert`, `hook.delete`, `hook.called` (webhooks in
-  `regency_schedules`, their call counts kept across edits); runbook
-  schedules checked (`selector` / `runbook`).
-- Job notes list the attributes an Apply remediated.
+No change (regent-sdk 0.35.0).
 
 ## api
 
-- `Schedule.label_selector` (15) and `Schedule.runbook` (16).
-- `ListHooks`, `UpsertHook` (returns the token when one is made),
-  `DeleteHook`; `POST /hooks/v1/{id}` (Alertmanager / Grafana or generic
-  JSON; answers 202 / 401 / 404 / 429; one call = one run per host and
-  window, audited with ticket `hook:<id>`). Cedar action `hook.manage`.
-- `Subscription.attributes` (13); `StateNotes.remediated` (5).
+- `DeleteCatalogItem` without a source id deletes the item from its own
+  source (it was accepted, then refused by recorder: nothing happened); a
+  source id other than the item's is refused at once.
 
 ## agent-gateway
 
-No change.
+- Forwards an agent's runbook requests to the runner holding its task, and
+  the runner's answers back to the agent.
 
 ## sourcesync
 
-- `schedules/*.yaml`: `Runbook: { Name, Inputs }` and `Selector:` (instead
-  of `Assignment:`); `Mode` defaults to Apply for a runbook.
+No change (regent-sdk 0.35.0).
 
 ## notifier
 
-- *Host remediated* rules filtered by attribute names.
+No change (regent-sdk 0.35.0).
 
 ## regencyctl
 
-- `hook create|rotate|delete`, `get hooks`; `get schedules` shows runbook
-  schedules and label selections.
+No change (regent-sdk 0.35.0).
 
 ## frontend
 
-- Schedules: *Runbook* jobs (runbook, typed inputs, assignment or labels).
-- Runbooks: *Webhooks* tab (form, token shown once with an Alertmanager
-  receiver snippet, rotate, delete); each runbook's schedules.
-- Notification rules: attribute filter for *Host remediated*.
-- Map badge and *Needs attention* reason *Needs a runner*; explorer notes
-  for `RestartOn` / `ReloadOn` / `Liveness`.
+- Runbooks page and a host's definitions: rows shown before the sources
+  were loaded kept an unknown source ("?") and offered Edit / Delete even
+  for Git items; they now follow the sources and stay read-only until the
+  source is known.
+- Runbooks page: typing in an action's script editor lost every character
+  after the first (the editor was rebuilt at each keystroke).
 
 ## all-in-one
 
-No change beyond the components above.
+Every component above.

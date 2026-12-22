@@ -11,3 +11,4 @@ roles never need `become`.
   (`command`) on some hosts, which check mode cannot run: their Assess is
   *partially assessed*.
 - `desired_states/`: the two roles as regency desired states (`!Ansible`).
+- `runbooks/`: a runbook (`demo-hello`), run by `api/examples/runbooks.rs`.

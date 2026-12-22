@@ -123,6 +123,14 @@ source's `runbooks/` folder), named uniquely across the fleet, and can also
 be run on their own on selected hosts (see
 [Running jobs and schedules](../operations/jobs-schedules.md)).
 
+On agent-based hosts (regops accepting tasks), a task sent by regency runs
+its `From: Runner` runbooks on the runner that sent it: regops asks for
+them over its channel, and the runner runs only what its own task holds.
+A pass regops starts by itself (its repository's state, or the last state
+received) has no runner: such runbooks are refused there, and the host
+shows *needs a runner*. Remediation counts (`RemediationLimit`) are
+regency's for every task it sends, agents included.
+
 ## Assess and Apply
 
 regent-sdk works in two modes:

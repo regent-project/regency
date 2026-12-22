@@ -1,0 +1,9 @@
+# A runbook from Git (D64): sourcesync reads `runbooks/` of the source.
+# api/examples/runbooks.rs runs it on its own.
+Name: demo-hello
+From: Host
+Actions:
+  - Name: hello
+    Detail: !Script
+      Interpreter: Sh
+      Inline: echo "hello from git on $REGENT_HOST_ID"

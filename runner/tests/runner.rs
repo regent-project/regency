@@ -431,6 +431,150 @@ apply_partitions = {PARTITIONS}
         states.insert((event.job_id, event.state), ());
     }
 
+    // D65: this test plays the agent gateway and the agent; the agent asks
+    // for the task's `From: Runner` runbook, which runs on the runner
+    let split_host = unique("agent-");
+    let split_key = unique("run:c:");
+    let agents_queue = unique("test.agents.");
+    channel
+        .queue_declare(
+            agents_queue.as_str().into(),
+            QueueDeclareOptions {
+                exclusive: true,
+                auto_delete: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    channel
+        .queue_bind(
+            agents_queue.as_str().into(),
+            topology::EX_AGENTS.into(),
+            split_host.as_str().into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    let mut to_agent = channel
+        .basic_consume(
+            agents_queue.as_str().into(),
+            "".into(),
+            BasicConsumeOptions {
+                no_ack: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    let runbook = regent_sdk::Runbook::from_yaml(
+        "Name: split\nFrom: Runner\nActions:\n  - Detail: !Command { Cmd: \"echo split-ok\" }\n",
+    )
+    .unwrap();
+    let split = RegentTask::runbook(
+        ManagedHostBuilder::new(&split_host, &split_host, None),
+        regent_sdk::RunbookCall::new("split"),
+        vec![runbook],
+    )
+    .with_idempotency_key(split_key.as_str());
+    let envelope = TaskEnvelope::new(split, chrono::Utc::now(), "c-test").routed(Route::Agent);
+    publisher
+        .publish_json(
+            EX_TASKS,
+            &topology::apply_key(&pool, PARTITIONS, bucket(&split_host, PARTITIONS)),
+            &envelope.to_bytes().unwrap(),
+        )
+        .await
+        .unwrap();
+    let next_work = async |consumer: &mut lapin::Consumer| {
+        let delivery = tokio::time::timeout(Duration::from_secs(30), consumer.next())
+            .await
+            .expect("work for the agent")
+            .unwrap()
+            .unwrap();
+        let reply_to = delivery
+            .properties
+            .reply_to()
+            .as_ref()
+            .map(|r| r.as_str().to_string());
+        let message: regent_sdk::proto::GatewayMessage =
+            protobuf::Parse::parse(&delivery.data).unwrap();
+        (message, reply_to)
+    };
+    let (work, reply_to) = next_work(&mut to_agent).await;
+    assert_eq!(work.run_task().key().to_string(), split_key);
+    let reply_to = reply_to.expect("the runner names its replies queue");
+    let answer = async |message: regent_sdk::proto::AgentMessage| {
+        channel
+            .basic_publish(
+                topology::EX_AGENT_REPLIES.into(),
+                reply_to.as_str().into(),
+                lapin::options::BasicPublishOptions::default(),
+                &regencylib::agent::encode(&message).unwrap(),
+                regencylib::agent::properties(&split_host, None, None).unwrap(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    };
+    let mut accepted = regent_sdk::proto::Accepted::new();
+    accepted.set_key(split_key.as_str());
+    let mut message = regent_sdk::proto::AgentMessage::new();
+    message.set_accepted(accepted);
+    answer(message).await;
+    let request = regent_sdk::runbook::RunnerRunbookRequest {
+        run_id: split_key.clone(),
+        runbook: "split".to_string(),
+        attribute: None,
+        check_output: None,
+    };
+    let mut asked = regent_sdk::proto::RunnerRunbook::new();
+    asked.set_key(split_key.as_str());
+    asked.set_request_id(7);
+    asked.set_request_json(serde_json::to_string(&request).unwrap());
+    let mut message = regent_sdk::proto::AgentMessage::new();
+    message.set_runner_runbook(asked);
+    answer(message).await;
+    let (work, _) = next_work(&mut to_agent).await;
+    let done = work.runner_runbook_done();
+    assert_eq!(done.key().to_string(), split_key);
+    assert_eq!(done.request_id(), 7);
+    let report: regent_sdk::runbook::RunbookReport =
+        serde_json::from_str(&done.report_json().to_string()).unwrap();
+    assert!(report.succeeded(), "{report:?}");
+    assert!(
+        report.actions.iter().any(|a| a.stdout.contains("split-ok")),
+        "{report:?}"
+    );
+    // a request the task does not hold is refused, never run
+    let request = regent_sdk::runbook::RunnerRunbookRequest {
+        run_id: split_key.clone(),
+        runbook: "other".to_string(),
+        attribute: None,
+        check_output: None,
+    };
+    let mut asked = regent_sdk::proto::RunnerRunbook::new();
+    asked.set_key(split_key.as_str());
+    asked.set_request_id(8);
+    asked.set_request_json(serde_json::to_string(&request).unwrap());
+    let mut message = regent_sdk::proto::AgentMessage::new();
+    message.set_runner_runbook(asked);
+    answer(message).await;
+    let (work, _) = next_work(&mut to_agent).await;
+    let report: regent_sdk::runbook::RunbookReport =
+        serde_json::from_str(&work.runner_runbook_done().report_json().to_string()).unwrap();
+    assert_eq!(work.runner_runbook_done().request_id(), 8);
+    assert!(report.refused.is_some(), "{report:?}");
+    let mut finished = regent_sdk::proto::Done::new();
+    finished.set_key(split_key.as_str());
+    let mut message = regent_sdk::proto::AgentMessage::new();
+    message.set_done(finished);
+    answer(message).await;
+
     child.kill().await.unwrap();
     for partition in 0..PARTITIONS {
         let _ = channel

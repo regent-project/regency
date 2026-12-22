@@ -4541,11 +4541,20 @@ impl Regency for Api {
             let caller = self.caller(&request).await?;
             let message = request.get_ref();
             let doc_id = message.doc_id().to_string();
-            let source_id = message.source_id().to_string();
             let item = self
                 .view
                 .catalog_item(&doc_id)
                 .ok_or_else(|| Status::not_found("no such catalog item"))?;
+            let source_id = match message.source_id().to_string() {
+                empty if empty.is_empty() => item.source_id().to_string(),
+                named if named != item.source_id() => {
+                    return Err(Status::invalid_argument(format!(
+                        "{doc_id} belongs to source {}, not {named}",
+                        item.source_id()
+                    )));
+                }
+                named => named,
+            };
             self.allow(&caller, "catalog.delete", &self.catalog_resource(&item))?;
             // D64: the last definition of a runbook stays while states name it
             if let CatalogBody::Runbook(def) = &item.body {

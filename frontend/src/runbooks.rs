@@ -410,7 +410,7 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
         })
     };
     let read_only = move || form.with(|f| f.as_ref().is_some_and(|f| f.read_only));
-    let kind = move || field(|a| a.kind.clone());
+    let kind = Memo::new(move |_| field(|a| a.kind.clone()));
     let index = move || {
         form.with(|f| {
             f.as_ref()
@@ -448,7 +448,7 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
                 <label>"Kind"
                     <select prop:disabled=read_only on:change=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.kind = v)); }>
                         {move || KINDS.iter().map(|(value, text)| {
-                            let selected = kind() == *value;
+                            let selected = kind.get() == *value;
                             view! { <option value=*value selected=selected>{*text}</option> }
                         }).collect_view()}
                     </select>
@@ -474,7 +474,7 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
                     <button class="danger" on:click=move |_| form.update(|f| if let Some(f) = f { f.actions.retain(|a| a.key != key) })>"Remove"</button>
                 </Show>
             </div>
-            {move || match kind().as_str() {
+            {move || match kind.get().as_str() {
                 "Script" => view! {
                     <div class="form-row">
                         <label>"Interpreter"
@@ -503,10 +503,10 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
                         placeholder="set -e\nsystemctl restart app" />
                 }.into_any(),
                 "Service" | "IisAppPool" => {
-                    let choices: &'static [&'static str] = if kind() == "Service" { &SERVICE_DO } else { &POOL_DO };
+                    let choices: &'static [&'static str] = if kind.get() == "Service" { &SERVICE_DO } else { &POOL_DO };
                     view! {
                         <div class="form-row">
-                            <label>{if kind() == "Service" { "Service" } else { "Application pool" }}
+                            <label>{if kind.get() == "Service" { "Service" } else { "Application pool" }}
                                 <input prop:readonly=read_only prop:value=move || field(|a| a.target.clone())
                                     on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.target = v)); } />
                             </label>
@@ -654,6 +654,10 @@ pub fn RunbooksPage() -> impl IntoView {
             .get()
             .into_iter()
             .filter(|e| needle.is_empty() || e.doc_id.to_lowercase().contains(&needle))
+            .map(|e| {
+                let kind = sources.kind_of(&str_of(&e.item, "source_id"));
+                (e, kind)
+            })
             .collect::<Vec<_>>()
     };
     let read_only = move || form.with(|f| f.as_ref().is_some_and(|f| f.read_only));
@@ -808,13 +812,14 @@ pub fn RunbooksPage() -> impl IntoView {
         <table>
             <thead><tr><th>"Runbook"</th><th>"Source"</th><th>"Runs on"</th><th>"Actions"</th><th>"Inputs"</th><th>"Used by"</th><th title="Schedules running it (Schedules page)">"Schedules"</th><th>"Revision"</th><th></th></tr></thead>
             <tbody>
-                <For each=visible key=|e| (e.doc_id.clone(), str_of(&e.item, "revision")) let:entry>
+                <For each=visible key=|(e, kind)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone()) let:row>
                     {
+                        let (entry, kind) = row;
                         let item = entry.item.clone();
                         let source_id = str_of(&item, "source_id");
                         let name = str_of(&item["runbook"], "Name");
-                        let kind = sources.kind_of(&source_id);
-                        let editable = kind != "git";
+                        // unknown until the sources are loaded: read-only meanwhile
+                        let editable = kind != "git" && kind != "?";
                         let from = str_of(&item["runbook"], "From");
                         let count = item["runbook"]["Actions"].as_array().map(Vec::len).unwrap_or(0);
                         let inputs: Vec<String> = item["runbook"]["Inputs"].as_object()
