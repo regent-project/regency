@@ -149,6 +149,13 @@ Pool: dmz                  # optional
 Enabled: true              # default
 ```
 
+```yaml
+# schedules/purge-logs.yaml: a runbook schedule
+Selector: '{role="web"}'   # or Assignment: …
+Runbook: { Name: purge-logs, Inputs: { Days: 7 } }
+Every: 1d                  # Mode is Apply (leave it out)
+```
+
 - Their ids are `<source>.<file name>` (`infra.web-nightly`). They are
   read-only in regency (edited in Git), like the source's other items. A
   schedule or policy of the same id made in regency is never replaced:

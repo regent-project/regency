@@ -393,9 +393,17 @@ pub fn parse(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct ScheduleFile {
-    assignment: String,
-    #[serde(default = "assess")]
-    mode: Mode,
+    #[serde(default)]
+    assignment: Option<String>,
+    /// D65: the hosts of a runbook schedule, instead of `Assignment`.
+    #[serde(default)]
+    selector: Option<regencylib::labels::LabelSelector>,
+    /// D65: run this runbook (an Apply).
+    #[serde(default)]
+    runbook: Option<regent_sdk::RunbookCall>,
+    /// Assess by default; Apply for a runbook.
+    #[serde(default)]
+    mode: Option<Mode>,
     #[serde(default)]
     every: Option<String>,
     #[serde(default)]
@@ -411,10 +419,6 @@ struct ScheduleFile {
     /// D59
     #[serde(default)]
     waves: Option<regencylib::rollout::WavePlan>,
-}
-
-fn assess() -> Mode {
-    Mode::Assess
 }
 
 fn enabled() -> bool {
@@ -445,24 +449,41 @@ fn parse_schedule(source_id: &str, name: &str, text: &str) -> Result<Schedule, S
         return Err("`Timezone` goes with `Cron`".to_string());
     }
     recurrence.validate().map_err(|e| e.to_string())?;
+    let mode = match (&file.runbook, file.mode) {
+        (Some(_), Some(Mode::Assess)) => {
+            return Err("a `Runbook` schedule is an Apply (leave `Mode` out)".to_string());
+        }
+        (Some(_), _) => Mode::Apply,
+        (None, mode) => mode.unwrap_or(Mode::Assess),
+    };
     if let Some(plan) = &file.waves {
-        if file.mode != Mode::Apply {
+        if mode != Mode::Apply {
             return Err("`Waves` are for `Mode: Apply` only".to_string());
         }
         plan.validate()?;
     }
-    Ok(Schedule {
+    let schedule = Schedule {
         schedule_id: owned_id(source_id, name),
         recurrence,
-        assignment: qualify(source_id, &file.assignment),
-        mode: file.mode,
+        assignment: file
+            .assignment
+            .as_deref()
+            .map(|assignment| qualify(source_id, assignment))
+            .unwrap_or_default(),
+        selector: file.selector,
+        runbook: file.runbook,
+        mode,
         pool: file.pool.filter(|p| !p.trim().is_empty()),
         author: String::new(),
         author_groups: Vec::new(),
         enabled: file.enabled,
         source: Some(source_id.to_string()),
         waves: file.waves,
-    })
+    };
+    let mut checked = schedule.clone();
+    checked.author = source_id.to_string();
+    checked.validate()?;
+    Ok(schedule)
 }
 
 fn cedar_stem(path: &str) -> Option<&str> {
@@ -610,6 +631,51 @@ mod tests {
                 .iter()
                 .any(|e| e.starts_with("policies/broken.cedar"))
         );
+    }
+
+    #[test]
+    fn runbook_schedules_target_a_selector_or_an_assignment() {
+        let files = [
+            file(
+                "schedules/purge.yaml",
+                "Selector: '{role=\"web\"}'\nRunbook: { Name: purge-logs, Inputs: { Days: 7 } }\nEvery: 1d\n",
+            ),
+            file(
+                "schedules/warm.yaml",
+                "Assignment: web\nRunbook: { Name: warm-cache }\nCron: \"0 6 * * *\"\n",
+            ),
+            file(
+                "schedules/assess-runbook.yaml",
+                "Assignment: web\nRunbook: { Name: x }\nMode: Assess\nEvery: 1h\n",
+            ),
+            file(
+                "schedules/selector-state.yaml",
+                "Selector: '{role=\"web\"}'\nEvery: 1h\n",
+            ),
+            file(
+                "schedules/on-change-selector.yaml",
+                "Selector: '{}'\nRunbook: { Name: x }\nOnChange: true\n",
+            ),
+        ];
+        let (schedules, _, errors) = parse_owned("git", &files);
+        assert_eq!(schedules.len(), 2, "{errors:?}");
+        let purge = schedules
+            .iter()
+            .find(|schedule| schedule.schedule_id == "git.purge")
+            .unwrap();
+        assert_eq!(purge.mode, Mode::Apply);
+        assert!(purge.assignment.is_empty());
+        assert_eq!(
+            purge.selector.as_ref().unwrap().to_string(),
+            "{role=\"web\"}"
+        );
+        assert_eq!(purge.runbook.as_ref().unwrap().name, "purge-logs");
+        let warm = schedules
+            .iter()
+            .find(|schedule| schedule.schedule_id == "git.warm")
+            .unwrap();
+        assert_eq!(warm.assignment, "git/web");
+        assert_eq!(errors.len(), 3, "{errors:?}");
     }
 
     #[test]

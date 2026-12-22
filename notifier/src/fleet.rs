@@ -35,6 +35,8 @@ pub struct Event {
     pub line: String,
     /// The job, origin or approval, for links.
     pub job_id: String,
+    /// D65: `host_remediated`: the attributes remediated (rule filter).
+    pub attributes: Vec<String>,
 }
 
 /// Bounded set of keys, oldest forgotten first.
@@ -160,6 +162,7 @@ impl Fleet {
                 principal_name(&test.requested_by)
             ),
             job_id: String::new(),
+            attributes: Vec::new(),
         }]
     }
 
@@ -208,6 +211,7 @@ impl Fleet {
                     doc.state.compliance.replace('_', " ")
                 ),
                 job_id: String::new(),
+                attributes: Vec::new(),
             });
         }
         let known: BTreeSet<&String> = before
@@ -224,6 +228,7 @@ impl Fleet {
                 at: Utc::now(),
                 line: format!("{host_id}: certificate {fingerprint} awaits approval"),
                 job_id: String::new(),
+                attributes: Vec::new(),
             });
         }
         // a host reporting again is online again
@@ -268,11 +273,12 @@ impl Fleet {
                 at: Utc::now(),
                 line: format!("{}: {mode} job {why}", job.host_id),
                 job_id: job.job_id.clone(),
+                attributes: Vec::new(),
             });
         }
         if let Some(result) = &job.result {
             let notes = &result.notes;
-            let mut per_job = |kind: EventKind, line: String| {
+            let mut per_job = |kind: EventKind, line: String, attributes: Vec<String>| {
                 if self
                     .sent_jobs
                     .insert(format!("{}:{}", kind.as_str(), job.job_id))
@@ -286,6 +292,7 @@ impl Fleet {
                         at: Utc::now(),
                         line,
                         job_id: job.job_id.clone(),
+                        attributes,
                     });
                 }
             };
@@ -300,6 +307,7 @@ impl Fleet {
                 per_job(
                     EventKind::HostRemediated,
                     format!("{}: remediated{how}", job.host_id),
+                    notes.remediated.clone(),
                 );
             }
             if !notes.limit_reached.is_empty() {
@@ -310,6 +318,7 @@ impl Fleet {
                         job.host_id,
                         notes.limit_reached.join(", ")
                     ),
+                    Vec::new(),
                 );
             }
             if !notes.refused.is_empty() {
@@ -320,6 +329,7 @@ impl Fleet {
                         job.host_id,
                         notes.refused.join(", ")
                     ),
+                    Vec::new(),
                 );
             }
         }
@@ -337,6 +347,7 @@ impl Fleet {
                     job.origin, job.host_id
                 ),
                 job_id: job.job_id.clone(),
+                attributes: Vec::new(),
             });
         }
         events
@@ -377,6 +388,7 @@ impl Fleet {
                 doc.state.as_str().to_lowercase(),
             ),
             job_id: doc.rollout_id.clone(),
+            attributes: Vec::new(),
         }]
     }
 
@@ -414,6 +426,7 @@ impl Fleet {
                 }
             ),
             job_id: id.to_string(),
+            attributes: Vec::new(),
         }]
     }
 
@@ -449,6 +462,7 @@ impl Fleet {
                 pause.reason
             ),
             job_id: String::new(),
+            attributes: Vec::new(),
         }]
     }
 
@@ -479,6 +493,7 @@ impl Fleet {
                     pause.reason
                 ),
                 job_id: String::new(),
+                attributes: Vec::new(),
             });
         }
         events
@@ -507,6 +522,7 @@ impl Fleet {
                     doc.last_seen.format("%Y-%m-%d %H:%M UTC")
                 ),
                 job_id: String::new(),
+                attributes: Vec::new(),
             });
         }
         events
@@ -570,6 +586,15 @@ impl Fleet {
             if !subscription.enabled || !subscription.events.contains(&event.kind) {
                 continue;
             }
+            if event.kind == EventKind::HostRemediated
+                && !subscription.attributes.is_empty()
+                && !event
+                    .attributes
+                    .iter()
+                    .any(|attribute| subscription.attributes.contains(attribute))
+            {
+                continue;
+            }
             if !event.hosts.iter().any(|h| self.concerns(subscription, h)) {
                 continue;
             }
@@ -620,6 +645,7 @@ mod tests {
             events: events.iter().copied().collect(),
             selector: None,
             assignments: Vec::new(),
+            attributes: Vec::new(),
             delivery: Delivery {
                 email: vec!["a@example.com".into()],
                 channels: Vec::new(),
@@ -724,6 +750,27 @@ mod tests {
         );
         assert!(events[1].line.contains("pool"), "{}", events[1].line);
         assert!(fleet.job_changed(&remediated).is_empty(), "once");
+        // D65: a rule on some attributes hears only of those
+        let remediated_pool: JobDoc = serde_json::from_value(serde_json::json!({
+            "type": "job", "job_id": "m", "host_id": "a", "mode": "Apply",
+            "origin": "o", "created_at": "2026-12-07T00:00:00Z",
+            "state": "COMPLETED", "states": {},
+            "result": {"compliance": "remediated", "notes": {"remediated": ["pool"]}}
+        }))
+        .unwrap();
+        let event = fleet.job_changed(&remediated_pool).remove(0);
+        assert_eq!(event.attributes, ["pool"]);
+        let mut rule = subscription(&[EventKind::HostRemediated]);
+        rule.attributes = vec!["site".into()];
+        fleet
+            .subscriptions
+            .insert(rule.subscription_id.clone(), rule.clone());
+        assert!(fleet.recipients(&event).is_empty());
+        rule.attributes.push("pool".into());
+        fleet
+            .subscriptions
+            .insert(rule.subscription_id.clone(), rule);
+        assert_eq!(fleet.recipients(&event).len(), 1);
         let mut agent = host("b", "compliant");
         agent.last_seen = Utc::now() - chrono::Duration::hours(2);
         agent.agent = Some(

@@ -2672,6 +2672,12 @@ pub fn Map() -> impl IntoView {
                     .map(|host| host.host_id.clone())
                     .collect()
             });
+            let needs_runner: std::collections::HashSet<String> = hosts.with_untracked(|h| {
+                h.values()
+                    .filter(|host| host.notes.as_ref().is_some_and(|n| !n.refused.is_empty()))
+                    .map(|host| host.host_id.clone())
+                    .collect()
+            });
             let draw = |layout: &Layout| {
                 // hosts picked on their own
                 let picked = picks.with_untracked(|p| {
@@ -2740,6 +2746,7 @@ pub fn Map() -> impl IntoView {
                             repl: repl_now.as_ref(),
                             noted: &noted,
                             paused: &paused,
+                            needs_runner: &needs_runner,
                         };
                         if redraw && let Some(ctx) = context(&hosts_canvas) {
                             canvas::draw_hosts(&ctx, w, h, dpr, &palette, &frame);

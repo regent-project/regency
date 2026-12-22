@@ -1,6 +1,6 @@
 //! The `regency.v1.Regency` service (D10, D12, D17).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -204,7 +204,12 @@ impl Api {
     }
 
     /// Bookkeeping commands (uses, session records): best effort, unaudited.
-    async fn publish_quietly(&self, issuer: &str, command_id: String, body: CommandBody) {
+    pub(crate) async fn publish_quietly(
+        &self,
+        issuer: &str,
+        command_id: String,
+        body: CommandBody,
+    ) {
         let command = Command::new(command_id, issuer, body);
         let Some(publisher) = self.publisher.wait(Duration::from_millis(200)).await else {
             return;
@@ -752,6 +757,231 @@ impl Api {
                 "schedule {schedule_id} comes from Git source {source}: edit it there"
             ))),
             None => Ok(()),
+        }
+    }
+
+    /// RunNow's checks and command for `caller` (also a webhook's run_as,
+    /// D65).
+    pub(crate) async fn run_now_as(
+        &self,
+        caller: &Caller,
+        message: &api::RunNowRequest,
+    ) -> Result<Response<api::Accepted>, Status> {
+        let job = mode_from(message.mode())?;
+        let selector: HostSelector = selector_checked(message.selector())?;
+        let pool = message.pool().to_string();
+        if selector.is_empty() {
+            return Err(Status::invalid_argument("the host selector is empty"));
+        }
+        // D64: a runbook on its own, its inputs checked now
+        let runbook = if message.has_runbook() {
+            if job != regent_sdk::task::Mode::Apply {
+                return Err(Status::invalid_argument("a runbook run is an Apply"));
+            }
+            if message.has_waves() || !message.ad_hoc_yaml().to_string().trim().is_empty() {
+                return Err(Status::invalid_argument(
+                    "a runbook run takes no ad hoc state and no waves",
+                ));
+            }
+            Some(runbook_call_from(
+                message.runbook(),
+                self.view.assignments().runbooks(),
+            )?)
+        } else {
+            None
+        };
+        // D59: only an Apply of assignments goes in waves
+        let waves = if message.has_waves() {
+            if job != regent_sdk::task::Mode::Apply {
+                return Err(Status::invalid_argument("only an Apply goes in waves"));
+            }
+            if !message.ad_hoc_yaml().to_string().trim().is_empty() {
+                return Err(Status::invalid_argument(
+                    "an ad hoc run does not go in waves",
+                ));
+            }
+            Some(wave_plan_from(message.waves())?)
+        } else {
+            None
+        };
+        // D23: an ad hoc raw state, or each host's effective state
+        let yaml = message.ad_hoc_yaml().to_string();
+        let ad_hoc = if yaml.trim().is_empty() {
+            None
+        } else {
+            let state = ad_hoc_state_from_yaml(&yaml).map_err(|e| {
+                Status::invalid_argument(format!("not an attribute or an Ansible role (YAML): {e}"))
+            })?;
+            match &state {
+                CatalogState::Embedded(state) if state.attributes.is_empty() => {
+                    return Err(Status::invalid_argument("no attribute to run"));
+                }
+                CatalogState::Embedded(_) => {}
+                // D33: its Git source must be synced
+                CatalogState::Ansible(_) => {
+                    self.view
+                        .assignments()
+                        .ad_hoc_state(&state)
+                        .map_err(Status::failed_precondition)?;
+                }
+            }
+            Some(state)
+        };
+        // D16: Cedar checks the resolved hosts
+        let (hostdefs, assignment_defs) = self.view.hostdefs();
+        let resolution = resolve_with_agents(
+            &selector,
+            &hostdefs,
+            &self.view.agents(),
+            &assignment_defs,
+            &DefaultPools::default(),
+            None,
+        );
+        if resolution.targets.is_empty() {
+            return Err(Status::failed_precondition(
+                "the selector matches no runnable host",
+            ));
+        }
+        if ad_hoc.is_none() && runbook.is_none() {
+            let assignments = self.view.assignments();
+            let ready = resolution.targets.iter().any(|t| {
+                matches!(
+                    assignments.effective(&t.labels),
+                    Effective::Ready {
+                        layers: _,
+                        state: _,
+                        revision: _
+                    }
+                )
+            });
+            if !ready {
+                return Err(Status::failed_precondition(
+                    "no selected host has a valid assignment (D29): nothing to run",
+                ));
+            }
+        }
+        let authorizer = self.view.authorizer();
+        let resources = if caller.bootstrap {
+            Default::default()
+        } else {
+            Resource::hosts(&hostdefs, &assignment_defs)
+        };
+        let denied = |actions: &[&str]| -> Vec<&str> {
+            resolution
+                .targets
+                .iter()
+                .filter(|t| {
+                    let resource = resources
+                        .get(&t.host_id)
+                        .cloned()
+                        .unwrap_or_else(|| self.view.host_resource(&t.host_id));
+                    !caller.bootstrap
+                        && !actions
+                            .iter()
+                            .any(|a| authorizer.is_authorized(&caller.principal, a, &resource))
+                })
+                .map(|t| t.host_id.as_str())
+                .collect()
+        };
+        // D47: at once with `apply.unattended` on every host, else an
+        // approval request when `apply.request` covers the rest
+        let action = job_action(job);
+        let unattended = denied(&[action]);
+        let path = if unattended.is_empty() {
+            ApplyPath::Unattended
+        } else if job != regent_sdk::task::Mode::Apply {
+            return Err(self.refused(caller, action, format!("{unattended:?}")));
+        } else {
+            let refused = denied(&[action, APPLY_REQUEST]);
+            if !refused.is_empty() {
+                return Err(self.refused(caller, APPLY_REQUEST, format!("{refused:?}")));
+            }
+            ApplyPath::Request
+        };
+        if runbook.is_some() {
+            let refused = denied(&[RUNBOOK_RUN]);
+            if !refused.is_empty() {
+                return Err(self.refused(caller, RUNBOOK_RUN, format!("{refused:?}")));
+            }
+        }
+        // D45: paused hosts only when the caller confirms (and may
+        // pause them)
+        let paused: Vec<(String, HostPause)> = if job == regent_sdk::task::Mode::Apply {
+            resolution
+                .targets
+                .iter()
+                .filter_map(|t| {
+                    self.view
+                        .pause_of(&t.host_id)
+                        .map(|p| (t.host_id.clone(), p))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !paused.is_empty() {
+            if !message.confirm_paused() {
+                let list: Vec<String> = paused
+                    .iter()
+                    .map(|(host, pause)| format!("{host} ({})", pause.reason))
+                    .collect();
+                return Err(Status::failed_precondition(format!(
+                    "{HOST_PAUSED}{}",
+                    list.join(", ")
+                )));
+            }
+            let hosts: Vec<&str> = paused.iter().map(|(host, _)| host.as_str()).collect();
+            let refused = denied(&[HOST_PAUSE]);
+            let refused: Vec<&&str> = hosts.iter().filter(|h| refused.contains(h)).collect();
+            if !refused.is_empty() {
+                return Err(self.refused(caller, HOST_PAUSE, format!("{refused:?}")));
+            }
+        }
+        let run = RunCommand {
+            selector,
+            ad_hoc,
+            mode: job,
+            pool: (!pool.is_empty()).then_some(pool),
+            repl: None,
+            runbook,
+            ignore_pause: !paused.is_empty(),
+            author_groups: if waves.is_some() {
+                caller.principal.groups.clone()
+            } else {
+                Vec::new()
+            },
+            waves,
+        };
+        let rollout = run.waves.is_some();
+        // D38: concurrent Applies, change freeze
+        let hosts: Vec<String> = resolution
+            .targets
+            .iter()
+            .map(|t| t.host_id.clone())
+            .collect();
+        let command_id = message.command_id().to_string();
+        match self
+            .gate_apply(
+                caller,
+                &command_id,
+                &run,
+                &hosts,
+                path,
+                message.confirm_concurrent(),
+                &message.reason().to_string(),
+            )
+            .await?
+        {
+            Gate::Answered(answer) => Ok(answer),
+            Gate::Run(note) => {
+                let mut answer = self
+                    .publish_command_noted(caller, &command_id, CommandBody::Run(run), note)
+                    .await?;
+                if rollout {
+                    answer.get_mut().set_rollout_id(command_id);
+                }
+                Ok(answer)
+            }
         }
     }
 
@@ -1687,6 +1917,27 @@ impl Regency for Api {
     ) -> Result<Response<api::Accepted>, Status> {
         self.tw_delete_view(request).await
     }
+    async fn list_hooks(
+        &self,
+        request: Request<api::ListHooksRequest>,
+    ) -> Result<Response<api::ListHooksResponse>, Status> {
+        self.h_list_hooks(request).await
+    }
+
+    async fn upsert_hook(
+        &self,
+        request: Request<api::UpsertHookRequest>,
+    ) -> Result<Response<api::UpsertHookResponse>, Status> {
+        self.h_upsert_hook(request).await
+    }
+
+    async fn delete_hook(
+        &self,
+        request: Request<api::DeleteHookRequest>,
+    ) -> Result<Response<api::Accepted>, Status> {
+        self.h_delete_hook(request).await
+    }
+
     async fn list_subscriptions(
         &self,
         request: Request<api::ListSubscriptionsRequest>,
@@ -3523,225 +3774,7 @@ impl Regency for Api {
         let started = Instant::now();
         async {
             let caller = self.caller(&request).await?;
-            let message = request.get_ref();
-            let job = mode_from(message.mode())?;
-            let selector: HostSelector = selector_checked(message.selector())?;
-            let pool = message.pool().to_string();
-            if selector.is_empty() {
-                return Err(Status::invalid_argument("the host selector is empty"));
-            }
-            // D64: a runbook on its own, its inputs checked now
-            let runbook = if message.has_runbook() {
-                if job != regent_sdk::task::Mode::Apply {
-                    return Err(Status::invalid_argument("a runbook run is an Apply"));
-                }
-                if message.has_waves() || !message.ad_hoc_yaml().to_string().trim().is_empty() {
-                    return Err(Status::invalid_argument(
-                        "a runbook run takes no ad hoc state and no waves",
-                    ));
-                }
-                Some(runbook_call_from(
-                    message.runbook(),
-                    self.view.assignments().runbooks(),
-                )?)
-            } else {
-                None
-            };
-            // D59: only an Apply of assignments goes in waves
-            let waves = if message.has_waves() {
-                if job != regent_sdk::task::Mode::Apply {
-                    return Err(Status::invalid_argument("only an Apply goes in waves"));
-                }
-                if !message.ad_hoc_yaml().to_string().trim().is_empty() {
-                    return Err(Status::invalid_argument(
-                        "an ad hoc run does not go in waves",
-                    ));
-                }
-                Some(wave_plan_from(message.waves())?)
-            } else {
-                None
-            };
-            // D23: an ad hoc raw state, or each host's effective state
-            let yaml = message.ad_hoc_yaml().to_string();
-            let ad_hoc = if yaml.trim().is_empty() {
-                None
-            } else {
-                let state = ad_hoc_state_from_yaml(&yaml).map_err(|e| {
-                    Status::invalid_argument(format!(
-                        "not an attribute or an Ansible role (YAML): {e}"
-                    ))
-                })?;
-                match &state {
-                    CatalogState::Embedded(state) if state.attributes.is_empty() => {
-                        return Err(Status::invalid_argument("no attribute to run"));
-                    }
-                    CatalogState::Embedded(_) => {}
-                    // D33: its Git source must be synced
-                    CatalogState::Ansible(_) => {
-                        self.view
-                            .assignments()
-                            .ad_hoc_state(&state)
-                            .map_err(Status::failed_precondition)?;
-                    }
-                }
-                Some(state)
-            };
-            // D16: Cedar checks the resolved hosts
-            let (hostdefs, assignment_defs) = self.view.hostdefs();
-            let resolution = resolve_with_agents(
-                &selector,
-                &hostdefs,
-                &self.view.agents(),
-                &assignment_defs,
-                &DefaultPools::default(),
-                None,
-            );
-            if resolution.targets.is_empty() {
-                return Err(Status::failed_precondition(
-                    "the selector matches no runnable host",
-                ));
-            }
-            if ad_hoc.is_none() && runbook.is_none() {
-                let assignments = self.view.assignments();
-                let ready = resolution.targets.iter().any(|t| {
-                    matches!(
-                        assignments.effective(&t.labels),
-                        Effective::Ready {
-                            layers: _,
-                            state: _,
-                            revision: _
-                        }
-                    )
-                });
-                if !ready {
-                    return Err(Status::failed_precondition(
-                        "no selected host has a valid assignment (D29): nothing to run",
-                    ));
-                }
-            }
-            let authorizer = self.view.authorizer();
-            let resources = if caller.bootstrap {
-                Default::default()
-            } else {
-                Resource::hosts(&hostdefs, &assignment_defs)
-            };
-            let denied = |actions: &[&str]| -> Vec<&str> {
-                resolution
-                    .targets
-                    .iter()
-                    .filter(|t| {
-                        let resource = resources
-                            .get(&t.host_id)
-                            .cloned()
-                            .unwrap_or_else(|| self.view.host_resource(&t.host_id));
-                        !caller.bootstrap
-                            && !actions
-                                .iter()
-                                .any(|a| authorizer.is_authorized(&caller.principal, a, &resource))
-                    })
-                    .map(|t| t.host_id.as_str())
-                    .collect()
-            };
-            // D47: at once with `apply.unattended` on every host, else an
-            // approval request when `apply.request` covers the rest
-            let action = job_action(job);
-            let unattended = denied(&[action]);
-            let path = if unattended.is_empty() {
-                ApplyPath::Unattended
-            } else if job != regent_sdk::task::Mode::Apply {
-                return Err(self.refused(&caller, action, format!("{unattended:?}")));
-            } else {
-                let refused = denied(&[action, APPLY_REQUEST]);
-                if !refused.is_empty() {
-                    return Err(self.refused(&caller, APPLY_REQUEST, format!("{refused:?}")));
-                }
-                ApplyPath::Request
-            };
-            if runbook.is_some() {
-                let refused = denied(&[RUNBOOK_RUN]);
-                if !refused.is_empty() {
-                    return Err(self.refused(&caller, RUNBOOK_RUN, format!("{refused:?}")));
-                }
-            }
-            // D45: paused hosts only when the caller confirms (and may
-            // pause them)
-            let paused: Vec<(String, HostPause)> = if job == regent_sdk::task::Mode::Apply {
-                resolution
-                    .targets
-                    .iter()
-                    .filter_map(|t| {
-                        self.view
-                            .pause_of(&t.host_id)
-                            .map(|p| (t.host_id.clone(), p))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if !paused.is_empty() {
-                if !message.confirm_paused() {
-                    let list: Vec<String> = paused
-                        .iter()
-                        .map(|(host, pause)| format!("{host} ({})", pause.reason))
-                        .collect();
-                    return Err(Status::failed_precondition(format!(
-                        "{HOST_PAUSED}{}",
-                        list.join(", ")
-                    )));
-                }
-                let hosts: Vec<&str> = paused.iter().map(|(host, _)| host.as_str()).collect();
-                let refused = denied(&[HOST_PAUSE]);
-                let refused: Vec<&&str> = hosts.iter().filter(|h| refused.contains(h)).collect();
-                if !refused.is_empty() {
-                    return Err(self.refused(&caller, HOST_PAUSE, format!("{refused:?}")));
-                }
-            }
-            let run = RunCommand {
-                selector,
-                ad_hoc,
-                mode: job,
-                pool: (!pool.is_empty()).then_some(pool),
-                repl: None,
-                runbook,
-                ignore_pause: !paused.is_empty(),
-                author_groups: if waves.is_some() {
-                    caller.principal.groups.clone()
-                } else {
-                    Vec::new()
-                },
-                waves,
-            };
-            let rollout = run.waves.is_some();
-            // D38: concurrent Applies, change freeze
-            let hosts: Vec<String> = resolution
-                .targets
-                .iter()
-                .map(|t| t.host_id.clone())
-                .collect();
-            let command_id = message.command_id().to_string();
-            match self
-                .gate_apply(
-                    &caller,
-                    &command_id,
-                    &run,
-                    &hosts,
-                    path,
-                    message.confirm_concurrent(),
-                    &message.reason().to_string(),
-                )
-                .await?
-            {
-                Gate::Answered(answer) => Ok(answer),
-                Gate::Run(note) => {
-                    let mut answer = self
-                        .publish_command_noted(&caller, &command_id, CommandBody::Run(run), note)
-                        .await?;
-                    if rollout {
-                        answer.get_mut().set_rollout_id(command_id);
-                    }
-                    Ok(answer)
-                }
-            }
+            self.run_now_as(&caller, request.get_ref()).await
         }
         .instrument(rpc_span("RunNow"))
         .await
@@ -3950,12 +3983,17 @@ impl Regency for Api {
             )?;
             schedule.validate().map_err(Status::invalid_argument)?;
             self.not_from_git_schedule(&schedule.schedule_id).await?;
-            let assignment = assignment_doc_id(&schedule.assignment).unwrap_or_default();
-            if self.view.catalog_item(&assignment).is_none() {
-                return Err(Status::not_found(format!(
-                    "unknown assignment {}",
-                    schedule.assignment
-                )));
+            if !schedule.assignment.is_empty() {
+                let assignment = assignment_doc_id(&schedule.assignment).unwrap_or_default();
+                if self.view.catalog_item(&assignment).is_none() {
+                    return Err(Status::not_found(format!(
+                        "unknown assignment {}",
+                        schedule.assignment
+                    )));
+                }
+            }
+            if let Some(call) = &schedule.runbook {
+                resolve_runbook_inputs(call, self.view.assignments().runbooks())?;
             }
             self.allow(
                 &caller,
@@ -3963,16 +4001,13 @@ impl Regency for Api {
                 &Resource::Schedule(schedule.schedule_id.clone()),
             )?;
             // D47 / D12: an Apply schedule fires unattended, so its author
-            // needs `apply.unattended` on the hosts it runs on now (and again
-            // at each fire time, in the scheduler)
+            // needs `apply.unattended` (and `runbook.run` for a runbook, D65)
+            // on the hosts it runs on now (and again at each fire time, in
+            // the scheduler)
             if schedule.mode == regent_sdk::task::Mode::Apply && !caller.bootstrap {
                 let (hostdefs, assignment_defs) = self.view.hostdefs();
-                let selector = HostSelector {
-                    assignments: BTreeSet::from([schedule.assignment.clone()]),
-                    ..HostSelector::default()
-                };
                 let resolution = resolve_with_agents(
-                    &selector,
+                    &schedule.targets(),
                     &hostdefs,
                     &self.view.agents(),
                     &assignment_defs,
@@ -3981,27 +4016,33 @@ impl Regency for Api {
                 );
                 let authorizer = self.view.authorizer();
                 let resources = Resource::hosts(&hostdefs, &assignment_defs);
-                let denied: Vec<&str> = resolution
-                    .targets
-                    .iter()
-                    .filter(|t| {
-                        !authorizer.is_authorized(
-                            &caller.principal,
-                            regencylib::policy::APPLY_UNATTENDED,
-                            &resources
-                                .get(&t.host_id)
-                                .cloned()
-                                .unwrap_or_else(|| self.view.host_resource(&t.host_id)),
-                        )
-                    })
-                    .map(|t| t.host_id.as_str())
-                    .collect();
-                if !denied.is_empty() {
-                    return Err(self.refused(
-                        &caller,
-                        regencylib::policy::APPLY_UNATTENDED,
-                        format!("an Apply schedule runs without approval: {denied:?}"),
-                    ));
+                let mut actions = vec![regencylib::policy::APPLY_UNATTENDED];
+                if schedule.runbook.is_some() {
+                    actions.push(RUNBOOK_RUN);
+                }
+                for action in actions {
+                    let denied: Vec<&str> = resolution
+                        .targets
+                        .iter()
+                        .filter(|t| {
+                            !authorizer.is_authorized(
+                                &caller.principal,
+                                action,
+                                &resources
+                                    .get(&t.host_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| self.view.host_resource(&t.host_id)),
+                            )
+                        })
+                        .map(|t| t.host_id.as_str())
+                        .collect();
+                    if !denied.is_empty() {
+                        return Err(self.refused(
+                            &caller,
+                            action,
+                            format!("an Apply schedule runs without approval: {denied:?}"),
+                        ));
+                    }
                 }
             }
             self.publish_command(

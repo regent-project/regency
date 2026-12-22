@@ -151,6 +151,11 @@ service Regency {
   rpc DeleteSubscription(DeleteSubscriptionRequest) returns (Accepted);
   // D39: send a test message through a rule (the notifier sends it)
   rpc TestSubscription(TestSubscriptionRequest) returns (Accepted);
+  // D65: incoming webhooks (Cedar `hook.manage`); calls go to
+  // `POST /hooks/v1/{hook_id}` with the hook's bearer token
+  rpc ListHooks(ListHooksRequest) returns (ListHooksResponse);
+  rpc UpsertHook(UpsertHookRequest) returns (UpsertHookResponse);
+  rpc DeleteHook(DeleteHookRequest) returns (Accepted);
   // Applies asked during a change freeze (apply.approve on every host)
   rpc ListApprovals(ListApprovalsRequest) returns (ListApprovalsResponse);
   rpc DecideApproval(DecideApprovalRequest) returns (Accepted);
@@ -556,6 +561,8 @@ message StateNotes {
   repeated string runbooks = 3;
   // A runbook task (D64): its runbook's one-line summary.
   string runbook = 4;
+  // D65: attributes remediated (built-in logic or runbook).
+  repeated string remediated = 5;
 }
 
 // D45: why and until when Apply is paused on a host.
@@ -790,6 +797,10 @@ message Schedule {
   string rev = 10;            // CouchDB revision (read only)
   string source = 13;         // D50: defined by this Git source (read-only)
   WavePlan waves = 14;        // D59: Apply in waves (unset = all at once)
+  // D65: the hosts of a runbook schedule instead of `assignment`
+  // (`{key="value", …}`; exactly one of the two)
+  string label_selector = 15;
+  RunbookRun runbook = 16;    // D65: runs this runbook (mode Apply)
 }
 
 message CronRecurrence {
@@ -1406,6 +1417,8 @@ message Subscription {
   bool enabled = 10;
   int64 updated_at = 11;
   reserved 12;
+  // D65: host_remediated only for these attributes (by Name); empty = any
+  repeated string attributes = 13;
 }
 
 message ListSubscriptionsRequest {}
@@ -1565,4 +1578,45 @@ message ComplianceDayCount {
 
 message GetComplianceHistoryResponse {
   repeated ComplianceDayCount days = 1;  // oldest first
+}
+
+// D65: an incoming webhook running a runbook on alerting hosts
+message Hook {
+  string hook_id = 1;
+  string runbook = 2;
+  // JSON object, input name → {"value": v} or {"field": "labels.x" | "/ptr"}
+  string inputs_json = 3;
+  string format = 4;        // alertmanager (also Grafana) | generic
+  string host_from = 5;     // default labels.instance
+  string label_selector = 6;  // the hosts it may touch, required ({} = any)
+  uint64 cooldown_sec = 7;  // one run per host and window, default 600
+  bool enabled = 8;
+  string description = 9;
+  string run_as = 10;       // set by api (read only)
+  int64 last_call = 11;     // ms, 0 = never (read only)
+  uint64 accepted = 12;     // hosts run (read only)
+  uint64 ignored = 13;      // alerts ignored (read only)
+}
+
+message ListHooksRequest {}
+
+message ListHooksResponse {
+  repeated Hook hooks = 1;
+}
+
+message UpsertHookRequest {
+  string command_id = 1;
+  Hook hook = 2;
+  // a new token (always for a new hook): the old one stops working
+  bool rotate_token = 3;
+}
+
+message UpsertHookResponse {
+  Accepted accepted = 1;
+  string token = 2;         // set when a token was made: shown once
+}
+
+message DeleteHookRequest {
+  string command_id = 1;
+  string hook_id = 2;
 }

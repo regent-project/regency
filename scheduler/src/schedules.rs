@@ -253,25 +253,31 @@ pub async fn fire_loop(
     }
 }
 
-/// The hosts a fire time of `schedule` runs on: those its assignment
-/// selects and its author may still run it on (D12, D29). `None`: none.
+/// The hosts a fire time of `schedule` runs on: those its assignment (or,
+/// for a runbook, its selector, D65) selects and its author may still run
+/// it on (D12, D29). `None`: none.
 pub fn schedule_targets(
     state: &State,
     dispatcher: &Dispatcher,
     schedule: &Schedule,
     skips: &Skips,
 ) -> Option<Vec<regencylib::selector::ResolvedHost>> {
-    let assignments = state.assignments();
-    let Some(assignment) = assignments.get(&schedule.assignment) else {
-        warn!(assignment = %schedule.assignment, "slot skipped: unknown assignment");
-        skips.skip("unknown_assignment");
-        return None;
+    let targets = if schedule.assignment.is_empty() {
+        schedule.targets()
+    } else {
+        let assignments = state.assignments();
+        let Some(assignment) = assignments.get(&schedule.assignment) else {
+            warn!(assignment = %schedule.assignment, "slot skipped: unknown assignment");
+            skips.skip("unknown_assignment");
+            return None;
+        };
+        HostSelector::assignment(assignment.reference())
     };
     let (hostdefs, all_assignments) = state.hosts();
     // D29: the hosts its selector matches; D30: each runs this assignment
     // only
     let resolution = resolve_with_agents(
-        &HostSelector::assignment(assignment.reference()),
+        &targets,
         &hostdefs,
         &state.agents(),
         &all_assignments,
@@ -298,14 +304,19 @@ pub fn schedule_targets(
     };
     author.groups = schedule.author_groups.clone();
     let authorizer = state.authorizer();
-    let action = job_action(schedule.mode);
+    let mut actions = vec![job_action(schedule.mode)];
+    if schedule.runbook.is_some() {
+        actions.push(regencylib::policy::RUNBOOK_RUN);
+    }
     let resources = Resource::hosts(&hostdefs, &all_assignments);
     let (targets, denied): (Vec<_>, Vec<_>) = resolution.targets.into_iter().partition(|t| {
         let resource = resources
             .get(&t.host_id)
             .cloned()
             .unwrap_or_else(|| Resource::host_of(&t.host_id, [], &[]));
-        authorizer.is_authorized(&author, action, &resource)
+        actions
+            .iter()
+            .all(|action| authorizer.is_authorized(&author, action, &resource))
     });
     if !denied.is_empty() {
         warn!(
@@ -377,12 +388,42 @@ pub async fn fire(
             )
         }
     };
-    let plan = Plan {
-        mode: schedule.mode,
-        body: Body::Assignments {
+    // D65: the runbook as it is now, its defaults and declarations
+    // applied at each fire time
+    let runbook = match &schedule.runbook {
+        Some(call) => match assignments.runbooks().get(&call.name).and_then(|runbook| {
+            runbook
+                .resolve_inputs(&call.inputs)
+                .map(|inputs| {
+                    (
+                        regent_sdk::RunbookCall {
+                            name: call.name.clone(),
+                            inputs,
+                        },
+                        vec![runbook.clone()],
+                    )
+                })
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(found) => Some(found),
+            Err(reason) => {
+                warn!(runbook = %call.name, reason, "slot skipped: the runbook cannot run");
+                skips.skip("runbook_unusable");
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+    let body = match &runbook {
+        Some((call, runbooks)) => Body::Runbook(call, runbooks),
+        None => Body::Assignments {
             assignments: &assignments,
             scope: Some(&scope),
         },
+    };
+    let plan = Plan {
+        mode: schedule.mode,
+        body,
         created_at,
         origin: &schedule.schedule_id,
         ttl,

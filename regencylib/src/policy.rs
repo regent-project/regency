@@ -29,6 +29,7 @@
 //!   D64: `runbook.run` (a runbook run on its own on a host, with the
 //!   Apply rights of D47) for enforcers and admins; `runbook.edit` (writing
 //!   runbooks: code run on hosts, on their source) for admins only.
+//!   D65: `hook.manage` (incoming webhooks) for admins only.
 //!   D54: group `agents` (AI agents): read, Assess, comment, and Apply only
 //!   as a request (`apply.request`). Principals carry `kind` (`human`,
 //!   `ci`, `agent`, `integration`) for policy conditions.
@@ -452,6 +453,7 @@ pub fn job_action(job: regent_sdk::task::Mode) -> &'static str {
 pub const APPLY_UNATTENDED: &str = "apply.unattended";
 pub const APPLY_REQUEST: &str = "apply.request";
 pub const FREEZE_BYPASS: &str = "freeze.bypass";
+pub const HOOK_MANAGE: &str = "hook.manage";
 /// D45
 pub const HOST_PAUSE: &str = "host.pause";
 /// D64
@@ -504,6 +506,8 @@ mod tests {
         // D47: nobody bypasses a change freeze unless a policy says so
         assert!(authz.is_authorized(&admin, "apply.request", &h));
         assert!(!authz.is_authorized(&admin, "freeze.bypass", &Resource::Settings));
+        assert!(authz.is_authorized(&admin, HOOK_MANAGE, &Resource::Settings));
+        assert!(!authz.is_authorized(&enforcer, HOOK_MANAGE, &Resource::Settings));
         // D37
         assert!(authz.is_authorized(&admin, "audit.read", &Resource::Settings));
         assert!(!authz.is_authorized(&enforcer, "audit.read", &Resource::Settings));

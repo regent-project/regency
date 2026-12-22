@@ -71,6 +71,9 @@ pub enum Remote {
     Withdraw { id: String },
     /// Control a rollout in waves (D59).
     Rollout { action: RolloutAction, id: String },
+    /// Incoming webhooks running a runbook on alerting hosts (D65).
+    #[command(subcommand)]
+    Hook(HookCommand),
     /// MCP server on stdio for AI agents (D55), signed in as this context.
     Mcp,
 }
@@ -122,6 +125,7 @@ pub enum GetKind {
     Approvals,
     Instances,
     Users,
+    Hooks,
 }
 
 #[derive(Args, Debug)]
@@ -227,6 +231,46 @@ pub enum HostCommand {
     },
     Resume {
         host: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HookCommand {
+    /// Create or replace a webhook; a new one prints its token (once).
+    Create {
+        id: String,
+        #[arg(long)]
+        runbook: String,
+        /// The hosts it may touch: `{role="web"}` (`{}`: any host).
+        #[arg(short = 'l', long)]
+        selector: String,
+        /// A runbook input: `Name=value`.
+        #[arg(long)]
+        input: Vec<String>,
+        /// A runbook input read from the alert: `Name=labels.mountpoint`
+        /// (generic payloads: `Name=/json/pointer`).
+        #[arg(long)]
+        input_from: Vec<String>,
+        /// `alertmanager` (also Grafana) or `generic`.
+        #[arg(long, default_value = "alertmanager")]
+        format: String,
+        /// Where the host id is (default `labels.instance`, or `/host`).
+        #[arg(long, default_value = "")]
+        host_from: String,
+        /// One run per host within this time (`10m`, `1h`).
+        #[arg(long, default_value = "10m")]
+        cooldown: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// A new token (the current one stops working at once).
+    Rotate {
+        id: String,
+    },
+    Delete {
+        id: String,
     },
 }
 
@@ -353,6 +397,7 @@ async fn signed_in(client: &mut Client, command: Remote, globals: &Globals) -> a
             client.api.control_rollout(client.req(request)).await?;
             println!("rollout {id}: {action} accepted");
         }
+        Remote::Hook(command) => hook(client, command).await?,
         Remote::Login(_) | Remote::Logout | Remote::Context(_) | Remote::Mcp => {}
     }
     Ok(0)
@@ -854,8 +899,15 @@ async fn get(client: &mut Client, args: GetArgs, format: Format) -> anyhow::Resu
                     name: s.schedule_id.clone(),
                     cells: vec![
                         s.schedule_id.clone(),
-                        s.assignment.clone(),
-                        mode_name(s.mode).to_string(),
+                        if s.label_selector.is_empty() {
+                            s.assignment.clone()
+                        } else {
+                            s.label_selector.clone()
+                        },
+                        match &s.runbook {
+                            Some(run) => format!("runbook {}", run.name),
+                            None => mode_name(s.mode).to_string(),
+                        },
                         match &s.recurrence {
                             Some(api::schedule::Recurrence::EverySeconds(seconds)) => {
                                 format!("every {}", regencylib::rollout::duration_text(*seconds))
@@ -881,7 +933,7 @@ async fn get(client: &mut Client, args: GetArgs, format: Format) -> anyhow::Resu
                 .collect();
             output::print(
                 format,
-                &["schedule", "assignment", "mode", "recurrence", "enabled"],
+                &["schedule", "hosts", "runs", "recurrence", "enabled"],
                 &["author", "waves", "source"],
                 rows,
             )
@@ -1052,7 +1104,145 @@ async fn get(client: &mut Client, args: GetArgs, format: Format) -> anyhow::Resu
                 rows,
             )
         }
+        GetKind::Hooks => {
+            let hooks = client
+                .api
+                .list_hooks(client.req(api::ListHooksRequest {}))
+                .await?
+                .into_inner()
+                .hooks;
+            let rows = hooks
+                .into_iter()
+                .map(|h| Row {
+                    name: h.hook_id.clone(),
+                    cells: vec![
+                        h.hook_id.clone(),
+                        h.runbook.clone(),
+                        h.label_selector.clone(),
+                        if h.enabled { "yes" } else { "no" }.to_string(),
+                        if h.last_call == 0 {
+                            "never".to_string()
+                        } else {
+                            when(h.last_call)
+                        },
+                    ],
+                    wide: vec![
+                        regencylib::rollout::duration_text(h.cooldown_sec),
+                        format!("{} / {}", h.accepted, h.ignored),
+                        who(&h.run_as),
+                    ],
+                    item: h,
+                })
+                .collect();
+            output::print(
+                format,
+                &["hook", "runbook", "hosts", "enabled", "last call"],
+                &["cooldown", "run / ignored", "run as"],
+                rows,
+            )
+        }
     }
+}
+
+/// `Name=value` pairs.
+fn pairs(texts: &[String], what: &str) -> anyhow::Result<Vec<(String, String)>> {
+    texts
+        .iter()
+        .map(|text| {
+            text.split_once('=')
+                .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+                .filter(|(name, _)| !name.is_empty())
+                .ok_or_else(|| exit(EXIT_USAGE, format!("{what} {text}: Name=value")))
+        })
+        .collect()
+}
+
+async fn hook(client: &mut Client, command: HookCommand) -> anyhow::Result<()> {
+    let (hook, rotate) = match command {
+        HookCommand::Create {
+            id,
+            runbook,
+            selector,
+            input,
+            input_from,
+            format,
+            host_from,
+            cooldown,
+            description,
+            disabled,
+        } => {
+            let mut inputs = serde_json::Map::new();
+            for (name, value) in pairs(&input, "--input")? {
+                let value: serde_json::Value =
+                    yaml_serde::from_str(&value).unwrap_or(serde_json::Value::String(value));
+                inputs.insert(name, serde_json::json!({ "value": value }));
+            }
+            for (name, field) in pairs(&input_from, "--input-from")? {
+                inputs.insert(name, serde_json::json!({ "field": field }));
+            }
+            let cooldown_sec = regencylib::recurrence::parse_duration(&cooldown)
+                .ok_or_else(|| exit(EXIT_USAGE, format!("--cooldown {cooldown}: e.g. 10m, 1h")))?;
+            let hook = api::Hook {
+                hook_id: id,
+                runbook,
+                inputs_json: if inputs.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::Value::Object(inputs).to_string()
+                },
+                format,
+                host_from,
+                label_selector: selector,
+                cooldown_sec,
+                enabled: !disabled,
+                description,
+                ..Default::default()
+            };
+            (hook, false)
+        }
+        HookCommand::Rotate { id } => {
+            let hook = client
+                .api
+                .list_hooks(client.req(api::ListHooksRequest {}))
+                .await?
+                .into_inner()
+                .hooks
+                .into_iter()
+                .find(|h| h.hook_id == id)
+                .ok_or_else(|| exit(EXIT_NOT_FOUND, format!("no webhook {id}")))?;
+            (hook, true)
+        }
+        HookCommand::Delete { id } => {
+            let request = api::DeleteHookRequest {
+                command_id: command_id("hook-delete"),
+                hook_id: id.clone(),
+            };
+            client.api.delete_hook(client.req(request)).await?;
+            println!("webhook {id}: deletion accepted");
+            return Ok(());
+        }
+    };
+    let id = hook.hook_id.clone();
+    let request = api::UpsertHookRequest {
+        command_id: command_id("hook"),
+        hook: Some(hook),
+        rotate_token: rotate,
+    };
+    let token = client
+        .api
+        .upsert_hook(client.req(request))
+        .await?
+        .into_inner()
+        .token;
+    println!("webhook {id}: accepted");
+    if !token.is_empty() {
+        println!(
+            "URL:   {}/hooks/v1/{id}",
+            client.context.server.trim_end_matches('/')
+        );
+        println!("Token: {token}   (shown once; send it as `Authorization: Bearer <token>`)");
+    }
+    Ok(())
 }
 
 async fn describe(

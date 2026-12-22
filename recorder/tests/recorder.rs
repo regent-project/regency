@@ -327,6 +327,8 @@ first_cleanup_delay_sec = 0
         schedule_id: schedule_id.clone(),
         recurrence: Recurrence::Every { seconds: 300 },
         assignment: "git/web".into(),
+        selector: None,
+        runbook: None,
         mode: Mode::Assess,
         pool: None,
         author: "User::\"admin\"".into(),

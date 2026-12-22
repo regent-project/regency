@@ -1,5 +1,6 @@
 //! Schedules page: CRUD on the schedules (D3, D16, D23). A schedule
-//! runs an assignment's hosts (Assess or Apply) on a fixed interval or a
+//! runs an assignment's hosts (Assess or Apply), or a runbook on an
+//! assignment's hosts or a label selection (D65), on a fixed interval or a
 //! cron expression. Writes are `schedule.upsert` / `schedule.delete` commands
 //! (D10): api checks the schedule (recurrence, assignment), recorder applies
 //! it, so the list is reloaded a moment after a change.
@@ -15,6 +16,7 @@ use crate::client::{api, authed, client, command_id, format_ms};
 use crate::config::{Entry, load_catalog_with, message_view, report, str_of};
 use crate::desired::job_label;
 use crate::feeds::Feeds;
+use crate::runbooks::{InputField, input_fields, input_fields_with, inputs_json};
 use crate::ux::Ask;
 
 /// Command ids of "Run now" (A10): `ui-now-<schedule>-<time>-<random>`, so
@@ -29,14 +31,31 @@ pub fn run_now_schedule(origin: &str) -> Option<&str> {
     Some(schedule)
 }
 
-/// One extra run of `schedule` now: its assignment, mode and pool.
+/// What a schedule runs: `Assess`, `Apply` or `Runbook <name>`.
+fn work_text(schedule: &api::Schedule) -> String {
+    match &schedule.runbook {
+        Some(run) => format!("Runbook {}", run.name),
+        None => job_label(schedule.mode).to_string(),
+    }
+}
+
+/// The hosts of a schedule, in words.
+fn targets_text(schedule: &api::Schedule) -> String {
+    if schedule.label_selector.is_empty() {
+        format!("assignment {}", schedule.assignment)
+    } else {
+        format!("labels {}", schedule.label_selector)
+    }
+}
+
+/// One extra run of `schedule` now: its hosts, work and pool.
 fn run_now(session: Session, schedule: api::Schedule) {
-    let label = job_label(schedule.mode);
+    let label = work_text(&schedule);
     let apply = schedule.mode == api::Mode::Apply as i32;
     let id = schedule.schedule_id.clone();
     let text = format!(
-        "{label} the hosts of assignment {} once now, as schedule {id} would? Its recurrence is unchanged.",
-        schedule.assignment
+        "{label} on the hosts of {} once now, as schedule {id} would? Its recurrence is unchanged.",
+        targets_text(&schedule)
     );
     let ask = if apply {
         Ask::danger(
@@ -61,9 +80,16 @@ fn run_now(session: Session, schedule: api::Schedule) {
             .collect();
         let request = api::RunNowRequest {
             command_id: command_id(&format!("now-{safe}")),
-            selector: Some(api::HostSelector {
-                assignments: vec![schedule.assignment.clone()],
-                ..Default::default()
+            selector: Some(if schedule.label_selector.is_empty() {
+                api::HostSelector {
+                    assignments: vec![schedule.assignment.clone()],
+                    ..Default::default()
+                }
+            } else {
+                api::HostSelector {
+                    selector: schedule.label_selector.clone(),
+                    ..Default::default()
+                }
             }),
             mode: schedule.mode,
             pool: schedule.pool.clone(),
@@ -72,7 +98,7 @@ fn run_now(session: Session, schedule: api::Schedule) {
             confirm_paused: false,
             reason: String::new(),
             waves: schedule.waves.clone().filter(|_| apply),
-            runbook: None,
+            runbook: schedule.runbook.clone(),
         };
         spawn_local(async move {
             match crate::team::run_now(session, request).await {
@@ -107,6 +133,12 @@ struct ScheduleForm {
     mode: i32,
     pool: String,
     enabled: bool,
+    /// D65: the runbook it runs (empty: the assignment's desired states).
+    runbook: String,
+    inputs: Vec<InputField>,
+    /// D65: a runbook schedule's hosts by labels instead of an assignment.
+    by_labels: bool,
+    selector: String,
 }
 
 impl ScheduleForm {
@@ -123,10 +155,15 @@ impl ScheduleForm {
             mode: api::Mode::Assess as i32,
             pool: String::new(),
             enabled: true,
+            runbook: String::new(),
+            inputs: Vec::new(),
+            by_labels: false,
+            selector: String::new(),
         }
     }
 
-    fn from_schedule(schedule: &api::Schedule) -> Self {
+    /// `runbooks`: the catalog's, for the inputs a runbook declares.
+    fn from_schedule(schedule: &api::Schedule, runbooks: &[Entry]) -> Self {
         let mut form = Self::new(schedule.assignment.clone());
         form.schedule_id = schedule.schedule_id.clone();
         form.existing = true;
@@ -145,7 +182,30 @@ impl ScheduleForm {
         form.mode = schedule.mode;
         form.pool = schedule.pool.clone();
         form.enabled = schedule.enabled;
+        if let Some(run) = &schedule.runbook {
+            form.runbook = run.name.clone();
+            form.inputs = runbook_item(runbooks, &run.name)
+                .map(|item| input_fields_with(item, &run.inputs_json))
+                .unwrap_or_default();
+        }
+        if !schedule.label_selector.is_empty() {
+            form.by_labels = true;
+            form.selector = schedule.label_selector.clone();
+        }
         form
+    }
+
+    /// Runs `name` (empty: the assignment's states again).
+    fn pick_runbook(&mut self, name: String, runbooks: &[Entry]) {
+        self.inputs = runbook_item(runbooks, &name)
+            .map(input_fields)
+            .unwrap_or_default();
+        if name.is_empty() {
+            self.by_labels = false;
+        } else {
+            self.mode = api::Mode::Apply as i32;
+        }
+        self.runbook = name;
     }
 
     /// The schedule to send; api checks the rest (cron syntax, timezone,
@@ -155,9 +215,24 @@ impl ScheduleForm {
         if schedule_id.is_empty() || schedule_id.contains(['/', ':']) {
             return Err("name must be non-empty, without '/' or ':'".into());
         }
-        if self.assignment.is_empty() {
+        let by_labels = self.by_labels && !self.runbook.is_empty();
+        if by_labels && self.selector.trim().is_empty() {
+            return Err("pick the labels of its hosts".into());
+        }
+        if !by_labels && self.assignment.is_empty() {
             return Err("pick an assignment".into());
         }
+        if by_labels && self.on_change {
+            return Err("“On each change” follows an assignment: pick one".into());
+        }
+        let runbook = if self.runbook.is_empty() {
+            None
+        } else {
+            Some(api::RunbookRun {
+                name: self.runbook.clone(),
+                inputs_json: inputs_json(&self.inputs)?,
+            })
+        };
         let recurrence = if self.on_change {
             api::schedule::Recurrence::OnChange(true)
         } else if self.cron {
@@ -174,13 +249,34 @@ impl ScheduleForm {
         Ok(api::Schedule {
             schedule_id: schedule_id.to_string(),
             recurrence: Some(recurrence),
-            assignment: self.assignment.clone(),
-            mode: self.mode,
+            assignment: if by_labels {
+                String::new()
+            } else {
+                self.assignment.clone()
+            },
+            label_selector: if by_labels {
+                self.selector.trim().to_string()
+            } else {
+                String::new()
+            },
+            mode: if runbook.is_some() {
+                api::Mode::Apply as i32
+            } else {
+                self.mode
+            },
+            runbook,
             pool: self.pool.trim().to_string(),
             enabled: self.enabled,
             ..Default::default()
         })
     }
+}
+
+fn runbook_item<'a>(runbooks: &'a [Entry], name: &str) -> Option<&'a serde_json::Value> {
+    runbooks
+        .iter()
+        .map(|entry| &entry.item)
+        .find(|item| str_of(&item["runbook"], "Name") == name)
 }
 
 /// `90`, `90s`, `15m`, `1h30m`, `1d` → seconds (> 0).
@@ -288,7 +384,7 @@ fn recent_of(jobs: &BTreeMap<String, api::JobSummary>) -> BTreeMap<String, Recen
     recent
 }
 
-fn load_schedules(
+pub(crate) fn load_schedules(
     session: Session,
     into: RwSignal<Vec<api::Schedule>>,
     error: RwSignal<Option<String>>,
@@ -363,11 +459,27 @@ pub fn Schedules() -> impl IntoView {
     let feeds = expect_context::<Feeds>();
     let schedules = RwSignal::new(Vec::<api::Schedule>::new());
     let assignments = RwSignal::new(Vec::<Entry>::new());
+    let runbooks = RwSignal::new(Vec::<Entry>::new());
+    let hostdefs = RwSignal::new(Vec::<Entry>::new());
     let error = RwSignal::new(None::<String>);
     let message: Message = RwSignal::new(None);
     let reload = move || load_schedules(session, schedules, error);
     reload();
     load_catalog_with(session, "assignment", assignments, error);
+    load_catalog_with(session, "runbook", runbooks, error);
+    load_catalog_with(session, "hostdef", hostdefs, error);
+    let hosts = Memo::new(move |_| hostdefs.with(|defs| crate::catalog::catalog_hosts(defs)));
+    let runbook_names = move || {
+        runbooks.with(|list| {
+            let mut names: Vec<String> = list
+                .iter()
+                .map(|e| str_of(&e.item["runbook"], "Name"))
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        })
+    };
     let assignment_refs = move || {
         assignments.with(|list| {
             list.iter()
@@ -399,7 +511,7 @@ pub fn Schedules() -> impl IntoView {
         let Some(current) = form.get_untracked() else {
             return;
         };
-        let apply = current.mode == api::Mode::Apply as i32;
+        let apply = current.mode == api::Mode::Apply as i32 && current.runbook.is_empty();
         let plan = if apply {
             waves.get_untracked().to_plan()
         } else {
@@ -444,7 +556,7 @@ pub fn Schedules() -> impl IntoView {
     };
 
     view! {
-        <h1>"Schedules " <span class="muted">"(recurring Assess / Apply of an assignment's hosts)"</span></h1>
+        <h1>"Schedules " <span class="muted">"(recurring Assess / Apply of an assignment's hosts, or runbook runs)"</span></h1>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
         <div class="toolbar">
@@ -465,6 +577,66 @@ pub fn Schedules() -> impl IntoView {
                         prop:disabled=move || form.with(|f| f.as_ref().is_some_and(|f| f.existing))
                         on:input=edit(|f, v| f.schedule_id = v) />
                 </label>
+                <label>"Job"
+                    <select on:change=move |ev| {
+                        let value = event_target_value(&ev);
+                        let first = runbook_names().first().cloned().unwrap_or_default();
+                        runbooks.with_untracked(|list| form.update(|f| if let Some(f) = f {
+                            match value.as_str() {
+                                "runbook" => f.pick_runbook(first, list),
+                                other => {
+                                    f.pick_runbook(String::new(), list);
+                                    f.mode = if other == "apply" { api::Mode::Apply as i32 } else { api::Mode::Assess as i32 };
+                                }
+                            }
+                        }));
+                    }>
+                        <option value="assess" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.runbook.is_empty() && f.mode != api::Mode::Apply as i32))>"Assess"</option>
+                        <option value="apply" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.runbook.is_empty() && f.mode == api::Mode::Apply as i32))>"Apply"</option>
+                        <option value="runbook" disabled=move || runbooks.with(Vec::is_empty)
+                            selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.runbook.is_empty()))
+                            title="Runs a runbook on the hosts (an Apply)">"Runbook"</option>
+                    </select>
+                </label>
+                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| !f.runbook.is_empty()))>
+                    <label>"Runbook"
+                        <select on:change=move |ev| {
+                            let name = event_target_value(&ev);
+                            runbooks.with_untracked(|list| form.update(|f| if let Some(f) = f { f.pick_runbook(name, list) }));
+                        }>
+                            <For each=runbook_names key=|n| n.clone() let:name>
+                                {
+                                    let (value, text) = (name.clone(), name.clone());
+                                    view! { <option value=value selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.runbook == name))>{text}</option> }
+                                }
+                            </For>
+                        </select>
+                    </label>
+                    {move || form.with(|f| f.as_ref().map(|f| f.inputs.iter().enumerate().map(|(index, input)| {
+                        let label = format!("{}{} ({})", input.name, if input.required { " *" } else { "" }, input.r#type);
+                        let placeholder = match input.r#type.as_str() {
+                            "List" => "a, b, c".to_string(),
+                            "Bool" => "true / false".to_string(),
+                            "Secret" => "provider:reference".to_string(),
+                            _ => String::new(),
+                        };
+                        let title = input.description.clone();
+                        view! {
+                            <label title=title>{label}
+                                <input placeholder=placeholder prop:value=input.value.clone()
+                                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.inputs[index].value = v }); } />
+                            </label>
+                        }
+                    }).collect_view()))}
+                    <label>"Hosts"
+                        <select on:change=move |ev| { let by_labels = event_target_value(&ev) == "labels"; form.update(|f| if let Some(f) = f { f.by_labels = by_labels }); }>
+                            <option value="assignment" selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.by_labels))>"An assignment's"</option>
+                            <option value="labels" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.by_labels))>"By labels"</option>
+                        </select>
+                    </label>
+                </Show>
+                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| f.by_labels && !f.runbook.is_empty()))
+                    fallback=move || view! {
                 <label>"Assignment"
                     <select on:change=edit(|f, v| f.assignment = v)>
                         <For each=assignment_refs key=|r| r.clone() let:reference>
@@ -475,12 +647,13 @@ pub fn Schedules() -> impl IntoView {
                         </For>
                     </select>
                 </label>
-                <label>"Job"
-                    <select on:change=edit(|f, v| f.mode = if v == "apply" { api::Mode::Apply as i32 } else { api::Mode::Assess as i32 })>
-                        <option value="assess" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.mode != api::Mode::Apply as i32))>"Assess"</option>
-                        <option value="apply" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.mode == api::Mode::Apply as i32))>"Apply"</option>
-                    </select>
-                </label>
+                    }>
+                    <label>"Labels"</label>
+                    <crate::selectorinput::SelectorInput
+                        selector=Signal::derive(move || form.with(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default()))
+                        set_selector=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.selector = text }))
+                        hosts=Signal::derive(move || hosts.get()) />
+                </Show>
                 <label>"Recurrence"
                     <select on:change=edit(|f, v| { f.cron = v == "cron"; f.on_change = v == "change"; })>
                         <option value="every" selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.cron && !f.on_change))>"Fixed interval"</option>
@@ -507,7 +680,7 @@ pub fn Schedules() -> impl IntoView {
                     </label>
                 </Show>
                 </Show>
-                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| f.mode == api::Mode::Apply as i32))>
+                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| f.mode == api::Mode::Apply as i32 && f.runbook.is_empty()))>
                     <crate::waves::WavesFields form=waves />
                 </Show>
                 <label>"Runner pool"
@@ -527,7 +700,7 @@ pub fn Schedules() -> impl IntoView {
         </Show>
         <table>
             <thead><tr>
-                <th>"Name"</th><th>"Recurrence"</th><th>"Assignment"</th><th>"Mode"</th><th>"Pool"</th>
+                <th>"Name"</th><th>"Recurrence"</th><th title="An assignment, or labels (runbook schedules)">"Hosts"</th><th>"Runs"</th><th>"Pool"</th>
                 <th>"State"</th><th>"Next run"</th><th title="Jobs of the last hour">"Last hour"</th><th>"Author"</th><th></th>
             </tr></thead>
             <tbody>
@@ -562,8 +735,12 @@ pub fn Schedules() -> impl IntoView {
                             <tr>
                                 <td><b>{schedule_id.clone()}</b></td>
                                 <td><code>{recurrence_text(&schedule)}</code></td>
-                                <td>{schedule.assignment.clone()}</td>
-                                <td>{job_label(schedule.mode)}</td>
+                                <td>{if schedule.label_selector.is_empty() {
+                                    schedule.assignment.clone().into_any()
+                                } else {
+                                    view! { <code>{schedule.label_selector.clone()}</code> }.into_any()
+                                }}</td>
+                                <td>{work_text(&schedule)}</td>
                                 <td class="muted">{if schedule.pool.is_empty() { "host's".to_string() } else { schedule.pool.clone() }}</td>
                                 <td>{if enabled {
                                     view! { <span class="badge compliant">"Enabled"</span> }.into_any()
@@ -584,7 +761,7 @@ pub fn Schedules() -> impl IntoView {
                                     <button on:click=move |_| {
                                         message.set(None);
                                         waves.set(crate::waves::WavesForm::from_plan(to_edit.waves.as_ref()));
-                                        form.set(Some(ScheduleForm::from_schedule(&to_edit)))
+                                        form.set(Some(runbooks.with_untracked(|list| ScheduleForm::from_schedule(&to_edit, list))))
                                     }>"Edit"</button>
                                     <button on:click=move |_| {
                                         let schedule_id = to_delete.clone();
@@ -655,8 +832,10 @@ mod tests {
             rev: "3-abc".into(),
             source: String::new(),
             waves: None,
+            label_selector: String::new(),
+            runbook: None,
         };
-        let form = ScheduleForm::from_schedule(&schedule);
+        let form = ScheduleForm::from_schedule(&schedule, &[]);
         assert!(form.existing && form.cron);
         let back = form.to_schedule().unwrap();
         assert_eq!(back.recurrence, schedule.recurrence);
@@ -682,8 +861,43 @@ mod tests {
             on_change.recurrence,
             Some(api::schedule::Recurrence::OnChange(true))
         );
-        assert!(ScheduleForm::from_schedule(&on_change).on_change);
+        assert!(ScheduleForm::from_schedule(&on_change, &[]).on_change);
         assert_eq!(recurrence_text(&on_change), "on each change");
+    }
+
+    #[test]
+    fn runbook_schedules_by_labels() {
+        let runbooks = [Entry {
+            doc_id: "runbook:ui:purge".into(),
+            item: serde_json::json!({
+                "source_id": "ui",
+                "runbook": { "Name": "purge", "From": "Host",
+                    "Inputs": { "Days": { "Type": "Number", "Default": 7 } } }
+            }),
+        }];
+        let mut form = ScheduleForm::new("ui/web".into());
+        form.schedule_id = "purge-logs".into();
+        form.pick_runbook("purge".into(), &runbooks);
+        form.by_labels = true;
+        assert!(form.to_schedule().is_err(), "labels needed");
+        form.selector = r#"{role="web"}"#.into();
+        form.inputs[0].value = "3".into();
+        let schedule = form.to_schedule().unwrap();
+        assert!(schedule.assignment.is_empty());
+        assert_eq!(schedule.label_selector, r#"{role="web"}"#);
+        assert_eq!(schedule.mode, api::Mode::Apply as i32);
+        let run = schedule.runbook.clone().unwrap();
+        assert_eq!(run.name, "purge");
+        assert_eq!(run.inputs_json, r#"{"Days":3.0}"#);
+        assert_eq!(work_text(&schedule), "Runbook purge");
+        let back = ScheduleForm::from_schedule(&schedule, &runbooks);
+        assert!(back.by_labels);
+        assert_eq!(back.inputs[0].value, "3.0");
+        // back to the assignment's states: no runbook, no labels
+        form.pick_runbook(String::new(), &runbooks);
+        let plain = form.to_schedule().unwrap();
+        assert!(plain.runbook.is_none() && plain.label_selector.is_empty());
+        assert_eq!(plain.assignment, "ui/web");
     }
 
     #[test]

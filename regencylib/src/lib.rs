@@ -24,6 +24,7 @@ pub mod credential;
 pub mod databases;
 pub mod evidence;
 pub mod hashing;
+pub mod hooks;
 pub mod identity;
 pub mod labels;
 pub mod live;

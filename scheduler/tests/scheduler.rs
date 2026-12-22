@@ -108,6 +108,8 @@ async fn scheduler_fires_schedules_and_runs() {
         schedule_id: id.to_string(),
         recurrence: Recurrence::Every { seconds: 2 },
         assignment: format!("{source}/web"),
+        selector: None,
+        runbook: None,
         mode: Mode::Assess,
         pool: None,
         author: author.to_string(),
@@ -361,6 +363,38 @@ apply_partitions = 2
     let second_wave = tasks_of(&mut tasks, &rollout_id, 30).await;
     assert_eq!(second_wave, vec![second.clone()], "then the next wave");
 
+    // D65: a runbook schedule on a label selector, its input default
+    // applied at fire time
+    let runbook = item(CatalogBody::Runbook(RunbookDef {
+        source_id: source.clone(),
+        runbook: regent_sdk::Runbook::from_yaml(
+            "Name: purge\nFrom: Host\nInputs:\n  Days: { Type: Number, Default: 7 }\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",
+        )
+        .unwrap(),
+        description: String::new(),
+    }));
+    put(&couch, DB_CATALOG, &runbook.doc_id(), &runbook).await;
+    let purge = unique("o");
+    put(
+        &couch,
+        DB_ORDERS,
+        &schedule_doc_id(&purge),
+        Schedule {
+            assignment: String::new(),
+            selector: Some(regencylib::labels::LabelSelector::parse(r#"{role="web"}"#).unwrap()),
+            runbook: Some(regent_sdk::RunbookCall::new("purge")),
+            mode: Mode::Apply,
+            ..schedule(&purge, "User::\"admin\"")
+        },
+    )
+    .await;
+    let mut purged = tasks_of(&mut tasks, &purge, 20).await;
+    purged.sort();
+    purged.dedup();
+    let mut both = vec![host.clone(), second.clone()];
+    both.sort();
+    assert_eq!(purged, both, "every host the selector matches");
+
     child.kill().await.unwrap();
     for q in [
         topology::assess_queue(&pool),
@@ -371,7 +405,11 @@ apply_partitions = 2
             .queue_delete(q.as_str().into(), Default::default())
             .await;
     }
-    for id in [schedule_doc_id(&allowed), schedule_doc_id(&denied)] {
+    for id in [
+        schedule_doc_id(&allowed),
+        schedule_doc_id(&denied),
+        schedule_doc_id(&purge),
+    ] {
         if let Some(stored) = couch
             .get::<serde_json::Value>(DB_ORDERS, &id)
             .await

@@ -202,6 +202,23 @@ pub fn remediation_notes(attribute: &Value) -> Vec<String> {
     if attribute["Recheck"].as_bool() == Some(false) {
         notes.push("no re-check after remediation".to_string());
     }
+    let inner = attribute["Detail"]
+        .as_object()
+        .and_then(|detail| detail.values().next())
+        .cloned()
+        .unwrap_or(Value::Null);
+    for (key, verb) in [("RestartOn", "restarted"), ("ReloadOn", "reloaded")] {
+        let names: Vec<&str> = inner[key]
+            .as_array()
+            .map(|names| names.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !names.is_empty() {
+            notes.push(format!("{verb} when {} is remediated", names.join(" or ")));
+        }
+    }
+    if let Some(liveness) = inner["Liveness"].as_object() {
+        notes.push(liveness_text(liveness));
+    }
     if let Some(retries) = attribute["Retries"].as_u64().filter(|r| *r > 0) {
         let delay = attribute["Delay"]
             .as_str()
@@ -210,6 +227,47 @@ pub fn remediation_notes(attribute: &Value) -> Vec<String> {
         notes.push(format!("{retries} retries{delay}"));
     }
     notes
+}
+
+/// D63: a `Liveness` in words: which probes must answer, and what follows
+/// a failure.
+fn liveness_text(liveness: &serde_json::Map<String, Value>) -> String {
+    let count = |key: &str| {
+        liveness
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let probes = if count("AllOf") > 0 {
+        format!("all of {} probes", count("AllOf"))
+    } else if count("Of") > 0 {
+        let min = liveness
+            .get("MinSuccess")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        format!("{min} of {} probes", count("Of"))
+    } else {
+        format!("any of {} probes", count("AnyOf"))
+    };
+    let on_failure = match liveness.get("OnFailure") {
+        Some(Value::String(action)) => action.to_lowercase(),
+        Some(Value::Object(action)) => match action.get("Runbook") {
+            Some(runbook) => format!("runbook {}", runbook["Name"].as_str().unwrap_or_default()),
+            None => action
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_default()
+                .to_lowercase(),
+        },
+        _ => "restart".to_string(),
+    };
+    let timeout = liveness
+        .get("Timeout")
+        .and_then(Value::as_str)
+        .map(|t| format!(" within {t}"))
+        .unwrap_or_default();
+    format!("liveness: {probes}{timeout}, else {on_failure}")
 }
 
 /// Attribute type (the `Detail` variant) and its user-defined name.
@@ -748,6 +806,26 @@ mod tests {
             "Liveness": {"OnFailure": {"Runbook": {"Name": "dump"}}}}}});
         assert_eq!(runbook_of(&pool).as_deref(), Some("dump"));
         assert!(remediation_notes(&json!({"Detail": {"Debug": {}}})).is_empty());
+        let nginx = json!({"Detail": {"Service": {"Name": "nginx", "Enabled": true,
+            "RestartOn": ["nginx-config"], "ReloadOn": ["vhosts", "certs"],
+            "Liveness": {"AnyOf": [{"Http": {"Url": "http://localhost"}}], "Timeout": "30s"}}}});
+        assert_eq!(
+            remediation_notes(&nginx),
+            [
+                "restarted when nginx-config is remediated",
+                "reloaded when vhosts or certs is remediated",
+                "liveness: any of 1 probes within 30s, else restart"
+            ]
+        );
+        let app = json!({"Detail": {"IisAppPool": {"Name": "app", "Liveness": {
+            "Of": [{}, {}, {}], "MinSuccess": 1, "OnFailure": {"Runbook": {"Name": "dump"}}}}}});
+        assert_eq!(
+            remediation_notes(&app),
+            [
+                "remediated by runbook dump",
+                "liveness: 1 of 3 probes, else runbook dump"
+            ]
+        );
     }
     use serde_json::json;
 

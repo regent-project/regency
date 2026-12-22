@@ -386,6 +386,10 @@ pub struct SubscriptionDoc {
     /// no such restriction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<String>,
+    /// D65: `host_remediated` only when one of these attributes (by
+    /// `Name`) was remediated; empty = any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<String>,
     pub delivery: Delivery,
     #[serde(default = "enabled")]
     pub enabled: bool,

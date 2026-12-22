@@ -46,22 +46,52 @@ pub fn runbook_call_from(
     run: api::RunbookRunView<'_>,
     runbooks: &regencylib::runbooks::Runbooks,
 ) -> Result<regent_sdk::RunbookCall, Status> {
+    let given = runbook_call_as_given(run)?;
+    let inputs = resolve_runbook_inputs(&given, runbooks)?;
+    Ok(regent_sdk::RunbookCall {
+        name: given.name,
+        inputs,
+    })
+}
+
+/// The call as the client wrote it: a schedule keeps it so, its runbook's
+/// defaults applying at each fire time (D65).
+pub fn runbook_call_as_given(
+    run: api::RunbookRunView<'_>,
+) -> Result<regent_sdk::RunbookCall, Status> {
     let name = run.name().to_string();
     if name.is_empty() {
         return Err(Status::invalid_argument("the runbook has no name"));
     }
-    let runbook = runbooks.get(&name).map_err(Status::failed_precondition)?;
     let json = run.inputs_json().to_string();
-    let given = if json.trim().is_empty() {
+    let inputs = if json.trim().is_empty() {
         Default::default()
     } else {
         serde_json::from_str(&json)
             .map_err(|e| Status::invalid_argument(format!("runbook inputs (JSON): {e}")))?
     };
-    let inputs = runbook
-        .resolve_inputs(&given)
-        .map_err(|e| Status::invalid_argument(e.to_string()))?;
     Ok(regent_sdk::RunbookCall { name, inputs })
+}
+
+pub fn resolve_runbook_inputs(
+    call: &regent_sdk::RunbookCall,
+    runbooks: &regencylib::runbooks::Runbooks,
+) -> Result<std::collections::BTreeMap<String, regent_sdk::runbook::InputValue>, Status> {
+    let runbook = runbooks
+        .get(&call.name)
+        .map_err(Status::failed_precondition)?;
+    runbook
+        .resolve_inputs(&call.inputs)
+        .map_err(|e| Status::invalid_argument(e.to_string()))
+}
+
+pub fn runbook_run_to(call: &regent_sdk::RunbookCall) -> api::RunbookRun {
+    let mut message = api::RunbookRun::new();
+    message.set_name(call.name.as_str());
+    if !call.inputs.is_empty() {
+        message.set_inputs_json(serde_json::to_string(&call.inputs).unwrap_or_default());
+    }
+    message
 }
 
 pub fn mode_from(kind: api::Mode) -> Result<Mode, Status> {
@@ -396,6 +426,7 @@ pub fn notes_to(notes: &regencylib::model::StateNotes) -> api::StateNotes {
         refused,
         runbooks,
         runbook,
+        remediated,
     } = notes;
     let mut out = api::StateNotes::new();
     for name in limit_reached {
@@ -408,6 +439,9 @@ pub fn notes_to(notes: &regencylib::model::StateNotes) -> api::StateNotes {
         out.runbooks_mut().push(name.as_str());
     }
     out.set_runbook(runbook.as_deref().unwrap_or_default());
+    for name in remediated {
+        out.remediated_mut().push(name.as_str());
+    }
     out
 }
 
@@ -456,6 +490,12 @@ pub fn schedule_to(schedule: &Schedule, rev: &str) -> api::Schedule {
     message.set_source(schedule.source.clone().unwrap_or_default());
     if let Some(plan) = &schedule.waves {
         message.set_waves(wave_plan_to(plan));
+    }
+    if let Some(selector) = &schedule.selector {
+        message.set_label_selector(selector.to_string());
+    }
+    if let Some(call) = &schedule.runbook {
+        message.set_runbook(runbook_run_to(call));
     }
     message
 }
@@ -623,10 +663,25 @@ pub fn schedule_from(
         }
     };
     let pool = message.pool().to_string();
+    let selector = message.label_selector().to_string();
     Ok(Schedule {
         schedule_id: message.schedule_id().to_string(),
         recurrence,
         assignment: message.assignment().to_string(),
+        selector: if selector.trim().is_empty() {
+            None
+        } else {
+            Some(
+                selector
+                    .parse()
+                    .map_err(|e| Status::invalid_argument(format!("label_selector: {e}")))?,
+            )
+        },
+        runbook: if message.has_runbook() {
+            Some(runbook_call_as_given(message.runbook())?)
+        } else {
+            None
+        },
         mode: mode_from(message.mode())?,
         pool: (!pool.is_empty()).then_some(pool),
         author,

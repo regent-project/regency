@@ -348,6 +348,43 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 info!(schedule_id = %schedule_id, "schedule deleted");
             }
         }
+        CommandBody::HookUpsert(hook) => {
+            hook.validate().or_else(refuse)?;
+            let id = regencylib::hooks::hook_doc_id(&hook.hook_id);
+            modify(couch, DB_ORDERS, &id, hook.clone(), |stored| {
+                let stats = std::mem::take(&mut stored.stats);
+                *stored = hook.clone();
+                stored.stats = stats;
+            })
+            .await?;
+            info!(hook_id = %hook.hook_id, runbook = %hook.runbook, "webhook written");
+        }
+        CommandBody::HookDelete { hook_id } => {
+            if delete_doc(couch, DB_ORDERS, &regencylib::hooks::hook_doc_id(hook_id)).await? {
+                info!(hook_id = %hook_id, "webhook deleted");
+            }
+        }
+        CommandBody::HookCalled {
+            hook_id,
+            at,
+            accepted,
+            ignored,
+        } => {
+            let id = regencylib::hooks::hook_doc_id(hook_id);
+            let Some(stored) = couch
+                .get::<regencylib::hooks::HookDef>(DB_ORDERS, &id)
+                .await?
+            else {
+                return Ok(());
+            };
+            let (at, accepted, ignored) = (*at, *accepted, *ignored);
+            modify(couch, DB_ORDERS, &id, stored.doc, |hook| {
+                hook.stats.last_call = hook.stats.last_call.max(Some(at));
+                hook.stats.accepted += accepted;
+                hook.stats.ignored += ignored;
+            })
+            .await?;
+        }
         CommandBody::SettingsSet { key, value } => {
             if key == "retention_months" && value.as_i64().is_none_or(|months| months < 1) {
                 return refuse("retention_months must be an integer >= 1");

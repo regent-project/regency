@@ -48,7 +48,7 @@ regencyctl get hosts                         # every host and its state
 regencyctl get hosts -l env=prod,role=~web   # label filters, as in the web client
 regencyctl get hosts --state non_compliant
 regencyctl get jobs --since-hours 2
-regencyctl get assignments | states | sources | schedules | rollouts | pauses | approvals | instances | users
+regencyctl get assignments | states | sources | schedules | rollouts | pauses | approvals | instances | users | hooks
 regencyctl describe host web-01
 regencyctl describe job <job id>
 regencyctl logs <job id>                     # what the job did on its host
@@ -73,6 +73,15 @@ regencyctl host pause web-01 --reason "hotfix in progress" --for 4h
 regencyctl host resume web-01
 regencyctl approve <approval id> | reject <id> | withdraw <id>
 regencyctl rollout continue|stop|stop-and-cancel|resume <rollout id>
+```
+
+Webhooks ([Webhooks](jobs-schedules.md#webhooks), permission `hook.manage`):
+
+```bash
+regencyctl hook create disk-full --runbook purge-logs -l '{role="web"}' \
+  --input Days=7 --input-from Mount=labels.mountpoint --cooldown 30m
+regencyctl hook rotate disk-full      # a new token, printed once
+regencyctl hook delete disk-full
 ```
 
 - When api asks for a confirmation (an Apply in progress by someone else,

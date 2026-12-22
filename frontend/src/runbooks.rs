@@ -239,11 +239,11 @@ pub fn item_of(form: &RunbookForm) -> Result<Value, String> {
 /// A declared input of a runbook, as the run form shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InputField {
-    name: String,
-    r#type: String,
-    required: bool,
-    description: String,
-    value: String,
+    pub(crate) name: String,
+    pub(crate) r#type: String,
+    pub(crate) required: bool,
+    pub(crate) description: String,
+    pub(crate) value: String,
 }
 
 pub fn input_fields(item: &Value) -> Vec<InputField> {
@@ -271,6 +271,36 @@ pub fn input_fields(item: &Value) -> Vec<InputField> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The fields of `item`'s inputs holding the values of a saved call
+/// (`inputs_json`, as [`inputs_json`] writes it) instead of the defaults.
+pub fn input_fields_with(item: &Value, given: &str) -> Vec<InputField> {
+    let given: Map<String, Value> = serde_json::from_str(given).unwrap_or_default();
+    input_fields(item)
+        .into_iter()
+        .map(|mut field| {
+            if let Some(value) = given.get(&field.name) {
+                field.value = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Array(items) => items
+                        .iter()
+                        .map(|i| i.as_str().unwrap_or_default().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    Value::Object(secret) => match (secret.get("Provider"), secret.get("SecRef")) {
+                        (Some(Value::String(provider)), Some(Value::String(reference))) => {
+                            format!("{provider}:{reference}")
+                        }
+                        (_, Some(Value::String(reference))) => reference.clone(),
+                        _ => value.to_string(),
+                    },
+                    other => other.to_string(),
+                };
+            }
+            field
+        })
+        .collect()
 }
 
 /// The inputs of a run as JSON (api checks them against the declarations).
@@ -501,15 +531,36 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
     }
 }
 
+/// D65: the Runbooks page, with its Webhooks tab (`?tab=webhooks`).
+#[component]
+pub fn RunbooksTabs() -> impl IntoView {
+    let query = leptos_router::hooks::use_query_map();
+    let webhooks = move || query.with(|q| q.get("tab").as_deref() == Some("webhooks"));
+    view! {
+        <h1>"Runbooks"</h1>
+        <div class="page-tabs">
+            <a href="/runbooks" class=move || if webhooks() { "" } else { "active" }>"Runbooks"</a>
+            <a href="/runbooks?tab=webhooks" class=move || if webhooks() { "active" } else { "" }
+                title="Monitoring alerts that run a runbook on the alerting host">"Webhooks"</a>
+        </div>
+        <Show when=webhooks fallback=|| view! { <RunbooksPage /> }>
+            <crate::webhooks::Webhooks />
+        </Show>
+    }
+}
+
 #[component]
 pub fn RunbooksPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let data = CatalogData::new();
     let runbooks = RwSignal::new(Vec::<Entry>::new());
+    let schedules = RwSignal::new(Vec::<api::Schedule>::new());
+    let schedules_error = RwSignal::new(None::<String>);
     let message: Message = RwSignal::new(None);
     let reload = move || {
         data.load(session);
         load_catalog_with(session, "runbook", runbooks, data.error);
+        crate::schedules::load_schedules(session, schedules, schedules_error);
     };
     reload();
     let sources = data.sources;
@@ -627,7 +678,6 @@ pub fn RunbooksPage() -> impl IntoView {
     };
 
     view! {
-        <h1>"Runbooks"</h1>
         <Show when=move || data.error.get().is_some()><p class="error">{move || data.error.get()}</p></Show>
         {message_view(message)}
         <div class="toolbar">
@@ -756,7 +806,7 @@ pub fn RunbooksPage() -> impl IntoView {
             </div>
         </Show>
         <table>
-            <thead><tr><th>"Runbook"</th><th>"Source"</th><th>"Runs on"</th><th>"Actions"</th><th>"Inputs"</th><th>"Used by"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Runbook"</th><th>"Source"</th><th>"Runs on"</th><th>"Actions"</th><th>"Inputs"</th><th>"Used by"</th><th title="Schedules running it (Schedules page)">"Schedules"</th><th>"Revision"</th><th></th></tr></thead>
             <tbody>
                 <For each=visible key=|e| (e.doc_id.clone(), str_of(&e.item, "revision")) let:entry>
                     {
@@ -781,6 +831,14 @@ pub fn RunbooksPage() -> impl IntoView {
                                 <td>{count}</td>
                                 <td>{inputs.join(", ")}</td>
                                 <td>{move || data.states.with(|s| used_by(s, &usage_name)).join(", ")}</td>
+                                <td>{
+                                    let name = name.clone();
+                                    move || schedules.with(|list| list.iter()
+                                        .filter(|s| s.runbook.as_ref().is_some_and(|r| r.name == name))
+                                        .map(|s| s.schedule_id.clone())
+                                        .collect::<Vec<_>>()
+                                        .join(", "))
+                                }</td>
                                 <td class="muted"><code>{revision}</code></td>
                                 <td>
                                     <button on:click=move |_| form.set(Some(form_of(&open_item, !editable)))>{if editable { "Edit" } else { "View" }}</button>
@@ -955,6 +1013,9 @@ mod tests {
             json,
             json!({ "pool": "AppPool", "dbs": ["sales", "stock"] })
         );
+        // a schedule's saved call fills the form back
+        let again = input_fields_with(&stored(), &inputs_json(&fields).unwrap());
+        assert_eq!(again, fields);
     }
 
     #[test]

@@ -1207,3 +1207,7 @@ td.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 label.upload { cursor: pointer; }
 label.upload input[type=file] { display: none; }
 p.warning { color: var(--warn); margin: .25rem 0; }
+/* D65: tabs of a page (Runbooks | Webhooks) */
+.page-tabs { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; margin-bottom: .8rem; }
+.page-tabs a { padding: .3rem .9rem; font-size: 13px; background: var(--panel-2); color: inherit; text-decoration: none; }
+.page-tabs a.active { background: var(--primary); color: #fff; }

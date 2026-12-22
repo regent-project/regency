@@ -399,6 +399,9 @@ pub struct StateNotes {
     /// Attributes remediated by a runbook.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runbooks: Vec<String>,
+    /// D65: attributes remediated (by their built-in logic or a runbook).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remediated: Vec<String>,
     /// A runbook task (D64): its runbook's one-line summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runbook: Option<String>,
@@ -420,6 +423,13 @@ impl StateNotes {
             }
             if report.runbook.is_some() {
                 notes.runbooks.push(report.name.clone());
+            }
+            let left_as_is = report.recheck.is_none()
+                && report.runbook.is_none()
+                && report.check_output.is_some();
+            if report.remediation_limit_reached.is_none() && report.refused.is_none() && !left_as_is
+            {
+                notes.remediated.push(report.name.clone());
             }
         }
         notes.runbook = status.runbook().map(|report| report.summary());
@@ -1435,8 +1445,16 @@ pub struct Schedule {
     pub schedule_id: String,
     pub recurrence: Recurrence,
     /// `{source_id}/{name}` of an assignment (D23): its hosts, each with
-    /// its effective desired state.
+    /// its effective desired state. Empty for a runbook schedule targeting
+    /// `selector` (D65).
+    #[serde(default)]
     pub assignment: String,
+    /// D65: the hosts of a runbook schedule, instead of an assignment's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<LabelSelector>,
+    /// D65: each fire time runs this runbook on the hosts (an Apply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<regent_sdk::RunbookCall>,
     pub mode: Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
@@ -1461,6 +1479,17 @@ fn yes() -> bool {
 }
 
 impl Schedule {
+    /// The hosts it runs on: its assignment's, or its selector's (D65).
+    pub fn targets(&self) -> crate::selector::HostSelector {
+        match &self.selector {
+            Some(selector) => crate::selector::HostSelector {
+                selector: Some(selector.clone()),
+                ..crate::selector::HostSelector::default()
+            },
+            None => crate::selector::HostSelector::assignment(self.assignment.clone()),
+        }
+    }
+
     /// Checks shared by api (before publishing) and recorder (before
     /// writing).
     pub fn validate(&self) -> Result<(), String> {
@@ -1468,8 +1497,32 @@ impl Schedule {
             return Err("schedule_id must be non-empty, without '/' or ':'".to_string());
         }
         self.recurrence.validate().map_err(|e| e.to_string())?;
-        if split_ref(&self.assignment).is_none() {
-            return Err("assignment must be <source_id>/<name>".to_string());
+        match (&self.selector, self.assignment.is_empty()) {
+            (Some(_), false) => {
+                return Err("a schedule targets an assignment or a selector, not both".to_string());
+            }
+            (Some(_), true) if self.runbook.is_none() => {
+                return Err("only runbook schedules target a selector".to_string());
+            }
+            (Some(_), true) if self.recurrence == Recurrence::OnChange => {
+                return Err("an on-change schedule follows an assignment's revision".to_string());
+            }
+            (Some(_), true) => {}
+            (None, _) if split_ref(&self.assignment).is_none() => {
+                return Err("assignment must be <source_id>/<name>".to_string());
+            }
+            (None, _) => {}
+        }
+        if let Some(call) = &self.runbook {
+            if call.name.is_empty() {
+                return Err("the runbook needs a name".to_string());
+            }
+            if self.mode != Mode::Apply {
+                return Err("a runbook schedule is an Apply".to_string());
+            }
+            if self.waves.is_some() {
+                return Err("a runbook schedule runs without waves".to_string());
+            }
         }
         if self.author.is_empty() {
             return Err("author is required".to_string());

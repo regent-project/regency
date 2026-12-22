@@ -11,6 +11,7 @@ mod collab;
 mod config;
 mod convert;
 mod evidence;
+mod hooks;
 mod ldap;
 mod live;
 mod mfa;
@@ -361,7 +362,9 @@ async fn run(
     // D53: SCIM provisioning, plain HTTP + JSON
     let mut router = routes
         .into_axum_router()
-        .nest("/scim/v2", scim::router(service));
+        .nest("/scim/v2", scim::router(service.clone()))
+        // D65: incoming webhooks, plain HTTP + JSON
+        .nest("/hooks/v1", hooks::router(service));
     if let Some(dir) = &section.frontend_dir {
         // the web client from the same origin (no CORS, one port); unknown
         // paths answer index.html (client-side routes such as /hosts/<id>)

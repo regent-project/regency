@@ -162,6 +162,9 @@ pub struct Frame<'a> {
     /// D45: hosts where Apply is paused: a pause badge at their upper-left
     /// corner.
     pub paused: &'a std::collections::HashSet<String>,
+    /// D63: hosts whose last Apply left an attribute aside, its runbook
+    /// needing a runner: a badge at their lower-left corner.
+    pub needs_runner: &'a std::collections::HashSet<String>,
 }
 
 fn dash(pattern: &[f64]) -> JsValue {
@@ -817,6 +820,30 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     {
         pause_badge(ctx, palette, p.x - DOT * 0.85, p.y - DOT * 0.85, DOT * 0.6);
     }
+    for p in hosts
+        .iter()
+        .filter(|p| drawing.pause_badges && f.needs_runner.contains(&p.host_id))
+    {
+        runner_badge(ctx, palette, p.x - DOT * 0.85, p.y + DOT * 0.85, DOT * 0.6);
+    }
+}
+
+/// D63: the badge of a host needing a runner: a red disc with an "R".
+fn runner_badge(ctx: &Ctx, palette: &Palette, x: f64, y: f64, r: f64) {
+    ctx.set_fill_style_str(&palette.canvas);
+    ctx.begin_path();
+    circle(ctx, x, y, r * 1.25);
+    ctx.fill();
+    ctx.set_fill_style_str("#d92d20");
+    ctx.begin_path();
+    circle(ctx, x, y, r);
+    ctx.fill();
+    ctx.set_fill_style_str("#ffffff");
+    ctx.set_font(&format!("bold {}px system-ui, sans-serif", r * 1.3));
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("middle");
+    let _ = ctx.fill_text("R", x, y + r * 0.05);
+    ctx.set_text_baseline("alphabetic");
 }
 
 /// D45: the badge of a paused host: an amber disc with two bars, ringed in

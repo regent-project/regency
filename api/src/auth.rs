@@ -80,6 +80,8 @@ pub enum Via {
     Oidc,
     /// D19 level 0: no credentials, acting as the bootstrap admin.
     Anonymous,
+    /// D65: an incoming webhook, acting as the principal who saved it.
+    Hook,
 }
 
 impl Via {
@@ -89,6 +91,7 @@ impl Via {
             Via::ApiToken => "api_token",
             Via::Oidc => "oidc",
             Via::Anonymous => "anonymous",
+            Via::Hook => "hook",
         }
     }
 }
@@ -394,7 +397,7 @@ impl Authenticator {
         );
     }
 
-    fn local_caller(&self, name: &str, via: Via) -> Result<Caller, Status> {
+    pub(crate) fn local_caller(&self, name: &str, via: Via) -> Result<Caller, Status> {
         let user = self
             .view
             .user(name)

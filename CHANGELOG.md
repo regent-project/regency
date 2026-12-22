@@ -8,114 +8,89 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.18.0
+# Unreleased
 
-**Runbooks** (regent-sdk 0.34.0, D63, D64): desired states hold attributes
-only, each one assessable; what has no built-in fix is remediated by a
-**runbook** it names (`Remediate: !Runbook { Name, Inputs }`), then checked
-again. Runbooks are catalog items (the new *Runbooks* page with a code
-editor, or a Git source's `runbooks/`), named uniquely across the fleet,
-and can be run on their own on selected hosts. An attribute whose
-remediation failed 3 times in a row is left alone (*limit reached*) until
-someone resets its count on the host page.
+**Runbook triggers** (D65): besides an attribute's remediation and runs by
+hand, a runbook can now run **on a schedule** and **when monitoring
+alerts** (incoming webhooks from Alertmanager, Grafana or any tool posting
+JSON).
 
-**Clean break.** regent-sdk 0.33.0 removed D46's actions and `Exec`:
-desired states with `Action:` steps, `OnChange`, `RunOnAssess`,
-`IgnoreErrors` or `!Exec` no longer load (Git sources report them as
-errors, the catalog's stored ones are unreadable). Rewrite them:
+- **Runbook schedules:** on the Schedules page, *Job* → *Runbook*: a
+  runbook, its inputs, and its hosts (an assignment's, or a label
+  selection). It is an Apply like any runbook run (`runbook.run` and
+  `apply.unattended` checked when saved and at each firing; paused hosts,
+  change freeze). Git sources: `Runbook:` and `Selector:` in
+  `schedules/*.yaml`.
+- **Webhooks:** the Runbooks page's new *Webhooks* tab (or `regencyctl
+  hook create|rotate|delete`), permission `hook.manage` (admins). Monitoring
+  posts to `POST /hooks/v1/<id>` with a bearer token (shown once); each
+  firing alert's host, if it is in the webhook's label selection, gets one
+  runbook run per cooldown window, made as the person who saved the
+  webhook (their rights checked at every call; an approval request when
+  they only have `apply.request`).
+- **Notification rules** can limit *Host remediated* to some attributes.
+- Hosts whose last Apply left an attribute aside because its runbook
+  needs a runner are marked on the map (a red **R**) and listed in *Needs
+  attention*.
+- The desired-state explorer shows `RestartOn`, `ReloadOn` and `Liveness`.
 
-- a reload or restart after a change → `ReloadOn` / `RestartOn` on the
-  `Service` attribute;
-- a guarded command (`Exec` with `Unless` / `Creates`) → a check
-  (`CommandCheck`, `HttpCheck`, `TcpCheck`, `ProbeCheck`) remediated by a
-  runbook;
-- an unconditional command → a runbook, run on demand.
-
-Upgrading: every service at once (the task format changed: a runner
-refuses tasks of another regent-sdk and records why); the all-in-one does.
-Agent-based hosts need regops 0.22.0 or later. `failed_actions` is gone
-from the API (fields reserved); the frontend and `regencyctl` of this
-release use the new `notes` (limit reached, needs a runner, runbooks run).
+Upgrading: rolling, no data change. recorder binds `hook.*` on its
+commands queue (an added binding, declared at its start).
 
 ## scheduler
 
-- Built with regent-sdk 0.34.0. Tasks carry the runbooks their attributes
-  name and, for an Apply, the host's remediation failure counts for that
-  assignment (read from host docs).
-- A state naming a runbook that does not exist, or that two sources define
-  differently, makes its hosts invalid (no task, reason logged); the
-  runbooks' revisions are part of the assignment's revision.
-- `run` commands may run a runbook on its own (`runbook`): one Apply task
-  per selected host, key `run:{command}:{host}`, pauses respected; refused
-  (logged) when the runbook is unknown or ambiguous.
+- Runbook schedules: hosts from an assignment or a label selector, the
+  runbook and its inputs resolved at each firing (a firing whose runbook is
+  gone or whose inputs no longer fit is skipped and logged), the author
+  re-checked for `runbook.run`.
 
 ## runner
 
-- Runs runbooks (embedded engine): remediations, runbook tasks, re-checks
-  and the remediation limit, from regent-sdk 0.34.0. Agent-based hosts get
-  the runbooks through their channel.
+No change.
 
 ## recorder
 
-- Reports and jobs carry the runbook of a runbook run (`runbook`); reports
-  keep the remediation failure counts, and host docs the newest counts per
-  assignment (`remediations`).
-- New command `host.reset_remediations` (all of a host's counts, one
-  assignment's or one attribute's).
-- Catalog items of type `runbook`.
+- `hook.upsert`, `hook.delete`, `hook.called` (webhooks in
+  `regency_schedules`, their call counts kept across edits); runbook
+  schedules checked (`selector` / `runbook`).
+- Job notes list the attributes an Apply remediated.
 
 ## api
 
-- `RunNow` takes `runbook` (name + inputs as JSON, checked against the
-  runbook's declared inputs): an Apply needing `runbook.run` besides D47's
-  rights; change freeze, paused hosts, approvals and tickets as for any
-  Apply.
-- New RPC `ResetRemediations` (`apply.unattended` on the host, audited).
-- Saving a runbook needs `runbook.edit` on its source and is refused when
-  another source defines the same name differently; deleting the last
-  definition of a runbook still named by desired states is refused.
-- `HostSummary.remediations` (failure counts), `JobSummary.runbook`;
-  `StateNotes` replace `failed_actions` (limit reached, needs a runner,
-  runbooks run, the runbook run's summary). `GetAttributeSchema` no longer
-  returns an action schema.
-- Live view: re-checks, limits reached and runbook steps (started, each
-  action, finished).
-- Cedar: actions `runbook.run` (enforcer and admin templates) and
-  `runbook.edit` (admin).
+- `Schedule.label_selector` (15) and `Schedule.runbook` (16).
+- `ListHooks`, `UpsertHook` (returns the token when one is made),
+  `DeleteHook`; `POST /hooks/v1/{id}` (Alertmanager / Grafana or generic
+  JSON; answers 202 / 401 / 404 / 429; one call = one run per host and
+  window, audited with ticket `hook:<id>`). Cedar action `hook.manage`.
+- `Subscription.attributes` (13); `StateNotes.remediated` (5).
 
 ## agent-gateway
 
-- Agents' state stream and channel tasks carry the runbooks their states
-  name (regops 0.22.0+ runs them).
+No change.
 
 ## sourcesync
 
-- Reads `runbooks/<name>.yaml` (name = file name; scripts given as `File`
-  relative to `runbooks/` are stored inline; optional `Description`).
+- `schedules/*.yaml`: `Runbook: { Name, Inputs }` and `Selector:` (instead
+  of `Assignment:`); `Mode` defaults to Apply for a runbook.
 
 ## notifier
 
-- New events `host_remediated`, `remediation_limit_reached` and
-  `misconfigured_remediation` (a `From: Runner` runbook on a host applied
-  by its agent alone); `action_failed` is gone.
+- *Host remediated* rules filtered by attribute names.
 
 ## regencyctl
 
-- `run apply --runbook <name> --input key=value…`; MCP tool `run_runbook`.
+- `hook create|rotate|delete`, `get hooks`; `get schedules` shows runbook
+  schedules and label selections.
 
 ## frontend
 
-- *Runbooks* page: list (where it runs, actions, inputs, desired states
-  naming it), editor (scripts in CodeMirror 6 with the interpreter's
-  syntax, paste or upload; Service, IIS pool and other actions; typed
-  inputs), run dialog built from the declared inputs, history in Jobs
-  (`runbook:<name>`). Windows PowerShell 5.1 and cmd scripts are flagged.
-- Host page: *Failed remediations* with *Reset*; marks *limit reached*,
-  *needs a runner*, *runbook*; the desired state explorer shows which
-  runbook remediates an attribute.
-- Live view and run logs show re-checks, limits and runbook steps.
-- The ad hoc builder lost its action forms.
+- Schedules: *Runbook* jobs (runbook, typed inputs, assignment or labels).
+- Runbooks: *Webhooks* tab (form, token shown once with an Alertmanager
+  receiver snippet, rotate, delete); each runbook's schedules.
+- Notification rules: attribute filter for *Host remediated*.
+- Map badge and *Needs attention* reason *Needs a runner*; explorer notes
+  for `RestartOn` / `ReloadOn` / `Liveness`.
 
 ## all-in-one
 
-- Ships the code editor bundle with the web client.
+No change beyond the components above.

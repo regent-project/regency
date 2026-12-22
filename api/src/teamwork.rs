@@ -98,6 +98,9 @@ fn subscription_message(doc: &SubscriptionDoc) -> api::Subscription {
     for assignment in &doc.assignments {
         message.assignments_mut().push(assignment.as_str());
     }
+    for attribute in &doc.attributes {
+        message.attributes_mut().push(attribute.as_str());
+    }
     for address in &doc.delivery.email {
         message.email_mut().push(address.as_str());
     }
@@ -693,6 +696,12 @@ impl Api {
                 events,
                 selector,
                 assignments: wanted.assignments().iter().map(|a| a.to_string()).collect(),
+                attributes: wanted
+                    .attributes()
+                    .iter()
+                    .map(|a| a.to_string().trim().to_string())
+                    .filter(|a| !a.is_empty())
+                    .collect(),
                 delivery: Delivery {
                     email: wanted
                         .email()

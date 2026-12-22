@@ -25,10 +25,13 @@ pub enum Reason {
     Outdated,
     Partial,
     NeverRun,
+    /// D63: an attribute not remediated: its runbook runs `From: Runner`
+    /// and no runner took part (a regops pass).
+    NeedsRunner,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 11] = [
+    pub const ALL: [Reason; 12] = [
         Reason::Failed,
         Reason::NonCompliant,
         Reason::Conflict,
@@ -40,6 +43,7 @@ impl Reason {
         Reason::Outdated,
         Reason::Partial,
         Reason::NeverRun,
+        Reason::NeedsRunner,
     ];
 
     pub fn key(self) -> &'static str {
@@ -55,6 +59,7 @@ impl Reason {
             Reason::Outdated => "outdated",
             Reason::Partial => "partially_assessed",
             Reason::NeverRun => "never_run",
+            Reason::NeedsRunner => "needs_runner",
         }
     }
 
@@ -71,6 +76,7 @@ impl Reason {
             Reason::Outdated => "Checked against an older state",
             Reason::Partial => "Partially assessed",
             Reason::NeverRun => "Never run",
+            Reason::NeedsRunner => "Needs a runner",
         }
     }
 
@@ -85,6 +91,7 @@ impl Reason {
             Reason::Outdated => "outdated",
             Reason::Partial => "partially_assessed",
             Reason::NeverRun => "never_run",
+            Reason::NeedsRunner => "invalid",
         }
     }
 
@@ -107,6 +114,9 @@ impl Reason {
             Reason::Outdated => "Its assignment changed since its last check: Assess it again",
             Reason::Partial => "Some Ansible tasks could not be checked (check mode)",
             Reason::NeverRun => "Defined but never checked: Assess it",
+            Reason::NeedsRunner => {
+                "A runbook runs From: Runner but its agent applied alone: run the Apply from regency, or change the runbook"
+            }
         }
     }
 }
@@ -150,6 +160,9 @@ pub fn reasons(host: &api::HostSummary) -> Vec<Reason> {
     }
     if host.repo_status == "behind" {
         reasons.push(Reason::Behind);
+    }
+    if host.notes.as_ref().is_some_and(|n| !n.refused.is_empty()) {
+        reasons.push(Reason::NeedsRunner);
     }
     reasons.sort();
     reasons
@@ -422,12 +435,17 @@ mod tests {
         let mut h = host("non_compliant");
         h.pending_fingerprints = vec!["AB".into()];
         h.conflicting = true;
+        h.notes = Some(api::StateNotes {
+            refused: vec!["pool".into()],
+            ..Default::default()
+        });
         assert_eq!(
             reasons(&h),
             [
                 Reason::NonCompliant,
                 Reason::Definitions,
-                Reason::Certificate
+                Reason::Certificate,
+                Reason::NeedsRunner
             ]
         );
     }

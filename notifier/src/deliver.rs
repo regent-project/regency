@@ -331,6 +331,7 @@ mod tests {
             at: chrono::Utc::now(),
             line: "web-01: non compliant".into(),
             job_id: String::new(),
+            attributes: Vec::new(),
         }
     }
 

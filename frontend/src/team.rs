@@ -1225,6 +1225,9 @@ pub fn Notifications() -> impl IntoView {
                                         if !s.assignments.is_empty() {
                                             hosts.push(format!("assignments {}", s.assignments.join(", ")));
                                         }
+                                        if !s.attributes.is_empty() {
+                                            hosts.push(format!("remediated {}", s.attributes.join(", ")));
+                                        }
                                         let hosts = if hosts.is_empty() { "every host".to_string() } else { hosts.join(" · ") };
                                         view! {
                                             <tr class:muted=!s.enabled>
@@ -1270,6 +1273,7 @@ fn SubscriptionForm(
     let events = RwSignal::new(subscription.events.clone());
     let selector = RwSignal::new(subscription.selector.clone());
     let assignments = RwSignal::new(subscription.assignments.join(", "));
+    let attributes = RwSignal::new(subscription.attributes.join(", "));
     let email = RwSignal::new(subscription.email.join(", "));
     let channels = RwSignal::new(subscription.channels.clone());
     let enabled = RwSignal::new(subscription.enabled);
@@ -1283,6 +1287,7 @@ fn SubscriptionForm(
                 events: events.get_untracked(),
                 selector: selector.get_untracked(),
                 assignments: split_list(&assignments.get_untracked()),
+                attributes: split_list(&attributes.get_untracked()),
                 email: split_list(&email.get_untracked()),
                 channels: channels.get_untracked(),
                 enabled: enabled.get_untracked(),
@@ -1336,6 +1341,11 @@ fn SubscriptionForm(
                 <label>"Only hosts of these assignments (source/name, comma separated)"
                     <input type="text" placeholder="git/web" prop:value=move || assignments.get()
                         on:input=move |ev| assignments.set(event_target_value(&ev)) /></label>
+                <Show when=move || events.with(|e| e.iter().any(|e| e == "host_remediated"))>
+                    <label title="Host remediated: only when one of these attributes (by Name) was remediated">"Only remediations of these attributes (comma separated, empty = any)"
+                        <input type="text" placeholder="app-pool, nginx-config" prop:value=move || attributes.get()
+                            on:input=move |ev| attributes.set(event_target_value(&ev)) /></label>
+                </Show>
                 <label>"E-mail to (comma separated)"
                     <input type="text" placeholder="me@example.com" disabled=!options.email_available
                         title=if options.email_available { "" } else { "E-mail is not configured on the notifier" }

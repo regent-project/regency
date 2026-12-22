@@ -77,6 +77,73 @@ assignment unchanged runs nothing.
   next one anyway.
 - Creating such a schedule runs the current revision at once.
 
+### Runbook schedules
+
+A schedule can also **run a runbook** (log purges, certificate renewals,
+cache warm-ups): on the Schedules page, *Job* → **Runbook**, then the
+runbook, its inputs and its hosts:
+
+- **an assignment's hosts**, or
+- **hosts by labels** (`{role="web"}`): runbooks do not belong to an
+  assignment, so a label selection is allowed for them only.
+
+It is an Apply like a runbook run (exclusive host lock, paused hosts and
+change freeze apply; never in waves) and its author needs `runbook.run`
+and `apply.unattended` on the hosts, checked when it is saved and again at
+each firing. The inputs are kept as written: the runbook's defaults and
+declarations apply at each firing, and a firing whose inputs no longer fit
+the runbook (or whose runbook is gone) is skipped and logged. *On each
+change* needs an assignment (it follows its revision). The *Runbooks* page
+lists each runbook's schedules.
+
+## Webhooks
+
+A **webhook** lets monitoring fix what it finds: Alertmanager, Grafana
+alerting or any tool posting JSON says "this alert fires on that host",
+and regency runs a runbook there. Webhooks are managed on the *Runbooks*
+page, *Webhooks* tab (or `regencyctl hook …`), with the `hook.manage`
+permission (admins).
+
+A webhook holds:
+
+- the **runbook** and its inputs: a value, or a field of the alert
+  (`labels.mountpoint`, `annotations.summary`; for any JSON, a JSON
+  pointer such as `/disk/mount`);
+- where the **host id** is: `labels.instance` by default (a trailing
+  `:port` is dropped), or a JSON pointer;
+- the **hosts it may touch**, a label selection (`{role="web"}`; `{}` for
+  any host): an alert naming another host, or an unknown one, is ignored;
+- a **cooldown** (10 minutes by default): one run per host within that
+  time, so a notification repeated by Alertmanager is the same run.
+
+Its runs are made **as the person who saved it**, with that person's
+rights checked at every call: `runbook.run` and `apply.unattended` run at
+once, `apply.request` makes an approval request; paused hosts are skipped
+and a change freeze applies. Each run is audited with the ticket
+`hook:<id>`; find them in **Jobs** with `runbook:<name>`.
+
+The call is `POST /hooks/v1/<id>` on api's port with `Authorization:
+Bearer <token>`. The token is shown **once**, when the webhook is created
+or its token rotated (regency keeps only its SHA-256). An Alertmanager
+receiver:
+
+```yaml
+receivers:
+  - name: regency-disk-full
+    webhook_configs:
+      - url: https://regency.example.com/hooks/v1/disk-full
+        send_resolved: false
+        http_config:
+          authorization:
+            credentials: <token>
+```
+
+Grafana: a *Webhook* contact point with that URL and an `Authorization`
+header `Bearer <token>`. Only firing alerts run anything. Answers: `202`
+with `{accepted, pending_approval, deduplicated, ignored}`, `401` (wrong
+token), `404` (unknown or disabled webhook), `429` (more than 60 calls a
+minute on one api replica).
+
 ## Reading reports
 
 A job's report tells you:

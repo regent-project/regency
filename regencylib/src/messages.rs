@@ -788,6 +788,19 @@ pub enum CommandBody {
     /// assignment's, or one attribute's), so that Apply remediates again.
     #[serde(rename = "host.reset_remediations")]
     HostResetRemediations(ResetRemediations),
+    /// D65: an incoming webhook, created or replaced (its stats kept).
+    #[serde(rename = "hook.upsert")]
+    HookUpsert(crate::hooks::HookDef),
+    #[serde(rename = "hook.delete")]
+    HookDelete { hook_id: String },
+    /// D65: a call was answered (best effort, unaudited).
+    #[serde(rename = "hook.called")]
+    HookCalled {
+        hook_id: String,
+        at: DateTime<Utc>,
+        accepted: u64,
+        ignored: u64,
+    },
     #[serde(rename = "catalog.upsert")]
     CatalogUpsert(CatalogItem),
     #[serde(rename = "catalog.delete")]
@@ -929,6 +942,14 @@ impl CommandBody {
             CommandBody::HostPause(_) => "host.pause",
             CommandBody::HostResume { host_id: _ } => "host.resume",
             CommandBody::HostResetRemediations(_) => "host.reset_remediations",
+            CommandBody::HookUpsert(_) => "hook.upsert",
+            CommandBody::HookDelete { hook_id: _ } => "hook.delete",
+            CommandBody::HookCalled {
+                hook_id: _,
+                at: _,
+                accepted: _,
+                ignored: _,
+            } => "hook.called",
             CommandBody::CatalogUpsert(_) => "catalog.upsert",
             CommandBody::CatalogDelete { .. } => "catalog.delete",
             CommandBody::SourceRefresh { .. } => "source.refresh",
@@ -1001,6 +1022,8 @@ impl CommandBody {
             | CommandBody::HostPause(_)
             | CommandBody::HostResume { host_id: _ }
             | CommandBody::HostResetRemediations(_)
+            | CommandBody::HookUpsert(_)
+            | CommandBody::HookDelete { hook_id: _ }
             | CommandBody::CatalogUpsert(_)
             | CommandBody::CatalogDelete { .. }
             | CommandBody::UserUpsert(_)
@@ -1037,6 +1060,14 @@ impl CommandBody {
             CommandBody::HostPause(pause) => pause.host_id.clone(),
             CommandBody::HostResume { host_id } => host_id.clone(),
             CommandBody::HostResetRemediations(reset) => reset.target(),
+            CommandBody::HookUpsert(hook) => crate::hooks::hook_doc_id(&hook.hook_id),
+            CommandBody::HookDelete { hook_id } => crate::hooks::hook_doc_id(hook_id),
+            CommandBody::HookCalled {
+                hook_id,
+                at: _,
+                accepted: _,
+                ignored: _,
+            } => crate::hooks::hook_doc_id(hook_id),
             CommandBody::CatalogUpsert(item) => item.doc_id(),
             CommandBody::CatalogDelete {
                 doc_id,

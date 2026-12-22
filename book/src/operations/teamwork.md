@@ -59,8 +59,11 @@ security level 2 they must be `https://`. Admins (`notification.manage`)
 then write the fleet's notification rules in *Administration →
 Notifications*: events (job failed, host non-compliant, host failed, agent
 not reporting, certificate pending, Apply started, Apply awaiting
-approval), hosts (label selector, assignments; empty = every host), e-mail
-addresses and channels. Rules belong to the fleet, not to anyone's
+approval, host remediated, remediation limit reached, misconfigured
+remediation), hosts (label selector, assignments; empty = every host), e-mail
+addresses and channels. *Host remediated* can be narrowed to attribute
+names (e.g. only `app-pool-alive`): an Apply that fixed other attributes
+then sends nothing. Rules belong to the fleet, not to anyone's
 account: they keep working whoever wrote them. Events of a rule are
 grouped over `batch_sec` (30 s): a failed Apply on 500 hosts is one
 message.

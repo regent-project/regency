@@ -1616,6 +1616,138 @@ external = 1
         "a host filter finds it"
     );
 
+    // D65: an incoming webhook runs its runbook on the alerting host, once
+    // per cooldown window
+    let runbook_name = unique("purge");
+    let runbook = CatalogItem {
+        body: CatalogBody::Runbook(RunbookDef {
+            source_id: source.clone(),
+            runbook: regent_sdk::Runbook::from_yaml(&format!(
+                "Name: {runbook_name}\nFrom: Host\nInputs:\n  Mount: {{ Type: String, Required: true }}\nActions:\n  - Detail: !Command {{ Cmd: 'true' }}\n"
+            ))
+            .unwrap(),
+            description: String::new(),
+        }),
+        revision: "1".into(),
+    };
+    couch
+        .put(DB_CATALOG, &Stored::new(runbook.doc_id(), runbook))
+        .await
+        .unwrap();
+    let hooked = unique("hooked");
+    let hooked_def = CatalogItem {
+        body: CatalogBody::Hostdef(HostDef {
+            source_id: source.clone(),
+            host_id: hooked.clone(),
+            builder: ManagedHostBuilder::new(&hooked, "10.0.0.2:22", None),
+            labels: BTreeMap::from([("env".to_string(), env.clone())]),
+            pool: None,
+            engine: regent_sdk::engine::EngineKind::Embedded,
+            groups: Vec::new(),
+            collected_sources: Vec::new(),
+            credential: None,
+        }),
+        revision: "1".into(),
+    };
+    couch
+        .put(DB_CATALOG, &Stored::new(hooked_def.doc_id(), hooked_def))
+        .await
+        .unwrap();
+    let hook_id = unique("disk");
+    let hook_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let hook = regencylib::hooks::HookDef {
+        hook_id: hook_id.clone(),
+        runbook: runbook_name.clone(),
+        inputs: BTreeMap::from([(
+            "Mount".to_string(),
+            regencylib::hooks::HookValue::Field("labels.mountpoint".into()),
+        )]),
+        format: regencylib::hooks::HookFormat::Alertmanager,
+        host_from: regencylib::hooks::DEFAULT_HOST_FROM.into(),
+        selector: regencylib::labels::LabelSelector::parse(&format!("{{env=\"{env}\"}}")).unwrap(),
+        cooldown_sec: 3600,
+        run_as: format!("User::{:?}", unique("hook-admin")),
+        run_as_groups: vec!["admins".into()],
+        enabled: true,
+        description: String::new(),
+        token_hash: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(hook_token)),
+        stats: Default::default(),
+    };
+    couch
+        .put(
+            DB_ORDERS,
+            &Stored::new(regencylib::hooks::hook_doc_id(&hook_id), hook),
+        )
+        .await
+        .unwrap();
+    let post = |id: &str, token: &str| {
+        let alerts = serde_json::json!({
+            "status": "firing",
+            "alerts": [
+                { "status": "firing", "labels": { "instance": format!("{hooked}:9100"), "mountpoint": "/var" } },
+                { "status": "firing", "labels": { "instance": "elsewhere:9100" } },
+                { "status": "resolved", "labels": { "instance": format!("{hooked}:9100") } },
+            ]
+        });
+        reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/hooks/v1/{id}"))
+            .bearer_auth(token)
+            .json(&alerts)
+            .send()
+    };
+    assert_eq!(post(&hook_id, "wrong").await.unwrap().status(), 401);
+    assert_eq!(post("nope", hook_token).await.unwrap().status(), 404);
+    let mut answer = serde_json::Value::Null;
+    for _ in 0..30 {
+        let response = post(&hook_id, hook_token).await.unwrap();
+        assert_eq!(response.status(), 202);
+        answer = response.json().await.unwrap();
+        if answer["accepted"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(answer["accepted"], 1, "{answer}");
+    assert_eq!(answer["ignored"], 2, "an unknown host and a resolved alert");
+    let mut ran = None;
+    while let Ok(Some(Ok(delivery))) =
+        tokio::time::timeout(Duration::from_secs(10), commands.next()).await
+    {
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        let command = Command::from_bytes(&delivery.data).unwrap();
+        if command.command_id.starts_with(&format!("hook.{hook_id}.")) {
+            ran = Some(command);
+            break;
+        }
+    }
+    let ran = ran.expect("the hook's run");
+    assert_eq!(
+        ran.ticket.as_deref(),
+        Some(format!("hook:{hook_id}").as_str())
+    );
+    match ran.body {
+        CommandBody::Run(run) => {
+            let call = run.runbook.unwrap();
+            assert_eq!(call.name, runbook_name);
+            assert_eq!(
+                call.inputs["Mount"],
+                regent_sdk::runbook::InputValue::Text("/var".into())
+            );
+            assert_eq!(run.selector.hosts, BTreeSet::from([hooked.clone()]));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let again: serde_json::Value = post(&hook_id, hook_token)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        again["deduplicated"], 1,
+        "the same window runs once: {again}"
+    );
+
     // gRPC-Web over HTTP/1.1 (browsers, D14)
     let response = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/regency.v1.Regency/WhoAmI"))
