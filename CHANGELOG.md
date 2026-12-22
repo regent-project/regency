@@ -8,7 +8,7 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Unreleased
+# Release v0.19.0
 
 **Runbook triggers** (D65): besides an attribute's remediation and runs by
 hand, a runbook can now run **on a schedule** and **when monitoring

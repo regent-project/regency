@@ -93,7 +93,7 @@ runbook there".
   running for that host (`key`), through `RegentTask::run_runner_runbook`
   on the task it sent.
 
-## Implementation notes (2026-12-22, regency unreleased, on regent-sdk 0.34.0)
+## Implementation notes (2026-12-22, regency 0.19.0, on regent-sdk 0.34.0)
 
 §1 and §2 are implemented; §3 waits for regent-sdk 0.35.0's publication.
 
