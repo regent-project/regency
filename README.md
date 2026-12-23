@@ -46,7 +46,7 @@ Several modes available :
   with check/run and `become`.
 - **Regent** mode: assess or apply a one-off attribute.
 
-### The AutomationEngine abstraction
+## The AutomationEngine abstraction
 
 Regency is built on the [AutomationEngine](https://docs.rs/regent-sdk/0.35.0/regent_sdk/engine/trait.AutomationEngine.html) abstraction. This means we can use both regent-sdk and ansible automations from the same application. One part of the fleet can be handled with ansible and the rest with the embedded engine.
 
