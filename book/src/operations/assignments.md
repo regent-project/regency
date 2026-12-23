@@ -42,12 +42,11 @@ selects, and **Final desired state** shows the result as you edit: the
 suspected conflicts and every attribute with its origin. Clicking an
 assignment's name shows the result read-only.
 
-![Building an assignment in the web UI: label filters kind=~"web|api" then env="prod" narrow the matching hosts from 2,479 to 658 live; the desired states baseline, web and prod-tuning are stacked (the last wins) and the final desired state shows each attribute's origin, swappiness from prod-tuning overriding baseline](../images/assignment.gif)
+![Creating an assignment in the web UI: in the dialog above the Assignments list, label filters env="prod", role="api" and region="eu-west-1", picked from the labels in use, narrow the matching hosts from 697 to 27; the desired state dataset/db is added, the final desired state lists its two attributes with where they come from, and the assignment is saved](../images/assignment.gif)
 
-*Building an assignment: two label filters select the production web and
-API hosts (658 of 2,479), and the stack `baseline`, `web`, `prod-tuning`
-gives a final state where `prod-tuning`'s `swappiness` overrides the
-baseline's.*
+*Creating an assignment: three label filters select the production API hosts
+of one region (27 of 697), and the desired state `dataset/db` gives the final
+state, each attribute with where it comes from.*
 
 ## Selectors
 
