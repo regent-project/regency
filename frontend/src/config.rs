@@ -14,6 +14,9 @@ use crate::client::{authed, client, command_id, format_ms};
 use crate::pages::spawn_scoped;
 use crate::ux::Ask;
 
+/// Reload after a command: recorder applies it within a moment.
+const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(1200);
+
 const SERVICES: [&str; 6] = [
     "scheduler",
     "runner",
@@ -39,20 +42,20 @@ const LOCAL_ONLY: [&str; 9] = [
 /// What the external level means for each service (D19).
 fn external_meaning(service: &str, level: u32) -> &'static str {
     match (service, level) {
-        ("api", 0) => "callers without credentials act as the bootstrap admin; plain HTTP/2",
-        ("api", 1) => "authentication required (sessions, API tokens, OIDC), Cedar",
-        ("api", 2) => "+ TLS (own certificate or tls_offloaded), OIDC issuers https://",
-        ("api", _) => "+ TLS 1.3, password login only for the bootstrap admin, sessions <= 1 h",
-        ("agent-gateway", 0) => "any client certificate, unverified",
-        ("agent-gateway", 1) => "CA-issued or pinned self-signed; trust on first use allowed",
-        ("agent-gateway", 2) => "trust on first use forbidden (admin approval)",
-        ("agent-gateway", _) => "CA-issued only (<= 30-day built-in certificates), TLS 1.3",
-        ("runner", 0 | 1) => "any connection to hosts",
-        ("runner", 2) => "host identity verified: SSH with a HostKey, SSHOQ without Insecure TLS",
-        ("runner", _) => "+ no password authentication (keys or tokens)",
-        ("sourcesync", 0 | 1) => "any Git URL",
-        ("sourcesync", _) => "https:// repositories (or local paths)",
-        _ => "no external surface",
+        ("api", 0) => "No sign-in: everyone is admin",
+        ("api", 1) => "Sign-in required",
+        ("api", 2) => "+ TLS",
+        ("api", _) => "+ TLS 1.3, no password sign-in, 1 h sessions",
+        ("agent-gateway", 0) => "Any certificate",
+        ("agent-gateway", 1) => "CA-issued or pinned certificates",
+        ("agent-gateway", 2) => "+ new hosts approved by an admin",
+        ("agent-gateway", _) => "CA-issued certificates only, TLS 1.3",
+        ("runner", 0 | 1) => "Any connection to hosts",
+        ("runner", 2) => "Host keys verified",
+        ("runner", _) => "+ no password authentication",
+        ("sourcesync", 0 | 1) => "Any Git URL",
+        ("sourcesync", _) => "https:// repositories only",
+        _ => "",
     }
 }
 
@@ -96,12 +99,18 @@ fn humanize_message(text: &str) -> String {
     }
 }
 
+/// Why the last action failed (a success is only a toast); a dialog above the
+/// page shows it itself.
 pub(crate) fn message_view(message: RwSignal<Option<(bool, String)>>) -> impl IntoView {
+    move || (!crate::ux::dialog_open()).then(|| message_line(message))
+}
+
+pub(crate) fn message_line(message: RwSignal<Option<(bool, String)>>) -> impl IntoView {
     move || {
-        message.get().map(|(ok, text)| {
-            let class = if ok { "notice" } else { "error" };
-            view! { <p class=class>{text}</p> }
-        })
+        message
+            .get()
+            .filter(|(ok, _)| !ok)
+            .map(|(_, text)| view! { <p class="error">{text}</p> })
     }
 }
 
@@ -113,12 +122,7 @@ pub(crate) struct Entry {
     pub(crate) item: Value,
 }
 
-fn load_catalog(kind: &'static str, into: RwSignal<Vec<Entry>>, error: RwSignal<Option<String>>) {
-    load_catalog_with(expect_context::<Session>(), kind, into, error);
-}
-
-/// [`load_catalog`] with an explicit session (callable outside the component,
-/// e.g. from a timer).
+/// Reads the catalog items of `kind`.
 pub(crate) fn load_catalog_with(
     session: Session,
     kind: &'static str,
@@ -147,7 +151,8 @@ pub(crate) fn load_catalog_with(
                     })
                     .collect();
                 entries.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
-                let _ = into.try_set(entries);
+                crate::ux::set_if_changed(into, entries);
+                let _ = error.try_set(None);
             }
             Err(status) => {
                 session.check(&status);
@@ -211,7 +216,7 @@ pub(crate) async fn upsert_item(
     client()
         .upsert_catalog_item(authed(request, &session.token()))
         .await
-        .map(|_| "accepted: the catalog updates in a moment".to_string())
+        .map(|_| "saved".to_string())
 }
 
 pub(crate) async fn delete_item(
@@ -227,7 +232,7 @@ pub(crate) async fn delete_item(
     client()
         .delete_catalog_item(authed(request, &session.token()))
         .await
-        .map(|_| "deletion accepted".to_string())
+        .map(|_| "deleted".to_string())
 }
 
 /// Waits (10 s at most) until recorder has written `doc_id` (of `kind`, in
@@ -286,6 +291,7 @@ pub(crate) async fn editable_source(
 
 #[derive(Clone, Default)]
 struct SourceForm {
+    existing: bool,
     source_id: String,
     kind: String,
     repo: String,
@@ -324,6 +330,7 @@ fn collects(kind: &str) -> bool {
 impl SourceForm {
     fn from_item(item: &Value) -> Self {
         Self {
+            existing: true,
             source_id: str_of(item, "source_id"),
             kind: str_of(item, "kind"),
             repo: str_of(item, "repo"),
@@ -482,6 +489,14 @@ impl SourceForm {
     }
 }
 
+/// What a source defines: the catalog's kind, its name, its page.
+const ITEMS: [(&str, &str, &str); 4] = [
+    ("hostdef", "host", "/hosts"),
+    ("desired_state", "desired state", "/states"),
+    ("assignment", "assignment", "/assignments"),
+    ("runbook", "runbook", "/runbooks"),
+];
+
 #[component]
 pub fn SourcesConfig() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -490,11 +505,33 @@ pub fn SourcesConfig() -> impl IntoView {
     let message = RwSignal::new(None::<(bool, String)>);
     let statuses = RwSignal::new(Vec::<Entry>::new());
     let reload = move || {
-        load_catalog("source", sources, error);
-        load_catalog("collector", statuses, error);
+        load_catalog_with(session, "source", sources, error);
+        load_catalog_with(session, "collector", statuses, error);
     };
-    reload();
+    crate::ux::keep_fresh(reload);
     let form = RwSignal::new(None::<SourceForm>);
+    crate::links::open_from_url(
+        "source",
+        "",
+        move |id| {
+            let found = sources.with(|s| {
+                s.iter()
+                    .find(|e| str_of(&e.item, "source_id") == id)
+                    .map(|e| SourceForm::from_item(&e.item))
+            });
+            let ok = found.is_some();
+            if ok {
+                form.set(found);
+            }
+            ok
+        },
+        move || form.with(Option::is_some),
+        move || form.set(None),
+    );
+    let items = ITEMS.map(|(kind, _, _)| (kind, RwSignal::new(Vec::<Entry>::new())));
+    for (kind, list) in items {
+        load_catalog_with(session, kind, list, error);
+    }
     let save = move || {
         let Some(current) = form.get_untracked() else {
             return;
@@ -507,6 +544,7 @@ pub fn SourcesConfig() -> impl IntoView {
                 report(message, session, result);
                 if ok {
                     let _ = form.try_set(None);
+                    set_timeout(reload, RELOAD_AFTER);
                 }
             }),
         }
@@ -523,7 +561,7 @@ pub fn SourcesConfig() -> impl IntoView {
                 client()
                     .refresh_source(authed(request, &session.token()))
                     .await
-                    .map(|_| "refresh requested".to_string()),
+                    .map(|_| "sync started".to_string()),
             );
         });
     };
@@ -539,16 +577,18 @@ pub fn SourcesConfig() -> impl IntoView {
         }
     };
     view! {
-        <h1>"Sources"</h1>
+        <crate::ux::PageHead title="Sources">
+            <button class="primary" on:click=move |_| form.set(Some(SourceForm { kind: "git".into(), branch: "main".into(), poll: "300".into(), ..Default::default() }))>"New source"</button>
+        </crate::ux::PageHead>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
-        <div class="toolbar">
-            <button class="primary" on:click=move |_| form.set(Some(SourceForm { kind: "git".into(), branch: "main".into(), poll: "300".into(), ..Default::default() }))>"New source"</button>
-            <button on:click=move |_| reload()>"Refresh list"</button>
-        </div>
         <Show when=move || form.get().is_some()>
-            <div class="card form">
-                <h2>"Source"</h2>
+            <crate::ux::Modal message on_close=move |()| form.set(None)
+                title=Signal::derive(move || match form.with(|f| f.as_ref().map(|f| (f.existing, f.source_id.clone()))) {
+                    Some((true, id)) => format!("Source {id}"),
+                    _ => "New source".to_string(),
+                })>
+            <div class="form">
                 {input("Source id", |f| f.source_id.clone(), |f, v| f.source_id = v, "infra")}
                 <label>"Kind"
                     <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.kind = v }); }>
@@ -559,74 +599,74 @@ pub fn SourcesConfig() -> impl IntoView {
                     {input("Repository", |f| f.repo.clone(), |f, v| f.repo = v, "https://git.example.com/ops/infra.git")}
                     {input("Branch", |f| f.branch.clone(), |f, v| f.branch = v, "main")}
                     {input("Path", |f| f.path.clone(), |f, v| f.path = v, "regency/")}
-                    {input("Ansible inventory (file or folder in the path; its groups become the label group)", |f| f.ansible_inventory.clone(), |f, v| f.ansible_inventory = v, "inventory/")}
+                    {input("Ansible inventory", |f| f.ansible_inventory.clone(), |f, v| f.ansible_inventory = v, "inventory/")}
                     {input("Poll interval (s)", |f| f.poll.clone(), |f, v| f.poll = v, "300")}
-                    {input("Credentials: secret reference", |f| f.secret.clone(), |f, v| f.secret = v, "git_token")}
-                    {input("Credentials: provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
-                    <label title="Schedules in the repository's schedules/ folder; they run as you (your rights are checked at each run)">
+                    {input("Credentials (secret)", |f| f.secret.clone(), |f, v| f.secret = v, "git_token")}
+                    {input("Secret provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
+                    <label title="They run as you: your rights are checked at each run">
                         <input type="checkbox" prop:checked=move || form.get().is_some_and(|f| f.schedules)
                             on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.schedules = on }); } />
-                        " Schedules from schedules/ (run as you)"
+                        " Schedules in schedules/ (run as you)"
                     </label>
-                    <label title="Cedar policies in the repository's policies/ folder: whoever can commit there grants rights">
+                    <label title="Whoever can commit there grants rights">
                         <input type="checkbox" prop:checked=move || form.get().is_some_and(|f| f.policies)
                             on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.policies = on }); } />
-                        " Policies from policies/"
+                        " Policies in policies/"
                     </label>
                 </Show>
                 // D58: workload managers label hosts defined elsewhere
                 <Show when=move || form.get().is_some_and(|f| collects(&f.kind))>
-                    <p class="muted small">"Its nodes' state becomes reserved labels (slurm_*, pbs_*, k8s_*) of the hosts with the same name; it never adds hosts."</p>
                     <Show when=move || form.get().is_some_and(|f| f.kind != "pbs")>
-                        {input("Endpoint (slurmrestd or Kubernetes API server)", |f| f.endpoint.clone(), |f, v| f.endpoint = v, "https://slurm.example.org:6820")}
-                        {input("CA file of the endpoint", |f| f.ca_file.clone(), |f, v| f.ca_file = v, "/etc/regency/slurm-ca.pem")}
+                        {input("Endpoint", |f| f.endpoint.clone(), |f, v| f.endpoint = v, "https://slurm.example.org:6820")}
+                        {input("CA file", |f| f.ca_file.clone(), |f, v| f.ca_file = v, "/etc/regency/slurm-ca.pem")}
                     </Show>
                     <Show when=move || form.get().is_some_and(|f| f.kind == "slurm")>
-                        {input("slurmrestd API version", |f| f.api_version.clone(), |f, v| f.api_version = v, "v0.0.41")}
-                        {input("slurmrestd user (X-SLURM-USER-NAME)", |f| f.user.clone(), |f, v| f.user = v, "regency")}
+                        {input("API version", |f| f.api_version.clone(), |f, v| f.api_version = v, "v0.0.41")}
+                        {input("User", |f| f.user.clone(), |f, v| f.user = v, "regency")}
                     </Show>
-                    {input("Token: secret reference (slurmrestd JWT, Kubernetes bearer token)", |f| f.secret.clone(), |f, v| f.secret = v, "slurm_jwt")}
-                    {input("Token: provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
+                    {input("Token (secret)", |f| f.secret.clone(), |f, v| f.secret = v, "slurm_jwt")}
+                    {input("Secret provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
                     <Show when=move || form.get().is_some_and(|f| f.kind != "kubernetes")>
-                        <label title="A regent-sdk host (YAML) reached over SSH: runs scontrol show nodes --json (Slurm without an endpoint) or pbsnodes -a -F json (PBS)">"SSH host (Slurm login node, PBS server)"
-                            <textarea rows="5" placeholder="id: login01\nconnection: !Ssh2 ..."
-                                prop:value=move || form.get().map(|f| f.ssh_host).unwrap_or_default()
-                                on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.ssh_host = v }); }></textarea>
-                        </label>
+                        <crate::code::CodeEditor label="SSH host" rows=5 language="yaml" placeholder="id: login01\nconnection: !Ssh2 ..."
+                            title="Runs scontrol show nodes --json, or pbsnodes -a -F json"
+
+                            value=Signal::derive(move || form.get().map(|f| f.ssh_host).unwrap_or_default())
+                            on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.ssh_host = v })) />
                     </Show>
                     <label>"Node names"
                         <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name_match = v }); }>
                             <option value="exact" selected=move || form.get().is_some_and(|f| f.name_match != "short")>"Equal to the host id"</option>
-                            <option value="short" selected=move || form.get().is_some_and(|f| f.name_match == "short")>"Up to the first dot (cn001 = cn001.hpc.example.org)"</option>
+                            <option value="short" selected=move || form.get().is_some_and(|f| f.name_match == "short")>"Up to the first dot"</option>
                         </select>
                     </label>
                     <Show when=move || form.get().is_some_and(|f| f.kind != "kubernetes")>
                         <label>"States"
                             <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.states = v }); }>
-                                <option value="all" selected=move || form.get().is_some_and(|f| f.states != "flags")>"Every state (idle, allocated, …)"</option>
-                                <option value="flags" selected=move || form.get().is_some_and(|f| f.states == "flags")>"Only flags and down / error (fewer writes)"</option>
+                                <option value="all" selected=move || form.get().is_some_and(|f| f.states != "flags")>"Every state"</option>
+                                <option value="flags" selected=move || form.get().is_some_and(|f| f.states == "flags")>"Only flags, down and error"</option>
                             </select>
                         </label>
                     </Show>
                     <Show when=move || form.get().is_some_and(|f| f.kind == "kubernetes")>
-                        <label>"Node labels copied (k8s_<key>), one key=label per line"
+                        <label>"Node labels copied"
                             <textarea rows="3" placeholder="zone=topology.kubernetes.io/zone"
                                 prop:value=move || form.get().map(|f| f.copy_labels).unwrap_or_default()
                                 on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.copy_labels = v }); }></textarea>
                         </label>
                     </Show>
-                    {input("Cluster name (default: the source id, or Slurm's)", |f| f.cluster_name.clone(), |f, v| f.cluster_name = v, "hpc1")}
-                    {input("Read every (s, default 30)", |f| f.poll.clone(), |f, v| f.poll = v, "30")}
-                    {input("States read stale after (s, default 5 × the interval)", |f| f.stale_after.clone(), |f, v| f.stale_after = v, "150")}
+                    {input("Cluster name", |f| f.cluster_name.clone(), |f, v| f.cluster_name = v, "hpc1")}
+                    {input("Read every (s)", |f| f.poll.clone(), |f, v| f.poll = v, "30")}
+                    {input("Stale after (s)", |f| f.stale_after.clone(), |f, v| f.stale_after = v, "150")}
                 </Show>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>
                     <button on:click=move |_| form.set(None)>"Cancel"</button>
                 </div>
             </div>
+            </crate::ux::Modal>
         </Show>
         <table>
-            <thead><tr><th>"Source"</th><th>"Kind"</th><th>"Repository"</th><th>"Branch / path"</th><th>"Poll"</th><th>"Revision / status"</th><th></th></tr></thead>
+            <thead><tr><th>"Source"</th><th>"Kind"</th><th>"Items"</th><th>"Repository"</th><th>"Branch / path"</th><th>"Poll"</th><th>"Last sync"</th><th></th></tr></thead>
             <tbody>
                 <For each=move || sources.get() key=|e| (e.doc_id.clone(), str_of(&e.item, "revision")) let:entry>
                     {
@@ -636,12 +676,34 @@ pub fn SourcesConfig() -> impl IntoView {
                         let collecting = collects(&str_of(&item, "kind"));
                         let status_id = format!("collector:{source_id}");
                         let status = move || statuses.with(|s| s.iter().find(|e| e.doc_id == status_id).map(|e| e.item.clone()));
+                        let content_id = source_id.clone();
+                        let content = move || {
+                            let mut views = Vec::new();
+                            for ((_, list), (_, what, page)) in items.iter().zip(ITEMS) {
+                                let n = list.with(|l| l.iter().filter(|e| str_of(&e.item, "source_id") == content_id).count());
+                                if n == 0 {
+                                    continue;
+                                }
+                                let href = if page == "/hosts" {
+                                    crate::links::hosts_url(&format!("{{source=\"{content_id}\"}}"))
+                                } else {
+                                    crate::pages::page_url(page, &[("q", format!("{content_id}/"))])
+                                };
+                                views.push(view! { <div class="nowrap">{crate::links::link(href, crate::ux::count(n, what))}</div> });
+                            }
+                            views
+                        };
                         let (edit, doc_id, id_refresh, id_delete) = (item.clone(), entry.doc_id.clone(), source_id.clone(), source_id.clone());
                         view! {
                             <tr>
-                                <td>{source_id.clone()}</td>
+                                <td>{crate::links::source(&source_id)}</td>
                                 <td><span class="badge">{str_of(&item, "kind")}</span></td>
-                                <td><code>{str_of(&item, "repo")}</code></td>
+                                <td class="small">{content}</td>
+                                <td>{Some(str_of(&item, "repo")).filter(|r| !r.is_empty()).map(|r| if r.starts_with("https://") {
+                                    view! { <a href=r.clone() target="_blank" rel="noopener"><code>{r.clone()}</code></a> }.into_any()
+                                } else {
+                                    view! { <code>{r}</code> }.into_any()
+                                })}</td>
                                 <td>{if collecting {
                                     str_of(&item["collector"], "endpoint")
                                 } else {
@@ -650,21 +712,28 @@ pub fn SourcesConfig() -> impl IntoView {
                                 <td>{if collecting {
                                     item["collector"]["poll_interval_sec"].as_u64().unwrap_or(30).to_string() + " s"
                                 } else {
-                                    item["poll_interval_sec"].as_u64().map(|p| format!("{p} s")).unwrap_or_default()
+                                    item["poll_interval_sec"]
+                                        .as_u64()
+                                        .filter(|_| str_of(&item, "kind") == "git")
+                                        .map(|p| format!("{p} s"))
+                                        .unwrap_or_default()
                                 }}</td>
                                 <td class="muted">{if collecting {
                                     view! { <CollectorStatusCell status=Signal::derive(status) /> }.into_any()
                                 } else {
-                                    view! { <code>{str_of(&item, "revision").chars().take(12).collect::<String>()}</code> }.into_any()
+                                    view! { {git.then(|| view! { <code>{str_of(&item, "revision").chars().take(12).collect::<String>()}</code> })} }.into_any()
                                 }}</td>
                                 <td>
                                     {(git || collecting).then(|| view! { <button on:click=move |_| refresh(id_refresh.clone())>{if collecting { "Read now" } else { "Sync now" }}</button> })}
                                     <button on:click=move |_| form.set(Some(SourceForm::from_item(&edit)))>"Edit"</button>
-                                    <button on:click=move |_| {
+                                    <button class="danger" on:click=move |_| {
                                         let (doc_id, source_id) = (doc_id.clone(), id_delete.clone());
                                         crate::ux::confirm_then(
                                             Ask::danger("Delete this source?", format!("Delete the source {source_id}? Its items stay until removed."), "Delete"),
-                                            move || spawn_local(async move { report(message, session, delete_item(session, doc_id, source_id).await); }),
+                                            move || spawn_local(async move {
+                                                report(message, session, delete_item(session, doc_id, source_id).await);
+                                                set_timeout(reload, RELOAD_AFTER);
+                                            }),
                                         );
                                     }>"Delete"</button>
                                 </td>
@@ -792,15 +861,15 @@ fn flatten(value: &Value, prefix: &str, out: &mut BTreeMap<String, String>) {
 
 fn instance_state(i: &api::Instance) -> (&'static str, String) {
     if i.gone {
-        ("unknown", "gone".into())
+        ("unknown", "Gone".into())
     } else if i.restart_pending {
-        ("cancelled", "restarting".into())
+        ("cancelled", "Restarting".into())
     } else if !i.config_error.is_empty() {
-        ("error", "config refused".into())
+        ("error", "Config refused".into())
     } else if i.ready {
-        ("compliant", "ready".into())
+        ("compliant", "Ready".into())
     } else {
-        ("non_compliant", "not ready".into())
+        ("non_compliant", "Not ready".into())
     }
 }
 
@@ -832,9 +901,13 @@ pub fn ServicesConfig() -> impl IntoView {
                     let toml_text = toml::to_string_pretty(&settings).unwrap_or_default();
                     let _ = text.try_set(toml_text);
                     let _ = meta.try_set(if doc.revision.is_empty() {
-                        "no central document yet: every key comes from the service's file, env or defaults".into()
+                        "".into()
                     } else {
-                        format!("revision {} by {} at {}", doc.revision, doc.updated_by, format_ms(doc.updated_at))
+                        format!(
+                            "Changed by {}, {}",
+                            crate::team::who(&doc.updated_by),
+                            format_ms(doc.updated_at)
+                        )
                     });
                 }
                 Err(status) => report(message, session, Err(status)),
@@ -865,14 +938,27 @@ pub fn ServicesConfig() -> impl IntoView {
                 client()
                     .set_service_config(authed(request, &session.token()))
                     .await
-                    .map(|_| {
-                        "accepted: instances check it, then restart one by one to apply it"
-                            .to_string()
-                    }),
+                    .map(|_| "saved: instances restart one by one to apply it".to_string()),
             );
         });
     };
     let selected = RwSignal::new(None::<String>);
+    crate::links::open_from_url(
+        "instance",
+        "",
+        move |id| {
+            let found = instances.with(|list| {
+                list.iter()
+                    .any(|i| format!("{}/{}", i.summary.service, i.summary.instance) == id)
+            });
+            if found {
+                selected.set(Some(id.to_string()));
+            }
+            found
+        },
+        move || selected.with(Option::is_some),
+        move || selected.set(None),
+    );
     let effective = move || {
         let id = selected.get()?;
         let instance = instances
@@ -882,14 +968,13 @@ pub fn ServicesConfig() -> impl IntoView {
         let mut keys = BTreeMap::new();
         flatten(&instance.status["config"], "", &mut keys);
         let origins = instance.status["origins"].clone();
-        Some((id, keys, origins))
+        Some((keys, origins))
     };
 
     view! {
-        <h1>"Services"</h1>
+        <crate::ux::PageHead title="Services" />
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
-        <h2>"Instances " <span class="muted">"(live status, D21)"</span></h2>
         <table>
             <thead><tr><th>"Service"</th><th>"Instance"</th><th>"Version"</th><th>"Pool"</th><th>"State"</th><th>"Security"</th><th>"Started"</th><th>"Last seen"</th><th></th></tr></thead>
             <tbody>
@@ -901,24 +986,25 @@ pub fn ServicesConfig() -> impl IntoView {
                         view! {
                             <tr>
                                 <td><b>{s.service.clone()}</b></td>
-                                <td>{s.instance.clone()}</td>
+                                <td>{crate::links::link(crate::links::instance_url(&s.service, &s.instance), s.instance.clone())}</td>
                                 <td>{s.version.clone()} <div class="muted">{format!("regent-sdk {}", s.sdk_version)}</div></td>
                                 <td>{s.pool.clone()}</td>
                                 <td><span class=format!("badge {state}")>{label}</span>
                                     {(!s.config_error.is_empty()).then(|| view! { <div class="error">{s.config_error.clone()}</div> })}</td>
-                                <td>{format!("internal {} · external {}", s.security_internal, s.security_external)}</td>
+                                <td>{view! { <span title="internal / external">{format!("{} / {}", s.security_internal, s.security_external)}</span> }}</td>
                                 <td>{crate::ux::when(s.started_at)}</td>
                                 <td>{crate::ux::when(s.last_seen)}</td>
-                                <td><button on:click=move |_| selected.set(Some(id.clone()))>"Effective config"</button></td>
+                                <td><button on:click=move |_| selected.set(Some(id.clone()))>"Configuration"</button></td>
                             </tr>
                         }
                     }
                 </For>
             </tbody>
         </table>
-        {move || effective().map(|(id, keys, origins)| view! {
-            <div class="card">
-                <h2>{format!("Effective configuration of {id}")} " " <button on:click=move |_| selected.set(None)>"Close"</button></h2>
+        <Show when=move || selected.with(Option::is_some)>
+        <crate::ux::Modal size="large" on_close=move |()| selected.set(None)
+            title=Signal::derive(move || format!("Configuration of {}", selected.get().unwrap_or_default()))>
+        {move || effective().map(|(keys, origins)| view! {
                 <table>
                     <thead><tr><th>"Key"</th><th>"Value"</th><th>"From"</th></tr></thead>
                     <tbody>
@@ -942,24 +1028,25 @@ pub fn ServicesConfig() -> impl IntoView {
                         }).collect::<Vec<_>>()}
                     </tbody>
                 </table>
-            </div>
         })}
-        <h2>"Central configuration"</h2>
+        </crate::ux::Modal>
+        </Show>
+        <h2 title="Overridden by an instance's own file and environment">"Central configuration"</h2>
         <div class="toolbar">
             <select on:change=move |ev| { service.set(event_target_value(&ev)); load_doc(); }>
                 {SERVICES.map(|s| view! { <option value=s selected=move || service.get() == s>{s}</option> })}
             </select>
             <Show when=move || service.get() == "runner">
-                <input placeholder="pool (empty = every pool)" prop:value=move || pool.get()
+                <input placeholder="every pool" prop:value=move || pool.get()
                     on:change=move |ev| { pool.set(event_target_value(&ev)); load_doc(); } />
             </Show>
             <span class="muted">{move || meta.get()}</span>
         </div>
-        <textarea class="code" rows="14" prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))
-            placeholder="[scheduler]\ncommand_prefetch = 16"></textarea>
+        <crate::code::CodeEditor rows=12 language="toml" placeholder="[scheduler]\ncommand_prefetch = 16"
+                            value=text on_change=Callback::new(move |v: String| text.set(v)) />
         <div class="toolbar">
             <button class="primary" on:click=move |_| save_doc()>"Save"</button>
-            <button on:click=move |_| load_doc()>"Reload"</button>
+            <button on:click=move |_| load_doc()>"Discard changes"</button>
         </div>
     }
 }
@@ -1005,7 +1092,7 @@ pub fn SecurityConfig() -> impl IntoView {
                     .await
                     .map(|_| {
                         format!(
-                            "{service}: external level {} accepted, instances restart to apply it",
+                            "{service}: external level {}, instances restart to apply it",
                             level_name(level)
                         )
                     }),
@@ -1036,7 +1123,10 @@ pub fn SecurityConfig() -> impl IntoView {
                 ));
             }
             if s.security_internal == 0 {
-                list.push(format!("{}/{}: internal level 0 — only for a trusted, isolated network (e.g. inside the all-in-one container)", s.service, s.instance));
+                list.push(format!(
+                    "{}/{}: internal level 0 (open) — broker and database without credentials",
+                    s.service, s.instance
+                ));
             }
             if s.security_internal < 2 && s.security_external >= 2 {
                 list.push(format!("{}/{}: external {} but internal {}: broker and database links are not encrypted", s.service, s.instance, s.security_external, s.security_internal));
@@ -1046,14 +1136,14 @@ pub fn SecurityConfig() -> impl IntoView {
     };
 
     view! {
-        <h1>"Security levels"</h1>
+        <crate::ux::PageHead title="Security levels" />
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
         <For each=warnings key=|w| w.clone() let:warning>
             <p class="warning">{warning}</p>
         </For>
         <table>
-            <thead><tr><th>"Service"</th><th>"Instances"</th><th>"Internal"</th><th>"External"</th><th>"Meaning"</th><th>"Set external"</th></tr></thead>
+            <thead><tr><th>"Service"</th><th>"Instances"</th><th>"Internal"</th><th>"External"</th><th>"Requires"</th></tr></thead>
             <tbody>
                 <For each=rows key=|(s, live)| (s.clone(), live.iter().map(|i| (i.summary.instance.clone(), i.summary.security_external, i.summary.security_internal)).collect::<Vec<_>>()) let:row>
                     {
@@ -1066,26 +1156,30 @@ pub fn SecurityConfig() -> impl IntoView {
                         let set_service = service.clone();
                         view! {
                             <tr>
-                                <td><b>{service.clone()}</b></td>
+                                <td>{crate::links::link("/config/services".to_string(), service.clone())}</td>
                                 <td>{live.len()}</td>
                                 <td>{internal.join(", ")}</td>
-                                <td>{externals.iter().map(|l| level_name(*l)).collect::<Vec<_>>().join(", ")}
-                                    {pinned.then(|| view! { <div class="muted">"pinned locally on some instances"</div> })}</td>
-                                <td class="muted">{external_meaning(&service, current)}</td>
-                                <td>{surface.then(|| view! {
-                                    <select on:change=move |ev| {
-                                        if let Ok(level) = event_target_value(&ev).parse::<u32>() {
+                                <td>{if surface {
+                                    view! {
+                                        <select disabled=pinned prop:value=current.to_string() on:change=move |ev| {
+                                            let level = event_target_value(&ev).parse::<u32>().unwrap_or(current);
+                                            // shows the level in force until the instances restart
+                                            event_target::<web_sys::HtmlSelectElement>(&ev).set_value(&current.to_string());
                                             let service = set_service.clone();
                                             crate::ux::confirm_then(
-                                                Ask::plain("Change the security level?", format!("Set the external level of {service} to {}?", level_name(level)), "Set level"),
+                                                Ask::plain("Change the security level?", format!("{service}: {} → {}. Its instances restart.", level_name(current), level_name(level)), "Change"),
                                                 move || set_external(service, level),
                                             );
-                                        }
-                                    }>
-                                        <option value="">"—"</option>
-                                        {(0..=3u32).map(|l| view! { <option value=l.to_string()>{level_name(l)}</option> }).collect::<Vec<_>>()}
-                                    </select>
-                                })}</td>
+                                        }>
+                                            {(0..=3u32).map(|l| view! { <option value=l.to_string() selected=l == current>{level_name(l)}</option> }).collect::<Vec<_>>()}
+                                        </select>
+                                    }.into_any()
+                                } else {
+                                    view! { <span class="muted">"—"</span> }.into_any()
+                                }}
+                                    {(externals.len() > 1).then(|| view! { <div class="muted small">{format!("instances: {}", externals.iter().map(|l| level_name(*l)).collect::<Vec<_>>().join(", "))}</div> })}
+                                    {pinned.then(|| view! { <div class="muted small">"set in a local file"</div> })}</td>
+                                <td class="muted">{external_meaning(&service, current)}</td>
                             </tr>
                         }
                     }
@@ -1104,6 +1198,28 @@ const DEFAULT_RUN_LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// D34 setting (same key and default as `regencylib::repl`).
 const REPL_OUTPUT_MAX_BYTES: &str = "repl_output_max_bytes";
 const DEFAULT_REPL_OUTPUT_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Sends each setting (key, JSON value) in turn, until one is refused.
+async fn save_settings(
+    session: Session,
+    message: RwSignal<Option<(bool, String)>>,
+    values: impl IntoIterator<Item = (&'static str, String)>,
+) {
+    for (key, value_json) in values {
+        let request = api::SetSettingsRequest {
+            command_id: command_id("settings"),
+            key: key.into(),
+            value_json,
+        };
+        if let Err(status) = client()
+            .set_settings(authed(request, &session.token()))
+            .await
+        {
+            return report(message, session, Err(status));
+        }
+    }
+    report(message, session, Ok("settings saved".to_string()));
+}
 
 #[component]
 pub fn SettingsConfig() -> impl IntoView {
@@ -1163,52 +1279,34 @@ pub fn SettingsConfig() -> impl IntoView {
                     return;
                 }
             };
-            for (key, value, accepted) in [
-                ("retention_months", months, "retention accepted"),
-                (RUN_LOG_MAX_BYTES, bytes.to_string(), "settings accepted"),
-                (
-                    "agent_gateway_url",
-                    Value::String(url.clone()).to_string(),
-                    "settings accepted",
-                ),
+            let values = [
+                ("retention_months", months),
+                (RUN_LOG_MAX_BYTES, bytes.to_string()),
+                ("agent_gateway_url", Value::String(url).to_string()),
                 (
                     REPL_OUTPUT_MAX_BYTES,
                     repl_kib.saturating_mul(1024).to_string(),
-                    "settings accepted",
                 ),
-            ] {
-                let request = api::SetSettingsRequest {
-                    command_id: command_id("settings"),
-                    key: key.into(),
-                    value_json: value,
-                };
-                let result = client()
-                    .set_settings(authed(request, &session.token()))
-                    .await
-                    .map(|_| accepted.to_string());
-                let failed = result.is_err();
-                report(message, session, result);
-                if failed {
-                    return;
-                }
-            }
+            ];
+            save_settings(session, message, values).await;
         });
     };
     view! {
-        <h1>"Settings"</h1>
+        <crate::ux::PageHead title="Settings" />
+        <h2>"Jobs"</h2>
         {message_view(message)}
-        <div class="card form">
-            <label>"Retention (months of jobs and reports kept, D8; hosts are never removed by retention)"
+        <div class="card form fields">
+            <label>"Jobs and reports kept (months)"
                 <input type="number" min="1" prop:value=move || retention.get() on:input=move |ev| retention.set(event_target_value(&ev)) />
             </label>
-            <label>"Job log size limit, KiB (the live view of each job is kept with its report up to this size, D24; beyond it the log is cropped and marked ⚠; 0 = no log kept)"
+            <label>"Log kept per job (KiB, 0 = none)"
                 <input type="number" min="0" prop:value=move || run_log_kib.get() on:input=move |ev| run_log_kib.set(event_target_value(&ev)) />
             </label>
-            <label>"Agent gateway URL for regops agents (https://…; empty = the web client's host with the agent gateway's port; shown by Hosts → Add host)"
-                <input placeholder="https://regency.example.com:8443" prop:value=move || agent_gateway_url.get() on:input=move |ev| agent_gateway_url.set(event_target_value(&ev)) />
-            </label>
-            <label>"REPL mode: raw output kept per host and command, KiB (the beginning is kept, the rest marked as cut)"
+            <label>"REPL output kept per host and command (KiB)"
                 <input type="number" min="0" prop:value=move || repl_output_kib.get() on:input=move |ev| repl_output_kib.set(event_target_value(&ev)) />
+            </label>
+            <label title="Empty: this address, with the agent gateway's port">"Agent gateway URL"
+                <input placeholder="https://regency.example.com:8443" prop:value=move || agent_gateway_url.get() on:input=move |ev| agent_gateway_url.set(event_target_value(&ev)) />
             </label>
             <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
         </div>
@@ -1217,7 +1315,7 @@ pub fn SettingsConfig() -> impl IntoView {
     }
 }
 
-/// D44: the audit log's own retention and required change references.
+/// D44: the audit log's own retention and required tickets.
 #[component]
 fn AuditSettings() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -1246,42 +1344,28 @@ fn AuditSettings() -> impl IntoView {
         let history = history.get_untracked().trim().to_string();
         let require = require_ticket.get_untracked();
         spawn_local(async move {
-            for (key, value) in [
+            let values = [
                 ("audit_retention_months", months),
                 ("compliance_history_months", history),
                 ("require_ticket", require.to_string()),
-            ] {
-                let request = api::SetSettingsRequest {
-                    command_id: command_id("settings"),
-                    key: key.into(),
-                    value_json: value,
-                };
-                let result = client()
-                    .set_settings(authed(request, &session.token()))
-                    .await
-                    .map(|_| "settings accepted".to_string());
-                let failed = result.is_err();
-                report(message, session, result);
-                if failed {
-                    return;
-                }
-            }
+            ];
+            save_settings(session, message, values).await;
         });
     };
     view! {
-        <h2>"Audit log and compliance history"</h2>
+        <h2>"Audit"</h2>
         {message_view(message)}
-        <div class="card form">
-            <label>"Months of audit log kept (apart from jobs and reports; the current and previous months are always kept)"
+        <div class="card form fields">
+            <label>"Audit log kept (months)"
                 <input type="number" min="1" prop:value=move || months.get() on:input=move |ev| months.set(event_target_value(&ev)) />
             </label>
-            <label title="Daily compliance per host and assignment, behind the evidence export and the trends; kept apart from jobs and reports">"Months of compliance history kept"
+            <label>"Compliance history kept (months)"
                 <input type="number" min="1" prop:value=move || history.get() on:input=move |ev| history.set(event_target_value(&ev)) />
             </label>
-            <label class="check" title="Applies, catalog, schedule, policy, settings, configuration, host and account changes; REPL commands and Assess runs are not concerned">
+            <label class="check" title="Not for Assess runs and REPL commands">
                 <input type="checkbox" prop:checked=move || require_ticket.get()
                     on:change=move |ev| require_ticket.set(event_target_checked(&ev)) />
-                " Every change needs a change reference (masthead's Change ref, or the confirmation dialog)"
+                " Every change needs a ticket"
             </label>
             <div class="toolbar"><button class="primary" on:click=save>"Save"</button></div>
         </div>
@@ -1467,61 +1551,53 @@ fn IdentitySettings() -> impl IntoView {
         values.push(("webauthn_rp_id", Value::from(rp_id.get_untracked().trim())));
         values.push(("webauthn_origins", lines_value(&origins.get_untracked())));
         spawn_local(async move {
-            for (key, value) in values {
-                let request = api::SetSettingsRequest {
-                    command_id: command_id("settings"),
-                    key: key.into(),
-                    value_json: value.to_string(),
-                };
-                let result = client()
-                    .set_settings(authed(request, &session.token()))
-                    .await
-                    .map(|_| "settings accepted".to_string());
-                let failed = result.is_err();
-                report(message, session, result);
-                if failed {
-                    return;
-                }
-            }
+            let values = values
+                .into_iter()
+                .map(|(key, value)| (key, value.to_string()));
+            save_settings(session, message, values).await;
         });
     };
     view! {
         <h2>"Sign-in and accounts"</h2>
         {message_view(message)}
-        <div class="card form">
-            <label>"Failed sign-ins before an account is locked (per api replica; 0 = never locked)"
+        <div class="card form fields">
+            <label>"Failed sign-ins before lockout (0 = never)"
                 <input type="number" min="0" prop:value=move || lockout_failures.get() on:input=move |ev| lockout_failures.set(event_target_value(&ev)) />
             </label>
-            <label>"Lockout duration, minutes"
+            <label>"Lockout (minutes)"
                 <input type="number" min="1" prop:value=move || lockout_minutes.get() on:input=move |ev| lockout_minutes.set(event_target_value(&ev)) />
             </label>
-            <label>"Password maximum age, days (local users change it at their next sign-in; 0 = never expires)"
+            <label>"Password expires after (days, 0 = never)"
                 <input type="number" min="0" prop:value=move || max_age.get() on:input=move |ev| max_age.set(event_target_value(&ev)) />
             </label>
-            <label>"Previous passwords that cannot be reused (0 to 24)"
+            <label>"Previous passwords refused (0 to 24)"
                 <input type="number" min="0" max="24" prop:value=move || history.get() on:input=move |ev| history.set(event_target_value(&ev)) />
             </label>
-            <label title="Local users without a second factor set it up at their next sign-in; OIDC and directory users follow their provider">"Require two-factor authentication for local users "
+            <label class="check" title="Local users only: others follow their identity provider">
                 <input type="checkbox" prop:checked=move || mfa_required.get() on:change=move |ev| mfa_required.set(event_target_checked(&ev)) />
+                " Two-factor authentication required"
             </label>
-            <label>"Group mappings: groups of OIDC providers and LDAP directories → regency groups, one per line"
+            <label>"External groups = regency groups"
                 <textarea rows="4" placeholder="cn=sre,ou=groups,dc=example,dc=com = admins\nplatform-team = operators, viewers"
                     prop:value=move || mappings.get() on:input=move |ev| mappings.set(event_target_value(&ev))></textarea>
             </label>
-            <label title="Off: only mapped groups count, so an external group never matches a policy by its name alone">"Keep external groups that no mapping names "
+            <label class="check">
                 <input type="checkbox" prop:checked=move || keep_unmapped.get() on:change=move |ev| keep_unmapped.set(event_target_checked(&ev)) />
+                " Keep external groups not listed above"
             </label>
-            <label>"Autosign: host ids whose self-signed certificate is approved at first contact, one pattern per line (* and ?; honoured at external security level 0 or 1 only)"
+            <label title="Their self-signed certificate is approved at first contact (external security level 0 or 1)">"Hosts trusted at first contact"
                 <textarea rows="3" placeholder="lab-*" prop:value=move || autosign.get() on:input=move |ev| autosign.set(event_target_value(&ev))></textarea>
             </label>
-            <label title="Security keys and passkeys are bound to this domain: changing it later makes every registered key unusable. Empty = security keys off">"WebAuthn domain (security keys and passkeys)"
+            <label title="Changing it makes every registered key unusable. Empty: no security key">"Security keys: domain"
                 <input placeholder="regency.example.com" prop:value=move || rp_id.get() on:input=move |ev| rp_id.set(event_target_value(&ev)) />
             </label>
-            <label title="Addresses of the web client within that domain (https://, or http://localhost)">"WebAuthn origins, one per line"
+            <label>"Security keys: web addresses"
                 <textarea rows="2" placeholder="https://regency.example.com" prop:value=move || origins.get() on:input=move |ev| origins.set(event_target_value(&ev))></textarea>
             </label>
-            <div class="toolbar"><button on:click=this_address>"Use this address"</button></div>
-            <div class="toolbar"><button class="primary" on:click=move |_| save()>"Save"</button></div>
+            <div class="toolbar">
+                <button class="primary" on:click=move |_| save()>"Save"</button>
+                <button title="Fills the security keys' domain and address" on:click=this_address>"Use this address"</button>
+            </div>
         </div>
     }
 }

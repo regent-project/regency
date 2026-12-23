@@ -96,7 +96,7 @@ pub struct Globals {
     /// Read the token from this file (REGENCY_TOKEN_FILE).
     #[arg(long, global = true)]
     pub token_file: Option<String>,
-    /// D44: change reference sent with every command.
+    /// D44: ticket (e.g. a change number) recorded with every command.
     #[arg(long, global = true, env = "REGENCY_TICKET")]
     pub ticket: Option<String>,
     /// Output format.
@@ -146,7 +146,7 @@ impl Client {
         {
             return Err(exit(
                 EXIT_USAGE,
-                "the change reference must be ASCII, at most 200 characters",
+                "the ticket must be ASCII, at most 200 characters",
             ));
         }
         let server = resolved.context.server.clone();
@@ -179,7 +179,7 @@ impl Client {
         self.token.is_some()
     }
 
-    /// The request with the caller's token and change reference.
+    /// The request with the caller's token and ticket.
     pub fn req<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
         if let Some(token) = &self.token

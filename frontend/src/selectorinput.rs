@@ -546,7 +546,13 @@ pub fn SelectorInput(
                         }
                     }
                     // leaving the field sets what was typed, when it is a pair
-                    on:blur=move |_| { open.set(false); commit(false); }
+                    on:blur=move |_| {
+                        // also sent while a dialog closes with the field in it
+                        if !draft.is_disposed() {
+                            open.set(false);
+                            commit(false);
+                        }
+                    }
                     on:keydown=move |ev: web_sys::KeyboardEvent| {
                         let count = completion.with_untracked(|c| c.items.len());
                         match ev.key().as_str() {
@@ -579,7 +585,11 @@ pub fn SelectorInput(
                                     edit(last - 1);
                                 }
                             }
-                            "Escape" => open.set(false),
+                            "Escape" if open.get_untracked() => {
+                                // closes the suggestions, not the dialog around
+                                ev.prevent_default();
+                                open.set(false);
+                            }
                             " " if ev.ctrl_key() => {
                                 ev.prevent_default();
                                 read_cursor();

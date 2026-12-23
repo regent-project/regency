@@ -104,7 +104,7 @@ pub fn authed<T>(message: T, token: &str) -> Request<T> {
     } else if let Ok(value) = format!("Bearer {token}").parse() {
         request.metadata_mut().insert("authorization", value);
     }
-    // D44: the change reference goes with every request; api keeps it with
+    // D44: the ticket goes with every request; api keeps it with
     // the commands that change something
     let ticket = leptos::prelude::GetUntracked::get_untracked(&ticket());
     if !ticket.is_empty()
@@ -122,7 +122,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// D44: the change reference (e.g. a change number) of this tab, kept until
+/// D44: the ticket (e.g. a change number) of this tab, kept until
 /// the tab closes (sessionStorage). Printable ASCII only (a request header).
 pub fn ticket() -> leptos::prelude::RwSignal<String> {
     use leptos::prelude::*;

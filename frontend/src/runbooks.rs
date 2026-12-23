@@ -8,6 +8,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 use crate::Session;
 use crate::catalog::{CatalogData, catalog_hosts};
@@ -16,6 +17,7 @@ use crate::code::{CodeEditor, language_of, picked_text};
 use crate::config::{
     Entry, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
 };
+use crate::labels::{HostLabels, LabelSelector};
 use crate::ux::Ask;
 
 const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -30,7 +32,7 @@ const KINDS: [(&str, &str); 4] = [
 const SERVICE_DO: [&str; 4] = ["Start", "Stop", "Restart", "Reload"];
 const POOL_DO: [&str; 4] = ["Start", "Stop", "Recycle", "Restart"];
 const BECOME: [&str; 3] = ["None", "Sudo", "SudoRs"];
-const INPUTS_PLACEHOLDER: &str = "pool:\n  Type: String\n  Required: true\n  Description: the IIS application pool\ndatabases:\n  Type: List\n  Default: [sales, stock]\n";
+const INPUTS_PLACEHOLDER: &str = "pool:\n  Type: String\n  Description: the IIS application pool\ndatabases:\n  Type: List\n  Default: [sales, stock]\n";
 
 /// D63: interpreters that cannot stop at the first failing line (allowed,
 /// with a warning).
@@ -255,18 +257,9 @@ pub fn input_fields(item: &Value) -> Vec<InputField> {
                 .map(|(name, decl)| InputField {
                     name: name.clone(),
                     r#type: str_of(decl, "Type"),
-                    required: decl["Required"].as_bool().unwrap_or(false),
+                    required: decl["Default"].is_null(),
                     description: str_of(decl, "Description"),
-                    value: match &decl["Default"] {
-                        Value::Null => String::new(),
-                        Value::String(text) => text.clone(),
-                        Value::Array(items) => items
-                            .iter()
-                            .map(|i| i.as_str().unwrap_or_default().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        other => other.to_string(),
-                    },
+                    value: field_text(&decl["Default"]),
                 })
                 .collect()
         })
@@ -281,37 +274,53 @@ pub fn input_fields_with(item: &Value, given: &str) -> Vec<InputField> {
         .into_iter()
         .map(|mut field| {
             if let Some(value) = given.get(&field.name) {
-                field.value = match value {
-                    Value::String(text) => text.clone(),
-                    Value::Array(items) => items
-                        .iter()
-                        .map(|i| i.as_str().unwrap_or_default().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    Value::Object(secret) => match (secret.get("Provider"), secret.get("SecRef")) {
-                        (Some(Value::String(provider)), Some(Value::String(reference))) => {
-                            format!("{provider}:{reference}")
-                        }
-                        (_, Some(Value::String(reference))) => reference.clone(),
-                        _ => value.to_string(),
-                    },
-                    other => other.to_string(),
-                };
+                field.value = field_text(value);
             }
             field
         })
         .collect()
 }
 
-/// The inputs of a run as JSON (api checks them against the declarations).
+/// An input's value as its field shows it.
+pub fn field_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|i| i.as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(secret) => match (secret.get("Provider"), secret.get("SecRef")) {
+            (Some(Value::String(provider)), Some(Value::String(reference))) => {
+                format!("{provider}:{reference}")
+            }
+            (_, Some(Value::String(reference))) => reference.clone(),
+            _ => value.to_string(),
+        },
+        // stored as 7.0
+        Value::Number(number) => match number.as_f64() {
+            Some(n) => n.to_string(),
+            None => number.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// The inputs of a run as JSON: what the fields show, a cleared one as an
+/// empty value and not as its default (api checks them against the declarations).
 pub fn inputs_json(fields: &[InputField]) -> Result<String, String> {
     let mut inputs = Map::new();
     for field in fields {
         let text = field.value.trim();
         if text.is_empty() {
-            if field.required {
-                return Err(format!("input {} is required", field.name));
-            }
+            let empty = match field.r#type.as_str() {
+                _ if field.required => return Err(format!("input {} is required", field.name)),
+                "String" => json!(""),
+                "List" => json!([]),
+                _ => return Err(format!("input {} needs a value", field.name)),
+            };
+            inputs.insert(field.name.clone(), empty);
             continue;
         }
         let value = match field.r#type.as_str() {
@@ -368,12 +377,65 @@ pub fn used_by(states: &[Entry], name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The field of a runbook's input: its name, its description, and a control
+/// fitting its type.
+#[component]
+pub fn InputControl(input: InputField, set: Callback<String>) -> impl IntoView {
+    let InputField {
+        name,
+        r#type,
+        required,
+        description,
+        value,
+    } = input;
+    let label = format!("{name}{}", if required { " *" } else { "" });
+    let control = if r#type == "Bool" {
+        let (unset, yes, no) = (value.is_empty(), value == "true", value == "false");
+        view! {
+            <select on:change=move |ev| set.run(event_target_value(&ev))>
+                {unset.then(|| view! { <option value="" selected=true></option> })}
+                <option value="true" selected=yes>"true"</option>
+                <option value="false" selected=no>"false"</option>
+            </select>
+        }
+        .into_any()
+    } else {
+        let placeholder = match r#type.as_str() {
+            "Number" => "number",
+            "List" => "a, b, c",
+            "Secret" => "provider:reference",
+            _ => "",
+        };
+        view! {
+            <input placeholder=placeholder inputmode=(r#type == "Number").then_some("decimal")
+                prop:value=value on:input=move |ev| set.run(event_target_value(&ev)) />
+        }
+        .into_any()
+    };
+    view! {
+        <label>{label}
+            {control}
+            {(!description.is_empty()).then(|| view! { <span class="muted small">{description}</span> })}
+        </label>
+    }
+}
+
+/// The part of a form that only exists for this runbook.
+#[component]
+pub fn RunbookInputs(runbook: String, children: Children) -> impl IntoView {
+    view! {
+        <fieldset class="runbook-inputs">
+            <legend>"Inputs of "<code>{runbook}</code></legend>
+            {children()}
+        </fieldset>
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RunForm {
     runbook: String,
     selector: String,
-    hosts: String,
-    reason: String,
+    comment: String,
     inputs: Vec<InputField>,
 }
 
@@ -534,19 +596,28 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
 /// D65: the Runbooks page, with its Webhooks tab (`?tab=webhooks`).
 #[component]
 pub fn RunbooksTabs() -> impl IntoView {
-    let query = leptos_router::hooks::use_query_map();
-    let webhooks = move || query.with(|q| q.get("tab").as_deref() == Some("webhooks"));
+    let tab = crate::links::param("tab");
+    let webhooks = move || tab.with(|t| t.as_deref() == Some("webhooks"));
     view! {
-        <h1>"Runbooks"</h1>
+        <crate::ux::PageHead title="Runbooks" />
         <div class="page-tabs">
             <a href="/runbooks" class=move || if webhooks() { "" } else { "active" }>"Runbooks"</a>
             <a href="/runbooks?tab=webhooks" class=move || if webhooks() { "active" } else { "" }
-                title="Monitoring alerts that run a runbook on the alerting host">"Webhooks"</a>
+                title="Alerts that run a runbook">"Webhooks"</a>
         </div>
         <Show when=webhooks fallback=|| view! { <RunbooksPage /> }>
             <crate::webhooks::Webhooks />
         </Show>
     }
+}
+
+/// `source/name` of a runbook item.
+fn reference(item: &Value) -> String {
+    format!(
+        "{}/{}",
+        str_of(item, "source_id"),
+        str_of(&item["runbook"], "Name")
+    )
 }
 
 #[component]
@@ -562,13 +633,53 @@ pub fn RunbooksPage() -> impl IntoView {
         load_catalog_with(session, "runbook", runbooks, data.error);
         crate::schedules::load_schedules(session, schedules, schedules_error);
     };
-    reload();
+    crate::ux::keep_fresh(reload);
     let sources = data.sources;
     let form = RwSignal::new(None::<RunbookForm>);
     let run = RwSignal::new(None::<RunForm>);
     let filter = RwSignal::new(String::new());
     let next_key = StoredValue::new(1000u64);
-    let hosts = Memo::new(move |_| data.hostdefs.with(|defs| catalog_hosts(defs)));
+    let live = expect_context::<crate::feeds::Feeds>().hosts;
+    // the agents' labels included, and hosts known by their agent only
+    let hosts = Memo::new(move |_| {
+        // the feed changes all the time: read only while the run form is open
+        if run.with(Option::is_none) {
+            return Vec::new();
+        }
+        let mut hosts: BTreeMap<String, HostLabels> = data
+            .hostdefs
+            .with(|defs| catalog_hosts(defs))
+            .into_iter()
+            .collect();
+        live.with(|live| {
+            for (id, host) in live {
+                let sources: Option<Vec<String>> = hosts.get(id).map(|labels| {
+                    labels
+                        .iter()
+                        .filter(|(key, _)| key.as_str() == "source")
+                        .flat_map(|(_, values)| values.iter().cloned())
+                        .collect()
+                });
+                hosts.insert(id.clone(), crate::pages::labels_of(host, sources.as_ref()));
+            }
+        });
+        hosts.into_iter().collect()
+    });
+    let run_selector =
+        move || run.with(|r| r.as_ref().map(|r| r.selector.clone()).unwrap_or_default());
+    let matching = Memo::new(move |_| {
+        let text = run_selector();
+        if text.is_empty() {
+            return None;
+        }
+        let selector = LabelSelector::parse(&text).ok()?;
+        Some(hosts.with(|hosts| {
+            hosts
+                .iter()
+                .filter(|(_, labels)| selector.matches(labels))
+                .count()
+        }))
+    });
 
     let save = move || {
         let Some(current) = form.get_untracked() else {
@@ -598,25 +709,14 @@ pub fn RunbooksPage() -> impl IntoView {
                 return;
             }
         };
-        let host_ids: Vec<String> = current
-            .hosts
-            .split([',', ' ', '\n'])
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .map(str::to_string)
-            .collect();
         let selector = current.selector.trim().to_string();
-        if host_ids.is_empty() && selector.is_empty() {
-            message.set(Some((
-                false,
-                "say which hosts: ids or a label selector".into(),
-            )));
+        if selector.is_empty() {
+            message.set(Some((false, "pick hosts by their labels".into())));
             return;
         }
         let request = api::RunNowRequest {
             command_id: command_id("runbook"),
             selector: Some(api::HostSelector {
-                hosts: host_ids,
                 selector,
                 ..Default::default()
             }),
@@ -625,7 +725,7 @@ pub fn RunbooksPage() -> impl IntoView {
             ad_hoc_yaml: String::new(),
             confirm_concurrent: false,
             confirm_paused: false,
-            reason: current.reason.clone(),
+            reason: current.comment.clone(),
             waves: None,
             runbook: Some(api::RunbookRun {
                 name: current.runbook.clone(),
@@ -638,7 +738,7 @@ pub fn RunbooksPage() -> impl IntoView {
                 if answer.get_ref().pending_approval {
                     format!("Run of {name} waiting for approval")
                 } else {
-                    format!("Run of {name} accepted: follow it in Jobs (runbook:{name})")
+                    format!("{name} started")
                 }
             });
             let ok = result.is_ok();
@@ -648,12 +748,33 @@ pub fn RunbooksPage() -> impl IntoView {
             }
         });
     };
+    crate::links::filter_from_url(filter);
+    crate::links::open_from_url(
+        "runbook",
+        "",
+        move |id| {
+            if sources.0.with(Vec::is_empty) {
+                return false;
+            }
+            let found = runbooks.with(|list| {
+                list.iter()
+                    .find(|e| reference(&e.item) == id || str_of(&e.item["runbook"], "Name") == id)
+                    .cloned()
+            });
+            let Some(entry) = found else { return false };
+            let editable = sources.is_editable(&str_of(&entry.item, "source_id"));
+            form.set(Some(form_of(&entry.item, !editable)));
+            true
+        },
+        move || form.with(Option::is_some),
+        move || form.set(None),
+    );
     let visible = move || {
-        let needle = filter.get().to_lowercase();
+        let needle = filter.get();
         runbooks
             .get()
             .into_iter()
-            .filter(|e| needle.is_empty() || e.doc_id.to_lowercase().contains(&needle))
+            .filter(|e| crate::links::kept(&needle, &reference(&e.item), ""))
             .map(|e| {
                 let kind = sources.kind_of(&str_of(&e.item, "source_id"));
                 (e, kind)
@@ -685,7 +806,8 @@ pub fn RunbooksPage() -> impl IntoView {
         <Show when=move || data.error.get().is_some()><p class="error">{move || data.error.get()}</p></Show>
         {message_view(message)}
         <div class="toolbar">
-            <input placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+            <input type="search" placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+            <span class="spacer"></span>
             <button class="primary" disabled=move || sources.editable().is_empty()
                 on:click=move |_| {
                     let key = next_key.get_value();
@@ -696,14 +818,17 @@ pub fn RunbooksPage() -> impl IntoView {
                         ..Default::default()
                     }));
                 }>"New runbook"</button>
-            <button on:click=move |_| reload()>"Refresh"</button>
         </div>
         <Show when=move || form.get().is_some()>
-            <div class="card form wide-form">
-                <h2>{move || if read_only() { "Runbook (read-only: Git source)" } else { "Runbook" }}</h2>
+            <crate::ux::Modal size="large" message on_close=move |()| form.set(None)
+                title=Signal::derive(move || match form.with(|f| f.as_ref().map(|f| (f.existing, f.read_only, f.name.clone()))) {
+                    Some((true, true, name)) => format!("Runbook {name} (read-only)"),
+                    Some((true, false, name)) => format!("Runbook {name}"),
+                    _ => "New runbook".to_string(),
+                })>
+            <div class="form">
                 <div class="form-row">
-                    <Show when=move || !form.with(|f| f.as_ref().is_some_and(|f| f.existing))
-                        fallback=move || view! { <p class="muted">{move || form_field(|f| format!("{}/{}", f.source_id, f.name))}</p> }>
+                    <Show when=move || !form.with(|f| f.as_ref().is_some_and(|f| f.existing))>
                         <label>"Source"
                             <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.source_id = v }); }>
                                 {move || {
@@ -715,12 +840,12 @@ pub fn RunbooksPage() -> impl IntoView {
                                 }}
                             </select>
                         </label>
-                        <label title="Unique fleet-wide: attributes name it">"Name"
+                        <label>"Name"
                             <input placeholder="recycle-app-pool" prop:value=move || form_field(|f| f.name.clone())
                                 on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name = v }); } />
                         </label>
                     </Show>
-                    <label title="Mandatory: on the target host, or on the runner (regops alone cannot run Runner runbooks)">"Runs on"
+                    <label>"Runs on"
                         <select prop:disabled=read_only on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.from = v }); }>
                             {move || {
                                 let current = form_field(|f| f.from.clone());
@@ -732,26 +857,24 @@ pub fn RunbooksPage() -> impl IntoView {
                             }}
                         </select>
                     </label>
-                    <label title="The whole runbook's (default 10m)">"Timeout"
+                    <label>"Timeout"
                         <input class="short" placeholder="10m" prop:readonly=read_only prop:value=move || form_field(|f| f.timeout.clone())
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.timeout = v }); } />
                     </label>
                 </div>
                 <Show when=move || form_field(|f| f.from.clone()) == "Runner">
-                    <p class="warning">"⚠ Agent-based hosts running on their own (regops) refuse runbooks that run on the runner."</p>
+                    <p class="warning">"⚠ Refused by agent-based hosts running on their own."</p>
                 </Show>
                 <label>"Description"
                     <input prop:readonly=read_only prop:value=move || form_field(|f| f.description.clone())
                         on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.description = v }); } />
                 </label>
-                <label>"Inputs (YAML: name → Type String | Number | Bool | List | Secret, Required, Default, Description)"</label>
-                <CodeEditor
+                <CodeEditor label="Inputs" rows=3
                     value=Signal::derive(move || form_field(|f| f.inputs.clone()))
                     on_change=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.inputs = text }))
                     language=Signal::derive(|| "yaml")
                     read_only=Signal::derive(read_only)
                     placeholder=INPUTS_PLACEHOLDER />
-                <p class="muted">"Scripts get the host id, host vars, the triggering attribute, its check output and the inputs as environment variables (REGENT_*) and as JSON. The first failing line stops a script; the first failing action stops the runbook."</p>
                 <For each=action_keys key=|k| *k let:key>
                     <ActionCard form=form key=key />
                 </For>
@@ -762,55 +885,47 @@ pub fn RunbooksPage() -> impl IntoView {
                     </Show>
                     <button on:click=move |_| form.set(None)>{move || if read_only() { "Close" } else { "Cancel" }}</button>
                 </div>
-                <p class="muted">"You are responsible for what a runbook contains: scripts are not scanned for credentials. Use Secret inputs for secrets."</p>
             </div>
+            </crate::ux::Modal>
         </Show>
         <Show when=move || run.get().is_some()>
-            <div class="card form">
-                <h2>{move || run.with(|r| r.as_ref().map(|r| format!("Run {} (Apply)", r.runbook)).unwrap_or_default())}</h2>
-                <label>"Hosts (ids)"
-                    <input placeholder="web-01, web-02" prop:value=move || run.with(|r| r.as_ref().map(|r| r.hosts.clone()).unwrap_or_default())
-                        on:input=move |ev| { let v = event_target_value(&ev); run.update(|r| if let Some(r) = r { r.hosts = v }); } />
+            <crate::ux::Modal message on_close=move |()| run.set(None)
+                title=Signal::derive(move || run.with(|r| r.as_ref().map(|r| format!("Run {}", r.runbook)).unwrap_or_default()))>
+            <div class="form">
+                <label>"Comment"
+                    <input prop:value=move || run.with(|r| r.as_ref().map(|r| r.comment.clone()).unwrap_or_default())
+                        on:input=move |ev| { let v = event_target_value(&ev); run.update(|r| if let Some(r) = r { r.comment = v }); } />
                 </label>
-                <label>"or Labels"</label>
-                <crate::selectorinput::SelectorInput
-                    selector=Signal::derive(move || run.with(|r| r.as_ref().map(|r| r.selector.clone()).unwrap_or_default()))
-                    set_selector=Callback::new(move |text: String| run.update(|r| if let Some(r) = r { r.selector = text }))
-                    hosts=Signal::derive(move || hosts.get()) />
-                {move || run.with(|r| r.as_ref().map(|r| r.inputs.iter().enumerate().map(|(index, input)| {
-                    let label = format!("{}{} ({})", input.name, if input.required { " *" } else { "" }, input.r#type);
-                    let placeholder = match input.r#type.as_str() {
-                        "List" => "a, b, c".to_string(),
-                        "Bool" => "true / false".to_string(),
-                        "Secret" => "provider:reference".to_string(),
-                        _ => String::new(),
-                    };
-                    let title = input.description.clone();
-                    view! {
-                        <label title=title>{label}
-                            <input placeholder=placeholder prop:value=input.value.clone()
-                                on:input=move |ev| { let v = event_target_value(&ev); run.update(|r| if let Some(r) = r { r.inputs[index].value = v }); } />
-                        </label>
-                    }
-                }).collect_view()))}
-                <label>"Reason (shown to approvers)"
-                    <input prop:value=move || run.with(|r| r.as_ref().map(|r| r.reason.clone()).unwrap_or_default())
-                        on:input=move |ev| { let v = event_target_value(&ev); run.update(|r| if let Some(r) = r { r.reason = v }); } />
-                </label>
+                <div class="field">
+                    <span class="field-label">"Hosts"</span>
+                    <crate::selectorinput::SelectorInput
+                        selector=Signal::derive(run_selector)
+                        set_selector=Callback::new(move |text: String| run.update(|r| if let Some(r) = r { r.selector = text }))
+                        hosts=Signal::derive(move || hosts.get()) />
+                    {move || matching.get().map(|n| view! { <span class="muted small">{crate::ux::count(n, "host")}</span> })}
+                </div>
+                {move || run.with(|r| r.as_ref().filter(|r| !r.inputs.is_empty()).map(|r| {
+                    let fields = r.inputs.iter().enumerate().map(|(index, input)| view! {
+                        <InputControl input=input.clone()
+                            set=Callback::new(move |v| run.update(|r| if let Some(r) = r { r.inputs[index].value = v })) />
+                    }).collect_view();
+                    view! { <RunbookInputs runbook=r.runbook.clone()>{fields}</RunbookInputs> }
+                }))}
                 <div class="toolbar">
                     <button class="primary apply" on:click=move |_| {
                         let name = run.with_untracked(|r| r.as_ref().map(|r| r.runbook.clone()).unwrap_or_default());
                         crate::ux::confirm_then(
-                            Ask::danger("Run this runbook?", format!("Run {name} on the selected hosts? It changes them."), "Run"),
+                            Ask::danger("Run this runbook?", format!("Run {name} on {}? It changes them.", crate::ux::count(matching.get_untracked().unwrap_or_default(), "host")), "Run"),
                             start_run,
                         );
                     }>"Run"</button>
                     <button on:click=move |_| run.set(None)>"Cancel"</button>
                 </div>
             </div>
+            </crate::ux::Modal>
         </Show>
         <table>
-            <thead><tr><th>"Runbook"</th><th>"Source"</th><th>"Runs on"</th><th>"Actions"</th><th>"Inputs"</th><th>"Used by"</th><th title="Schedules running it (Schedules page)">"Schedules"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Runbook"</th><th>"Source"</th><th>"Runs on"</th><th>"Actions"</th><th>"Inputs"</th><th>"Used by"</th><th></th></tr></thead>
             <tbody>
                 <For each=visible key=|(e, kind)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone()) let:row>
                     {
@@ -824,37 +939,44 @@ pub fn RunbooksPage() -> impl IntoView {
                         let count = item["runbook"]["Actions"].as_array().map(Vec::len).unwrap_or(0);
                         let inputs: Vec<String> = item["runbook"]["Inputs"].as_object()
                             .map(|o| o.keys().cloned().collect()).unwrap_or_default();
-                        let revision: String = str_of(&item, "revision").chars().take(12).collect();
                         let description = str_of(&item, "description");
                         let (usage_name, delete_name, history) = (name.clone(), name.clone(), format!("/jobs?q=runbook:{name}"));
-                        let (open_item, run_item, doc_id) = (item.clone(), item.clone(), entry.doc_id.clone());
+                        let (edit_item, run_item, doc_id) = (item.clone(), item.clone(), entry.doc_id.clone());
+                        let href = crate::links::runbook_url(&reference(&item));
                         view! {
                             <tr>
-                                <td title=description>{name.clone()}</td>
-                                <td>{source_id.clone()} " " <span class="badge">{kind.clone()}</span></td>
+                                <td><a href=href title=description>{name.clone()}</a></td>
+                                {crate::catalog::source_cell(&item, &kind)}
                                 <td>{from}</td>
                                 <td>{count}</td>
                                 <td>{inputs.join(", ")}</td>
-                                <td>{move || data.states.with(|s| used_by(s, &usage_name)).join(", ")}</td>
                                 <td>{
                                     let name = name.clone();
-                                    move || schedules.with(|list| list.iter()
-                                        .filter(|s| s.runbook.as_ref().is_some_and(|r| r.name == name))
-                                        .map(|s| s.schedule_id.clone())
-                                        .collect::<Vec<_>>()
-                                        .join(", "))
+                                    move || {
+                                        let states = data.states.with(|s| used_by(s, &usage_name));
+                                        let runs: Vec<String> = schedules.with(|list| list.iter()
+                                            .filter(|s| s.runbook.as_ref().is_some_and(|r| r.name == name))
+                                            .map(|s| s.schedule_id.clone())
+                                            .collect());
+                                        let both = !states.is_empty() && !runs.is_empty();
+                                        view! {
+                                            {crate::links::joined(&states, ", ", crate::links::state)}
+                                            {both.then_some(", ")}
+                                            {(!runs.is_empty()).then_some("schedule ")}
+                                            {crate::links::joined(&runs, ", ", crate::links::schedule)}
+                                        }
+                                    }
                                 }</td>
-                                <td class="muted"><code>{revision}</code></td>
                                 <td>
-                                    <button on:click=move |_| form.set(Some(form_of(&open_item, !editable)))>{if editable { "Edit" } else { "View" }}</button>
                                     <button class="apply" on:click=move |_| run.set(Some(RunForm {
                                         runbook: str_of(&run_item["runbook"], "Name"),
                                         inputs: input_fields(&run_item),
                                         ..Default::default()
-                                    }))>"Run…"</button>
+                                    }))>"Run"</button>
                                     <a class="button" href=history>"History"</a>
                                     {editable.then(|| view! {
-                                        <button on:click=move |_| {
+                                        <button on:click=move |_| form.set(Some(form_of(&edit_item, false)))>"Edit"</button>
+                                        <button class="danger" on:click=move |_| {
                                             let users = data.states.with(|s| used_by(s, &delete_name));
                                             let warning = if users.is_empty() { String::new() } else {
                                                 format!(" Named by {}: refused while no other source defines it.", users.join(", "))
@@ -878,7 +1000,7 @@ pub fn RunbooksPage() -> impl IntoView {
             </tbody>
         </table>
         <Show when=move || runbooks.with(Vec::is_empty)>
-            <p class="muted">"No runbook yet. An attribute names one with Remediate: !Runbook { Name: … }."</p>
+            <p class="muted">"No runbook yet"</p>
         </Show>
     }
 }
@@ -908,7 +1030,7 @@ fn reset_remediations(host_id: String, assignment: String, attribute: String) {
                     .reset_remediations(crate::client::authed(request, &session.token()))
                     .await
                 {
-                    Ok(_) => crate::ux::toast("Reset: the next Apply remediates again"),
+                    Ok(_) => crate::ux::toast("Failure count reset"),
                     Err(status) => {
                         session.check(&status);
                         crate::ux::toast_error(format!("Reset refused: {}", status.message()));
@@ -934,15 +1056,13 @@ pub fn remediation_lines(host: &api::HostSummary) -> impl IntoView + use<> {
                     count.assignment.clone(),
                     count.attribute.clone(),
                 );
-                let place = if count.assignment.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", count.assignment)
-                };
+                let place = (!count.assignment.is_empty()).then(|| {
+                    view! { " (" {crate::links::assignment(&count.assignment)} ")" }
+                });
                 view! {
                     <div>
                         <strong>{count.attribute.clone()}</strong>{place}
-                        {format!(": {} failed remediation(s) since ", count.failures)}
+                        {format!(" ×{} since ", count.failures)}
                         {crate::ux::when(count.since)} " "
                         <button class="small" on:click=move |_| reset_remediations(host_id.clone(), assignment.clone(), attribute.clone())>"Reset"</button>
                     </div>
@@ -950,7 +1070,7 @@ pub fn remediation_lines(host: &api::HostSummary) -> impl IntoView + use<> {
             })
             .collect_view();
         view! {
-            <dt title="After its remediation limit (default 3), an attribute is left non-compliant without remediating">"Failed remediations"</dt>
+            <dt title="At its limit, an attribute is no longer remediated">"Failed remediations"</dt>
             <dd>
                 {rows}
                 <button class="small" on:click=move |_| reset_remediations(all.clone(), String::new(), String::new())>"Reset all"</button>

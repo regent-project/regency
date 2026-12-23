@@ -11,6 +11,7 @@ use leptos::task::spawn_local;
 use wasm_bindgen_futures::JsFuture;
 
 const BUNDLE: &str = "/codemirror.min.js";
+const BUNDLE_VERSION: &str = include_str!("../vendor/codemirror/codemirror.version");
 const GLOBAL: &str = "RegencyCodeEditor";
 /// The pending load, shared by every editor of the page.
 const LOADING: &str = "__regencyCodeEditorLoading";
@@ -32,7 +33,8 @@ async fn editor_api() -> Option<JsValue> {
         None => {
             let document = web_sys::window()?.document()?;
             let script = document.create_element("script").ok()?;
-            script.set_attribute("src", BUNDLE).ok()?;
+            let src = format!("{BUNDLE}?v={}", BUNDLE_VERSION.trim());
+            script.set_attribute("src", &src).ok()?;
             let script_value: JsValue = script.clone().into();
             let promise = Promise::new(&mut |resolve, reject| {
                 let _ = Reflect::set(&script_value, &"onload".into(), &resolve);
@@ -69,11 +71,17 @@ pub fn language_of(interpreter: &str) -> &'static str {
 pub fn CodeEditor(
     #[prop(into)] value: Signal<String>,
     on_change: Callback<String>,
-    /// `sh`, `bash`, `pwsh`, `powershell`, `python`, `yaml`, else plain text.
+    /// `sh`, `bash`, `pwsh`, `powershell`, `python`, `yaml`, `json`, `toml`,
+    /// `cedar`, else plain text.
     #[prop(into)]
     language: Signal<&'static str>,
     #[prop(into, optional)] read_only: Signal<bool>,
     #[prop(optional)] placeholder: &'static str,
+    #[prop(optional)] label: &'static str,
+    #[prop(optional)] title: &'static str,
+    /// Lines shown before it grows.
+    #[prop(default = 8)]
+    rows: u32,
 ) -> impl IntoView {
     let host = NodeRef::<leptos::html::Div>::new();
     let handle = StoredValue::new_local(None::<JsValue>);
@@ -93,17 +101,29 @@ pub fn CodeEditor(
             else {
                 return;
             };
+            // closed while the bundle loaded
+            let (Some(text), Some(language), Some(read_only)) = (
+                value.try_get_untracked(),
+                language.try_get_untracked(),
+                read_only.try_get_untracked(),
+            ) else {
+                return;
+            };
             let changed = Closure::<dyn FnMut(String)>::new(move |text: String| {
-                on_change.run(text);
+                let _ = on_change.try_run(text);
             })
             .into_js_value();
-            let arguments = js_sys::Array::of5(
-                &parent.into(),
-                &JsValue::from_str(&value.get_untracked()),
-                &JsValue::from_str(language.get_untracked()),
-                &JsValue::from_bool(read_only.get_untracked()),
-                &changed,
-            );
+            let arguments: js_sys::Array = [
+                parent.into(),
+                JsValue::from_str(&text),
+                JsValue::from_str(language),
+                JsValue::from_bool(read_only),
+                changed,
+                JsValue::from_str(placeholder),
+                JsValue::from_str(label),
+            ]
+            .into_iter()
+            .collect();
             if let Ok(created) = create.apply(&api, &arguments) {
                 handle.set_value(Some(created));
                 let _ = ready.try_set(true);
@@ -130,17 +150,61 @@ pub fn CodeEditor(
         }
     });
     on_cleanup(move || {
-        handle.with_value(|h| h.as_ref().map(|h| call(h, "destroy", &JsValue::UNDEFINED)));
+        handle.try_with_value(|h| h.as_ref().map(|h| call(h, "destroy", &JsValue::UNDEFINED)));
     });
     view! {
-        <div class="code-editor" node_ref=host></div>
-        <Show when=move || !ready.get()>
-            <textarea class="yaml" rows="14" spellcheck="false" placeholder=placeholder
-                prop:readonly=move || read_only.get()
-                prop:value=move || value.get()
-                on:input=move |ev| on_change.run(event_target_value(&ev))></textarea>
-        </Show>
+        <div class="code-field" title=title style=format!("--editor-min: {}em", f64::from(rows) * 1.6)>
+            {(!label.is_empty()).then(|| view! { <span class="code-label">{label}</span> })}
+            <div class="code-editor" node_ref=host></div>
+            <Show when=move || !ready.get()>
+                <textarea class="code" rows=rows spellcheck="false" placeholder=placeholder aria-label=label
+                    prop:readonly=move || read_only.get()
+                    prop:value=move || value.get()
+                    on:input=move |ev| on_change.run(event_target_value(&ev))></textarea>
+            </Show>
+        </div>
     }
+}
+
+/// Runs a colouring function of the bundle on an element once it is there.
+fn colour(
+    element: impl Fn() -> Option<web_sys::Element> + 'static,
+    function: &'static str,
+    language: &'static str,
+) {
+    Effect::new(move |_| {
+        let Some(element) = element() else { return };
+        spawn_local(async move {
+            if let Some(function) = editor_api()
+                .await
+                .and_then(|api| get(&api, function))
+                .and_then(|f| f.dyn_into::<Function>().ok())
+            {
+                let _ = function.call2(&JsValue::UNDEFINED, &element.into(), &language.into());
+            }
+        });
+    });
+}
+
+/// Raw content that is only read, in the editor's colours.
+#[component]
+pub fn CodeView(
+    #[prop(into)] text: String,
+    /// As [`CodeEditor`]'s.
+    language: &'static str,
+) -> impl IntoView {
+    let node = NodeRef::<leptos::html::Pre>::new();
+    colour(move || node.get().map(Into::into), "highlight", language);
+    view! { <pre class="code-view" node_ref=node>{text}</pre> }
+}
+
+/// The lines of a diff (`ux::labelled_diff`), in the editor's colours.
+pub fn colour_diff(node: NodeRef<leptos::html::Pre>, language: &'static str) {
+    colour(
+        move || node.get().map(Into::into),
+        "highlightDiff",
+        language,
+    );
 }
 
 /// The text of the file picked in a file input (`<input type="file">`).

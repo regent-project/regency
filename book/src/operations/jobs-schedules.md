@@ -25,7 +25,8 @@ any Apply) and needs the `runbook.run` permission besides the Apply rights
 history only (never a host's colour); find them in **Jobs** with
 `runbook:<name>`. Runbooks are created and edited on the *Runbooks* page
 (scripts in a code editor, pasted or uploaded; permission `runbook.edit`
-on their source) or in a Git source's `runbooks/`.
+on their source) or in a Git source's `runbooks/`; how to write one:
+[Writing runbooks](runbooks.md).
 
 An Apply of an assignment, or an Apply schedule, can also go **in
 waves**: a few hosts first, then more, stopping by itself on failures
@@ -119,8 +120,8 @@ A webhook holds:
 Its runs are made **as the person who saved it**, with that person's
 rights checked at every call: `runbook.run` and `apply.unattended` run at
 once, `apply.request` makes an approval request; paused hosts are skipped
-and a change freeze applies. Each run is audited with the ticket
-`hook:<id>`; find them in **Jobs** with `runbook:<name>`.
+and a change freeze applies. Each run is audited with the
+[ticket](access.md#tickets) `hook:<id>`; find them in **Jobs** with `runbook:<name>`.
 
 The call is `POST /hooks/v1/<id>` on api's port with `Authorization:
 Bearer <token>`. The token is shown **once**, when the webhook is created

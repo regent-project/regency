@@ -50,6 +50,8 @@ pub fn HostPause(
     host_id: String,
     /// `Some(pause)` once the host's summary is known.
     live: Signal<Option<Option<api::HostPauseInfo>>>,
+    /// The Pause Apply dialog is open.
+    asking: RwSignal<bool>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let listed = RwSignal::new(None::<api::HostPauseInfo>);
@@ -81,7 +83,7 @@ pub fn HostPause(
         move |_| {
             let text = reason.get_untracked().trim().to_string();
             if text.is_empty() {
-                crate::ux::toast_error("Say why Apply is paused (shown to everyone)");
+                crate::ux::toast_error("A reason is required");
                 return;
             }
             let span = duration.get_untracked();
@@ -103,6 +105,7 @@ pub fn HostPause(
                     Ok(_) => {
                         crate::ux::toast("Apply paused on this host");
                         let _ = reason.try_set(String::new());
+                        let _ = asking.try_set(false);
                         let _ = listed.try_set(Some(api::HostPauseInfo {
                             reason: text,
                             by: "you".to_string(),
@@ -156,26 +159,31 @@ pub fn HostPause(
                         " " <button disabled=move || busy.get() on:click=resume.clone()>"Resume Apply"</button>
                     </div>
                 }.into_any(),
-                None => view! {
-                    <details class="pause-form">
-                        <summary title="Scheduled and requested Applies are skipped (recorded as skipped); Assess keeps running, so drift stays visible">"Pause Apply…"</summary>
-                        <form on:submit={
-                            let pause = pause.clone();
-                            move |ev: leptos::ev::SubmitEvent| { ev.prevent_default(); pause(()); }
-                        }>
-                            <input type="text" placeholder="Why (e.g. emergency fix, ticket)" maxlength="500"
-                                prop:value=move || reason.get()
-                                on:input=move |ev| reason.set(event_target_value(&ev)) />
-                            <select on:change=move |ev| duration.set(event_target_value(&ev).parse().unwrap_or(0))>
-                                {DURATIONS.iter().map(|(label, ms)| view! {
-                                    <option value=ms.to_string() selected=*ms == 3_600_000>{*label}</option>
-                                }).collect::<Vec<_>>()}
-                            </select>
-                            <button type="submit" disabled=move || busy.get()>"Pause Apply"</button>
-                        </form>
-                    </details>
-                }.into_any(),
+                None => ().into_any(),
             }}
+            {move || asking.get().then(|| {
+                let pause = pause.clone();
+                view! {
+                    <crate::ux::Modal title="Pause Apply" on_close=move |()| asking.set(false)>
+                        <form class="form" on:submit=move |ev: leptos::ev::SubmitEvent| { ev.prevent_default(); pause(()); }>
+                            <label>"Reason"
+                                <input type="text" placeholder="emergency fix, ticket" maxlength="500"
+                                    prop:value=move || reason.get()
+                                    on:input=move |ev| reason.set(event_target_value(&ev)) /></label>
+                            <label>"For"
+                                <select on:change=move |ev| duration.set(event_target_value(&ev).parse().unwrap_or(0))>
+                                    {DURATIONS.iter().map(|(label, ms)| view! {
+                                        <option value=ms.to_string() selected=*ms == duration.get_untracked()>{*label}</option>
+                                    }).collect::<Vec<_>>()}
+                                </select></label>
+                            <div class="toolbar">
+                                <button class="primary" type="submit" disabled=move || busy.get()>"Pause Apply"</button>
+                                <button type="button" on:click=move |_| asking.set(false)>"Cancel"</button>
+                            </div>
+                        </form>
+                    </crate::ux::Modal>
+                }
+            })}
         </section>
     }
 }

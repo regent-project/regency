@@ -997,7 +997,7 @@ message RunNowRequest {
   // is refused (FAILED_PRECONDITION, "concurrent apply: …") unless the
   // caller confirms it
   bool confirm_concurrent = 7;
-  // D38: why, shown to approvers during a change freeze
+  // D38: why (the user's comment): kept in the audit log, shown to approvers
   string reason = 8;
   // D45: an Apply on paused hosts is refused (FAILED_PRECONDITION,
   // "host paused: …") unless the caller confirms it (needs host.pause on

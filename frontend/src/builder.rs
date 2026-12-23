@@ -1161,27 +1161,39 @@ fn scalar(
 fn raw_json(ctx: Ctx, path: Path, label: String, help: Option<String>) -> AnyView {
     let data = ctx.data;
     let invalid = RwSignal::new(false);
-    let text = {
+    let stored = {
         let path = path.clone();
-        move || {
-            data.with(|d| {
-                get_at(d, &path)
-                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
-                    .unwrap_or_default()
-            })
-        }
+        move || data.with(|d| get_at(d, &path).cloned())
     };
+    let pretty = |value: Option<Value>| {
+        value
+            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let text = RwSignal::new(pretty(untrack(&stored)));
+    // what is typed stays as typed; only a change made elsewhere replaces it
+    Effect::new(move |_| {
+        let stored = stored();
+        let typed = text.with_untracked(|t| serde_json::from_str::<Value>(t).ok());
+        if !invalid.get_untracked() && stored != typed {
+            text.set(pretty(stored));
+        }
+    });
+    let on_change = Callback::new(move |typed: String| {
+        if text.with_untracked(|t| *t == typed) {
+            return;
+        }
+        let value = serde_json::from_str::<Value>(&typed);
+        text.set(typed);
+        invalid.set(value.is_err());
+        if let Ok(value) = value {
+            data.update(|d| set_at(d, &path, value));
+        }
+    });
     view! {
-        <div class="b-field">
+        <div class="b-field b-json" class:invalid=move || invalid.get()>
             {head(&label, false, help.as_deref())}
-            <textarea class="b-json" class:invalid=move || invalid.get() rows="3" spellcheck="false"
-                prop:value=text
-                on:change=move |ev| {
-                    match serde_json::from_str::<Value>(&event_target_value(&ev)) {
-                        Ok(value) => { invalid.set(false); data.update(|d| set_at(d, &path, value)); }
-                        Err(_) => invalid.set(true),
-                    }
-                }></textarea>
+            <crate::code::CodeEditor value=text on_change language="json" rows=2 />
         </div>
     }
     .into_any()

@@ -2,7 +2,8 @@
 //! `dev/run_locally` runs it): API source `dataset` with thousands of hosts in
 //! labels, a few desired states and assignments selecting hosts by labels
 //! (D29: `baseline` for every host but the unassigned `bastion` ones, plus
-//! `web`/`db`/`edge` where their labels match, and `ssh-managed` for the
+//! `web`/`db`/`edge`/`cache` where their labels match (`cache` is remediated
+//! by the runbook `restart-cache`), and `ssh-managed` for the
 //! agentless hosts only, runners' SSH settings, never the regops agents) and
 //! schedules, then a first Assess of everything so the map fills at
 //! once.
@@ -183,6 +184,52 @@ Attributes:
       Msg: "edge {{ host }} ready"
 "#;
 
+/// Its remediation is a runbook (D63): the check only tells the cache is
+/// hung, `restart-cache` brings it back, then the attribute is checked again.
+const CACHE: &str = r#"---
+Attributes:
+  - Name: cache answers
+    Become: !None
+    Timeout: 20s
+    Detail: !CommandCheck
+      Cmd: "grep -qx 'state=serving' '/tmp/regency-dev/hosts/{{ host }}/run/cache.status'"
+    Remediate: !Runbook
+      Name: restart-cache
+      Inputs: { dir: "/tmp/regency-dev/hosts/{{ host }}" }
+"#;
+
+const RESTART_CACHE: &str = r#"---
+Name: restart-cache
+From: Host
+Timeout: 1m
+Inputs:
+  dir: { Type: String, Description: "the host's directory" }
+Actions:
+  - Name: keep a trace
+    ContinueOnError: true
+    Detail: !Script
+      Interpreter: Bash
+      Inline: |
+        #!/bin/bash
+        # what the cache looked like before the restart
+        mkdir -p "$REGENT_INPUT_DIR/log"
+        {
+          echo "$(date -Is) $REGENT_ATTRIBUTE: failed"
+          cat "$REGENT_INPUT_DIR/run/cache.status"
+        } >> "$REGENT_INPUT_DIR/log/cache-restarts.log"
+  - Name: restart the cache
+    Detail: !Script
+      Interpreter: Bash
+      Inline: |
+        #!/bin/bash
+        status="$REGENT_INPUT_DIR/run/cache.status"
+        echo "stopping the cache on $REGENT_HOST_ID"
+        rm -f "$status"
+        sleep 2
+        echo "starting it again"
+        echo "state=serving" > "$status"
+"#;
+
 /// FNV-1a: stable across runs and machines.
 fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -299,7 +346,7 @@ fn builder(host: &Host, ssh: Option<&SshTarget>) -> ManagedHostBuilder {
 fn prepare_files(host: &Host) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let root = Path::new(ROOT).join("hosts").join(&host.id);
-    for dir in ["etc/ssh", "etc/nginx", "etc/postgresql"] {
+    for dir in ["etc/ssh", "etc/nginx", "etc/postgresql", "run"] {
         std::fs::create_dir_all(root.join(dir))?;
     }
     // writable again, should an earlier run have locked it
@@ -357,6 +404,12 @@ fn prepare_files(host: &Host) -> std::io::Result<()> {
     }
     std::fs::write(root.join("etc/postgresql/postgresql.conf"), postgres)?;
     std::fs::write(root.join("etc/firewall.rules"), firewall)?;
+    let cache = if drift("cache-hung", 30) {
+        "hung"
+    } else {
+        "serving"
+    };
+    std::fs::write(root.join("run/cache.status"), format!("state={cache}\n"))?;
     if host.engine == EngineKind::Ansible {
         let webapp = root.join("etc/webapp");
         if drift("webapp-missing", 10) {
@@ -404,8 +457,8 @@ Name: drill-mark
 From: Host
 Timeout: 5m
 Inputs:
-  dir: { Type: String, Required: true }
-  tag: { Type: String, Required: true }
+  dir: { Type: String }
+  tag: { Type: String }
   seconds: { Type: Number, Default: 0 }
   then: { Type: String }
 Actions:
@@ -464,6 +517,7 @@ const ASSIGNMENTS: &[(&str, &str, i32, &[&str])] = &[
     ("web", r#"{kind=~"web|api"}"#, 10, &["web"]),
     ("db", r#"{storage="db"}"#, 10, &["db"]),
     ("edge", r#"{kind="edge"}"#, 10, &["edge"]),
+    ("cache", r#"{kind="cache"}"#, 10, &["cache"]),
     // agentless hosts only: a reporting agent's hosts carry `source="regops"`
     (
         "ssh-managed",
@@ -664,6 +718,7 @@ async fn main() -> anyhow::Result<()> {
         ("web", WEB),
         ("db", DB),
         ("edge", EDGE),
+        ("cache", CACHE),
         ("ssh-managed", SSH_MANAGED),
     ] {
         items.push(CatalogBody::DesiredState(DesiredStateDef {
@@ -674,12 +729,20 @@ async fn main() -> anyhow::Result<()> {
                 .into(),
         }));
     }
-    items.push(CatalogBody::Runbook(RunbookDef {
-        source_id: SOURCE.into(),
-        runbook: regent_sdk::Runbook::from_yaml(DRILL_RUNBOOK)
-            .map_err(|e| anyhow::anyhow!("runbook drill-mark: {e:?}"))?,
-        description: "dev/failure_drill: marks a run on the host".into(),
-    }));
+    for (yaml, description) in [
+        (DRILL_RUNBOOK, "dev/failure_drill: marks a run on the host"),
+        (
+            RESTART_CACHE,
+            "Restarts a hung cache: remediation of the desired state cache",
+        ),
+    ] {
+        items.push(CatalogBody::Runbook(RunbookDef {
+            source_id: SOURCE.into(),
+            runbook: regent_sdk::Runbook::from_yaml(yaml)
+                .map_err(|e| anyhow::anyhow!("runbook ({description}): {e:?}"))?,
+            description: description.into(),
+        }));
+    }
     for (name, selector, priority, states) in ASSIGNMENTS {
         items.push(CatalogBody::Assignment(AssignmentDef {
             source_id: SOURCE.into(),

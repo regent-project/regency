@@ -233,12 +233,12 @@ pub fn MatchingHosts(
             <h3>"Matching hosts"</h3>
             {move || match report.get() {
                 // the selector field says what is wrong (once applied)
-                Err(_) => view! { <p class="muted small">"No valid selector yet."</p> }.into_any(),
+                Err(_) => view! { <p class="muted small">"No valid selector"</p> }.into_any(),
                 Ok(r) => view! {
                     <p class="matching-count"><strong>{r.matching}</strong>
-                        <span class="muted">{format!(" of {} host(s)", r.total)}</span>
+                        <span class="muted">{format!(" of {}", crate::ux::count(r.total, "host"))}</span>
                         {(r.other_engine > 0).then(|| view! {
-                            <span class="muted" title="selected, but bound to another engine: never run (D33)">
+                            <span class="muted" title="Never run: bound to another engine">
                                 {format!(", {} of another engine", r.other_engine)}</span>
                         })}</p>
                 }.into_any(),
@@ -267,14 +267,14 @@ pub fn MatchingHosts(
                                     }>
                                     <span class="mark" aria-label=if matches { "matches" } else { "does not match" }>
                                         {if matches { "✓" } else { "✗" }}</span>
-                                    <a class="host" href=format!("/hosts/{}", row.id) target="_blank">{row.id.clone()}</a>
+                                    <a class="host" href=crate::links::host_url(&row.id)>{row.id.clone()}</a>
                                     <span class="labels">{labels}</span>
                                     {row.excluded.map(|reason| view! { <span class="reason">{format!("excluded by {reason}")}</span> })}
                                 </li>
                             }
                         }).collect_view()}
                     </ul>
-                    {(empty && searching).then(|| view! { <p class="muted small">"No host of the catalog has this name."</p> })}
+                    {(empty && searching).then(|| view! { <p class="muted small">"No match"</p> })}
                     {(r.more > 0).then(|| view! { <p class="muted small">{format!("+{} more: search to narrow", r.more)}</p> })}
                 }
             })}

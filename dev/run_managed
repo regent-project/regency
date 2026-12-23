@@ -715,8 +715,13 @@ if [[ $deploy == 1 ]]; then
   tar -czf "$work/ansible-demo.tgz" -C dev/ansible-demo .
   python3 -I -m http.server --bind "$self" --directory "$work" "$port" > "$logs/inference-http.log" 2>&1 &
   server=$!
-  sleep 1
-  kill -0 "$server" 2>/dev/null || die "the HTTP server could not start on $self:$port (--port), see $logs/inference-http.log"
+  # http.server looks its own name up before listening: slow with a slow DNS
+  for _ in {1..120}; do
+    kill -0 "$server" 2>/dev/null || break
+    (: < "/dev/tcp/$self/$port") 2>/dev/null && break
+    sleep 0.5
+  done
+  (: < "/dev/tcp/$self/$port") 2>/dev/null && kill -0 "$server" 2>/dev/null || die "the HTTP server could not start on $self:$port (--port), see $logs/inference-http.log"
 
   # replaces the package even at the same version (apt would skip it), then
   # the installer sets up RabbitMQ, CouchDB and regency, or resumes

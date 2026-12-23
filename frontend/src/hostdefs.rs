@@ -222,7 +222,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
         {
             let mine = mine.clone();
             move || mine().is_empty().then(|| view! {
-                <p class="muted">"No definition: regency does not connect to this host (a regops agent may still report it)."</p>
+                <p class="muted">"Not defined"</p>
             })
         }
         <For
@@ -252,25 +252,19 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 view! {
                     <div class="card">
                         <dl>
-                            <dt>"Source"</dt><dd>{source_id.clone()} " " <span class="badge">{kind.clone()}</span>
-                                {(!editable).then(|| view! { " " <span class="muted">"read-only: edit it in Git"</span> })}</dd>
+                            <dt>"Source"</dt><dd>{crate::links::source(&source_id)} " " <span class="badge">{kind.clone()}</span>
+                                {(!editable).then(|| view! { " " <span class="muted">"read-only"</span> })}</dd>
                             <dt>"Address"</dt><dd>{str_of(builder, "Endpoint")}</dd>
-                            <dt>"Labels"</dt><dd>{pairs_text(&item["labels"])}</dd>
-                            <dt>"Engine"</dt><dd>{
-                                let engine = crate::catalog::engine_label(&item);
-                                view! { {crate::pages::engine_badge(engine)} " " {if engine == "ansible" { "Ansible" } else { "Regent" }} }
-                            }</dd>
                             <dt>"Runner pool"</dt><dd>{if pool.is_empty() {
-                                if crate::catalog::engine_label(&item) == "ansible" { "ansible (default for Ansible hosts)".to_string() } else { "default".to_string() }
+                                if crate::catalog::engine_label(&item) == "ansible" { "ansible".to_string() } else { "default".to_string() }
                             } else { pool }}</dd>
-                            <dt>"Host vars"</dt><dd>{pairs_text(&builder["HostVars"])}</dd>
+                            {(!pairs_text(&builder["HostVars"]).is_empty()).then(|| view! { <dt>"Host vars"</dt><dd>{pairs_text(&builder["HostVars"])}</dd> })}
                             {(!str_of(&item, "credential").is_empty()).then(|| view! {
                                 <dt>"Credential"</dt>
-                                <dd><a href="/config/secrets">{str_of(&item, "credential")}</a>
-                                    <span class="muted small">" (its authentication replaces the connection's)"</span></dd>
+                                <dd>{let reference = str_of(&item, "credential"); crate::links::link(crate::links::credential_url(&reference), reference)}</dd>
                             })}
-                            <dt>"Connection"</dt><dd><pre>{connection}</pre></dd>
                         </dl>
+                        <details><summary>"Connection"</summary><crate::code::CodeView text=connection language="json" /></details>
                         {editable.then(|| view! {
                             <div class="toolbar">
                                 <button on:click=move |_| editing.set(Some(crate::onboarding::HostTarget {
@@ -278,7 +272,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                                     host_id: str_of(&edit_item, "host_id"),
                                     item: Some(edit_item.clone()),
                                 }))>"Edit"</button>
-                                <button on:click=move |_| {
+                                <button class="danger" on:click=move |_| {
                                     let (doc_id, source_id) = (doc_id.clone(), delete_source.clone());
                                     crate::ux::confirm_then(
                                         Ask::danger("Delete this host definition?", format!("Delete the definition of this host in source {source_id}? Its history stays."), "Delete"),
@@ -305,8 +299,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 }
             }
             <Show when=no_editable>
-                <span class="muted">"No API/frontend source yet: "</span>
-                <button on:click=create_ui_source>"Create source “ui”"</button>
+                                <button on:click=create_ui_source>"Create source “ui”"</button>
             </Show>
         </div>
         {move || editing.get().map(|target| view! {

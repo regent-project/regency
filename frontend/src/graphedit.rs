@@ -417,7 +417,7 @@ impl GraphEdit {
 
 fn preview_view(moves: Vec<Moves>) -> impl IntoView {
     if moves.is_empty() {
-        return view! { <p class="muted">"No assignment gains or loses a host."</p> }.into_any();
+        return view! { <p class="muted">"No change"</p> }.into_any();
     }
     view! {
         <ul class="edit-preview">
@@ -443,7 +443,7 @@ fn refused_view(refused: &[(String, String)]) -> impl IntoView + use<> {
         let more = refused.len().saturating_sub(shown.len());
         view! {
             <div class="edit-refused">
-                <p class="warn-text">{format!("{} host(s) left unchanged:", refused.len())}</p>
+                <p class="warn-text">{format!("{} left unchanged:", crate::ux::count(refused.len(), "host"))}</p>
                 <ul>
                     {shown.into_iter().map(|(id, why)| view! { <li><b>{id}</b> " — " {why}</li> }).collect_view()}
                     {(more > 0).then(|| view! { <li class="muted">{format!("… and {more} more")}</li> })}
@@ -581,7 +581,10 @@ pub fn ArrowDialog(
                 spawn_local(async move {
                     match write_labels(session, plan.writes, progress).await {
                         Ok(n) => {
-                            edit.done(session, format!("{n} host(s) relabelled for {name}"));
+                            edit.done(
+                                session,
+                                format!("{} relabelled for {name}", crate::ux::count(n, "host")),
+                            );
                             on_close.run(());
                         }
                         Err(e) => {
@@ -613,9 +616,12 @@ pub fn ArrowDialog(
     };
     let count = targets.len();
     let title = if adding {
-        format!("Add {count} host(s) to {assignment}")
+        format!("Add {} to {assignment}", crate::ux::count(count, "host"))
     } else {
-        format!("Remove {count} host(s) from {assignment}")
+        format!(
+            "Remove {} from {assignment}",
+            crate::ux::count(count, "host")
+        )
     };
     let keys_view = (!adding && keys.len() > 1).then(|| {
         view! {
@@ -627,12 +633,13 @@ pub fn ArrowDialog(
         }
     });
     let current_text = current.to_string();
+    crate::ux::dialog_layer(on_close);
     view! {
         <div class="overlay" on:click=move |_| on_close.run(())>
             <form class="dialog graph-edit" on:click=|ev| { ev.stop_propagation(); }
                 on:submit=move |ev| { ev.prevent_default(); if can_apply() { apply(); } }>
                 <h2>{title}</h2>
-                <p class="muted">{format!("It selects {current_text}: every filter must hold, so choose what changes.")}</p>
+                <p class="muted">"Selects " <code>{current_text}</code></p>
                 <div class="modes" role="tablist">
                     <button type="button" role="tab" class:active=move || way.get() == Way::Labels
                         on:click=move |_| way.set(Way::Labels)>{if adding { "Label the hosts" } else { "Relabel the hosts" }}</button>
@@ -648,8 +655,8 @@ pub fn ArrowDialog(
                                 None => format!("remove {k}"),
                             }).collect::<Vec<_>>().join(", ");
                             view! {
-                                <p>"On each host's definition: " <code>{what}</code>
-                                    {format!(" — {} host(s) to write.", p.writes.len())}</p>
+                                <p><code>{what}</code>
+                                    {format!(" on {}", crate::ux::count(p.writes.len(), "host"))}</p>
                                 {refused_view(&p.refused)}
                             }.into_any()
                         }
@@ -660,7 +667,6 @@ pub fn ArrowDialog(
                                 on:input=move |ev| text.set(event_target_value(&ev)) />
                         </label>
                         {move || parsed.get().err().map(|e| view! { <p class="error">{e}</p> })}
-                        {(!adding).then(|| view! { <p class="muted small">"Hosts matching the exclusion later are left out too."</p> })}
                     }.into_any(),
                 }}
                 {keys_view.map(|v| view! { <Show when=move || way.get() == Way::Labels>{v.clone()}</Show> })}
@@ -709,12 +715,13 @@ pub fn DeleteAssignmentDialog(
             }
         });
     };
+    crate::ux::dialog_layer(on_close);
     view! {
         <div class="overlay" on:click=move |_| on_close.run(())>
             <form class="dialog" on:click=|ev| { ev.stop_propagation(); }
                 on:submit=move |ev| { ev.prevent_default(); remove(); }>
                 <h2>{format!("Delete assignment {assignment}?")}</h2>
-                <p>{format!("Its {hosts} host(s) no longer get its desired states (nothing is changed on them).")}</p>
+                <p>{format!("{} will no longer be checked against it.", crate::ux::count(hosts, "host"))}</p>
                 {move || failed.get().map(|e| view! { <p class="error">{e}</p> })}
                 <div class="actions">
                     <button type="button" on:click=move |_| on_close.run(())>"Cancel"</button>
@@ -820,7 +827,10 @@ pub fn ClusterPanel(
         spawn_local(async move {
             match write_labels(session, plan.writes, progress).await {
                 Ok(n) => {
-                    edit.done(session, format!("{n} host(s) relabelled"));
+                    edit.done(
+                        session,
+                        format!("{} relabelled", crate::ux::count(n, "host")),
+                    );
                     on_close.run(());
                 }
                 Err(e) => {
@@ -847,9 +857,8 @@ pub fn ClusterPanel(
                 <h2>{heading}</h2>
                 <button title="Close" on:click=move |_| on_close.run(())>"×"</button>
             </div>
-            <p class="muted">{format!("{count} host(s) selected by exactly these assignments. They share {selector}.")}</p>
+            <p class="muted">{crate::ux::count(count, "host")}</p>
             <h3>"Shared labels"</h3>
-            <p class="muted small">"Change, add or remove a label: every host of the cluster gets the change."</p>
             <div class="label-rows">
                 <For each=indices key=|i| *i let:i>
                     <div class="label-row">
@@ -877,8 +886,7 @@ pub fn ClusterPanel(
                 <button class="primary" disabled=move || !can_apply() on:click=move |_| apply()>
                     {move || if busy.get() { format!("Saving… {}", progress.get()) } else { "Relabel the hosts".to_string() }}
                 </button>
-                <button disabled=move || !can_create() title="A new assignment selecting the labels these hosts share"
-                    on:click=move |_| on_new.run(selector_text.clone())>"New assignment from these hosts"</button>
+                <button disabled=move || !can_create() on:click=move |_| on_new.run(selector_text.clone())>"New assignment"</button>
             </div>
         </div>
     }

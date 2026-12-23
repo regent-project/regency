@@ -515,7 +515,7 @@ impl SshHostForm {
 }
 
 /// A block of text to paste somewhere, with a Copy button.
-pub(crate) fn snippet(text: String) -> impl IntoView {
+pub(crate) fn snippet(text: String, language: &'static str) -> impl IntoView {
     let copied = RwSignal::new(false);
     let to_copy = text.clone();
     view! {
@@ -525,7 +525,7 @@ pub(crate) fn snippet(text: String) -> impl IntoView {
                 copied.set(true);
                 set_timeout(move || { let _ = copied.try_set(false); }, Duration::from_secs(2));
             }>{move || if copied.get() { "Copied" } else { "Copy" }}</button>
-            <pre>{text}</pre>
+            <crate::code::CodeView text language />
         </div>
     }
 }
@@ -604,7 +604,7 @@ pub fn AddHostDialog(
             host_id,
             item: None,
         }) => format!("Define {host_id} in source {source_id}"),
-        None => "Add a host".to_string(),
+        None => "Add host".to_string(),
     };
     let kept_connection = (initial_way == Way::Kept).then(|| {
         let connection = initial
@@ -841,37 +841,23 @@ pub fn AddHostDialog(
     let regops = move || way.get() == Way::Regops;
     let ansible = move || form.with(|f| f.ansible);
 
+    crate::ux::dialog_layer(on_close);
     view! {
         <div class="overlay" on:click=move |_| on_close.run(())>
         <div class="dialog wide add-host" on:click=|ev| ev.stop_propagation()>
         <div class="dialog-head">
             <h2>{title}</h2>
-            <div class="head-actions">
-                {move || if regops() {
-                    view! {
-                        <button class="primary" disabled=move || endpoint.with(Option::is_none)
-                            title="Issue an enrollment token for this host id"
-                            on:click=move |_| issue()>"Issue a token"</button>
-                    }.into_any()
-                } else {
-                    view! {
-                        <button class="primary" title=if editing { "Save the host definition" } else { "Create the host definition" }
-                            on:click=move |_| add_ssh()>{if editing { "Save" } else { "Add the host" }}</button>
-                    }.into_any()
-                }}
-                <button on:click=move |_| on_close.run(())>"Close"</button>
-            </div>
         </div>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
         {move || created.get().map(|host| view! {
-            <p class="notice">"Added: " <a href=format!("/hosts/{host}")>{host.clone()}</a></p>
+            <p class="notice">"Added: " {crate::links::host(&host)}</p>
         })}
 
         <div class="add-host-common">
-            <label title="The automation engine checking this host (built-in label engine)">"Engine"
+            <label>"Engine"
                 <select disabled=regops
-                    title=move || if regops() { "regops follows the state file of its repository" } else { "" }
+                    title=move || if regops() { "Set by its repository" } else { "" }
                     on:change=move |ev| {
                         let ansible = event_target_value(&ev) == "ansible";
                         form.update(|f| f.ansible = ansible);
@@ -884,9 +870,8 @@ pub fn AddHostDialog(
                     <option value="ansible" selected=ansible>"Ansible"</option>
                 </select>
             </label>
-            <label title="The runners reaching this host">"Runner pool"
+            <label>"Runner pool"
                 <select disabled=move || regops() || (!editing && pool_names.with(Vec::is_empty))
-                    title=move || if regops() { "A regops host is not reached by runners" } else { "" }
                     on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| f.pool = v); }>
                     {move || {
                         let mut names = pool_names.get();
@@ -961,7 +946,7 @@ pub fn AddHostDialog(
                     {input("Host vars (optional)", |f| f.vars.clone(), |f, v| f.vars = v, "key=value, ...")}
                 </Show>
                 <Show when=move || way.get() == Way::Ssh>
-                    <label title="Without fingerprints, any host key is accepted (refused by runners from security level 2)">"Host key fingerprints (optional)"
+                    <label title="Empty: any host key is accepted">"Host key fingerprints (optional)"
                         <input prop:value=move || form.get().fingerprints placeholder="SHA256:…, from ssh-keygen -lf"
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| f.fingerprints = v); } />
                     </label>
@@ -980,20 +965,20 @@ pub fn AddHostDialog(
                     </Show>
                 </Show>
                 {move || (way.get() == Way::Ssh).then(|| form.with(|f| f.host_key.clone())).flatten().map(|key| view! {
-                    <p class="muted small">"Stored host key " <code>{key.to_string()}</code> " (kept unless fingerprints are given)"</p>
+                    <p class="muted small">"Stored host key " <code>{key.to_string()}</code> ""</p>
                 })}
                 {kept_connection.clone().map(|(_, connection)| view! {
                     <Show when=move || way.get() == Way::Kept>
-                        <p class="muted small">"Connection kept as defined: " <code>{connection.to_string()}</code></p>
+                        <p class="muted small">"Connection " <code>{connection.to_string()}</code></p>
                     </Show>
                 })}
                 <Show when=regops>
                     <p>
                         {move || match endpoint.get() {
-                            None => view! { <span class="muted">"No agent gateway yet."</span> }.into_any(),
-                            Some(_) => view! { <span>"regops reports to the agent gateway at " <code>{move || url.get()}</code>"."</span> }.into_any(),
+                            None => view! { <span class="muted">"No agent gateway"</span> }.into_any(),
+                            Some(_) => view! { <span>"Agent gateway " <code>{move || url.get()}</code></span> }.into_any(),
                         }}
-                        " Install regops on the host: "
+                        " · "
                         <a href="https://github.com/regent-project/regops/releases" target="_blank">"regops releases"</a>
                     </p>
                 </Show>
@@ -1027,7 +1012,7 @@ pub fn AddHostDialog(
                         {input("User", |f| f.user.clone(), |f, v| f.user = v, "ops")}
                     </Show>
                     <Show when=move || form.with(|f| f.auth == Auth::Credential)>
-                        <label title="Credentials are managed on Administration → Secrets">"Credential"
+                        <label>"Credential"
                             <select on:change=move |ev| {
                                 let v = event_target_value(&ev);
                                 if v == "+new" {
@@ -1071,9 +1056,9 @@ pub fn AddHostDialog(
                             <p class="muted small">{move || {
                                 let user = form.with(|f| f.user.trim().to_string());
                                 let user = if user.is_empty() { "that user".to_string() } else { user };
-                                format!("Run this on the host as {user} to authorize the key of pool {pool}:")
+                                format!("On the host, as {user} (key of pool {pool})")
                             }}</p>
-                            {snippet(command)}
+                            {snippet(command, "sh")}
                         }.into_any()
                     }
                     Auth::Credential if creating.get() => {
@@ -1093,13 +1078,12 @@ pub fn AddHostDialog(
                         }.into_any()
                     }
                     Auth::Credential => match picked.get() {
-                        None => view! { <p class="muted small">"Pick a credential, or create one."</p> }.into_any(),
+                        None => ().into_any(),
                         Some(c) => view! {
                             <p class="muted small">
                                 {format!("{} · ", crate::credentials::kind_title(&c.kind))}
                                 {(!c.username.is_empty()).then(|| format!("user {} · ", c.username))}
                                 "secret " <code>{c.secret_text()}</code>
-                                ". Hosts follow later edits of the credential."
                             </p>
                         }.into_any(),
                     },
@@ -1111,12 +1095,12 @@ pub fn AddHostDialog(
             <section class="step">
                 <h3><span class="step-n">"3"</span>"Enrollment"</h3>
                 <div class="step-fields">
-                    <label title="regops must enroll within this time">"Token validity (hours)"
+                    <label>"Token validity (hours)"
                         <input type="number" min="1" max="168" prop:value=move || ttl_hours.get() on:input=move |ev| ttl_hours.set(event_target_value(&ev)) />
                     </label>
                 </div>
                 {move || match token.get() {
-                    None => view! { <p class="muted small">"Issue a token (top right) to get the commands to run on the host."</p> }.into_any(),
+                    None => ().into_any(),
                     Some((host_id, value, expires, own)) => {
                         let commands = match ca_cert() {
                             Some(ca) => regops_commands(&ca, &value),
@@ -1126,15 +1110,28 @@ pub fn AddHostDialog(
                         view! {
                             <h3>{format!("On {host_id}")}</h3>
                             <p class="muted small">{format!("Token valid until {}", format_ms(expires))}</p>
-                            {snippet(commands)}
+                            {snippet(commands, "sh")}
                             <h3>"/etc/regops/config.toml"</h3>
-                            {snippet(config)}
-                            {snippet("sudo systemctl restart regops".to_string())}
+                            {snippet(config, "toml")}
+                            {snippet("sudo systemctl restart regops".to_string(), "sh")}
                         }.into_any()
                     }
                 }}
             </section>
         </Show>
+        <div class="actions">
+            <button on:click=move |_| on_close.run(())>"Close"</button>
+            {move || if regops() {
+                view! {
+                    <button class="primary" disabled=move || endpoint.with(Option::is_none)
+                        on:click=move |_| issue()>"Issue a token"</button>
+                }.into_any()
+            } else {
+                view! {
+                    <button class="primary" on:click=move |_| add_ssh()>{if editing { "Save" } else { "Add" }}</button>
+                }.into_any()
+            }}
+        </div>
         </div>
         </div>
     }

@@ -214,6 +214,19 @@ fn toggle_request(user: &api::User, disabled: bool) -> api::UpsertUserRequest {
     }
 }
 
+/// The shipped policy granting a group its rights.
+fn shipped_role(group: &str) -> Option<&'static str> {
+    Some(match group {
+        "viewers" => "builtin-viewer",
+        "operators" => "builtin-operator",
+        "enforcers" => "builtin-enforcer",
+        "agents" => "builtin-agent",
+        "auditors" => "builtin-auditor",
+        "admins" => "builtin-admin",
+        _ => return None,
+    })
+}
+
 fn load_users(session: Session, into: RwSignal<Vec<api::User>>, error: RwSignal<Option<String>>) {
     spawn_local(async move {
         match client()
@@ -221,7 +234,7 @@ fn load_users(session: Session, into: RwSignal<Vec<api::User>>, error: RwSignal<
             .await
         {
             Ok(response) => {
-                let _ = into.try_set(response.into_inner().users);
+                crate::ux::set_if_changed(into, response.into_inner().users);
                 let _ = error.try_set(None);
             }
             Err(status) => {
@@ -244,7 +257,7 @@ fn upsert_user(
         let result = client()
             .upsert_user(authed(request, &session.token()))
             .await
-            .map(|_| format!("{name}: accepted, the list updates in a moment"));
+            .map(|_| format!("{name}: saved"));
         let ok = result.is_ok();
         report(message, session, result);
         if ok {
@@ -263,9 +276,23 @@ pub fn UsersConfig() -> impl IntoView {
     // a token just created: (account, token), shown once
     let fresh_token = RwSignal::new(None::<(String, String)>);
     let reload = move || load_users(session, users, error);
-    reload();
+    crate::ux::keep_fresh(reload);
 
     let form = RwSignal::new(None::<UserForm>);
+    crate::links::open_from_url(
+        "local account",
+        "",
+        move |name| {
+            let found = users.with(|u| u.iter().find(|u| u.name == name).map(UserForm::from_user));
+            let ok = found.is_some();
+            if ok {
+                form.set(found);
+            }
+            ok
+        },
+        move || form.with(Option::is_some),
+        move || form.set(None),
+    );
     let save = move || {
         let Some(current) = form.get_untracked() else {
             return;
@@ -325,7 +352,7 @@ pub fn UsersConfig() -> impl IntoView {
             let result = client()
                 .revoke_api_token(authed(request, &session.token()))
                 .await
-                .map(|_| format!("token {token_id} of {account}: revocation accepted"));
+                .map(|_| format!("token {token_id} of {account} revoked"));
             report(message, session, result);
             set_timeout(reload, RELOAD_AFTER);
         });
@@ -353,7 +380,7 @@ pub fn UsersConfig() -> impl IntoView {
             let result = client()
                 .delete_user(authed(request, &session.token()))
                 .await
-                .map(|_| format!("{name}: deletion accepted"));
+                .map(|_| format!("{name}: deleted"));
             report(message, session, result);
             set_timeout(reload, RELOAD_AFTER);
         });
@@ -376,25 +403,24 @@ pub fn UsersConfig() -> impl IntoView {
         move |f: fn(&UserForm) -> bool| move || form.with(|form| form.as_ref().is_some_and(f));
 
     view! {
-        <h1>"Users " <span class="muted">"(local accounts, service accounts and their API tokens)"</span></h1>
+        <crate::ux::PageHead title="Users">
+            <button class="primary" on:click=move |_| { message.set(None); form.set(Some(UserForm::default())) }>"New account"</button>
+        </crate::ux::PageHead>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
         {move || fresh_token.get().map(|(account, token)| view! {
-            <div class="card">
-                <h2>{format!("New API token of {account}")}</h2>
-                <p class="warning">"Copy it now: it is shown only once (regency keeps only its hash)."</p>
-                {crate::onboarding::snippet(token)}
-                <p class="muted">"Clients send it as " <code>"authorization: Bearer <token>"</code> "."</p>
+            <crate::ux::Modal title=format!("New API token of {account}") on_close=move |()| fresh_token.set(None)>
+            <div class="form">
+                <p class="warning">"Copy it now: it is shown only once."</p>
+                {crate::onboarding::snippet(token, "text")}
                 <div class="toolbar"><button on:click=move |_| fresh_token.set(None)>"Done"</button></div>
             </div>
+            </crate::ux::Modal>
         })}
-        <div class="toolbar">
-            <button class="primary" on:click=move |_| { message.set(None); form.set(Some(UserForm::default())) }>"New account"</button>
-            <button on:click=move |_| reload()>"Refresh list"</button>
-        </div>
         <Show when=move || form.get().is_some()>
-            <div class="card form">
-                <h2>{move || if flag(|f| f.existing)() { "Edit account" } else { "New account" }}</h2>
+            <crate::ux::Modal message on_close=move |()| form.set(None)
+                title=Signal::derive(move || if flag(|f| f.existing)() { format!("Account {}", read(|f| f.name.clone())()) } else { "New account".to_string() })>
+            <div class="form">
                 <label>"Name"
                     <input prop:value=read(|f| f.name.clone()) placeholder="alice"
                         prop:disabled=flag(|f| f.existing)
@@ -403,25 +429,24 @@ pub fn UsersConfig() -> impl IntoView {
                 <label>"Kind"
                     <select prop:disabled=flag(|f| f.existing)
                         on:change=edit(|f, v| f.service_account = v == "service")>
-                        <option value="user" selected=move || !flag(|f| f.service_account)()>"User (password login)"</option>
-                        <option value="service" selected=flag(|f| f.service_account)>"Service account (API tokens only)"</option>
+                        <option value="user" selected=move || !flag(|f| f.service_account)()>"User"</option>
+                        <option value="service" selected=flag(|f| f.service_account)>"Service account"</option>
                     </select>
                 </label>
                 <Show when=flag(|f| f.service_account)>
-                    <label title="Set by admins only: recorded in the audit log, usable in policies (principal.kind)">"Used by"
+                    <label>"Used by"
                         <select on:change=edit(|f, v| f.actor = v)>
-                            {[("integration", "an integration (default)"), ("ci", "CI / CD pipelines"), ("agent", "an AI agent")].into_iter().map(|(value, label)| view! {
+                            {[("integration", "An integration"), ("ci", "CI / CD pipelines"), ("agent", "An AI agent")].into_iter().map(|(value, label)| view! {
                                 <option value=value selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.actor == value || (value == "integration" && f.actor.is_empty())))>{label}</option>
                             }).collect::<Vec<_>>()}
                         </select>
                     </label>
                 </Show>
-                <label>"Groups (comma separated; policies grant rights to groups)"
+                <label>"Groups"
                     <input prop:value=read(|f| f.groups.clone()) placeholder="operators, dba"
                         on:input=edit(|f, v| f.groups = v) />
                 </label>
                 <div class="chip-line">
-                    <span class="muted">"Shipped roles:"</span>
                     {ROLE_GROUPS.iter().map(|(group, rights)| {
                         let group = *group;
                         let active = move || form.with(|f| f.as_ref().is_some_and(|f| parse_groups(&f.groups).iter().any(|g| g == group)));
@@ -433,7 +458,7 @@ pub fn UsersConfig() -> impl IntoView {
                     }).collect::<Vec<_>>()}
                 </div>
                 <Show when=move || !flag(|f| f.service_account)()>
-                    <label>{move || if flag(|f| f.existing)() { "New password (empty: unchanged)" } else { "Password" }}
+                    <label>{move || if flag(|f| f.existing)() { "New password" } else { "Password" }}
                         <input type="password" autocomplete="new-password" prop:value=read(|f| f.password.clone())
                             placeholder=format!("{MIN_PASSWORD} characters at least")
                             on:input=edit(|f, v| f.password = v) />
@@ -442,39 +467,44 @@ pub fn UsersConfig() -> impl IntoView {
                         <input type="password" autocomplete="new-password" prop:value=read(|f| f.confirm.clone())
                             on:input=edit(|f, v| f.confirm = v) />
                     </label>
-                    <label title="They choose their own password before doing anything else">"Must change this password at next sign-in "
+                    <label class="check">
                         <input type="checkbox" prop:checked=flag(|f| f.must_change)
                             on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.must_change = on }); } />
+                        " Must change it at next sign-in"
                     </label>
                 </Show>
-                <label>"Disabled "
+                <label class="check">
                     <input type="checkbox" prop:checked=flag(|f| f.disabled)
                         on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.disabled = on }); } />
+                    " Disabled"
                 </label>
-                <p class="muted">"Passwords are hashed by api before anything is stored or sent further. OIDC users are managed by their provider and do not appear here."</p>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>
                     <button on:click=move |_| form.set(None)>"Cancel"</button>
                 </div>
             </div>
+            </crate::ux::Modal>
         </Show>
+        <Show when=move || token_form.with(Option::is_some)>
+        <crate::ux::Modal message on_close=move |()| token_form.set(None)
+            title=Signal::derive(move || format!("New API token of {}", token_form.with(|t| t.as_ref().map(|t| t.account.clone())).unwrap_or_default()))>
         {move || token_form.get().map(|current| {
             let edit_token = move |f: fn(&mut TokenForm, String)| move |ev: leptos::ev::Event| {
                 let value = event_target_value(&ev);
                 token_form.update(|t| if let Some(t) = t { f(t, value) });
             };
             view! {
-                <div class="card form">
-                    <h2>{format!("New API token of {}", current.account)}</h2>
-                    <label>"Name (what uses it)"
+                <div class="form">
+                    <label>"Name"
                         <input prop:value=current.name.clone() placeholder="ci-pipeline" on:input=edit_token(|t, v| t.name = v) />
                     </label>
-                    <label>"Expires after (days; empty or 0: never)"
+                    <label>"Expires after (days, 0 = never)"
                         <input inputmode="numeric" prop:value=current.expires_in_days.clone() on:input=edit_token(|t, v| t.expires_in_days = v) />
                     </label>
-                    <label title="Reads only: no command, whatever the account's policies allow">"Read only "
+                    <label class="check">
                         <input type="checkbox" prop:checked=current.read_only
                             on:change=move |ev| { let on = event_target_checked(&ev); token_form.update(|t| if let Some(t) = t { t.read_only = on }); } />
+                        " Read only"
                     </label>
                     <div class="toolbar">
                         <button class="primary" on:click=move |_| create_token()>"Create"</button>
@@ -483,6 +513,8 @@ pub fn UsersConfig() -> impl IntoView {
                 </div>
             }
         })}
+        </crate::ux::Modal>
+        </Show>
         <table>
             <thead><tr>
                 <th>"Name"</th><th>"Kind"</th><th>"Groups"</th><th>"State"</th><th>"2FA"</th><th>"API tokens"</th><th></th>
@@ -507,7 +539,7 @@ pub fn UsersConfig() -> impl IntoView {
                                 <span class="chip" class:expired=expired title=title>
                                     <code class="chip-text">{label}</code>
                                     {read_only.then(|| view! { <span class="muted">" read only"</span> })}
-                                    {expired.then(|| view! { <span class="badge non_compliant">"expired"</span> })}
+                                    {expired.then(|| view! { <span class="badge non_compliant">"Expired"</span> })}
                                     <button class="chip-x" title="Revoke this token" on:click=move |_| {
                                         let (account, token_id) = (account.clone(), token_id.clone());
                                         crate::ux::confirm_then(
@@ -518,11 +550,10 @@ pub fn UsersConfig() -> impl IntoView {
                                 </span>
                             }
                         }).collect::<Vec<_>>();
-                        let no_token = user.tokens.is_empty();
                         view! {
                             <tr>
-                                <td><b>{name.clone()}</b>
-                                    {bootstrap.then(|| view! { " " <span class="badge unknown" title="Created at installation; always authorized; can be disabled, not deleted">"bootstrap admin"</span> })}</td>
+                                <td>{crate::links::link(crate::links::user_url(&name), name.clone())}
+                                    {bootstrap.then(|| view! { " " <span class="badge unknown" title="Always authorized">"Bootstrap admin"</span> })}</td>
                                 <td>{if user.service_account {
                                     match user.kind.as_str() {
                                         "ci" => "Service account · CI",
@@ -531,9 +562,12 @@ pub fn UsersConfig() -> impl IntoView {
                                     }
                                 } else { "User" }}</td>
                                 <td>{if user.groups.is_empty() {
-                                    view! { <span class="muted">"none"</span> }.into_any()
+                                    ().into_any()
                                 } else {
-                                    user.groups.iter().map(|g| view! { <span class="chip"><span class="chip-text">{g.clone()}</span></span> " " }).collect::<Vec<_>>().into_any()
+                                    user.groups.iter().map(|g| view! { <span class="chip"><span class="chip-text">{match shipped_role(g) {
+                                        Some(policy) => crate::links::link(crate::links::policy_url(policy), g.clone()),
+                                        None => g.clone().into_any(),
+                                    }}</span></span> " " }).collect::<Vec<_>>().into_any()
                                 }}</td>
                                 <td>{if disabled {
                                     view! { <span class="badge non_compliant">"Disabled"</span> }.into_any()
@@ -541,7 +575,7 @@ pub fn UsersConfig() -> impl IntoView {
                                     view! { <span class="badge compliant">"Enabled"</span> }.into_any()
                                 }}</td>
                                 <td>{if mfa {
-                                    view! { <span class="badge compliant" title="Signs in with a code from an authenticator app">"On"</span> }.into_any()
+                                    view! { <span class="badge compliant">"On"</span> }.into_any()
                                 } else if user.service_account {
                                     view! { <span class="muted">"—"</span> }.into_any()
                                 } else {
@@ -549,7 +583,6 @@ pub fn UsersConfig() -> impl IntoView {
                                 }}</td>
                                 <td><div class="chip-line">
                                     {tokens}
-                                    {no_token.then(|| view! { <span class="muted">"none"</span> })}
                                 </div></td>
                                 <td>
                                     <button on:click=move |_| { message.set(None); form.set(Some(UserForm::from_user(&to_edit))) }>"Edit"</button>
@@ -560,9 +593,9 @@ pub fn UsersConfig() -> impl IntoView {
                                         let ask = Ask { danger: !disabled, ..Ask::plain(format!("{verb} {}?", user.name), format!("{verb} the account {}?{warn}", user.name), verb) };
                                         crate::ux::confirm_then(ask, move || upsert_user(session, message, toggle_request(&user, !disabled), || {}, reload));
                                     }>{if disabled { "Enable" } else { "Disable" }}</button>
-                                    <button title="Create an API token for this account" on:click=move |_| { message.set(None); token_form.set(Some(TokenForm::new(token_for.clone()))) }>"New API token"</button>
+                                    <button on:click=move |_| { message.set(None); token_form.set(Some(TokenForm::new(token_for.clone()))) }>"New API token"</button>
                                     {mfa.then(|| view! {
-                                        <button title="For a user who lost their authenticator app and recovery codes" on:click=move |_| {
+                                        <button on:click=move |_| {
                                             let name = mfa_name.clone();
                                             crate::ux::confirm_then(
                                                 Ask::danger("Reset two-factor authentication?", format!("Remove the second factor of {name}? They sign in with their password only, until they set it up again. Make sure the request really comes from them."), "Reset"),
@@ -571,7 +604,7 @@ pub fn UsersConfig() -> impl IntoView {
                                         }>"Reset 2FA"</button>
                                     })}
                                     {(!bootstrap).then(|| view! {
-                                        <button on:click=move |_| {
+                                        <button class="danger" on:click=move |_| {
                                             let name = delete_name.clone();
                                             crate::ux::confirm_then(
                                                 Ask::danger("Delete this account?", format!("Delete the account {name} and its API tokens?"), "Delete"),
@@ -597,6 +630,8 @@ struct PolicyForm {
     existing: bool,
     description: String,
     text: String,
+    /// Shipped with regency, or from a Git source.
+    read_only: bool,
 }
 
 const NEW_POLICY: &str = r#"// Members of group "dba" may read everything, and Assess / Apply
@@ -623,6 +658,7 @@ impl PolicyForm {
             existing: true,
             description: policy.description.clone(),
             text: policy.text.clone(),
+            read_only: policy.builtin || !policy.source.is_empty(),
         }
     }
 
@@ -658,7 +694,7 @@ fn load_policies(
             .await
         {
             Ok(response) => {
-                let _ = into.try_set(response.into_inner().policies);
+                crate::ux::set_if_changed(into, response.into_inner().policies);
                 let _ = error.try_set(None);
             }
             Err(status) => {
@@ -676,9 +712,27 @@ pub fn PoliciesConfig() -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let message: Message = RwSignal::new(None);
     let reload = move || load_policies(session, policies, error);
-    reload();
+    crate::ux::keep_fresh(reload);
 
     let form = RwSignal::new(None::<PolicyForm>);
+    crate::links::open_from_url(
+        "policy",
+        "",
+        move |id| {
+            let found = policies.with(|p| {
+                p.iter()
+                    .find(|p| p.policy_id == id)
+                    .map(PolicyForm::from_policy)
+            });
+            let ok = found.is_some();
+            if ok {
+                form.set(found);
+            }
+            ok
+        },
+        move || form.with(Option::is_some),
+        move || form.set(None),
+    );
     let save = move || {
         let Some(current) = form.get_untracked() else {
             return;
@@ -695,9 +749,7 @@ pub fn PoliciesConfig() -> impl IntoView {
             let result = client()
                 .upsert_policy(authed(request, &session.token()))
                 .await
-                .map(|_| {
-                    format!("{id}: valid and accepted, every api replica loads it in a moment")
-                });
+                .map(|_| format!("{id}: saved"));
             let ok = result.is_ok();
             report(message, session, result);
             if ok {
@@ -715,7 +767,7 @@ pub fn PoliciesConfig() -> impl IntoView {
             let result = client()
                 .delete_policy(authed(request, &session.token()))
                 .await
-                .map(|_| format!("{policy_id}: deletion accepted"));
+                .map(|_| format!("{policy_id}: deleted"));
             report(message, session, result);
             set_timeout(reload, RELOAD_AFTER);
         });
@@ -734,72 +786,89 @@ pub fn PoliciesConfig() -> impl IntoView {
         move || form.with(|form| form.as_ref().map(f).unwrap_or_default())
     };
     let existing = move || form.with(|f| f.as_ref().is_some_and(|f| f.existing));
+    let read_only = move || form.with(|f| f.as_ref().is_some_and(|f| f.read_only));
 
     view! {
-        <h1>"Policies " <span class="muted">"(Cedar authorization rules)"</span></h1>
+        <crate::ux::PageHead title="Policies">
+            <button class="primary" on:click=move |_| { message.set(None); form.set(Some(PolicyForm::new())) }>"New policy"</button>
+        </crate::ux::PageHead>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
-        <p class="muted">"A request is allowed when a policy permits it and none forbids it. Rights go to groups (set on Users, or from OIDC). The bootstrap admin is always allowed."</p>
-        <div class="toolbar">
-            <button class="primary" on:click=move |_| { message.set(None); form.set(Some(PolicyForm::new())) }>"New policy"</button>
-            <button on:click=move |_| reload()>"Refresh list"</button>
-        </div>
         <Show when=move || form.get().is_some()>
-            <div class="card form">
-                <h2>{move || if existing() { "Edit policy" } else { "New policy" }}</h2>
+            <crate::ux::Modal size="large" message on_close=move |()| form.set(None)
+                title=Signal::derive(move || {
+                    let id = read(|f| f.policy_id.clone())();
+                    match (read_only(), existing()) {
+                        (true, _) => format!("Policy {id} (read-only)"),
+                        (false, true) => format!("Policy {id}"),
+                        (false, false) => "New policy".to_string(),
+                    }
+                })>
+            <div class="form">
                 <label>"Id"
                     <input prop:value=read(|f| f.policy_id.clone()) placeholder="dba-db-hosts"
                         prop:disabled=existing on:input=edit(|f, v| f.policy_id = v) />
                 </label>
                 <label>"Description"
-                    <input prop:value=read(|f| f.description.clone()) placeholder="DBAs run the database hosts"
+                    <input prop:value=read(|f| f.description.clone()) placeholder="DBAs run the database hosts" prop:readonly=read_only
                         on:input=edit(|f, v| f.description = v) />
                 </label>
-                <label>"Policy (Cedar; checked against the schema below when saved)"
-                    <textarea class="code" spellcheck="false" prop:value=read(|f| f.text.clone())
-                        on:input=edit(|f, v| f.text = v)></textarea>
-                </label>
+                <crate::code::CodeEditor label="Rules (Cedar)" rows=14 language="cedar"
+                            read_only=Signal::derive(read_only)
+                            value=Signal::derive(move || form.get().map(|f| f.text).unwrap_or_default())
+                            on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.text = v })) />
                 <details>
-                    <summary>"Schema: principals, actions and resources"</summary>
-                    <pre><code>{CEDAR_SCHEMA}</code></pre>
+                    <summary>"Schema"</summary>
+                    <crate::code::CodeView text=CEDAR_SCHEMA language="cedar" />
                     <p class="muted">"Resource ids: " <code>"Host::\"web-01\""</code> ", " <code>"Assignment::\"<source>/<name>\""</code> ", " <code>"Source::\"<source>\""</code> ", " <code>"DesiredState::\"<source>/<name>\""</code> ", " <code>"Schedule::\"<name>\""</code> ", " <code>"Settings::\"global\""</code> "."</p>
                 </details>
                 <div class="toolbar">
-                    <button class="primary" on:click=move |_| save()>"Save"</button>
-                    <button on:click=move |_| form.set(None)>"Cancel"</button>
+                    <Show when=move || !read_only()>
+                        <button class="primary" on:click=move |_| save()>"Save"</button>
+                    </Show>
+                    <button on:click=move |_| form.set(None)>{move || if read_only() { "Close" } else { "Cancel" }}</button>
                 </div>
             </div>
+            </crate::ux::Modal>
         </Show>
-        <For each=move || policies.get() key=|p| format!("{p:?}") let:policy>
-            {
-                let builtin = policy.builtin;
-                let from_git = policy.source.clone();
-                let read_only = builtin || !from_git.is_empty();
-                let id = policy.policy_id.clone();
-                let to_edit = policy.clone();
-                view! {
-                    <div class="card">
-                        <h2>{id.clone()} " "
-                            {builtin.then(|| view! { <span class="badge unknown" title="Shipped with regency, always loaded, read-only">"shipped role"</span> })}
-                            {(!from_git.is_empty()).then(|| view! { <span class="badge unknown" title="Defined in the Git source's policies/ folder: edited there">{format!("Git: {from_git}")}</span> })}</h2>
-                        {(!policy.description.is_empty()).then(|| view! { <p class="muted">{policy.description.clone()}</p> })}
-                        <pre><code>{policy.text.clone()}</code></pre>
-                        {(!read_only).then(|| view! {
-                            <div class="toolbar">
-                                <button on:click=move |_| { message.set(None); form.set(Some(PolicyForm::from_policy(&to_edit))) }>"Edit"</button>
-                                <button on:click=move |_| {
-                                    let id = id.clone();
-                                    crate::ux::confirm_then(
-                                        Ask::danger("Delete this policy?", format!("Delete the policy {id}? The rights it grants are withdrawn at once."), "Delete"),
-                                        move || delete(id),
-                                    );
-                                }>"Delete"</button>
-                            </div>
-                        })}
-                    </div>
-                }
-            }
-        </For>
+        <table>
+            <thead><tr><th>"Policy"</th><th>"Description"</th><th>"Source"</th><th></th></tr></thead>
+            <tbody>
+                <For each=move || policies.get() key=|p| format!("{p:?}") let:policy>
+                    {
+                        let read_only = policy.builtin || !policy.source.is_empty();
+                        let id = policy.policy_id.clone();
+                        let origin = if policy.builtin {
+                            view! { <span class="badge unknown">"Shipped role"</span> }.into_any()
+                        } else if policy.source.is_empty() {
+                            "—".into_any()
+                        } else {
+                            view! { {crate::links::source(&policy.source)} " " <span class="badge">"git"</span> }.into_any()
+                        };
+                        let edited = policy.clone();
+                        view! {
+                            <tr>
+                                <td>{crate::links::link(crate::links::policy_url(&id), id.clone())}</td>
+                                <td>{(!policy.builtin).then(|| policy.description.clone())}</td>
+                                <td>{origin}</td>
+                                <td>
+                                    {(!read_only).then(|| view! {
+                                        <button on:click=move |_| form.set(Some(PolicyForm::from_policy(&edited)))>"Edit"</button>
+                                        <button class="danger" on:click=move |_| {
+                                            let id = id.clone();
+                                            crate::ux::confirm_then(
+                                                Ask::danger("Delete this policy?", format!("Delete the policy {id}? The rights it grants are withdrawn at once."), "Delete"),
+                                                move || delete(id),
+                                            );
+                                        }>"Delete"</button>
+                                    })}
+                                </td>
+                            </tr>
+                        }
+                    }
+                </For>
+            </tbody>
+        </table>
     }
 }
 
@@ -807,19 +876,11 @@ pub fn PoliciesConfig() -> impl IntoView {
 
 /// The deny lists of D13 (settings keys, see `regencylib::model`).
 const DENY_LISTS: [(&str, &str, &str); 3] = [
-    (
-        "revoked_hosts",
-        "Host ids (whatever their certificate)",
-        "web-02",
-    ),
-    (
-        "revoked_serials",
-        "Certificate serial numbers (hex)",
-        "7f3a…",
-    ),
+    ("revoked_hosts", "Hosts", "web-02"),
+    ("revoked_serials", "Certificate serial numbers", "7f3a…"),
     (
         "revoked_fingerprints",
-        "Certificate SHA-256 fingerprints",
+        "Certificate fingerprints (SHA-256)",
         "AB:CD:…",
     ),
 ];
@@ -892,18 +953,14 @@ pub fn Revocation() -> impl IntoView {
                     return report(message, session, Err(status));
                 }
             }
-            let _ = message.try_set(Some((
-                true,
-                "deny lists accepted: every agent gateway replica applies them in a moment".into(),
-            )));
+            report(message, session, Ok("revocations saved".to_string()));
             set_timeout(load, RELOAD_AFTER);
         });
     };
     view! {
-        <h2>"Certificate revocation " <span class="muted">"(agent-based hosts)"</span></h2>
+        <h2 title="Agent-based hosts refused by the agent gateway">"Revoked hosts and certificates"</h2>
         {message_view(message)}
         <div class="card form">
-            <p class="muted">"The agent gateway refuses every connection matching one of these lists, one entry per line. Deleting a host also drops its pinned self-signed certificate; revoking keeps it out even if it enrolls again."</p>
             {DENY_LISTS.iter().zip(lists).map(|((_, label, placeholder), list)| view! {
                 <label>{*label}
                     <textarea spellcheck="false" rows="4" placeholder=*placeholder
@@ -911,8 +968,7 @@ pub fn Revocation() -> impl IntoView {
                 </label>
             }).collect::<Vec<_>>()}
             <div class="toolbar">
-                <button class="primary" on:click=move |_| save()>"Save deny lists"</button>
-                <button on:click=move |_| load()>"Reload"</button>
+                <button class="primary" on:click=move |_| save()>"Save"</button>
             </div>
         </div>
     }

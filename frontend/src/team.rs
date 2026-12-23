@@ -100,7 +100,7 @@ pub async fn run_now(
         && ux::ticket_required(status)
     {
         ux::toast_error(
-            "This change needs a change reference: set it with “+ Change ref” at the top, then try again",
+            "This change needs a ticket: set it with “+ Ticket” at the top, then try again",
         );
     }
     answer
@@ -319,6 +319,35 @@ fn what(entry: &api::ActivityEntry) -> String {
     }
 }
 
+/// [`what`], what it names being links.
+fn what_linked(entry: &api::ActivityEntry) -> AnyView {
+    let target = entry.target.as_str();
+    let text = what(entry);
+    let linked = || crate::links::target(&entry.action, target);
+    if entry.action == "run" {
+        let on = target
+            .split_once(": ")
+            .map(|(_, rest)| rest)
+            .unwrap_or(target);
+        let (before, after) = match target.split_once(": ") {
+            Some((what, _)) if what.starts_with("runbook ") => ("", crate::links::run(target)),
+            _ => (
+                text.strip_suffix(on).unwrap_or_default(),
+                crate::links::selection(on).into_any(),
+            ),
+        };
+        return view! { {before.to_string()} {after} }.into_any();
+    }
+    let shown = match entry.action.as_str() {
+        "comment.upsert" | "catalog.upsert" | "catalog.delete" => target.replacen(':', " ", 1),
+        _ => target.to_string(),
+    };
+    match text.strip_suffix(shown.as_str()) {
+        Some(before) => view! { {before.to_string()} {linked()} }.into_any(),
+        None => text.into_any(),
+    }
+}
+
 fn progress(entry: &api::ActivityEntry) -> String {
     if entry.jobs.is_empty() {
         return String::new();
@@ -417,38 +446,29 @@ pub fn ActivityPage() -> impl IntoView {
         })
     });
     view! {
-        <h1>"Activity"</h1>
-        <Show when=move || team.allowed.get()
-            fallback=|| view! { <p class="muted">"The policies do not let you read the activity stream."</p> }>
-            <div class="toolbar">
-                <label class="filter">"Who"
-                    <input type="search" placeholder="name" prop:value=move || person.get()
-                        on:input=move |ev| person.set(event_target_value(&ev)) />
-                </label>
+        <ux::PageHead title="Activity, last 24 hours">
+                <input type="search" placeholder="Who" prop:value=move || person.get()
+                    on:input=move |ev| person.set(event_target_value(&ev)) />
                 <label class="check"><input type="checkbox" prop:checked=move || only_running.get()
                     on:change=move |ev| only_running.set(event_target_checked(&ev)) />"In progress only"</label>
-                <span class="spacer"></span>
-                <span class="muted small">"The last 24 hours, live. Sign-ins and administration are in the audit log."</span>
-            </div>
+        </ux::PageHead>
+        <Show when=move || team.allowed.get()
+            fallback=|| view! { <p class="muted">"You may not read the activity"</p> }>
             <table class="table">
                 <thead><tr><th>"When"</th><th>"Who"</th><th>"What"</th><th>"Progress"</th></tr></thead>
                 <tbody>
                     {move || shown.get().into_iter().map(|e| {
-                        let link = e.target.strip_prefix("host:").map(|h| format!("/hosts/{h}"));
-                        let text = what(&e);
+                        let jobs = crate::links::jobs_url(&e.command_id);
                         view! {
                             <tr class:in-progress=e.in_progress>
                                 <td>{ux::when(e.at)}</td>
-                                <td><b>{who(&e.principal)}</b></td>
-                                <td>{match link {
-                                    Some(href) => view! { <a href=href>{text}</a> }.into_any(),
-                                    None => view! { <span>{text}</span> }.into_any(),
-                                }}
+                                <td>{crate::links::who(&e.principal)}</td>
+                                <td>{what_linked(&e)}
                                     {(!e.detail.is_empty()).then(|| view! { <span class="muted small">" — "{e.detail.clone()}</span> })}
                                 </td>
                                 <td>
-                                    {e.in_progress.then(|| view! { <span class="badge running">"in progress"</span>" " })}
-                                    <span class="muted">{progress(&e)}</span>
+                                    {e.in_progress.then(|| view! { <span class="badge running">"In progress"</span>" " })}
+                                    <a href=jobs title="Its jobs">{progress(&e)}</a>
                                 </td>
                             </tr>
                         }
@@ -456,7 +476,7 @@ pub fn ActivityPage() -> impl IntoView {
                 </tbody>
             </table>
             <Show when=move || shown.with(Vec::is_empty)>
-                <p class="muted">"Nothing yet."</p>
+                <p class="muted">"Nothing yet"</p>
             </Show>
         </Show>
     }
@@ -504,6 +524,7 @@ pub fn ApprovalsPage() -> impl IntoView {
             }
         });
     };
+    let freezing = RwSignal::new(false);
     let start_freeze = move |_| {
         let text = reason.get_untracked();
         if text.trim().is_empty() {
@@ -515,10 +536,13 @@ pub fn ApprovalsPage() -> impl IntoView {
         ux::confirm_then(
             ux::Ask::plain(
                 "Start a change freeze?",
-                "Until it ends, every Apply asked from regency waits for someone else's approval. Schedules keep running.",
+                "Every Apply will wait for someone else's approval. Schedules keep running.",
                 "Start the freeze",
             ),
-            move || set_freeze(value, "Change freeze started"),
+            move || {
+                set_freeze(value, "Change freeze started");
+                freezing.set(false);
+            },
         );
     };
     let decide = move |approval: api::Approval, decision: &'static str| {
@@ -529,7 +553,10 @@ pub fn ApprovalsPage() -> impl IntoView {
         };
         let ask = if decision == "approve" {
             ux::Ask::danger(
-                format!("Approve this Apply on {} host(s)?", approval.hosts.len()),
+                format!(
+                    "Approve this Apply on {}?",
+                    ux::count(approval.hosts.len(), "host")
+                ),
                 format!(
                     "{} asked to {}. It runs at once once approved.",
                     who(&approval.requested_by),
@@ -572,29 +599,34 @@ pub fn ApprovalsPage() -> impl IntoView {
         });
     };
     view! {
-        <h1>"Approvals"</h1>
-        <section class="card form">
-            <h2>"Change freeze"</h2>
-            {move || match team.freeze.get() {
-                Some(f) => view! {
-                    <p><span class="badge non_compliant">"active"</span>" "{f.reason.clone()}
-                        <span class="muted">{format!(" — by {}", who(&f.by))}
-                        {(f.until > 0).then(|| format!(", until {}", crate::client::format_ms(f.until * 1000)))}</span></p>
-                    <p class="muted small">"Applies asked from regency wait for someone else's approval; schedules keep running."</p>
-                    <div class="toolbar"><button on:click=move |_| set_freeze("null".to_string(), "Change freeze lifted")>"Lift the freeze"</button></div>
-                }.into_any(),
-                None => view! {
-                    <p class="muted small">"No freeze: Applies run as soon as they are asked. During a freeze, an Apply needs someone else's approval (four eyes)."</p>
-                    <label>"Reason"<input type="text" placeholder="e.g. end-of-year release" prop:value=move || reason.get()
-                        on:input=move |ev| reason.set(event_target_value(&ev)) /></label>
-                    <label>"Until (optional)"<input type="datetime-local" prop:value=move || until.get()
-                        on:input=move |ev| until.set(event_target_value(&ev)) /></label>
-                    <div class="toolbar"><button class="primary" on:click=start_freeze>"Start a freeze"</button></div>
-                }.into_any(),
-            }}
-        </section>
-        <section class="card">
-            <h2>"Requests"</h2>
+        <ux::PageHead title="Approvals">
+            <Show when=move || team.freeze.with(Option::is_none)>
+                <button on:click=move |_| freezing.set(true)>"Start a change freeze"</button>
+            </Show>
+        </ux::PageHead>
+        {move || team.freeze.get().map(|f| view! {
+            <div class="pause-banner"><Icon name="lock" />
+                <span>{format!("Change freeze: {}", f.reason)}
+                    <span class="muted">{format!(" — by {}", who(&f.by))}
+                    {(f.until > 0).then(|| format!(", until {}", crate::client::format_ms(f.until * 1000)))}</span></span>
+                <span class="spacer"></span>
+                <button on:click=move |_| set_freeze("null".to_string(), "Change freeze lifted")>"Lift"</button>
+            </div>
+        })}
+        <Show when=move || freezing.get()>
+            <ux::Modal title="Change freeze" on_close=move |()| freezing.set(false)>
+            <div class="form">
+                <label>"Reason"<input type="text" placeholder="end-of-year release" prop:value=move || reason.get()
+                    on:input=move |ev| reason.set(event_target_value(&ev)) /></label>
+                <label>"Until (optional)"<input type="datetime-local" prop:value=move || until.get()
+                    on:input=move |ev| until.set(event_target_value(&ev)) /></label>
+                <div class="toolbar">
+                    <button class="primary" on:click=start_freeze>"Start"</button>
+                    <button on:click=move |_| freezing.set(false)>"Cancel"</button>
+                </div>
+            </div>
+            </ux::Modal>
+        </Show>
             <table class="table">
                 <thead><tr><th>"Asked"</th><th>"By"</th><th>"What"</th><th>"Hosts"</th><th>"Status"</th><th></th></tr></thead>
                 <tbody>
@@ -606,22 +638,22 @@ pub fn ApprovalsPage() -> impl IntoView {
                         view! {
                             <tr>
                                 <td>{ux::when(a.requested_at)}</td>
-                                <td><b>{who(&a.requested_by)}</b></td>
-                                <td>{a.summary.clone()}
+                                <td>{crate::links::who(&a.requested_by)}</td>
+                                <td>{crate::links::run(&a.summary)}
                                     {(!a.reason.is_empty()).then(|| view! { <div class="muted small">{format!("Why: {}", a.reason)}</div> })}
                                     {(!a.note.is_empty()).then(|| view! { <div class="muted small">{format!("Note: {}", a.note)}</div> })}
                                 </td>
-                                <td title=host_list>{hosts}</td>
-                                <td><span class=format!("badge {}", status_class(&a.status))>{a.status.clone()}</span>
-                                    {(!a.decided_by.is_empty()).then(|| view! { <span class="muted small">{format!(" by {}", who(&a.decided_by))}</span> })}
+                                <td title=host_list><a href=crate::links::hosts_url(&crate::links::selector_of_hosts(&a.hosts))>{hosts}</a></td>
+                                <td><span class=format!("badge {}", status_class(&a.status))>{capitalized(&a.status)}</span>
+                                    {(!a.decided_by.is_empty()).then(|| view! { <span class="muted small">" by " {crate::links::who(&a.decided_by)}</span> })}
                                 </td>
                                 <td class="actions">
                                     {(open && a.can_decide).then(|| view! {
-                                        <button class="small danger" on:click=move |_| decide(approve.clone(), "approve")>"Approve"</button>
-                                        <button class="small" on:click=move |_| decide(reject.clone(), "reject")>"Reject"</button>
+                                        <button class="primary apply" on:click=move |_| decide(approve.clone(), "approve")>"Approve"</button>
+                                        <button on:click=move |_| decide(reject.clone(), "reject")>"Reject"</button>
                                     })}
                                     {(open && a.mine).then(|| view! {
-                                        <button class="small" on:click=move |_| decide(withdraw.clone(), "withdraw")>"Withdraw"</button>
+                                        <button on:click=move |_| decide(withdraw.clone(), "withdraw")>"Withdraw"</button>
                                     })}
                                 </td>
                             </tr>
@@ -630,10 +662,17 @@ pub fn ApprovalsPage() -> impl IntoView {
                 </tbody>
             </table>
             <Show when=move || team.approvals.with(Vec::is_empty)>
-                <p class="muted">"No request in the last 7 days."</p>
+                <p class="muted">"No request in the last 7 days"</p>
             </Show>
-        </section>
     }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn status_class(status: &str) -> &'static str {
@@ -673,7 +712,7 @@ pub fn Comments(
                 .await
             {
                 Ok(response) => {
-                    let _ = comments.try_set(response.into_inner().comments);
+                    ux::set_if_changed(comments, response.into_inner().comments);
                 }
                 Err(status) => session.check(&status),
             }
@@ -726,7 +765,7 @@ pub fn Comments(
     };
     let delete = move |comment_id: String| {
         ux::confirm_then(
-            ux::Ask::danger("Delete this comment?", "Everyone sees it go.", "Delete"),
+            ux::Ask::danger("Delete this comment?", "", "Delete"),
             move || {
                 let request = api::DeleteCommentRequest {
                     command_id: command_id("comment-delete"),
@@ -754,7 +793,7 @@ pub fn Comments(
                 view! {
                     <div class="comment">
                         <div class="comment-head">
-                            <b>{who(&c.author)}</b>" "<span class="muted small">{ux::when(c.at)}
+                            <b>{crate::links::who(&c.author)}</b>" "<span class="muted small">{ux::when(c.at)}
                                 {(c.edited_at > 0).then_some(" (edited)")}</span>
                             <span class="spacer"></span>
                             {c.mine.then(|| view! {
@@ -771,12 +810,9 @@ pub fn Comments(
                     </div>
                 }
             }).collect_view()}
-            <Show when=move || comments.with(Vec::is_empty)>
-                <p class="muted small">"No comment yet. Leave a note for your team (e.g. \"draining until Friday\")."</p>
-            </Show>
-            <textarea rows="2" placeholder="Add a comment for the team…" prop:value=move || text.get()
+            <textarea rows="1" placeholder="Comment for the team" prop:value=move || text.get()
                 on:input=move |ev| text.set(event_target_value(&ev))></textarea>
-            <div class="toolbar">
+            <div class="toolbar" class:hidden=move || text.with(|t| t.trim().is_empty()) && editing.with(Option::is_none)>
                 <button class="small primary" on:click=post>{move || if editing.get().is_some() { "Save" } else { "Comment" }}</button>
                 <Show when=move || editing.get().is_some()>
                     <button class="small" on:click=move |_| { editing.set(None); text.set(String::new()); }>"Cancel"</button>
@@ -822,7 +858,7 @@ pub fn HostNotes(host_id: String) -> impl IntoView {
                             <p>{crate::map::truncate(&c.text, 280)}</p>
                         </div>
                     }).collect_view()}
-                    {(total > 3).then(|| view! { <p class="muted small">"Older ones on the host page."</p> })}
+                    {(total > 3).then(|| view! { <p class="muted small">"…"</p> })}
                 </div>
             }
         })
@@ -833,16 +869,9 @@ pub fn HostNotes(host_id: String) -> impl IntoView {
 #[component]
 pub fn JobCommentsDialog(job_id: String, host_id: String, on_close: Callback<()>) -> impl IntoView {
     view! {
-        <div class="overlay" on:click=move |_| on_close.run(())>
-            <div class="dialog" on:click=|ev| ev.stop_propagation()>
-                <div class="dialog-head">
-                    <h2>{format!("Comments on the job of {host_id}")}</h2>
-                    <button class="icon-button" aria-label="Close" on:click=move |_| on_close.run(())><Icon name="close" /></button>
-                </div>
-                <p class="muted small"><code>{job_id.clone()}</code></p>
-                <Comments target=format!("job:{job_id}") host_id=host_id.clone() />
-            </div>
-        </div>
+        <ux::Modal title=format!("Comments on the job of {host_id}") on_close=on_close>
+            <Comments target=format!("job:{job_id}") host_id=host_id.clone() />
+        </ux::Modal>
     }
 }
 
@@ -910,6 +939,7 @@ pub fn SavedViews(
     let opened_bare = location.search.get_untracked().is_empty();
     let defaulted = StoredValue::new(false);
     let navigate = leptos_router::hooks::use_navigate();
+    let here = location.clone();
     Effect::new(move |_| {
         if defaulted.get_value() || !crate::prefs::loaded() {
             return;
@@ -928,7 +958,7 @@ pub fn SavedViews(
         }
         if let Some(view) = list.iter().find(|v| v.view_id == default_id) {
             navigate(
-                &crate::prefs::view_href(view),
+                &crate::links::keeping_item(&crate::prefs::view_href(view), &here),
                 leptos_router::NavigateOptions {
                     replace: true,
                     ..Default::default()
@@ -996,7 +1026,7 @@ pub fn SavedViews(
     };
     view! {
         <span class="saved-views">
-            <button class="small" on:click=move |_| open.update(|o| *o = !*o) title="Named filters, yours or your team's">
+            <button class="small" on:click=move |_| open.update(|o| *o = !*o) title="Saved filters">
                 <Icon name="bookmark" />" Views"
             </button>
             <Show when=move || open.get()>
@@ -1004,7 +1034,7 @@ pub fn SavedViews(
                     {move || {
                         let list = views.get();
                         if list.is_empty() {
-                            view! { <p class="muted small">"No saved view yet."</p> }.into_any()
+                            view! { <p class="muted small">"No saved view"</p> }.into_any()
                         } else {
                             list.into_iter().map(|v| {
                                 let href = if v.query.is_empty() { path.to_string() } else { format!("{path}?{}", v.query) };
@@ -1026,7 +1056,7 @@ pub fn SavedViews(
                                         {(!v.mine).then(|| view! { <span class="muted small">{format!(" by {}", who(&v.owner))}</span> })}
                                         <span class="spacer"></span>
                                         <button class="link small" class:active=is_default.clone()
-                                            title="Open this page on this view when it has no filters (kept in your profile)"
+                                            title="Open this page on this view"
                                             on:click=move |_| {
                                                 let id = default_id.clone();
                                                 crate::prefs::change(session, move |p| {
@@ -1059,7 +1089,7 @@ pub fn SavedViews(
                             <option value="everyone" selected=move || scope.get() == "everyone">"Everyone"</option>
                         </select>
                     </label>
-                    <label>"…or a team (group name)"
+                    <label>"or a group"
                         <input type="text" placeholder="e.g. ops" on:change=move |ev| {
                             let group = event_target_value(&ev);
                             scope.set(if group.trim().is_empty() { "private".to_string() } else { format!("group:{}", group.trim()) });
@@ -1098,6 +1128,13 @@ const EVENTS: [(&str, &str); 15] = [
     ),
 ];
 
+fn event_label(event: &str) -> &str {
+    EVENTS
+        .iter()
+        .find(|(key, _)| *key == event)
+        .map_or(event, |(_, label)| label)
+}
+
 fn split_list(text: &str) -> Vec<String> {
     text.split([',', ' ', '\n'])
         .map(str::trim)
@@ -1121,7 +1158,7 @@ pub fn Notifications() -> impl IntoView {
             {
                 Ok(response) => {
                     let _ = error.try_set(None);
-                    let _ = data.try_set(Some(response.into_inner()));
+                    ux::set_if_changed(data, Some(response.into_inner()));
                 }
                 Err(status) => {
                     session.check(&status);
@@ -1130,7 +1167,7 @@ pub fn Notifications() -> impl IntoView {
             }
         });
     };
-    load();
+    ux::keep_fresh(load);
     let new_rule = move |_| {
         editing.set(Some(api::Subscription {
             subscription_id: command_id("s").trim_start_matches("ui-").to_string(),
@@ -1141,11 +1178,7 @@ pub fn Notifications() -> impl IntoView {
     };
     let delete = move |s: api::Subscription| {
         ux::confirm_then(
-            ux::Ask::danger(
-                format!("Delete \"{}\"?", s.name),
-                "Nobody will be notified by this rule any more.",
-                "Delete",
-            ),
+            ux::Ask::danger(format!("Delete \"{}\"?", s.name), "", "Delete"),
             move || {
                 let request = api::DeleteSubscriptionRequest {
                     command_id: command_id("subscription-delete"),
@@ -1180,36 +1213,40 @@ pub fn Notifications() -> impl IntoView {
             }
         });
     };
+    crate::links::open_from_url(
+        "notification rule",
+        "",
+        move |name| {
+            let found = data.with(|d| {
+                d.as_ref()
+                    .and_then(|d| d.subscriptions.iter().find(|s| s.name == name).cloned())
+            });
+            let ok = found.is_some();
+            if ok {
+                editing.set(found);
+            }
+            ok
+        },
+        move || editing.with(Option::is_some),
+        move || editing.set(None),
+    );
     view! {
-        <h1>"Notifications"</h1>
-        <p class="muted">"Fleet-wide rules: which events are sent to which e-mail addresses and channels. E-mail and channels are set up in the notifier's configuration ("<a href="/config/services">"Services"</a>")."</p>
+        <ux::PageHead title="Notifications">
+            <button class="primary" on:click=new_rule>"New rule"</button>
+        </ux::PageHead>
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         {move || data.get().map(|d| {
             let warning = if !d.notifier_running {
-                Some("No notifier is running: rules are kept, nothing is sent until one runs.")
+                Some("No notifier is running: nothing is sent.")
             } else if d.channels.is_empty() && !d.email_available {
-                Some("The notifier has neither e-mail nor channels configured yet.")
+                Some("The notifier has no e-mail or channel configured.")
             } else {
                 None
             };
-            let delivers = {
-                let mut parts: Vec<String> = Vec::new();
-                if d.email_available {
-                    parts.push("e-mail".to_string());
-                }
-                parts.extend(d.channels.iter().cloned());
-                parts.join(", ")
-            };
             view! {
                 {warning.map(|w| view! { <p class="warn">{w}</p> })}
-                <section class="card">
-                    <div class="card-head">
-                        <h2>"Rules"</h2>
-                        {(!delivers.is_empty()).then(|| view! { <span class="muted small">"Delivers to: "{delivers.clone()}</span> })}
-                        <button class="primary" on:click=new_rule>"New rule"</button>
-                    </div>
                     {if d.subscriptions.is_empty() {
-                        view! { <p class="muted">"No rule yet: nobody is notified."</p> }.into_any()
+                        view! { <p class="muted">"No rule yet: nobody is notified"</p> }.into_any()
                     } else {
                         view! {
                             <table class="table">
@@ -1217,29 +1254,33 @@ pub fn Notifications() -> impl IntoView {
                                 <tbody>
                                     {d.subscriptions.clone().into_iter().map(|s| {
                                         let (edit, remove, tried) = (s.clone(), s.clone(), s.clone());
+                                        let events: Vec<&str> = s.events.iter().map(|e| event_label(e)).collect();
                                         let to: Vec<String> = s.email.iter().chain(s.channels.iter()).cloned().collect();
-                                        let mut hosts: Vec<String> = Vec::new();
+                                        let mut hosts: Vec<AnyView> = Vec::new();
                                         if !s.selector.is_empty() {
-                                            hosts.push(s.selector.clone());
+                                            hosts.push(crate::links::selector(&s.selector));
                                         }
                                         if !s.assignments.is_empty() {
-                                            hosts.push(format!("assignments {}", s.assignments.join(", ")));
+                                            hosts.push(view! { "assignments " {crate::links::joined(&s.assignments, ", ", crate::links::assignment)} }.into_any());
                                         }
                                         if !s.attributes.is_empty() {
-                                            hosts.push(format!("remediated {}", s.attributes.join(", ")));
+                                            hosts.push(format!("remediated {}", s.attributes.join(", ")).into_any());
                                         }
-                                        let hosts = if hosts.is_empty() { "every host".to_string() } else { hosts.join(" · ") };
+                                        if hosts.is_empty() {
+                                            hosts.push("every host".into_any());
+                                        }
+                                        let hosts = hosts.into_iter().map(|part| view! { <div>{part}</div> }).collect_view();
                                         view! {
                                             <tr class:muted=!s.enabled>
-                                                <td><b>{s.name.clone()}</b>{(!s.enabled).then_some(" (paused)")}</td>
-                                                <td class="small">{s.events.join(", ").replace('_', " ")}</td>
+                                                <td><a href=crate::links::notification_url(&s.name)>{s.name.clone()}</a>{(!s.enabled).then(|| view! { " " <span class="badge unknown">"Disabled"</span> })}</td>
+                                                <td class="small">{events.join(", ")}</td>
                                                 <td class="small code">{hosts}</td>
                                                 <td class="small">{to.join(", ")}</td>
-                                                <td class="small muted">{ux::when(s.updated_at)}" · "{who(&s.updated_by)}</td>
+                                                <td class="small muted">{ux::when(s.updated_at)}" · "{crate::links::who(&s.updated_by)}</td>
                                                 <td class="actions">
-                                                    <button class="small" on:click=move |_| editing.set(Some(edit.clone()))>"Edit"</button>
-                                                    <button class="small" title="Send a test message to this rule's recipients now" on:click=move |_| test(tried.clone())>"Test"</button>
-                                                    <button class="small" on:click=move |_| delete(remove.clone())>"Delete"</button>
+                                                    <button on:click=move |_| editing.set(Some(edit.clone()))>"Edit"</button>
+                                                    <button title="Sends a test message now" on:click=move |_| test(tried.clone())>"Test"</button>
+                                                    <button class="danger" on:click=move |_| delete(remove.clone())>"Delete"</button>
                                                 </td>
                                             </tr>
                                         }
@@ -1248,7 +1289,6 @@ pub fn Notifications() -> impl IntoView {
                             </table>
                         }.into_any()
                     }}
-                </section>
             }
         })}
         {move || editing.get().map(|s| {
@@ -1278,6 +1318,11 @@ fn SubscriptionForm(
     let channels = RwSignal::new(subscription.channels.clone());
     let enabled = RwSignal::new(subscription.enabled);
     let id = subscription.subscription_id.clone();
+    let title = if id.is_empty() || subscription.name.is_empty() {
+        "New rule".to_string()
+    } else {
+        format!("Rule {}", subscription.name)
+    };
     let save = move |_| {
         let request = api::UpsertSubscriptionRequest {
             command_id: command_id("subscription"),
@@ -1319,9 +1364,8 @@ fn SubscriptionForm(
         })
     };
     view! {
-        <div class="overlay" on:click=move |_| on_done.run(false)>
-            <form class="dialog form subscription" on:click=|ev| { ev.stop_propagation(); } on:submit=|ev| ev.prevent_default()>
-                <div class="dialog-head"><h2>"Notification rule"</h2></div>
+        <ux::Modal size="large" title=title on_close=move |()| on_done.run(false)>
+            <form class="form subscription" on:submit=|ev| ev.prevent_default()>
                 <div class="grid">
                 <label>"Name"<input type="text" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></label>
                 <label class="check enabled"><input type="checkbox" prop:checked=move || enabled.get()
@@ -1335,24 +1379,24 @@ fn SubscriptionForm(
                             on:change=move |ev| toggle(events, key.clone(), event_target_checked(&ev)) />{*label}</label> }
                     }).collect_view()}
                 </fieldset>
-                <label>"Only hosts matching (label selector, empty = every host)"
-                    <input type="text" placeholder="{env=\"prod\"}" prop:value=move || selector.get()
+                <label>"Hosts"
+                    <input type="text" placeholder="every host, or {env=\"prod\"}" prop:value=move || selector.get()
                         on:input=move |ev| selector.set(event_target_value(&ev)) /></label>
-                <label>"Only hosts of these assignments (source/name, comma separated)"
-                    <input type="text" placeholder="git/web" prop:value=move || assignments.get()
+                <label>"Assignments"
+                    <input type="text" placeholder="every assignment, or git/web" prop:value=move || assignments.get()
                         on:input=move |ev| assignments.set(event_target_value(&ev)) /></label>
                 <Show when=move || events.with(|e| e.iter().any(|e| e == "host_remediated"))>
-                    <label title="Host remediated: only when one of these attributes (by Name) was remediated">"Only remediations of these attributes (comma separated, empty = any)"
-                        <input type="text" placeholder="app-pool, nginx-config" prop:value=move || attributes.get()
+                    <label>"Remediated attributes"
+                        <input type="text" placeholder="any, or app-pool, nginx-config" prop:value=move || attributes.get()
                             on:input=move |ev| attributes.set(event_target_value(&ev)) /></label>
                 </Show>
-                <label>"E-mail to (comma separated)"
+                <label>"E-mail to"
                     <input type="text" placeholder="me@example.com" disabled=!options.email_available
                         title=if options.email_available { "" } else { "E-mail is not configured on the notifier" }
                         prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
                 <fieldset class="channels"><legend>"Channels"</legend>
                     {if options.channels.is_empty() {
-                        view! { <p class="muted small">"No channel configured on the notifier."</p> }.into_any()
+                        view! { <p class="muted small">"None configured"</p> }.into_any()
                     } else {
                         options.channels.iter().map(|c| {
                             let (c1, c2) = (c.clone(), c.clone());
@@ -1368,7 +1412,7 @@ fn SubscriptionForm(
                     <button type="button" on:click=move |_| on_done.run(false)>"Cancel"</button>
                 </div>
             </form>
-        </div>
+        </ux::Modal>
     }
 }
 

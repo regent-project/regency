@@ -16,6 +16,8 @@ use leptos::prelude::*;
 use crate::client::format_ms;
 
 const TOAST_MS: u64 = 4_000;
+/// How often a list shown is read again ([`keep_fresh`]).
+const LIST_REFRESH_MS: u64 = 15_000;
 /// Relative times are refreshed this often.
 const TICK_MS: u64 = 30_000;
 pub const BOOK_URL: &str = "https://regent-project.github.io/regency/";
@@ -63,6 +65,233 @@ thread_local! {
     static ON_YES: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static NOW: Cell<Option<RwSignal<f64>>> = const { Cell::new(None) };
     static SHORTCUTS_OPEN: Cell<Option<RwSignal<bool>>> = const { Cell::new(None) };
+    /// Dialogs shown, the topmost last: Escape closes that one.
+    static LAYERS: RefCell<Vec<(u32, Callback<()>)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_LAYER: Cell<u32> = const { Cell::new(0) };
+    static LAYER_COUNT: Cell<Option<RwSignal<usize>>> = const { Cell::new(None) };
+}
+
+/// Makes the calling component a dialog: Escape runs `on_close` while it is
+/// the topmost one.
+pub fn dialog_layer(on_close: Callback<()>) {
+    let id = NEXT_LAYER.get();
+    NEXT_LAYER.set(id.wrapping_add(1));
+    LAYERS.with(|l| l.borrow_mut().push((id, on_close)));
+    count_layers();
+    on_cleanup(move || {
+        LAYERS.with(|l| l.borrow_mut().retain(|(other, _)| *other != id));
+        count_layers();
+    });
+}
+
+fn count_layers() {
+    if let Some(count) = LAYER_COUNT.get() {
+        let _ = count.try_set(LAYERS.with(|l| l.borrow().len()));
+    }
+}
+
+/// Whether a dialog covers the page (tracked).
+pub fn dialog_open() -> bool {
+    LAYER_COUNT.get().is_some_and(|count| count.get() > 0)
+}
+
+/// Runs `load` now, then regularly while the calling component is mounted and
+/// the browser tab visible.
+pub fn keep_fresh(load: impl Fn() + 'static) {
+    let load = std::rc::Rc::new(load);
+    load();
+    crate::links::after_item({
+        let load = load.clone();
+        move || load()
+    });
+    let refresh = move || {
+        let hidden = web_sys::window()
+            .and_then(|w| w.document())
+            .is_some_and(|d| d.hidden());
+        if !hidden {
+            load();
+        }
+    };
+    if let Ok(handle) = set_interval_with_handle(refresh, Duration::from_millis(LIST_REFRESH_MS)) {
+        on_cleanup(move || handle.clear());
+    }
+}
+
+/// Sets `signal` unless it already holds `value`: a list read again redraws
+/// (and closes what is unfolded in it) only when it changed.
+pub fn set_if_changed<T: PartialEq + Send + Sync + 'static>(signal: RwSignal<T>, value: T) {
+    if signal.try_with_untracked(|old| *old != value) == Some(true) {
+        let _ = signal.try_set(value);
+    }
+}
+
+/// `1 host`, `3 hosts`.
+pub fn count(n: usize, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {what}{s}")
+}
+
+/// A page's title, with its actions on the right.
+#[component]
+pub fn PageHead(
+    #[prop(into)] title: Signal<String>,
+    #[prop(optional)] children: Option<Children>,
+) -> impl IntoView {
+    view! {
+        <div class="page-head">
+            <h1>{move || title.get()}</h1>
+            {children.map(|children| view! { <div class="page-actions">{children()}</div> })}
+        </div>
+    }
+}
+
+const FIRST_FIELD: &str = ".modal-body input:not([disabled]):not([readonly]):not([type=checkbox]):not([type=radio]):not([type=file])";
+
+fn has_draft(dialog: &web_sys::Element) -> bool {
+    let Ok(fields) = dialog.query_selector_all("textarea:not([readonly])") else {
+        return false;
+    };
+    (0..fields.length())
+        .filter_map(|i| fields.get(i))
+        .filter_map(|field| {
+            js_sys::Reflect::get(&field, &"value".into())
+                .ok()?
+                .as_string()
+        })
+        .any(|text| !text.trim().is_empty())
+}
+
+/// An item of a list, viewed or edited above the page. Escape, × and a click
+/// beside it close it, after a confirmation once something was typed in it.
+/// `message` is shown here, as the page's own is hidden behind.
+#[component]
+pub fn Modal(
+    #[prop(into)] title: Signal<String>,
+    #[prop(into)] on_close: Callback<()>,
+    /// `""`, `"large"` or `"full"`.
+    #[prop(optional)]
+    size: &'static str,
+    #[prop(optional)] message: Option<RwSignal<Option<(bool, String)>>>,
+    /// A view rather than a form: only a text left in it is worth asking.
+    #[prop(optional)]
+    drafts_only: bool,
+    children: Children,
+) -> impl IntoView {
+    let typed = StoredValue::new(false);
+    let pressed_beside = StoredValue::new(false);
+    let overlay = NodeRef::<leptos::html::Div>::new();
+    let dialog = NodeRef::<leptos::html::Div>::new();
+    if let Some(message) = message {
+        message.set(None);
+    }
+    let unsaved = move || {
+        if drafts_only {
+            dialog.get_untracked().is_some_and(|d| has_draft(&d))
+        } else {
+            typed.get_value()
+        }
+    };
+    let close = Callback::new(move |()| {
+        if unsaved() {
+            confirm_then(
+                Ask::plain(
+                    "Discard your changes?",
+                    "What you entered here is not saved.",
+                    "Discard",
+                ),
+                move || on_close.run(()),
+            );
+        } else {
+            on_close.run(());
+        }
+    });
+    dialog_layer(close);
+    let navigate = leptos_router::hooks::use_navigate();
+    let location = leptos_router::hooks::use_location();
+
+    let opener = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+    let opener = StoredValue::new_local(opener);
+    on_cleanup(move || {
+        if let Some(Some(opener)) = opener.try_get_value() {
+            let _ = opener.focus();
+        }
+    });
+    let focus_dialog = move || {
+        if let Some(dialog) = dialog.get_untracked() {
+            let _ = dialog.focus();
+        }
+    };
+    Effect::new(move |_| {
+        let Some(dialog) = dialog.get() else { return };
+        let field = dialog
+            .query_selector(FIRST_FIELD)
+            .ok()
+            .flatten()
+            .filter(|f| !matches!(f.closest(".selector-input"), Ok(Some(_))))
+            .and_then(|f| f.dyn_into::<web_sys::HtmlElement>().ok());
+        let _ = match field {
+            Some(field) => field.focus(),
+            None => dialog.focus(),
+        };
+    });
+    let beside = move |target: Option<web_sys::EventTarget>| {
+        let overlay = overlay
+            .get_untracked()
+            .map(|o| o.unchecked_into::<web_sys::EventTarget>());
+        target.is_some() && target == overlay
+    };
+    view! {
+        // a text selection released beside the dialog is not a click there
+        <div class="overlay modal-overlay" node_ref=overlay
+            on:pointerdown=move |ev| pressed_beside.set_value(beside(ev.target()))
+            on:click=move |ev| {
+                if pressed_beside.get_value() && beside(ev.target()) {
+                    close.run(());
+                }
+            }>
+            // Tab stays in the dialog
+            <span tabindex="0" on:focus=move |_| focus_dialog()></span>
+            <div class=format!("dialog modal {size}") role="dialog" aria-modal="true" tabindex="-1"
+                aria-label=move || title.get() node_ref=dialog
+                on:click=move |ev| {
+                    let chip = ev.target()
+                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                        .is_some_and(|e| matches!(e.closest(".chip-x"), Ok(Some(_))));
+                    if chip {
+                        typed.set_value(true);
+                    }
+                    // following a link loses what was typed here
+                    if !ev.default_prevented() && unsaved() && let Some(href) = crate::links::followed(&ev) {
+                        let to = crate::links::destination(&ev, &href, &location);
+                        if !to.leaves {
+                            return;
+                        }
+                        ev.prevent_default();
+                        let navigate = navigate.clone();
+                        confirm_then(
+                            Ask::plain("Discard your changes?", "What you entered here is not saved.", "Discard"),
+                            move || navigate(&to.url, Default::default()),
+                        );
+                    }
+                }
+                on:input=move |_| typed.set_value(true)
+                on:change=move |_| typed.set_value(true)>
+                <div class="dialog-head">
+                    <h2>{move || title.get()}</h2>
+                    <button type="button" class="icon-button" aria-label="Close" title="Close (Esc)"
+                        on:click=move |_| close.run(())><crate::icons::Icon name="close" /></button>
+                </div>
+                <div class="modal-body">{children()}</div>
+                {move || message.and_then(|m| m.get()).map(|(ok, text)| view! {
+                    <p class=if ok { "modal-message notice" } else { "modal-message error" } role="alert">{text}</p>
+                })}
+            </div>
+            <span tabindex="0" on:focus=move |_| focus_dialog()></span>
+        </div>
+    }
 }
 
 /// Opens the keyboard shortcuts list (same as the `?` key).
@@ -358,6 +587,7 @@ pub fn init() {
     TOASTS.set(Some(RwSignal::new(Vec::new())));
     ASKING.set(Some(RwSignal::new(None)));
     NOW.set(Some(RwSignal::new(js_sys::Date::now())));
+    LAYER_COUNT.set(Some(RwSignal::new(0)));
 }
 
 /// Toasts, the confirmation dialog, the shortcuts list and the global key
@@ -395,6 +625,15 @@ pub fn UxHost() -> impl IntoView {
         }
         if ev.key() == "Escape" && shortcuts.get_untracked() {
             shortcuts.set(false);
+            return;
+        }
+        let topmost = LAYERS.with(|l| l.borrow().last().map(|(_, close)| *close));
+        if let Some(close) = topmost {
+            // already handled inside: suggestions closed, editor's search panel…
+            if ev.key() == "Escape" && !ev.default_prevented() {
+                ev.prevent_default();
+                close.run(());
+            }
             return;
         }
         if ev.ctrl_key() || ev.meta_key() || ev.alt_key() || typing(&ev) {
@@ -444,11 +683,11 @@ pub fn UxHost() -> impl IntoView {
                     on:click=|ev| ev.stop_propagation()>
                     <h2>{ask.title.clone()}</h2>
                     <p>{ask.text.clone()}</p>
-                    // D44: changes carry a change reference (asked by the settings or not)
+                    // D44: changes carry a ticket (required by the settings or not)
                     {ask.danger.then(|| view! {
                         <label class="ticket-field" title="Kept in the audit log with this change, and with the next ones from this tab">
-                            "Change reference "
-                            <input placeholder="e.g. CHG-1234 (optional unless required)"
+                            "Ticket "
+                            <input placeholder="CHG-1234"
                                 prop:value=move || crate::client::ticket().get()
                                 on:change=move |ev| crate::client::set_ticket(&event_target_value(&ev)) />
                         </label>
@@ -481,7 +720,7 @@ pub fn UxHost() -> impl IntoView {
     .into_any()
 }
 
-/// D44: the tab's change reference in the masthead: set, changed or
+/// D44: the tab's ticket in the masthead: set, changed or
 /// cleared here; sent with every request.
 #[component]
 pub fn TicketChip() -> impl IntoView {
@@ -490,7 +729,7 @@ pub fn TicketChip() -> impl IntoView {
     view! {
         {move || if editing.get() {
             view! {
-                <input class="ticket-input" autofocus=true placeholder="Change reference"
+                <input class="ticket-input" autofocus=true placeholder="CHG-1234"
                     prop:value=move || ticket.get_untracked()
                     on:change=move |ev| {
                         crate::client::set_ticket(&event_target_value(&ev));
@@ -500,21 +739,21 @@ pub fn TicketChip() -> impl IntoView {
             }.into_any()
         } else if ticket.with(String::is_empty) {
             view! {
-                <button class="small ticket-chip" title="Give a change reference (e.g. a change number): it goes with the changes you make from this tab, into the audit log"
-                    on:click=move |_| editing.set(true)>"+ Change ref"</button>
+                <button class="small ticket-chip" title="Recorded in the audit log with every change made from this tab"
+                    on:click=move |_| editing.set(true)>"+ Ticket"</button>
             }.into_any()
         } else {
             view! {
-                <span class="chip active ticket-chip" title="Change reference sent with your changes from this tab (audit log)">
+                <span class="chip active ticket-chip" title="Recorded in the audit log with every change made from this tab">
                     <button class="chip-text" on:click=move |_| editing.set(true)>{move || ticket.get()}</button>
-                    <button class="chip-x" aria-label="Clear the change reference" on:click=move |_| crate::client::set_ticket("")>"×"</button>
+                    <button class="chip-x" aria-label="Clear the ticket" on:click=move |_| crate::client::set_ticket("")>"×"</button>
                 </span>
             }.into_any()
         }}
     }
 }
 
-/// D44: api refused a command without a change reference.
+/// D44: api refused a command without a ticket.
 pub fn ticket_required(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status.message().starts_with("ticket required")
@@ -524,6 +763,7 @@ pub fn ticket_required(status: &tonic::Status) -> bool {
 /// the api serving it.
 #[component]
 pub fn AboutDialog(on_close: Callback<()>) -> impl IntoView {
+    dialog_layer(on_close);
     let session = expect_context::<crate::Session>();
     let api_versions = RwSignal::new(None::<Result<Vec<String>, String>>);
     crate::pages::spawn_scoped(async move {
@@ -615,10 +855,18 @@ pub fn diff_lines<'a>(before: &'a str, after: &'a str) -> Vec<Line<'a>> {
 
 /// What an edit changes, as a unified diff (A5).
 pub fn diff_view(before: &str, after: &str) -> impl IntoView + use<> {
-    labelled_diff(before, after, "Changes since opened", true)
+    labelled_diff(before, after, "Changes since opened", true, "yaml")
 }
 
-pub fn labelled_diff(before: &str, after: &str, label: &str, open: bool) -> impl IntoView + use<> {
+pub fn labelled_diff(
+    before: &str,
+    after: &str,
+    label: &str,
+    open: bool,
+    language: &'static str,
+) -> impl IntoView + use<> {
+    let body = NodeRef::<leptos::html::Pre>::new();
+    crate::code::colour_diff(body, language);
     let lines = diff_lines(before, after);
     let (added, removed) = lines.iter().fold((0, 0), |(a, r), l| match l {
         Line::Added(_) => (a + 1, r),
@@ -633,13 +881,13 @@ pub fn labelled_diff(before: &str, after: &str, label: &str, open: bool) -> impl
                 Line::Removed(t) => ("removed", "-", t),
                 Line::Added(t) => ("added", "+", t),
             };
-            view! { <div class=format!("diff-line {class}")><span class="diff-mark">{mark}</span>{text.to_string()}</div> }
+            view! { <div class=format!("diff-line {class}")><span class="diff-mark">{mark}</span><span class="diff-text">{text.to_string()}</span></div> }
         })
         .collect();
     view! {
         <details class="diff" open=open>
             <summary>{format!("{label}: +{added} −{removed}")}</summary>
-            <pre class="diff-body">{rows}</pre>
+            <pre class="diff-body code-view" node_ref=body>{rows}</pre>
         </details>
     }
 }

@@ -240,7 +240,7 @@ pub type ScheduleAssignments = HashMap<String, String>;
 /// (D30), or, for a schedule's job (`rec:{schedule}:…`, `chg:{schedule}:…`),
 /// its schedule's. `None` for ad hoc runs (`run:{command}:{host}`) and jobs
 /// of an unknown schedule.
-fn job_assignment<'a>(
+pub(crate) fn job_assignment<'a>(
     job: &'a api::JobSummary,
     schedules: &'a ScheduleAssignments,
 ) -> Option<&'a str> {
@@ -2244,7 +2244,7 @@ pub fn Map() -> impl IntoView {
             }
             return;
         }
-        if ev.key() == "Escape" {
+        if ev.key() == "Escape" && !ev.default_prevented() {
             connecting.set(None);
             if picks.with_untracked(|p| !p.is_empty()) {
                 picks.set(Picks::new());
@@ -3158,7 +3158,7 @@ pub fn Map() -> impl IntoView {
             .to_string();
             p.map = Some(map);
         });
-        crate::ux::toast("The map opens like this from now on (Profile → Display to reset)");
+        crate::ux::toast("The map will open like this");
     };
     // D43: the view and the URL follow each other (a saved view or back /
     // forward sets the view; the view changing replaces the URL)
@@ -3209,7 +3209,7 @@ pub fn Map() -> impl IntoView {
             };
             if url != current && location.pathname.get_untracked() == "/" {
                 navigate(
-                    &url,
+                    &crate::links::keeping_item(&url, &location),
                     NavigateOptions {
                         replace: true,
                         scroll: false,
@@ -3280,9 +3280,9 @@ pub fn Map() -> impl IntoView {
                         </datalist>
                     </form>
                     <crate::team::SavedViews page="map" path="/" />
-                    <button class="small" title="Open the map with this display, label keys and links (kept in your profile)"
-                        on:click=make_default>"Make default"</button>
-                    <select title="Show hosts by assignment (the graph) or in boxes by label values"
+                    <button class="small" title="Open the map like this from now on"
+                        aria-label="Make default" on:click=make_default><crate::icons::Icon name="pin" /></button>
+                    <select aria-label="Display"
                         on:change=move |ev| {
                             let by_labels = event_target_value(&ev) == "labels";
                             set_display(Box::new(move |d: &mut Display| d.by_labels = by_labels));
@@ -3291,7 +3291,7 @@ pub fn Map() -> impl IntoView {
                         <option value="labels" selected=move || display.with(|d| d.by_labels)>"By labels"</option>
                     </select>
                     <Show when=move || display.with(|d| d.by_labels)>
-                        <span class="box-keys" title="One box per value of each label, nested in this order: drag a label to reorder">
+                        <span class="box-keys" title="Drag to reorder">
                             {move || display.with(|d| d.keys.clone()).into_iter().enumerate().map(|(i, key)| {
                                 view! {
                                     <span class="chip box-key" draggable="true"
@@ -3332,7 +3332,7 @@ pub fn Map() -> impl IntoView {
                                     .map(|k| view! { <option value=k.clone()>{k.clone()}</option> })
                                     .collect_view();
                                 view! {
-                                    <select class="box-add" title="Add a label: its values split the boxes"
+                                    <select class="box-add" aria-label="Add a label"
                                         on:change=move |ev| {
                                             let key = event_target_value(&ev);
                                             // the element is kept: back to "+ label"
@@ -3349,7 +3349,7 @@ pub fn Map() -> impl IntoView {
                                 }
                             }}
                         </span>
-                        <label class="box-assignments" title="Show the assignments' cards; click one to draw its links to its hosts">
+                        <label class="box-assignments">
                             <input type="checkbox" prop:checked=move || display.with(|d| d.assignments)
                                 on:change=move |ev| {
                                     let on = event_target_checked(&ev);
@@ -3359,19 +3359,18 @@ pub fn Map() -> impl IntoView {
                         </label>
                     </Show>
                     <Show when=move || !display.with(|d| d.by_labels)>
-                        <span class="muted">"Links"</span>
-                        <select title="Grouped: one ribbon per cluster and assignment (hover or click an assignment for its ribbons' statistics, hover a ribbon for its own; click a ribbon or hover a host for its hosts' links); per host: every host's link"
+                        <select aria-label="Links"
                             on:change=move |ev| {
                                 let value = if event_target_value(&ev) == "per-host" { Links::PerHost } else { Links::Grouped };
                                 value.save();
                                 opened.set(BTreeSet::new());
                                 links_mode.set(value);
                             }>
-                            <option value="grouped" selected=move || links_mode.get() == Links::Grouped>"grouped"</option>
-                            <option value="per-host" selected=move || links_mode.get() == Links::PerHost>"per host"</option>
+                            <option value="grouped" selected=move || links_mode.get() == Links::Grouped>"Links grouped"</option>
+                            <option value="per-host" selected=move || links_mode.get() == Links::PerHost>"Links per host"</option>
                         </select>
                     // one button: fold every group, or unfold them all once all are folded
-                    <button title="Fold or unfold every cluster of hosts"
+                    <button
                         on:click=move |_| {
                             hold_view();
                             glide();
@@ -3384,7 +3383,7 @@ pub fn Map() -> impl IntoView {
                         {move || if all_folded() { "Unfold" } else { "Fold" }}
                     </button>
                     </Show>
-                    <button title="Zoom and pan so that everything on the map fits in view (moved cards and hosts stay where they are)"
+                    <button title="Fit everything in view"
                         on:click=move |_| {
                             scale.set(1.0);
                             center.set(None);
@@ -3392,32 +3391,29 @@ pub fn Map() -> impl IntoView {
                         }>
                         "Center"
                     </button>
-                    <button title="Put every card and host back where the map places them (drag them to move them; Ctrl + click or Shift + drag to pick several)"
-                        disabled=move || arrangement.with(Arrangement::is_empty)
-                        on:click=move |_| {
-                            glide();
-                            let empty = Arrangement::default();
-                            empty.save();
-                            arrangement.set(empty);
-                            // the whole map in view
-                            scale.set(1.0);
-                            center.set(None);
-                            fitted.set(None);
-                        }>
-                        "Auto-arrange"
-                    </button>
-                    <button title="Create an assignment (or click a cluster: New assignment from these hosts; drag from a card's handle to a cluster to make it select those hosts)"
+                    <Show when=move || !arrangement.with(Arrangement::is_empty)>
+                        <button title="Undo every move"
+                            on:click=move |_| {
+                                glide();
+                                let empty = Arrangement::default();
+                                empty.save();
+                                arrangement.set(empty);
+                                // the whole map in view
+                                scale.set(1.0);
+                                center.set(None);
+                                fitted.set(None);
+                            }>
+                            "Auto-arrange"
+                        </button>
+                    </Show>
+                    <button
                         disabled=move || catalog.sources.0.with(|_| catalog.sources.editable().is_empty())
                         on:click=move |_| new_assignment("{}".to_string())>
                         "+ Assignment"
                     </button>
                     // D34
                     <button class="repl-toggle" class:active=move || repl.active.get()
-                        title=move || if repl.active.get() {
-                            "Leave REPL mode: back to the live map (past sessions stay on the REPL page)"
-                        } else {
-                            "REPL mode: a temporary overlay on a paused map, to run commands on hosts picked by labels or clicks (Regent attribute, Ansible module, or raw shell); Exit brings the live map back"
-                        }
+                        title="Run commands on hosts"
                         on:click=move |_| {
                             if repl.active.get_untracked() {
                                 repl.leave();
@@ -3429,9 +3425,9 @@ pub fn Map() -> impl IntoView {
                                 crate::repl::set_url_flag(true);
                             }
                         }>
-                        <crate::icons::Icon name="terminal" />{move || if repl.active.get() { " Exit REPL mode" } else { " REPL mode" }}
+                        <crate::icons::Icon name="terminal" />{move || if repl.active.get() { " Exit REPL" } else { " REPL" }}
                     </button>
-                    <span class="muted">{move || if ready.get() { format!("{} hosts, live", hosts.with(|h| h.len())) } else { "loading…".into() }}</span>
+                    <span class="muted">{move || (!ready.get()).then_some("loading…")}</span>
                     <span class="muted">{move || message.get()}</span>
                     // runs not over: their panel, whatever happened since
                     <span class="run-chips">
@@ -3448,9 +3444,9 @@ pub fn Map() -> impl IntoView {
                             let id = run.command_id.clone();
                             Callback::new(move |()| forget(&id))
                         });
-                        let label = format!("Job in progress : {} {}", job_label(run.mode), run.target);
+                        let label = format!("{} {}", job_label(run.mode), run.target);
                         view! {
-                            <button class="run-chip" class:active=shown title="A run in progress: show it"
+                            <button class="run-chip" class:active=shown title="In progress"
                                 on:click=move |_| {
                                     selected.set(None);
                                     let id = run.command_id.clone();
@@ -3473,8 +3469,7 @@ pub fn Map() -> impl IntoView {
                 <Show when=move || repl.active.get()>
                     <div class="repl-banner" role="status">
                         <crate::icons::Icon name="terminal" />
-                        <span><b>"REPL mode"</b>" — the map is paused (hosts keep their place and colour) while you run commands. "
-                            "Exit REPL mode to get the live map back; every command stays on the "<a href="/repl">"REPL page"</a>"."</span>
+                        <b>"REPL mode"</b>
                     </div>
                 </Show>
                 <canvas node_ref=canvas_ref />
@@ -3867,28 +3862,17 @@ pub fn Map() -> impl IntoView {
                                 }
                             }>
                             <summary>"Legend"</summary>
-                            // B10: what the assignment cards' buttons do
-                            <ul class="legend card-actions">
-                                <li><span class="mini-btn">"Assess"</span>" check its hosts, read only"</li>
-                                <li><span class="mini-btn apply">"Apply"</span>" change its hosts to match (asks first)"</li>
-                                <li><span class="mini-btn">"Run"</span>" one hand-written attribute, once (history only)"</li>
-                            </ul>
                             <ul class="legend">
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--ok)" /></svg> " compliant"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--bad)" /></svg> " not compliant / error"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--warn)" /></svg> " cancelled / assignments in conflict"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unknown)" /></svg> " not checked yet, or against an older desired state"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unassigned)" /></svg> " unassigned: no desired state"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--job)" /></svg> " job in progress (pending, running or cancellation requested)"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="2 2" /></svg> " conflicting definitions or certificate pending"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="var(--accent)" stroke-width="2" /></svg> " selected host"</li>
-                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="var(--unknown)" /></svg> " agent-based host (regops): its own Git state, coloured by its last pass"</li>
-                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="none" stroke="var(--warn)" stroke-width="2" /></svg> " agent-based host behind its repository's latest commit"</li>
-                                <li><svg width="16" height="16"><path d="M8 1 V15" stroke="var(--muted)" stroke-width="2" stroke-dasharray="2 2" /></svg> " a cluster with both: agent-based hosts on the left, agentless ones on the right"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6.5" fill="none" stroke="var(--muted)" stroke-width="1" /></svg> " graph: hosts selected by exactly the same assignments, drawn together; point at it for its assignments and counts (folded: a pie of their states)"</li>
-                                <li><svg width="16" height="16"><path d="M1 8 H9" stroke="var(--muted)" stroke-width="5" opacity=".5" /><path d="M9 3 L15 8 L9 13 Z" fill="var(--muted)" opacity=".5" /></svg> " graph: one ribbon per cluster and assignment, as wide as its hosts, pointing from the assignment to the hosts it constrains (faint chevrons flow along it); assignments sharing many hosts lie close together; hover or click the assignment for its hosts' states, hover the ribbon for its own, click it for its hosts' links"</li>
-                                <li><svg width="16" height="16"><path d="M15 4 L5 10" stroke="var(--bad)" stroke-width="2" /><path d="M1 12.5 L6.5 12.6 L4.4 7.6 Z" fill="var(--bad)" /></svg> " a link assignment → host (hover a host or a ribbon, or Links: per host): the host's state for that assignment only; a host is its worst link"</li>
-                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="5" fill="var(--panel)" stroke="var(--accent)" stroke-width="2" /></svg> " handle under an assignment's card: drag it to hosts to make the assignment select them; click a ribbon, then its × (or Delete) to stop; click inside a cluster to edit its labels"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--ok)" /></svg> " Compliant"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--bad)" /></svg> " Not compliant, failed"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--warn)" /></svg> " Cancelled, in conflict"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unknown)" /></svg> " Not checked yet"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--unassigned)" /></svg> " Unassigned"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--job)" /></svg> " Job in progress"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="2 2" /></svg> " Conflicting definitions, certificate pending"</li>
+                                <li><svg width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="var(--accent)" stroke-width="2" /></svg> " Selected"</li>
+                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="var(--unknown)" /></svg> " Agent-based host"</li>
+                                <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="none" stroke="var(--warn)" stroke-width="2" /></svg> " Behind its repository"</li>
                             </ul>
                         </details>
                 </div>
@@ -3906,7 +3890,6 @@ pub fn Map() -> impl IntoView {
             {splitter(right_width, right_open, -1.0)}
             <aside class="map-side map-right" class:repl-side=move || repl.active.get()>
                 {
-                let navigate = navigate.clone();
                 move || if repl.active.get() {
                     view! {
                         <crate::repl::ReplPanel repl targets=repl_targets sources=host_sources
@@ -3916,7 +3899,6 @@ pub fn Map() -> impl IntoView {
                             }) />
                     }.into_any()
                 } else if showing_host.get() {
-                    let navigate = navigate.clone();
                     view! {
                     {move || {
                         let back = if editing.with(Option::is_some) {
@@ -3928,13 +3910,14 @@ pub fn Map() -> impl IntoView {
                     }}
                     <div class="host-head">
                         <h2>{move || selected.get().unwrap_or_default()}</h2>
-                        <button class="primary" on:click={
-                            let navigate = navigate.clone();
-                            move |_| if let Some(id) = selected.get_untracked() {
-                                navigate(&format!("/hosts/{}", js_sys::encode_uri_component(&id)), Default::default());
-                            }
-                        }>"Details"</button>
-                        <button title="Close" on:click=move |_| selected.set(None)>"×"</button>
+                        <a class="button" href=move || crate::links::host_url(&selected.get().unwrap_or_default())>"Open"</a>
+                        <button on:click=move |_| if let Some(id) = selected.get_untracked() {
+                            crate::desired::run_host(session, id, api::Mode::Assess);
+                        }>"Assess"</button>
+                        <button class="primary apply" on:click=move |_| if let Some(id) = selected.get_untracked() {
+                            crate::desired::run_host(session, id, api::Mode::Apply);
+                        }>{move || session.apply_label()}</button>
+                        <button title="Close" aria-label="Close" on:click=move |_| selected.set(None)>"×"</button>
                     </div>
                     // D38: the team's notes on this host, before its state
                     {move || selected.get().map(|id| view! {
@@ -3945,15 +3928,17 @@ pub fn Map() -> impl IntoView {
                         </details>
                     })}
                     {move || match selected_host.get() {
-                        None => view! { <p class="muted">"This host is not on the map (deleted, or not visible to you)."</p> }.into_any(),
+                        None => view! { <p class="muted">"Not on the map"</p> }.into_any(),
                         Some((host, job)) => view! {
                             {host_summary(host, job, false)}
                         }.into_any(),
                     }}
-                    <h2>"Live"</h2>
-                    <HostLive running=selected_running />
-                    <h2>"Last known state"</h2>
-                    <HostStateExplorer with_last_run=true host=Signal::derive(move || selected_host.with(|h| h.as_ref().map(|(host, _)| host.clone()))) />
+                    <Show when=move || !selected_running.with(Vec::is_empty)>
+                        <h2>"In progress"</h2>
+                        <HostLive running=selected_running />
+                    </Show>
+                    <h2>"Desired state"</h2>
+                    <HostStateExplorer with_last_run=true without_actions=true host=Signal::derive(move || selected_host.with(|h| h.as_ref().map(|(host, _)| host.clone()))) />
                     }.into_any()
                 } else if let Some(what) = editing.get() {
                     match what {
@@ -3961,8 +3946,7 @@ pub fn Map() -> impl IntoView {
                             {message_view(catalog_message)}
                             <AssignmentEditor form catalog message=catalog_message compact=true
                                 on_saved=move |()| {
-                                    message.set(Some("assignment saved: the map updates in a moment".into()));
-                                    let _ = form.try_set(None);
+                                                                        let _ = form.try_set(None);
                                 } />
                         }.into_any(),
                         Editing::Cluster(signature) => view! {
@@ -3985,16 +3969,17 @@ pub fn Map() -> impl IntoView {
         <Show when=move || pending.get().is_some()>
             {move || pending.get().map(|run| {
                 let reach = run.job == api::Mode::Apply;
+                crate::ux::dialog_layer(Callback::new(move |()| pending.set(None)));
                 view! {
                     <div class="overlay" on:click=move |_| pending.set(None)>
                         <form class="dialog" on:click=|ev| { ev.stop_propagation(); }
                             on:submit=move |ev| { ev.prevent_default(); confirm(); }>
                             <h2>{format!("{} {}", job_label(run.job as i32), run.target.describe())}</h2>
-                            <p class="muted">{format!("{} hosts on the map; the selection is resolved again by the scheduler.", run.hosts)}</p>
+                            <p class="muted">{crate::ux::count(run.hosts, "host")}</p>
                             {match &run.target {
-                                GroupTarget::Assignment(_, selector) => view! { <p class="muted">{format!("Selects {}.", describe_selector(selector))}</p> },
+                                GroupTarget::Assignment(_, selector) => view! { <p class="muted">{describe_selector(selector)}</p> },
                             }}
-                            {reach.then(|| view! { <p class="apply-warning">"Apply changes the hosts to match their desired state."</p> })}
+                            {reach.then(|| view! { <p class="apply-warning">"Apply changes these hosts."</p> })}
                             {reach.then(|| view! { <crate::waves::WavesFields form=waves /> })}
                             <div class="actions">
                                 <button type="button" on:click=move |_| pending.set(None)>"Cancel"</button>
@@ -4056,8 +4041,8 @@ fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) ->
             {crate::pages::engine_lines(&host)}
             {crate::pages::agent_lines(&host)}
             {job.map(|state| view! { <dt>"Job"</dt><dd>{badge(state)}</dd> })}
-            {host.conflicting.then(|| view! { <dt>"Flag"</dt><dd>"conflicting definitions"</dd> })}
-            {(!host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Flag"</dt><dd>"certificate pending"</dd> })}
+            {host.conflicting.then(|| view! { <dt>"Flag"</dt><dd>"Conflicting definitions"</dd> })}
+            {(!host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Flag"</dt><dd>"Certificate pending"</dd> })}
             <dt>"Last report"</dt><dd>{crate::ux::when(host.state_at)}</dd>
             <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
             {crate::pages::label_lines(&host.labels)}

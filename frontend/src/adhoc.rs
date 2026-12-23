@@ -214,12 +214,12 @@ pub fn AdHocDialog(
         generation.set(this);
         set_timeout(
             move || {
-                if generation.get_untracked() != this {
+                if generation.try_get_untracked() != Some(this) {
                     return;
                 }
                 spawn_local(async move {
                     let result = convert(session, Input::Json(json)).await;
-                    if generation.get_untracked() == this {
+                    if generation.try_get_untracked() == Some(this) {
                         let _ = check.try_set(Some(match result {
                             Ok((yaml, _, None)) => Ok(yaml),
                             Ok((_, _, Some(problem))) | Err(problem) => Err(problem),
@@ -242,9 +242,7 @@ pub fn AdHocDialog(
                 }
                 Err(e) => {
                     // not attributes yet: Code keeps its own text
-                    let _ = notice.try_set(Some(format!(
-                        "The builder's attributes are not complete ({e}): the code view keeps its own text."
-                    )));
+                    let _ = notice.try_set(Some(format!("Builder incomplete: {e}")));
                 }
             }
             let _ = mode.try_set(Mode::Code);
@@ -290,6 +288,7 @@ pub fn AdHocDialog(
             let (description, selector) = (description.clone(), selector.clone());
             busy.set(true);
             error.set(None);
+            let job = job.get_untracked() as i32;
             spawn_local(async move {
                 // the builder's attributes go through api's YAML first
                 let text = if mode.get_untracked() == Mode::Ansible {
@@ -323,7 +322,7 @@ pub fn AdHocDialog(
                 let request = api::RunNowRequest {
                     command_id: command.clone(),
                     selector: Some(selector),
-                    mode: job.get_untracked() as i32,
+                    mode: job,
                     pool: String::new(),
                     ad_hoc_yaml: text.clone(),
                     confirm_concurrent: false,
@@ -337,7 +336,7 @@ pub fn AdHocDialog(
                         let past = PastRun {
                             command_id: command,
                             target: description,
-                            job: job.get_untracked() as i32,
+                            job,
                             at: js_sys::Date::now() as i64,
                             yaml: text,
                         };
@@ -402,15 +401,16 @@ pub fn AdHocDialog(
         no_builder
             .get()
             .map(|why| format!("Builder unavailable: {why}"))
-            .unwrap_or_else(|| "Build the attribute with a form".into())
+            .unwrap_or_default()
     };
 
+    crate::ux::dialog_layer(on_close);
     view! {
         <div class="overlay" on:click=move |_| on_close.run(())>
             <form class="dialog wide" on:click=|ev| { ev.stop_propagation(); }
                 on:submit=move |ev| { ev.prevent_default(); run(); }>
                 <div class="dialog-head">
-                    <h2>{format!("Run ad hoc on {description}")}</h2>
+                    <h2>{format!("Run on {description}")}</h2>
                     <div class="modes" role="tablist">
                         <button type="button" role="tab" title=builder_title
                             class:active=move || mode.get() == Mode::Builder
@@ -420,24 +420,24 @@ pub fn AdHocDialog(
                                 Mode::Ansible => mode.set(Mode::Builder),
                                 Mode::Builder => {}
                             }>"Builder"</button>
-                        <button type="button" role="tab" title="Write the attribute as YAML"
+                        <button type="button" role="tab"
                             class:active=move || mode.get() == Mode::Code
                             on:click=move |_| match mode.get_untracked() {
                                 Mode::Builder => to_code(),
                                 Mode::Ansible => mode.set(Mode::Code),
                                 Mode::Code => {}
                             }>"Code"</button>
-                        <button type="button" role="tab" title="Run an Ansible role of a Git source (D33)"
+                        <button type="button" role="tab"
                             class:active=move || mode.get() == Mode::Ansible
                             on:click=move |_| mode.set(Mode::Ansible)>"Ansible"</button>
                     </div>
                 </div>
-                <p class="muted">{format!("{hosts} hosts on the map. Ad hoc: the results are kept in each host's history but do not change its state on the map.")}</p>
+                <p class="muted">{format!("{}, history only", crate::ux::count(hosts, "host"))}</p>
                 {move || no_builder.get().map(|why| view! {
-                    <p class="muted small">{format!("Builder unavailable ({why}): write the attribute as YAML.")}</p>
+                    <p class="muted small">{format!("Builder unavailable: {why}")}</p>
                 })}
                 <Show when=other_engine>
-                    <p class="warn small">"Some of these hosts are bound to another engine: the run is allowed (ad hoc, history only)."</p>
+                    <p class="warn small">"Some of these hosts use another engine."</p>
                 </Show>
                 {move || match (mode.get(), schema.get()) {
                     (Mode::Ansible, _) => view! {
@@ -446,37 +446,31 @@ pub fn AdHocDialog(
                                 <input placeholder="nginx" prop:value=move || role.get()
                                     on:input=move |ev| role.set(event_target_value(&ev)) />
                             </label>
-                            <label title="The Git source whose roles/ holds the role; its last synced commit is used">"Roles from (Git source)"
+                            <label>"Git source"
                                 <input placeholder="infra" prop:value=move || content.get()
                                     on:input=move |ev| content.set(event_target_value(&ev)) />
                             </label>
                         </div>
-                        <label>"Vars (YAML mapping)"
-                            <textarea class="yaml" rows="8" spellcheck="false" placeholder="nginx_port: 8080"
-                                prop:value=move || vars.get()
-                                on:input=move |ev| vars.set(event_target_value(&ev))></textarea>
-                        </label>
+                        <crate::code::CodeEditor label="Vars" rows=6 language="yaml" placeholder="nginx_port: 8080"
+                            value=vars on_change=Callback::new(move |v: String| vars.set(v)) />
                         <p class="b-check">{move || match ansible_yaml(&role.get(), &vars.get(), &content.get()) {
-                            Ok(_) => view! { <span class="notice">"✓ valid Ansible role"</span> }.into_any(),
+                            Ok(_) => view! { <span class="notice">"✓ Valid"</span> }.into_any(),
                             Err(problem) => view! { <span class="muted">{problem}</span> }.into_any(),
                         }}</p>
                     }.into_any(),
                     (Mode::Builder, Some(schema)) => view! {
                         <AttributeBuilder schema data />
                         <p class="b-check">{move || match check.get() {
-                            _ if untouched() => view! { <span class="muted">"Choose the attribute's nature to start."</span> }.into_any(),
+                            _ if untouched() => view! { <span class="muted">""</span> }.into_any(),
                             _ if !to_fill.with(Vec::is_empty) => view! { <span class="muted">{format!("To fill in: {}", to_fill.get().join(", "))}</span> }.into_any(),
                             None => view! { <span class="muted">"checking…"</span> }.into_any(),
-                            Some(Ok(_)) => view! { <span class="notice">"✓ valid attributes"</span> }.into_any(),
+                            Some(Ok(_)) => view! { <span class="notice">"✓ Valid"</span> }.into_any(),
                             Some(Err(problem)) => view! { <span class="error">{problem}</span> }.into_any(),
                         }}</p>
                     }.into_any(),
                     _ => view! {
-                        <label>"Attribute (YAML: one attribute, a list, or a desired state)"
-                            <textarea class="yaml" rows="12" spellcheck="false" placeholder=PLACEHOLDER
-                                prop:value=move || yaml.get()
-                                on:input=move |ev| yaml.set(event_target_value(&ev))></textarea>
-                        </label>
+                        <crate::code::CodeEditor label="Attribute" rows=10 language="yaml" placeholder=PLACEHOLDER
+                            value=yaml on_change=Callback::new(move |v: String| yaml.set(v)) />
                     }.into_any(),
                 }}
                 <div class="toolbar">
@@ -486,7 +480,7 @@ pub fn AdHocDialog(
                         on:change=move |_| job.set(api::Mode::Apply) />"Apply"</label>
                 </div>
                 <Show when=reach>
-                    <p class="apply-warning">"Apply changes the hosts to match this attribute."</p>
+                    <p class="apply-warning">"Apply changes these hosts."</p>
                 </Show>
                 {move || notice.get().map(|n| view! { <p class="muted small">{n}</p> })}
                 {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
@@ -499,7 +493,7 @@ pub fn AdHocDialog(
                 {move || shown.get().map(|run| view! { <RunResults run /> })}
                 <Show when=move || runs.with(|r| !r.is_empty())>
                     <details class="past-runs">
-                        <summary>"Previous ad hoc runs (this browser)"</summary>
+                        <summary>"Previous runs"</summary>
                         <ul>
                             <For each=move || runs.get() key=|r| r.command_id.clone() let:past>
                                 {
@@ -593,7 +587,7 @@ fn RunResults(run: PastRun) -> impl IntoView {
                             let chosen = job.clone();
                             view! {
                                 <tr>
-                                    <td>{job.host_id.clone()}</td>
+                                    <td>{crate::links::host(&job.host_id)}</td>
                                     <td>{badge(job.state.clone())}</td>
                                     <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} {crate::pages::notes_mark(job.notes.as_ref())} " " <span class="muted">{job.error.clone()}</span></td>
                                     <td>{finished.then(|| view! { <button type="button" class="small" on:click=move |_| show(chosen.clone())>"Details"</button> })}</td>
@@ -609,7 +603,7 @@ fn RunResults(run: PastRun) -> impl IntoView {
         </div>
         {move || detail.get().map(|(host, text)| view! {
             <h3>{format!("Report on {host}")}</h3>
-            <pre class="report">{text}</pre>
+            <crate::code::CodeView text language="json" />
         })}
     }
 }

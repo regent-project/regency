@@ -344,6 +344,35 @@ pub fn yamlish(value: &Value) -> String {
     out
 }
 
+/// Assess or Apply a host now, against every assignment selecting it.
+pub fn run_host(session: Session, host_id: String, mode: api::Mode) {
+    spawn_local(async move {
+        let label = job_label(mode as i32);
+        let request = api::RunNowRequest {
+            command_id: command_id("run"),
+            selector: Some(api::HostSelector {
+                hosts: vec![host_id.clone()],
+                ..Default::default()
+            }),
+            mode: mode as i32,
+            pool: String::new(),
+            ad_hoc_yaml: String::new(),
+            confirm_concurrent: false,
+            confirm_paused: false,
+            reason: String::new(),
+            waves: None,
+            runbook: None,
+        };
+        match crate::team::run_now(session, request).await {
+            Ok(_) => crate::ux::toast(format!("{label} of {host_id} accepted")),
+            Err(status) => {
+                session.check(&status);
+                crate::ux::toast_error(format!("{label} refused: {}", status.message()));
+            }
+        }
+    });
+}
+
 /// A host's effective desired state (D23, D27): its assignment and the
 /// stack of desired states (base first), Assess / Apply now with it, and
 /// its attributes with the state each one comes from.
@@ -353,6 +382,9 @@ pub fn HostStateExplorer(
     /// Colour the attributes with the host's last finished job (its log).
     #[prop(optional)]
     with_last_run: bool,
+    /// Without the Assess / Apply buttons: the page has its own.
+    #[prop(optional)]
+    without_actions: bool,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     // reload when the host or its effective state changes
@@ -424,7 +456,7 @@ pub fn HostStateExplorer(
                     if log.found {
                         Ok(LastRun::from_log(job, at, &log))
                     } else {
-                        Err("No log kept for the last job (run_log_max_bytes = 0, or an older runner / regops): reports per attribute unknown.".to_string())
+                        Err("The last job kept no log: results per attribute unknown.".to_string())
                     }
                 }
                 Err(status) => {
@@ -444,7 +476,7 @@ pub fn HostStateExplorer(
         }
         let compliance = host.with(|h| h.as_ref().map(|h| h.compliance.clone()));
         Some(match (last_job.get(), last_run.get()) {
-            (None, _) => view! { <p class="muted">"No finished job within retention: the attributes' reports are unknown."</p> }.into_any(),
+            (None, _) => view! { <p class="muted">"No finished job"</p> }.into_any(),
             (Some(_), None) => view! { <p class="muted">"Loading the last job…"</p> }.into_any(),
             (Some(_), Some(Err(note))) => view! { <p class="muted">{note}</p> }.into_any(),
             (Some(_), Some(Ok(run))) => view! {
@@ -464,40 +496,10 @@ pub fn HostStateExplorer(
     let ansible =
         move || effective.with(|e| e.as_ref().map(|e| e.ansible.clone()).unwrap_or_default());
     let runnable = move || state.with(Option::is_some) || !ansible().is_empty();
-    let message = RwSignal::new(None::<String>);
-    Effect::new(move |_| {
-        key.track();
-        message.set(None);
-    });
-    let run = move |job: api::Mode| {
-        let Some((host_id, _, _)) = key.get_untracked() else {
-            return;
-        };
-        spawn_local(async move {
-            let request = api::RunNowRequest {
-                command_id: command_id("run"),
-                selector: Some(api::HostSelector {
-                    hosts: vec![host_id],
-                    ..Default::default()
-                }),
-                mode: job as i32,
-                pool: String::new(),
-                ad_hoc_yaml: String::new(),
-                confirm_concurrent: false,
-                confirm_paused: false,
-                reason: String::new(),
-                waves: None,
-                runbook: None,
-            };
-            let text = match crate::team::run_now(session, request).await {
-                Ok(_) => format!("{} accepted", job_label(job as i32)),
-                Err(status) => {
-                    session.check(&status);
-                    format!("refused: {}", status.message())
-                }
-            };
-            let _ = message.try_set(Some(text));
-        });
+    let run = move |mode: api::Mode| {
+        if let Some((host_id, _, _)) = key.get_untracked() {
+            run_host(session, host_id, mode);
+        }
     };
     // D29: every assignment selecting the host, in order, with its stack
     let layers = move || {
@@ -515,8 +517,8 @@ pub fn HostStateExplorer(
             groups
                 .into_iter()
                 .map(|(assignment, priority, states)| view! {
-                    <li><b>{assignment}</b> <span class="muted small">{format!(" priority {priority}")}</span>
-                        ": " {states.join(" → ")}</li>
+                    <li><b>{crate::links::assignment(&assignment)}</b> <span class="muted small">{format!(" priority {priority}")}</span>
+                        ": " {crate::links::joined(&states, " → ", crate::links::state)}</li>
                 })
                 .collect::<Vec<_>>()
         })
@@ -531,16 +533,17 @@ pub fn HostStateExplorer(
     };
 
     view! {
-        <div class="toolbar">
-            <button disabled=move || !runnable() on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
-            <button class="primary" disabled=move || !runnable() on:click=move |_| run(api::Mode::Apply)>{move || session.apply_label()}</button>
-            <span class="muted">{move || message.get()}</span>
-        </div>
+        {(!without_actions).then(|| view! {
+            <div class="toolbar">
+                <button disabled=move || !runnable() on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
+                <button class="primary apply" disabled=move || !runnable() on:click=move |_| run(api::Mode::Apply)>{move || session.apply_label()}</button>
+            </div>
+        })}
         {move || load_error.get().map(|e| view! { <p class="error">{e}</p> })}
         <Show when=move || unassigned() && error().is_none()>
-            <p class="muted">"No assignment selects this host: it has no desired state, nothing is checked on it."</p>
+            <p class="muted">"No assignment selects this host"</p>
         </Show>
-        <ol class="layers" title="Assignments selecting the host, in the order they are applied (priority, then name), each with its desired states (base first, the last wins)">{layers}</ol>
+        <ol class="layers" title="In the order they are applied">{layers}</ol>
         {move || error().map(|e| view! { <p class="error">{e}</p> })}
         {last_head}
         <Show when=move || state.with(Option::is_some)>
@@ -558,13 +561,13 @@ fn waived_view(waived: Vec<api::WaivedRule>) -> Option<impl IntoView> {
             .into_iter()
             .map(|w| {
                 let from = if w.origin.is_empty() {
-                    view! { <span class="warn" title="No attribute of the assignment's states has this Name: the waiver waives nothing">"no such attribute"</span> }.into_any()
+                    view! { <span class="warn" title="The waiver waives nothing">"no such attribute"</span> }.into_any()
                 } else {
-                    view! { <span class="muted small">{format!("from {}", w.origin)}</span> }.into_any()
+                    view! { <span class="muted small">"from " {crate::links::state(&w.origin)}</span> }.into_any()
                 };
                 view! {
                     <tr><td><code>{w.rule}</code> " " <span class="badge muted">"waived"</span></td>
-                        <td>{w.reason}</td><td class="muted small">{w.assignment}</td><td>{from}</td></tr>
+                        <td>{w.reason}</td><td class="small">{crate::links::assignment(&w.assignment)}</td><td>{from}</td></tr>
                 }
             })
             .collect::<Vec<_>>();
@@ -585,13 +588,11 @@ pub fn AnsibleView(composition: api::AnsibleComposition) -> impl IntoView {
     let blame_text = |blame: Option<&api::AttributeBlame>| {
         blame
             .map(|b| {
-                if b.overrides.is_empty() {
-                    format!("from {}", b.origin)
-                } else {
-                    format!("from {}, overriding {}", b.origin, b.overrides.join(", "))
-                }
+                let over = (!b.overrides.is_empty()).then(|| {
+                    view! { ", overriding " {crate::links::joined(&b.overrides, ", ", crate::links::state)} }
+                });
+                view! { "from " {crate::links::state(&b.origin)} {over} }
             })
-            .unwrap_or_default()
     };
     let roles = composition
         .roles
@@ -621,15 +622,15 @@ pub fn AnsibleView(composition: api::AnsibleComposition) -> impl IntoView {
         .map(|w| view! { <p class="warn">{w.message.clone()}</p> })
         .collect::<Vec<_>>();
     let title = if composition.assignment.is_empty() {
-        "Ansible".to_string()
+        "Ansible".into_any()
     } else {
-        format!("Ansible run of {}", composition.assignment)
+        view! { "Ansible run of " {crate::links::assignment(&composition.assignment)} }.into_any()
     };
     let no_vars = rows.is_empty();
     view! {
         <div class="ansible-state">
             <h4>{crate::pages::engine_badge("ansible")} " " {title}
-                <span class="muted small">{format!(" · roles from {}", composition.content)}</span></h4>
+                <span class="muted small">" · roles from " {crate::links::source(&composition.content)}</span></h4>
             {warnings}
             <p class="muted small">"Roles, in run order:"</p>
             <ol class="roles">{roles}</ol>
@@ -656,7 +657,7 @@ pub fn DesiredStateView(
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     move || match state.get() {
-        None => view! { <p class="muted">"No desired state selected."</p> }.into_any(),
+        None => view! { <p class="muted">"No desired state"</p> }.into_any(),
         Some(entry) => {
             let count = entry.attributes.len();
             let rows = entry
@@ -717,7 +718,7 @@ pub fn DesiredStateView(
                             <details prop:open=move || open.get()>
                                 <summary>
                                     <span class="index">{i + 1}</span>
-                                    {runbook.map(|name| view! { <span class="step-kind" title="Remediated by this runbook (D63)">{format!("runbook {name}")}</span> })}
+                                    {runbook.map(|name| view! { <span class="step-kind" title="Remediated by this runbook">"runbook " {crate::links::runbook(&name)}</span> })}
                                     <span class="attr-type">{kind}</span>
                                     <span class="attr-name">{name.unwrap_or_default()}</span>
                                     {pill}
@@ -727,22 +728,22 @@ pub fn DesiredStateView(
                                             Some(a) => format!("Desired state this attribute comes from, in assignment {a}"),
                                             None => "Desired state this attribute comes from".to_string(),
                                         };
-                                        view! { <span class="attr-origin" title=title>{o}</span> }
+                                        view! { <span class="attr-origin" title=title>{crate::links::state(&o)}</span> }
                                     })}
                                     {(!also_in.is_empty()).then(|| view! {
                                         <span class="attr-overrides" title="Later assignments declaring the same attribute (same content): it is applied once">
-                                            {format!("also in {}", also_in.join(", "))}
+                                            "also in " {crate::links::joined(&also_in, ", ", crate::links::assignment)}
                                         </span>
                                     })}
                                     {(!overrides.is_empty()).then(|| view! {
                                         <span class="attr-overrides" title="Earlier desired states whose attribute of the same Name this one replaces">
-                                            {format!("overrides {}", overrides.join(", "))}
+                                            "overrides " {crate::links::joined(&overrides, ", ", crate::links::state)}
                                         </span>
                                     })}
                                 </summary>
                                 <div class="attr-body">
                                     <span class="muted">{extra.join(" · ")}</span>
-                                    <pre>{yamlish(&detail)}</pre>
+                                    <crate::code::CodeView text=yamlish(&detail) language="yaml" />
                                     {last}
                                 </div>
                             </details>
@@ -772,7 +773,7 @@ pub fn DesiredStateView(
                     <button on:click=move |_| open.set(false)>"Collapse all"</button>
                 </div>
                 {if count == 0 {
-                    view! { <p class="muted">"This desired state has no attributes."</p> }.into_any()
+                    view! { <p class="muted">"No attributes"</p> }.into_any()
                 } else {
                     view! { <ul class="attributes">{rows}</ul> }.into_any()
                 }}

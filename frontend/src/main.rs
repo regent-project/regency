@@ -32,6 +32,7 @@ mod evidence;
 #[path = "../../regencylib/src/labels.rs"]
 #[allow(dead_code)] // parts only the services use
 mod labels;
+mod links;
 mod live;
 mod map;
 mod mfa;
@@ -312,15 +313,15 @@ fn App() -> impl IntoView {
         <Show when=move || session.token.get().is_some() fallback=pages::Login>
             <Router>
                 <Show when=move || session.pending.get().is_none() fallback=prefs::PendingStepPage>
-                <div class="app" class:nav-folded=move || nav_folded.get()>
+                <div class="app" class:nav-folded=move || nav_folded.get() on:click=links::follow_items()>
                 <aside class="sidebar">
                     <A href="/" attr:class="sidebar-brand" attr:title="regency">
                         <img src="/regent-logo.png" alt="" /><span class="nav-label">"regency"</span>
                     </A>
                     <sidebar::NavMenu />
                     <div class="sidebar-foot">
-                        <a href=ux::BOOK_URL target="_blank" rel="noopener" title="The regency book (documentation)">
-                            <span class="nav-icon"><icons::Icon name="book" /></span><span class="nav-label">"Help"</span>
+                        <a href=ux::BOOK_URL target="_blank" rel="noopener" title="Documentation">
+                            <span class="nav-icon"><icons::Icon name="book" /></span><span class="nav-label">"Documentation"</span>
                         </a>
                         <span class="nav-label muted small" title="Version of this web client">{concat!("v", env!("CARGO_PKG_VERSION"))}</span>
                     </div>
@@ -362,7 +363,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/attention") view=attention::Attention />
                         <Route path=path!("/profile") view=prefs::ProfilePage />
                         <Route path=path!("/hosts") view=pages::Hosts />
-                        <Route path=path!("/hosts/:id") view=pages::HostPage />
+                        <Route path=path!("/hosts/:id") view=pages::HostAddress />
                         // D29: inventories are gone, assignments select their hosts
                         <Route path=path!("/inventories") view=catalog::AssignmentsConfig />
                         <Route path=path!("/states") view=catalog::DesiredStatesConfig />
@@ -393,6 +394,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/config/settings") view=config::SettingsConfig />
                     </Routes>
                 </main>
+                <links::ItemAbove />
                 </div>
                 </div>
                 </Show>

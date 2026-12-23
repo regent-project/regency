@@ -104,12 +104,15 @@ Name: recycle-myapp
 Description: recycle the pool when the app hangs
 From: Host
 Inputs:
-  pool: { Type: String, Required: true }
+  pool: { Type: String }
 Actions:
-  - Detail: !IisAppPool { Name: MyAppPool, Do: Recycle }
+  - Detail: !IisAppPool { Name: '{{ inputs.pool }}', Do: Recycle }
   - Name: dump the state
     Detail: !Script { Interpreter: Pwsh, File: scripts/dump.ps1 }
 ```
+
+Inputs and one example per interpreter:
+[Writing runbooks](runbooks.md).
 
 Runbook names are unique across the fleet: an attribute finds its runbook
 by name, whatever the source. Two sources defining the same name

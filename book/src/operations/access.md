@@ -240,7 +240,7 @@ Supported: users and groups (create, read, `PUT`, `PATCH`, delete),
 filters `attribute eq "value"` on `userName`, `externalId`, `id`,
 `displayName`, and paging. Not supported: bulk operations, sorting,
 ETags, password changes. Every change goes through the audit log, with
-the change reference `scim`.
+the [ticket](#tickets) `scim`.
 
 ## Audit log
 
@@ -260,7 +260,7 @@ after (up to 32 KiB each): unfold *Change* on the entry to see the
 difference.
 
 Filter by who, action (`login`, `user.`, `policy.`…), outcome and text
-(ticket included), and export what is loaded as CSV. Reading it needs the
+([ticket](#tickets) included), and export what is loaded as CSV. Reading it needs the
 Cedar action `audit.read` (the `admins` group).
 
 **No change without its entry.** A change is carried out only once its
@@ -271,21 +271,51 @@ refusals are recorded on a best-effort basis: they are always in api's
 logs.
 
 **Retention.** The audit log has its own setting,
-`audit_retention_months` (Settings → *Audit log*, default 13), apart
+`audit_retention_months` (Settings → *Audit*, default 13), apart
 from the jobs and reports' `retention_months`; the current and previous
 months are always kept.
 
-**Change references (tickets).** A change can carry a reference, such as
-a change number: *+ Change ref* at the top of the web client (kept for
-the tab, sent with every change made from it, also asked in
-confirmations), `regency-ticket` request metadata for API clients. It is
-stored with the audit entry (column *Ticket*) and with the command
-itself, and an approved Apply keeps its requester's reference. With
-*Every change needs a change reference* (setting `require_ticket`), api
-refuses Applies, catalog, schedule, policy, settings, configuration,
-host and account changes without one (`FAILED_PRECONDITION` "ticket
-required"); Assess runs, REPL commands, comments, views and your own
-profile never need one.
+### Tickets
+
+A **ticket** ties what is done in regency to your change management: the
+number of a ServiceNow change, a Jira issue, a GitLab issue… Regency records
+it as text and does not check it against that tool.
+
+In the web client, click **+ Ticket** in the top bar and type it
+(`CHG-1234`). Every change made from that browser tab carries it until you
+clear it (×) or close the tab. Confirmation dialogs of sensitive actions
+show it too, and it can be changed there.
+
+| From | How |
+|---|---|
+| Web client | *+ Ticket*, or the *Ticket* field of a confirmation |
+| `regencyctl` | `--ticket CHG-1234`, or the `REGENCY_TICKET` variable |
+| gRPC API | request metadata `regency-ticket` |
+| Webhooks | set by regency: `hook:<id>` |
+| SCIM | set by regency: `scim` |
+
+At most 200 characters, ASCII only.
+
+**Finding it again.** The *Ticket* column of the audit log; type the number
+in the log's text filter to list everything done under it. It is also in
+the compliance evidence export and in the log lines sent to a SIEM. An Apply
+that waited for an approval keeps its requester's ticket.
+
+**Making it mandatory.** Tick *Every change needs a ticket* in Settings →
+*Audit* (setting `require_ticket`, off by default). Then:
+
+| Refused without a ticket | Never needs one |
+|---|---|
+| Applies and runbook runs, approval requests | Assess runs |
+| desired states, assignments, runbooks, hosts, sources, credentials | REPL commands |
+| schedules, webhooks | comments and saved views |
+| host deletion, certificate approval, pause and resume | your own profile and password |
+| users, policies, settings, service configuration | |
+
+The API answers `FAILED_PRECONDITION` "ticket required".
+
+**Ticket or comment?** The *Comment* of a runbook run says why, for that run
+only. The ticket says under which change, for everything done from the tab.
 
 ### Exporting to a SIEM
 

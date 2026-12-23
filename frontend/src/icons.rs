@@ -86,6 +86,12 @@ fn paths(name: &str) -> &'static str {
         "audit" => {
             r#"<path d="M14 20.5H6.5a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2V10"/><path d="M8 8h6M8 11.5h4M8 15h2.5"/><circle cx="16.5" cy="16" r="3"/><path d="m18.7 18.2 2 2"/>"#
         }
+        // D59: growing bars, batch after batch (Rollouts)
+        "waves" => r#"<path d="M5 19.5v-4M10 19.5v-7M15 19.5v-10M20 19.5v-14"/>"#,
+        // D49: a page with a check mark (Evidence)
+        "evidence" => {
+            r#"<path d="M6.5 3.5h8l4 4v11a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z"/><path d="M14 3.5V8h4.5M8.5 14l2.2 2.2 4-4"/>"#
+        }
         "bell" => {
             r#"<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>"#
         }

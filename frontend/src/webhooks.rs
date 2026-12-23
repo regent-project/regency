@@ -88,15 +88,7 @@ impl HookForm {
                     input.from_alert = true;
                     input.field.value = field.clone();
                 } else if let Some(value) = value.get("value") {
-                    input.field.value = match value {
-                        Value::String(text) => text.clone(),
-                        Value::Array(items) => items
-                            .iter()
-                            .map(|i| i.as_str().unwrap_or_default().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        other => other.to_string(),
-                    };
+                    input.field.value = crate::runbooks::field_text(value);
                 }
             }
         }
@@ -188,7 +180,7 @@ fn load_hooks(session: Session, into: RwSignal<Vec<api::Hook>>, message: Message
             Ok(response) => {
                 let mut hooks = response.into_inner().hooks;
                 hooks.sort_by(|a, b| a.hook_id.cmp(&b.hook_id));
-                let _ = into.try_set(hooks);
+                crate::ux::set_if_changed(into, hooks);
             }
             Err(status) => {
                 session.check(&status);
@@ -210,7 +202,7 @@ pub fn Webhooks() -> impl IntoView {
     // the token just made: (hook id, token), shown until closed
     let shown = RwSignal::new(None::<(String, String)>);
     let reload = move || load_hooks(session, hooks, message);
-    reload();
+    crate::ux::keep_fresh(reload);
     load_catalog_with(session, "runbook", runbooks, error);
     load_catalog_with(session, "hostdef", hostdefs, error);
     let hosts = Memo::new(move |_| hostdefs.with(|defs| crate::catalog::catalog_hosts(defs)));
@@ -225,6 +217,23 @@ pub fn Webhooks() -> impl IntoView {
             names
         })
     };
+    crate::links::open_from_url(
+        "webhook",
+        "",
+        move |id| {
+            if runbooks.with(Vec::is_empty) {
+                return false;
+            }
+            let found = hooks.with(|h| h.iter().find(|h| h.hook_id == id).cloned());
+            let Some(hook) = found else { return false };
+            form.set(Some(
+                runbooks.with_untracked(|list| HookForm::from_hook(&hook, list)),
+            ));
+            true
+        },
+        move || form.with(Option::is_some) || shown.with(Option::is_some),
+        move || form.set(None),
+    );
     let save = move |hook: api::Hook, rotate: bool| {
         spawn_local(async move {
             let hook_id = hook.hook_id.clone();
@@ -242,11 +251,7 @@ pub fn Webhooks() -> impl IntoView {
                     if !token.is_empty() {
                         let _ = shown.try_set(Some((hook_id, token)));
                     }
-                    report(
-                        message,
-                        session,
-                        Ok("accepted: the list updates in a moment".into()),
-                    );
+                    report(message, session, Ok("saved".into()));
                     let _ = form.try_set(None);
                     set_timeout(reload, RELOAD_AFTER);
                 }
@@ -272,29 +277,34 @@ pub fn Webhooks() -> impl IntoView {
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
         <div class="toolbar">
+            <span class="spacer"></span>
             <button class="primary" disabled=move || runbooks.with(Vec::is_empty)
                 on:click=move |_| {
                     let first = runbook_names().first().cloned().unwrap_or_default();
                     form.set(Some(runbooks.with_untracked(|list| HookForm::new(first, list))));
                 }>"New webhook"</button>
-            <button on:click=move |_| reload()>"Refresh"</button>
         </div>
         <Show when=move || shown.get().is_some()>
             {move || shown.get().map(|(hook_id, token)| view! {
-                <div class="card form">
-                    <h2>{format!("Token of {hook_id}")}</h2>
-                    <p class="warning">"Shown once: copy it now. Rotate the token to get a new one."</p>
+                <crate::ux::Modal title=format!("Token of {hook_id}") on_close=move |()| shown.set(None)>
+                <div class="form">
+                    <p class="warning">"Copy it now: it is shown only once."</p>
                     <label>"URL" <input readonly=true prop:value=hook_url(&hook_id) /></label>
                     <label>"Bearer token" <input readonly=true prop:value=token.clone() /></label>
-                    <label>"Alertmanager receiver (Grafana: a webhook contact point with this URL and an Authorization header “Bearer <token>”)"</label>
-                    <pre>{alertmanager_snippet(&hook_id, &hook_url(&hook_id), &token)}</pre>
+                    <span class="field-label">"Alertmanager receiver"</span>
+                    <crate::code::CodeView text=alertmanager_snippet(&hook_id, &hook_url(&hook_id), &token) language="yaml" />
                     <div class="toolbar"><button on:click=move |_| shown.set(None)>"Done"</button></div>
                 </div>
+                </crate::ux::Modal>
             })}
         </Show>
         <Show when=move || form.get().is_some()>
-            <div class="card form">
-                <h2>{move || if form.with(|f| f.as_ref().is_some_and(|f| f.existing)) { "Edit webhook" } else { "New webhook" }}</h2>
+            <crate::ux::Modal message on_close=move |()| form.set(None)
+                title=Signal::derive(move || match form.with(|f| f.as_ref().map(|f| (f.existing, f.hook_id.clone()))) {
+                    Some((true, id)) => format!("Webhook {id}"),
+                    _ => "New webhook".to_string(),
+                })>
+            <div class="form">
                 <label>"Name"
                     <input prop:value=read(|f| f.hook_id.clone()) placeholder="disk-full"
                         prop:disabled=move || form.with(|f| f.as_ref().is_some_and(|f| f.existing))
@@ -319,45 +329,54 @@ pub fn Webhooks() -> impl IntoView {
                         <option value="generic" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.generic))>"Any JSON object"</option>
                     </select>
                 </label>
-                <label title="Alertmanager: labels.<name> or annotations.<name> (a trailing :port is dropped). Any JSON: a JSON pointer such as /host">"Host id from"
+                <label>"Host from"
                     <input prop:value=read(|f| f.host_from.clone())
                         placeholder=move || if form.with(|f| f.as_ref().is_some_and(|f| f.generic)) { "/host" } else { "labels.instance" }
                         on:input=edit(|f, v| f.host_from = v) />
                 </label>
-                <label title="Alerts naming other hosts are ignored">"Hosts it may touch"</label>
+                <span class="field-label" title="Alerts naming other hosts are ignored">"Allowed hosts"</span>
                 <crate::selectorinput::SelectorInput
                     selector=Signal::derive(move || form.with(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default()))
                     set_selector=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.selector = text }))
                     hosts=Signal::derive(move || hosts.get()) />
-                {move || form.with(|f| f.as_ref().map(|f| f.inputs.iter().enumerate().map(|(index, input)| {
-                    let label = format!("{}{} ({})", input.field.name, if input.field.required { " *" } else { "" }, input.field.r#type);
-                    let from_alert = input.from_alert;
-                    let placeholder = if from_alert { "labels.mountpoint, annotations.summary or /a/b" } else { "" };
-                    view! {
-                        <div class="form-row">
-                            <label title=input.field.description.clone()>{label}
-                                <input placeholder=placeholder prop:value=input.field.value.clone()
-                                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.inputs[index].field.value = v }); } />
-                            </label>
-                            <label>"From the alert "
-                                <input type="checkbox" prop:checked=from_alert
-                                    on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.inputs[index].from_alert = on }); } />
-                            </label>
-                        </div>
-                    }
-                }).collect_view()))}
-                <label title="One run per host within this time: repeated notifications are the same run">"Cooldown"
+                {move || form.with(|f| f.as_ref().filter(|f| !f.inputs.is_empty()).map(|f| {
+                    let fields = f.inputs.iter().enumerate().map(|(index, input)| {
+                        let from_alert = input.from_alert;
+                        let set = Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.inputs[index].field.value = v }));
+                        view! {
+                            <div class="form-row">
+                                {if from_alert {
+                                    view! {
+                                        <label>{format!("{} *", input.field.name)}
+                                            <input placeholder="labels.mountpoint, annotations.summary or /a/b" prop:value=input.field.value.clone()
+                                                on:input=move |ev| set.run(event_target_value(&ev)) />
+                                        </label>
+                                    }.into_any()
+                                } else {
+                                    view! { <crate::runbooks::InputControl input=input.field.clone() set=set /> }.into_any()
+                                }}
+                                <label class="check">
+                                    <input type="checkbox" prop:checked=from_alert
+                                        on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.inputs[index].from_alert = on }); } />
+                                    " From the alert"
+                                </label>
+                            </div>
+                        }
+                    }).collect_view();
+                    view! { <crate::runbooks::RunbookInputs runbook=f.runbook.clone()>{fields}</crate::runbooks::RunbookInputs> }
+                }))}
+                <label title="One run per host within this time">"Cooldown"
                     <input class="short" prop:value=read(|f| f.cooldown.clone()) placeholder="10m"
                         on:input=edit(|f, v| f.cooldown = v) />
                 </label>
                 <label>"Description"
                     <input prop:value=read(|f| f.description.clone()) on:input=edit(|f, v| f.description = v) />
                 </label>
-                <label>"Enabled "
+                <label class="check" title="Runs as you: your rights are checked at every call">
                     <input type="checkbox" prop:checked=move || form.with(|f| f.as_ref().is_some_and(|f| f.enabled))
                         on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.enabled = on }); } />
+                    " Enabled"
                 </label>
-                <p class="muted">"Its runs are made as you: your rights are checked at every call (runbook.run, and Apply rights or an approval request)."</p>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| {
                         match form.get_untracked().map(|f| f.to_hook()) {
@@ -369,6 +388,7 @@ pub fn Webhooks() -> impl IntoView {
                     <button on:click=move |_| form.set(None)>"Cancel"</button>
                 </div>
             </div>
+            </crate::ux::Modal>
         </Show>
         <table>
             <thead><tr>
@@ -381,9 +401,9 @@ pub fn Webhooks() -> impl IntoView {
                         let (to_edit, to_rotate, to_delete) = (hook.clone(), hook.clone(), hook.hook_id.clone());
                         view! {
                             <tr>
-                                <td title=hook.description.clone()><b>{hook.hook_id.clone()}</b></td>
-                                <td>{hook.runbook.clone()}</td>
-                                <td><code>{hook.label_selector.clone()}</code></td>
+                                <td><a href=crate::links::hook_url(&hook.hook_id) title=hook.description.clone()>{hook.hook_id.clone()}</a></td>
+                                <td>{crate::links::runbook(&hook.runbook)}</td>
+                                <td>{crate::links::selector(&hook.label_selector)}</td>
                                 <td>{crate::schedules::format_duration(hook.cooldown_sec)}</td>
                                 <td>{if hook.enabled {
                                     view! { <span class="badge compliant">"Enabled"</span> }.into_any()
@@ -391,8 +411,8 @@ pub fn Webhooks() -> impl IntoView {
                                     view! { <span class="badge unknown">"Disabled"</span> }.into_any()
                                 }}</td>
                                 <td><span class="ts">{if hook.last_call == 0 { "never".to_string() } else { format_ms(hook.last_call) }}</span></td>
-                                <td>{format!("{} / {}", hook.accepted, hook.ignored)}</td>
-                                <td class="muted">{hook.run_as.clone()}</td>
+                                <td><a href=crate::links::jobs_url(&format!("hook.{}.", hook.hook_id)) title="Its jobs">{format!("{} / {}", hook.accepted, hook.ignored)}</a></td>
+                                <td>{crate::links::who(&hook.run_as)}</td>
                                 <td>
                                     <button on:click=move |_| form.set(Some(runbooks.with_untracked(|list| HookForm::from_hook(&to_edit, list))))>"Edit"</button>
                                     <button on:click=move |_| {
@@ -402,7 +422,7 @@ pub fn Webhooks() -> impl IntoView {
                                             move || save(api::Hook { run_as: String::new(), ..hook.clone() }, true),
                                         );
                                     }>"Rotate token"</button>
-                                    <button on:click=move |_| {
+                                    <button class="danger" on:click=move |_| {
                                         let hook_id = to_delete.clone();
                                         crate::ux::confirm_then(
                                             Ask::danger("Delete this webhook?", format!("Delete the webhook {hook_id}? Its calls will be refused."), "Delete"),
@@ -410,7 +430,7 @@ pub fn Webhooks() -> impl IntoView {
                                                 let hook_id = hook_id.clone();
                                                 spawn_local(async move {
                                                     let request = api::DeleteHookRequest { command_id: command_id("hook-delete"), hook_id };
-                                                    let result = client().delete_hook(authed(request, &session.token())).await.map(|_| "deletion accepted".to_string());
+                                                    let result = client().delete_hook(authed(request, &session.token())).await.map(|_| "deleted".to_string());
                                                     report(message, session, result);
                                                     set_timeout(reload, RELOAD_AFTER);
                                                 });

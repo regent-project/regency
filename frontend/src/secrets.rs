@@ -63,18 +63,6 @@ fn find_refs(value: &Value, path: &str, out: &mut Vec<(Reference, String)>) {
     }
 }
 
-fn catalog_link(doc_id: &str) -> Option<String> {
-    let mut parts = doc_id.splitn(3, ':');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("hostdef"), Some(_), Some(host)) => {
-            Some(format!("/hosts/{}", js_sys::encode_uri_component(host)))
-        }
-        (Some("source"), Some(_), None) => Some("/config/sources".into()),
-        (Some("credential"), Some(_), Some(_)) => Some("/config/secrets".into()),
-        _ => None,
-    }
-}
-
 fn inventory(
     catalog: &[(String, Value)],
     instances: &[InstanceView],
@@ -118,6 +106,8 @@ pub fn SecretsPage() -> impl IntoView {
     let instances = RwSignal::new(Vec::<InstanceView>::new());
     let error = RwSignal::new(None::<String>);
     let filter = RwSignal::new(String::new());
+    let declared = RwSignal::new(Vec::new());
+    crate::providers::load_declared(session, declared);
     let load = move || {
         load_instances(session, instances, error);
         spawn_local(async move {
@@ -136,7 +126,7 @@ pub fn SecretsPage() -> impl IntoView {
                         .into_iter()
                         .filter_map(|e| Some((e.doc_id, serde_json::from_str(&e.item_json).ok()?)))
                         .collect();
-                    let _ = catalog.try_set(items);
+                    crate::ux::set_if_changed(catalog, items);
                 }
                 Err(status) => {
                     session.check(&status);
@@ -145,7 +135,7 @@ pub fn SecretsPage() -> impl IntoView {
             }
         });
     };
-    load();
+    crate::ux::keep_fresh(load);
     let rows = Memo::new(move |_| {
         let all = catalog.with(|c| instances.with(|i| inventory(c, i)));
         let words = filter.get().to_lowercase();
@@ -159,18 +149,14 @@ pub fn SecretsPage() -> impl IntoView {
             .collect::<Vec<_>>()
     });
     view! {
-        <h1>"Secrets " <span class="muted">"(references only; values never leave their provider)"</span></h1>
-        // D62, D61
+        <crate::ux::PageHead title="Secrets" />
         <crate::providers::ProvidersCard />
         <crate::credentials::CredentialsCard />
-        <h2>"References in use"</h2>
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
-        <div class="toolbar">
-            <input type="search" placeholder="Filter: reference, provider, host, service"
+        <div class="section-head">
+            <h2>{move || format!("In use ({})", rows.with(Vec::len))}</h2>
+            <input type="search" placeholder="Filter"
                 prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
-            <span class="muted">{move || format!("{} references", rows.with(Vec::len))}</span>
-            <span class="spacer"></span>
-            <button on:click=move |_| load()>"Refresh"</button>
         </div>
         <table class="table">
             <thead><tr><th>"Reference"</th><th>"Provider"</th><th>"Used by"</th></tr></thead>
@@ -178,20 +164,45 @@ pub fn SecretsPage() -> impl IntoView {
                 {move || rows.get().into_iter().map(|(reference, uses)| view! {
                     <tr>
                         <td><code>{reference.sec_ref.clone()}</code></td>
-                        <td>{if reference.provider.is_empty() { "default".to_string() } else { reference.provider.clone() }}</td>
-                        <td class="small">{uses.into_iter().map(|u| {
-                            let link = if u.catalog { catalog_link(&u.owner) } else { Some("/config/services".to_string()) };
+                        <td>{if reference.provider.is_empty() {
+                            "default".into_any()
+                        } else if declared.with(|d| d.iter().any(|d| d.name == reference.provider)) {
+                            crate::links::link(crate::links::provider_url(&reference.provider), reference.provider.clone())
+                        } else {
+                            reference.provider.clone().into_any()
+                        }}</td>
+                        <td class="small">{folded(uses.into_iter().map(|u| {
+                            let link = if u.catalog {
+                                crate::links::doc_url(&u.owner)
+                            } else {
+                                u.owner.split_once(' ').map(|(service, instance)| crate::links::instance_url(service, instance))
+                            };
                             let owner = match link {
                                 Some(href) => view! { <a href=href>{u.owner.clone()}</a> }.into_any(),
                                 None => view! { <span>{u.owner.clone()}</span> }.into_any(),
                             };
-                            view! { <div>{owner}" "<code class="muted">{u.path}</code></div> }
-                        }).collect_view()}</td>
+                            view! { <div>{owner}" "<code class="muted">{u.path}</code></div> }.into_any()
+                        }).collect())}</td>
                     </tr>
                 }).collect_view()}
             </tbody>
         </table>
     }
+}
+
+/// The first lines of a cell, the others unfolded on demand.
+fn folded(mut lines: Vec<AnyView>) -> AnyView {
+    const SHOWN: usize = 3;
+    if lines.len() <= SHOWN + 1 {
+        return lines.into_any();
+    }
+    let more = lines.split_off(SHOWN);
+    let count = more.len();
+    view! {
+        {lines}
+        <details><summary>{format!("{count} more")}</summary>{more}</details>
+    }
+    .into_any()
 }
 
 #[cfg(test)]

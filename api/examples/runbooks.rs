@@ -580,7 +580,7 @@ async fn main() -> anyhow::Result<()> {
         (
             fix.clone(),
             format!(
-                "Name: {fix}\nFrom: Host\nInputs:\n  tag: {{ Type: String, Required: true }}\nActions:\n  - Name: write the flag\n    Detail: !Script\n      Interpreter: Sh\n      Inline: |\n        dir=/tmp/regency-dev/hosts/$REGENT_HOST_ID/rbcheck\n        mkdir -p \"$dir\"\n        echo \"$REGENT_INPUT_TAG\" > \"$dir/flag\"\n        echo \"flag $REGENT_INPUT_TAG on $(uname -n)\"\n"
+                "Name: {fix}\nFrom: Host\nInputs:\n  tag: {{ Type: String }}\nActions:\n  - Name: write the flag\n    Detail: !Script\n      Interpreter: Sh\n      Inline: |\n        dir=/tmp/regency-dev/hosts/$REGENT_HOST_ID/rbcheck\n        mkdir -p \"$dir\"\n        echo \"$REGENT_INPUT_TAG\" > \"$dir/flag\"\n        echo \"flag $REGENT_INPUT_TAG on $(uname -n)\"\n"
             ),
         ),
         (

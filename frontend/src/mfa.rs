@@ -165,6 +165,8 @@ pub fn TwoFactorCard(
 
     let add_key = move || {
         busy.set(true);
+        let name = key_name.get_untracked().trim().to_string();
+        let current_password = password.get_untracked();
         spawn_local(async move {
             let begun = match client()
                 .begin_key_enrollment(authed(api::BeginKeyEnrollmentRequest {}, &session.token()))
@@ -192,8 +194,8 @@ pub fn TwoFactorCard(
                 command_id: command_id("mfa"),
                 enrollment: begun.enrollment,
                 credential,
-                name: key_name.get_untracked().trim().to_string(),
-                current_password: password.get_untracked(),
+                name,
+                current_password,
             };
             match client()
                 .confirm_key_enrollment(authed(request, &session.token()))
@@ -280,13 +282,12 @@ pub fn TwoFactorCard(
                 Step::Idle if enabled => view! {
                     <p>
                         <span class="badge compliant">"On"</span>
-                        " Signing in asks for a second factor. "
-                        {format!("{codes_left} recovery code{} left.", if codes_left == 1 { "" } else { "s" })}
+                        " "
+                        {format!("{codes_left} recovery code{} left", if codes_left == 1 { "" } else { "s" })}
                     </p>
                     <h3>"Authenticator app"</h3>
                     {if totp {
                         view! {
-                            <p class="muted">"Set up."</p>
                             <div class="toolbar">
                                 <button class="danger" on:click=move |_| { reset_fields(); step.set(Step::Disable); }>"Remove"</button>
                             </div>
@@ -310,7 +311,7 @@ pub fn TwoFactorCard(
                     </div>
                 }.into_any(),
                 Step::Idle => view! {
-                    <p class="muted">"Protect your account with a second factor on top of your password: a code from an authenticator app (Google Authenticator, Microsoft Authenticator, FreeOTP, 1Password, Bitwarden…) or a security key or passkey (YubiKey, Windows Hello, Touch ID, a phone)."</p>
+                    <p><span class="badge unknown">"Off"</span></p>
                     <div class="toolbar">
                         <button class="primary" disabled=move || busy.get() on:click=begin>"Set up an authenticator app"</button>
                         {webauthn.then(|| view! {
@@ -319,7 +320,6 @@ pub fn TwoFactorCard(
                     </div>
                 }.into_any(),
                 Step::AddKey => view! {
-                    <p class="muted">"Name the key, confirm with your password, then follow your browser's prompt (insert or touch the key, or use your device's lock)."</p>
                     <label>"Name"
                         <input placeholder="YubiKey 5, laptop passkey…" maxlength="64" prop:value=move || key_name.get()
                             on:input=move |ev| key_name.set(event_target_value(&ev)) />
@@ -337,7 +337,7 @@ pub fn TwoFactorCard(
                     let last = keys.get_value().len() == 1 && !totp;
                     view! {
                         <p class="muted">{format!("Remove {}?", key.name)}
-                            {last.then_some(" It is your last second factor: signing in will ask for your password only.")}</p>
+                            {last.then_some(" It is your last second factor.")}</p>
                         {password_field()}
                         <div class="toolbar">
                             <button class="primary danger" disabled=move || busy.get() || password.get().is_empty()
@@ -351,16 +351,16 @@ pub fn TwoFactorCard(
                     let qr = qr_svg(&enrollment.otpauth_uri).unwrap_or_default();
                     view! {
                         <ol class="mfa-steps">
-                            <li>"Scan this QR code with your authenticator app, or type the key."
+                            <li>"Scan with your authenticator app"
                                 <div class="mfa-enroll">
                                     <div class="qr" inner_html=qr></div>
                                     <div>
-                                        <span class="muted small">"Key (time-based)"</span>
+                                        <span class="muted small">"or type this key"</span>
                                         <code class="mfa-secret">{grouped(&enrollment.secret)}</code>
                                     </div>
                                 </div>
                             </li>
-                            <li>"Enter the 6-digit code the app shows, and your password."</li>
+                            <li>"Enter its 6-digit code"</li>
                         </ol>
                         <label>"Code"
                             <input autocomplete="one-time-code" inputmode="numeric" placeholder="123456"
@@ -379,8 +379,7 @@ pub fn TwoFactorCard(
                     let text = codes.join("\n") + "\n";
                     let (copy, save) = (text.clone(), text);
                     view! {
-                        <p><b>"Save these recovery codes now: they are shown only once."</b>
-                            " Each one signs you in once if you lose your authenticator app."</p>
+                        <p><b>"Save these recovery codes: they are shown only once."</b></p>
                         <ol class="recovery-codes">
                             {codes.into_iter().map(|c| view! { <li><code>{c}</code></li> }).collect_view()}
                         </ol>

@@ -93,23 +93,21 @@ pub fn EvidenceExport() -> impl IntoView {
         });
     };
     view! {
-        <h1>"Compliance evidence"</h1>
-        <p class="muted">"For auditors: compliance of each host against each of its assignments over a period (days compliant, non-compliance episodes and time to remediate), the waivers and paused hosts, and who changed what (audit log, with change references). Built from the compliance history ("<a href="/config/settings">"kept apart from jobs"</a>")."</p>
+        <ux::PageHead title="Compliance evidence" />
         {move || message.get().map(|(ok, text)| view! { <p class=if ok { "ok" } else { "error" }>{text}</p> })}
         <div class="card form">
             <div class="form-row">
                 <label>"From (UTC)"<input type="date" prop:value=move || from.get() on:input=move |ev| from.set(event_target_value(&ev)) /></label>
                 <label>"To (UTC)"<input type="date" prop:value=move || to.get() on:input=move |ev| to.set(event_target_value(&ev)) /></label>
             </div>
-            <label title="Loki-style label selector; empty = every host you may read">"Hosts"
-                <input placeholder="{env=\"prod\"}" prop:value=move || selector.get() on:input=move |ev| selector.set(event_target_value(&ev)) />
+            <label>"Hosts"
+                <input placeholder="every host, or {env=\"prod\"}" prop:value=move || selector.get() on:input=move |ev| selector.set(event_target_value(&ev)) />
             </label>
-            <label title="Only these assignments; empty = every assignment">"Assignments (source/name, comma separated)"
-                <input placeholder="git/baseline, git/web" prop:value=move || assignments.get() on:input=move |ev| assignments.set(event_target_value(&ev)) />
+            <label>"Assignments"
+                <input placeholder="every assignment, or git/baseline, git/web" prop:value=move || assignments.get() on:input=move |ev| assignments.set(event_target_value(&ev)) />
             </label>
             <div class="toolbar">
-                <button class="primary" disabled=move || busy.get() on:click=move |_| export("html")
-                    title="A page to read or print to PDF from the browser">"Download report (HTML)"</button>
+                <button class="primary" disabled=move || busy.get() on:click=move |_| export("html")>"Download report (HTML)"</button>
                 <button disabled=move || busy.get() on:click=move |_| export("csv")>"Download CSV"</button>
                 {move || busy.get().then(|| view! { <span class="muted">"Reading the history…"</span> })}
             </div>
@@ -150,7 +148,7 @@ pub fn ComplianceTrend(
         None => view! { <span class="muted small">"…"</span> }.into_any(),
         Some(Err(e)) => view! { <span class="muted small">{e}</span> }.into_any(),
         Some(Ok(days)) if days.iter().all(|d| d.good + d.bad == 0) => {
-            view! { <span class="muted small">"No compliance history yet."</span> }.into_any()
+            view! { <span class="muted small">"No history yet"</span> }.into_any()
         }
         Some(Ok(days)) => {
             let known: u32 = days.iter().map(|d| d.good + d.bad).sum();
@@ -173,7 +171,7 @@ pub fn ComplianceTrend(
             view! {
                 <div class="trend">
                     <div class="trend-bars">{bars}</div>
-                    <span class="muted small">{format!("{:.0} % of known days compliant", f64::from(good) * 100.0 / f64::from(known.max(1)))}</span>
+                    <span class="muted small">{format!("{:.0} % compliant", f64::from(good) * 100.0 / f64::from(known.max(1)))}</span>
                 </div>
             }
             .into_any()

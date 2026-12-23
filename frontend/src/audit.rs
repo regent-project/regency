@@ -113,36 +113,40 @@ pub fn AuditLog() -> impl IntoView {
         });
     };
     fetch(false);
-    let field = move |label: &'static str, hint: &'static str, signal: RwSignal<String>| {
+    // typing in a filter searches by itself, once it pauses
+    let typed = StoredValue::new(0u32);
+    let search_soon = move || {
+        typed.update_value(|n| *n += 1);
+        let mine = typed.get_value();
+        set_timeout(
+            move || {
+                if typed.try_get_value() == Some(mine) {
+                    fetch(false);
+                }
+            },
+            std::time::Duration::from_millis(400),
+        );
+    };
+    let field = move |hint: &'static str, signal: RwSignal<String>| {
         view! {
-            <label class="filter">{label}
-                <input type="search" placeholder=hint prop:value=move || signal.get()
-                    on:input=move |ev| signal.set(event_target_value(&ev))
-                    on:keydown=move |ev| if ev.key() == "Enter" { fetch(false) } />
-            </label>
+            <input type="search" placeholder=hint aria-label=hint prop:value=move || signal.get()
+                on:input=move |ev| { signal.set(event_target_value(&ev)); search_soon(); } />
         }
     };
 
+    let changed = RwSignal::new(None::<api::AuditEvent>);
     view! {
-        <h1>"Audit log"</h1>
-        <p class="muted">"Sign-ins, second factors, every change accepted and every request refused by the policies, newest first. Kept as long as jobs ("<a href="/config/settings">"retention"</a>")."</p>
-        <div class="card filters">
-            <div class="filter-row">
-                {field("Who", "alice", principal)}
-                {field("Action", "login, user., policy.…", action)}
-                <label class="filter">"Outcome"
-                    <select on:change=move |ev| { outcome.set(event_target_value(&ev)); fetch(false); }>
-                        <option value="">"Any"</option>
-                        <option value="ok">"Ok"</option>
-                        <option value="denied">"Denied"</option>
-                        <option value="failed">"Failed"</option>
-                    </select>
-                </label>
-                {field("Search", "target, detail, address, ticket", text)}
-                <button class="primary" on:click=move |_| fetch(false)>"Search"</button>
-            </div>
-        </div>
+        <ux::PageHead title="Audit log" />
         <div class="toolbar">
+            {field("Search", text)}
+            {field("Who", principal)}
+            {field("Action", action)}
+            <select aria-label="Outcome" on:change=move |ev| { outcome.set(event_target_value(&ev)); fetch(false); }>
+                <option value="">"All outcomes"</option>
+                <option value="ok">"Ok"</option>
+                <option value="denied">"Denied"</option>
+                <option value="failed">"Failed"</option>
+            </select>
             <span class="muted">{move || if loading.get() {
                 "loading…".to_string()
             } else {
@@ -163,7 +167,7 @@ pub fn AuditLog() -> impl IntoView {
                     <tr>
                         <td class="nowrap">{ux::when(event.at)}</td>
                         <td title=format!("{} ({})", event.principal, if event.via.is_empty() { "—" } else { event.via.as_str() })>
-                            {who(&event.principal)}
+                            {crate::links::who(&event.principal)}
                             // D54: machine principals stand out
                             {match event.kind.as_str() {
                                 "agent" => Some(view! { " " <span class="badge unknown" title="AI agent (service account kind)">"agent"</span> }),
@@ -172,21 +176,30 @@ pub fn AuditLog() -> impl IntoView {
                                 _ => None,
                             }}</td>
                         <td><code>{event.action.clone()}</code></td>
-                        <td>{event.target.clone()}</td>
-                        <td>{event.ticket.clone()}</td>
+                        <td>{crate::links::target(&event.action, &event.target)}</td>
+                        <td>{(!event.ticket.is_empty()).then(|| {
+                            let ticket = event.ticket.clone();
+                            view! { <button class="link" title="Everything done under this ticket"
+                                on:click=move |_| { text.set(ticket.clone()); fetch(false); }>{event.ticket.clone()}</button> }
+                        })}</td>
                         <td><span class=outcome_class(&event.outcome)>{humanize(&event.outcome)}</span></td>
                         <td class="muted">{event.detail.clone()}
-                            {(!event.before.is_empty() || !event.after.is_empty()).then(|| crate::ux::labelled_diff(
-                                &event.before,
-                                &event.after,
-                                "Change",
-                                false,
-                            ))}</td>
+                            {(!event.before.is_empty() || !event.after.is_empty()).then(|| {
+                                let event = event.clone();
+                                view! { " " <button
+                                    on:click=move |_| changed.set(Some(event.clone()))>"Change"</button> }
+                            })}</td>
                         <td class="nowrap muted">{event.address.clone()}</td>
                     </tr>
                 </For>
             </tbody>
         </table>
+        {move || changed.get().map(|event| view! {
+            <ux::Modal size="large" title=format!("{} {}", event.action, event.target) on_close=move |()| changed.set(None)>
+                <p class="muted">{who(&event.principal)} " · " {ux::when(event.at)}</p>
+                {ux::labelled_diff(&event.before, &event.after, "Change", true, "json")}
+            </ux::Modal>
+        })}
         <Show when=move || !next.get().is_empty()>
             <div class="toolbar">
                 <button disabled=move || loading.get() on:click=move |_| fetch(true)>"Older entries"</button>

@@ -104,10 +104,10 @@ failing action stops the runbook (`ContinueOnError: true` per action).
 Name: recycle-myapp
 From: Host
 Inputs:
-  pool: { Type: String, Required: true }
+  pool: { Type: String }
 Actions:
   - Name: recycle
-    Detail: !IisAppPool { Name: MyAppPool, Do: Recycle }
+    Detail: !IisAppPool { Name: '{{ inputs.pool }}', Do: Recycle }
   - Name: log it
     Detail: !Script
       Interpreter: Pwsh
@@ -116,7 +116,8 @@ Actions:
 
 Interpreters: `Sh`, `Bash`, `Pwsh` (PowerShell 7.3+), `PowerShell`
 (Windows PowerShell 5.1), `Python`, `Cmd`. `Cmd` and Windows PowerShell 5.1
-cannot stop at every failing line: prefer `Pwsh`.
+cannot stop at every failing line: prefer `Pwsh`. Inputs in detail, with an
+example for each: [Writing runbooks](../operations/runbooks.md).
 
 In regency, runbooks are catalog items (the *Runbooks* page, or a Git
 source's `runbooks/` folder), named uniquely across the fleet, and can also
@@ -155,8 +156,9 @@ A host is reached through a **connection**:
 | `Sshoq` | SSH over QUIC/HTTP3 |
 
 Windows hosts are supported for a growing set of attributes (services, users,
-local groups, hostname, commands, files and templates) with the SDK's
-`windows` feature.
+local groups, hostname, command checks, files and templates, IIS pools and
+sites, Windows features) with the SDK's `windows` feature. The IIS, feature,
+probe and runbook parts have not been exercised on real Windows hosts yet.
 
 ## Secrets are references
 

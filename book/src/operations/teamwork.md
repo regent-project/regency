@@ -20,6 +20,18 @@ may read the host or assignment reads its comments; writing needs
 `comment.write` (operators, enforcers); authors edit and delete their own,
 `comment.moderate` (admins) deletes anyone's.
 
+## Links
+
+Whatever a page names is a link to it: from an assignment to its source, its
+desired states and its hosts, from a job to its schedule or its runbook, from
+the audit log to what was changed. The item opens above the page you are on,
+which stays as it is; closing it leaves you there.
+
+An open item has its own address, for example
+`/assignments?open=infra/web`: copy it from the browser to send it to a
+colleague. `?q=infra/` lists one source's desired states, assignments or
+runbooks.
+
 ## Saved views
 
 The Hosts, Jobs and map pages' *Views* save the current filters under a

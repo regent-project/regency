@@ -26,7 +26,7 @@ Like the rest of the catalog, assignments come from a Git source
 (`assignments/*.yaml`, read-only in regency, see [Sources](sources.md)),
 the API, or the web UI: **Assignments** creates, edits and deletes them.
 The desired states are picked from the catalog, so they are created first
-(**States**). The form reads like a sheet: source, name and priority on
+(**Desired states**). The form reads like a sheet: source, name and priority on
 top, then two columns, **Hosts** and **Desired states**, whose rows line
 up. The hosts are chosen with label filters, as in Grafana's Loki stream selector: key-value pairs
 (`env = "prod"`), each shown as a chip once set, no braces. Type a pair, or

@@ -48,6 +48,7 @@
 - [Compliance: baseline packs, waivers, evidence](operations/compliance.md)
 - [Assignments and effective desired states](operations/assignments.md)
 - [Automation engines (Ansible)](operations/automation-engines.md)
+- [Writing runbooks](operations/runbooks.md)
 - [Running jobs and schedules](operations/jobs-schedules.md)
 - [Apply in waves](operations/waves.md)
 - [REPL mode](operations/repl.md)

@@ -372,10 +372,10 @@ impl Api {
                 "a read-only API token cannot change anything",
             ));
         }
-        // D44: a change reference, when the settings ask for one
+        // D44: a ticket, when the settings ask for one
         if caller.ticket.is_none() && body.needs_ticket() && self.view.require_ticket() {
             return Err(Status::failed_precondition(format!(
-                "{TICKET_REQUIRED}: give the change reference ({} needs one)",
+                "{TICKET_REQUIRED}: give the ticket or change number ({} needs one)",
                 body.kind()
             )));
         }
@@ -975,7 +975,7 @@ impl Api {
             Gate::Answered(answer) => Ok(answer),
             Gate::Run(note) => {
                 let mut answer = self
-                    .publish_command_noted(caller, &command_id, CommandBody::Run(run), note)
+                    .publish_command_noted(caller, &command_id, CommandBody::Run(run), &note)
                     .await?;
                 if rollout {
                     answer.get_mut().set_rollout_id(command_id);

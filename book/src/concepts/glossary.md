@@ -28,3 +28,4 @@
 | **Central configuration** | service settings stored in CouchDB and edited from the web UI |
 | **Instance** | one running process of a service (one replica) |
 | **Distribution** | a tested combination of component versions (Helm chart, compose bundle) |
+| **Ticket** | your change or ticket number (`CHG-1234`), recorded in the audit log with every change made under it |

@@ -206,7 +206,7 @@ pub fn ProvidersCard() -> impl IntoView {
         load_declared(session, declared);
         load_instances(session, instances, error);
     };
-    load();
+    crate::ux::keep_fresh(load);
     let pools = Memo::new(move |_| instances.with(|i| runner_pools(i)));
     let save_list = move |list: Vec<Declared>| {
         spawn_local(async move {
@@ -218,7 +218,7 @@ pub fn ProvidersCard() -> impl IntoView {
             let result = client()
                 .set_settings(authed(request, &session.token()))
                 .await
-                .map(|_| "accepted: runners pick it up in a moment".to_string());
+                .map(|_| "saved".to_string());
             let ok = result.is_ok();
             report(message, session, result);
             if ok {
@@ -268,9 +268,9 @@ pub fn ProvidersCard() -> impl IntoView {
         }
         let removed = list.remove(index);
         let ask = crate::ux::Ask::danger(
-            format!("Remove provider {}?", removed.name),
+            format!("Delete provider {}?", removed.name),
             "Credentials naming it can no longer be resolved by the runners.".to_string(),
-            "Remove",
+            "Delete",
         );
         crate::ux::confirm_then(ask, move || save_list(list.clone()));
     };
@@ -286,17 +286,38 @@ pub fn ProvidersCard() -> impl IntoView {
             </label>
         }
     };
+    crate::links::open_from_url(
+        "provider",
+        "provider:",
+        move |name| {
+            let found = declared.with(|list| {
+                list.iter()
+                    .position(|d| d.name == name)
+                    .map(|i| (Some(i), list[i].clone(), list[i].pools.join(", ")))
+            });
+            let ok = found.is_some();
+            if ok {
+                editor.set(found);
+            }
+            ok
+        },
+        move || editor.with(Option::is_some),
+        move || editor.set(None),
+    );
     view! {
-        <div class="card">
-            <div class="toolbar">
-                <h2>"Secret providers"</h2>
-                <span class="muted small">"Where the runners read secrets; credentials name one"</span>
-                <span class="spacer"></span>
+        <div class="section">
+            <div class="section-head">
+                <h2>"Providers"</h2>
                 <button class="primary" on:click=move |_| editor.set(Some((None, Declared { kind: "aws".into(), ..Default::default() }, String::new())))>"New provider"</button>
             </div>
             {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
             {message_view(message)}
             <Show when=move || editor.with(Option::is_some)>
+                <crate::ux::Modal message on_close=move |()| editor.set(None)
+                    title=Signal::derive(move || match editor.with(|e| e.as_ref().map(|(index, d, _)| (index.is_some(), d.name.clone()))) {
+                        Some((true, name)) => format!("Provider {name}"),
+                        _ => "New provider".to_string(),
+                    })>
                 <div class="credential-editor">
                     <div class="step-fields">
                         {text("Name", |d| d.name.clone(), |d, v| d.name = v, "aws-prod")}
@@ -308,9 +329,9 @@ pub fn ProvidersCard() -> impl IntoView {
                             </select>
                         </label>
                         <Show when=move || editor.with(|e| e.as_ref().is_some_and(|(_, d, _)| d.kind == "aws"))>
-                            {text("Region (optional)", |d| d.region.clone(), |d, v| d.region = v, "eu-west-3")}
+                            {text("Region", |d| d.region.clone(), |d, v| d.region = v, "eu-west-3")}
                         </Show>
-                        <label title="Comma-separated; empty = every pool">"Runner pools"
+                        <label>"Runner pools"
                             <input list="provider-pools" placeholder="every pool"
                                 prop:value=move || editor.with(|e| e.as_ref().map(|(_, _, p)| p.clone()).unwrap_or_default())
                                 on:input=move |ev| { let v = event_target_value(&ev); editor.update(|e| if let Some((_, _, p)) = e { *p = v }); } />
@@ -320,17 +341,12 @@ pub fn ProvidersCard() -> impl IntoView {
                         </label>
                         {text("Description", |d| d.description.clone(), |d, v| d.description = v, "")}
                     </div>
-                    <p class="muted small">{move || match editor.with(|e| e.as_ref().map(|(_, d, _)| d.kind.clone())).unwrap_or_default().as_str() {
-                        "aws" => "The runners' own AWS credentials (instance role, AWS_* variables, ~/.aws) read it; references are secret ARNs or names.",
-                        "gcp" => "The runners' Google credentials (workload identity, GOOGLE_APPLICATION_CREDENTIALS) read it; references are secret version names.",
-                        "files" => "References are file paths on the runners.",
-                        _ => "References are environment variable names of the runners.",
-                    }}</p>
                     <div class="toolbar">
                         <button class="primary" on:click=move |_| save()>"Save"</button>
                         <button on:click=move |_| editor.set(None)>"Cancel"</button>
                     </div>
                 </div>
+                </crate::ux::Modal>
             </Show>
             <table class="table">
                 <thead><tr><th>"Name"</th><th>"Kind"</th><th>"Runner pools"</th><th>"Settings"</th><th></th></tr></thead>
@@ -343,16 +359,16 @@ pub fn ProvidersCard() -> impl IntoView {
                             let edited = d.clone();
                             view! {
                                 <tr>
-                                    <td title=d.description.clone()><b>{d.name.clone()}</b></td>
+                                    <td><a href=crate::links::provider_url(&d.name) title=d.description.clone()>{d.name.clone()}</a></td>
                                     <td>{kind_title(&d.kind)}</td>
                                     <td>{if d.pools.is_empty() { "every pool".to_string() } else { d.pools.join(", ") }}
                                         {(!unusable.is_empty()).then(|| view! {
-                                            <div class="warn small">{format!("not built into the runners of {}", unusable.join(", "))}</div>
+                                            <div class="warn small">{format!("not supported by the runners of {}", unusable.join(", "))}</div>
                                         })}</td>
                                     <td class="small">{if d.region.is_empty() { "—".to_string() } else { format!("region {}", d.region) }}</td>
                                     <td class="actions">
-                                        <button class="small" on:click=move |_| editor.set(Some((Some(i), edited.clone(), edited.pools.join(", "))))>"Edit"</button>
-                                        <button class="small danger" on:click=move |_| remove(i)>"Remove"</button>
+                                        <button on:click=move |_| editor.set(Some((Some(i), edited.clone(), edited.pools.join(", "))))>"Edit"</button>
+                                        <button class="danger" on:click=move |_| remove(i)>"Delete"</button>
                                     </td>
                                 </tr>
                             }.into_any()
@@ -367,9 +383,9 @@ pub fn ProvidersCard() -> impl IntoView {
                         rows.extend(local.into_iter().map(|(name, in_pools)| view! {
                             <tr class="muted">
                                 <td>{name}</td>
-                                <td>"runners' configuration"</td>
+                                <td>"—"</td>
                                 <td>{in_pools.join(", ")}</td>
-                                <td class="small">"[secrets] of runner.toml"</td>
+                                <td class="small">"in runner.toml"</td>
                                 <td></td>
                             </tr>
                         }.into_any()));

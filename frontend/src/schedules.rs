@@ -39,6 +39,21 @@ fn work_text(schedule: &api::Schedule) -> String {
     }
 }
 
+fn work(schedule: &api::Schedule) -> AnyView {
+    match &schedule.runbook {
+        Some(run) => view! { "Runbook " {crate::links::runbook(&run.name)} }.into_any(),
+        None => work_text(schedule).into_any(),
+    }
+}
+
+fn targets(schedule: &api::Schedule) -> AnyView {
+    if schedule.label_selector.is_empty() {
+        crate::links::assignment(&schedule.assignment)
+    } else {
+        crate::links::selector(&schedule.label_selector)
+    }
+}
+
 /// The hosts of a schedule, in words.
 fn targets_text(schedule: &api::Schedule) -> String {
     if schedule.label_selector.is_empty() {
@@ -397,7 +412,7 @@ pub(crate) fn load_schedules(
             Ok(response) => {
                 let mut schedules = response.into_inner().schedules;
                 schedules.sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
-                let _ = into.try_set(schedules);
+                crate::ux::set_if_changed(into, schedules);
                 let _ = error.try_set(None);
             }
             Err(status) => {
@@ -447,7 +462,7 @@ fn remove(
         let result = client()
             .delete_schedule(authed(request, &session.token()))
             .await
-            .map(|_| "deletion accepted".to_string());
+            .map(|_| "deleted".to_string());
         report(message, session, result);
         set_timeout(reload, RELOAD_AFTER);
     });
@@ -464,7 +479,7 @@ pub fn Schedules() -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let message: Message = RwSignal::new(None);
     let reload = move || load_schedules(session, schedules, error);
-    reload();
+    crate::ux::keep_fresh(reload);
     load_catalog_with(session, "assignment", assignments, error);
     load_catalog_with(session, "runbook", runbooks, error);
     load_catalog_with(session, "hostdef", hostdefs, error);
@@ -535,6 +550,40 @@ pub fn Schedules() -> impl IntoView {
             ),
         }
     };
+    let open = move |schedule: &api::Schedule| {
+        message.set(None);
+        waves.set(crate::waves::WavesForm::from_plan(schedule.waves.as_ref()));
+        form.set(Some(runbooks.with_untracked(|list| {
+            ScheduleForm::from_schedule(schedule, list)
+        })));
+    };
+    // a Git source's schedule, read-only
+    let details = RwSignal::new(None::<api::Schedule>);
+    crate::links::open_from_url(
+        "schedule",
+        "",
+        move |id| {
+            // its form lists them
+            if assignments.with(Vec::is_empty) && runbooks.with(Vec::is_empty) {
+                return false;
+            }
+            let found = schedules.with(|s| s.iter().find(|s| s.schedule_id == id).cloned());
+            let Some(schedule) = found else { return false };
+            if schedule.source.is_empty() {
+                details.set(None);
+                open(&schedule);
+            } else {
+                form.set(None);
+                details.set(Some(schedule));
+            }
+            true
+        },
+        move || form.with(Option::is_some) || details.with(Option::is_some),
+        move || {
+            form.set(None);
+            details.set(None);
+        },
+    );
     let set_enabled = move |mut schedule: api::Schedule, enabled: bool| {
         schedule.enabled = enabled;
         schedule.author.clear();
@@ -556,22 +605,24 @@ pub fn Schedules() -> impl IntoView {
     };
 
     view! {
-        <h1>"Schedules " <span class="muted">"(recurring Assess / Apply of an assignment's hosts, or runbook runs)"</span></h1>
-        <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
-        {message_view(message)}
-        <div class="toolbar">
+        <crate::ux::PageHead title="Schedules">
             <button class="primary"
                 on:click=move |_| {
                     waves.set(crate::waves::WavesForm::new());
                     form.set(Some(ScheduleForm::new(assignment_refs().first().cloned().unwrap_or_default())));
                 }>
-                "New Schedules"
+                "New schedule"
             </button>
-            <button on:click=move |_| reload()>"Refresh list"</button>
-        </div>
+        </crate::ux::PageHead>
+        <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
+        {message_view(message)}
         <Show when=move || form.get().is_some()>
-            <div class="card form">
-                <h2>{move || if form.with(|f| f.as_ref().is_some_and(|f| f.existing)) { "Edit Schedules" } else { "New Schedules" }}</h2>
+            <crate::ux::Modal message on_close=move |()| form.set(None)
+                title=Signal::derive(move || match form.with(|f| f.as_ref().map(|f| (f.existing, f.schedule_id.clone()))) {
+                    Some((true, id)) => format!("Schedule {id}"),
+                    _ => "New schedule".to_string(),
+                })>
+            <div class="form">
                 <label>"Name"
                     <input prop:value=read(|f| f.schedule_id.clone()) placeholder="web-assess"
                         prop:disabled=move || form.with(|f| f.as_ref().is_some_and(|f| f.existing))
@@ -594,8 +645,7 @@ pub fn Schedules() -> impl IntoView {
                         <option value="assess" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.runbook.is_empty() && f.mode != api::Mode::Apply as i32))>"Assess"</option>
                         <option value="apply" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.runbook.is_empty() && f.mode == api::Mode::Apply as i32))>"Apply"</option>
                         <option value="runbook" disabled=move || runbooks.with(Vec::is_empty)
-                            selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.runbook.is_empty()))
-                            title="Runs a runbook on the hosts (an Apply)">"Runbook"</option>
+                            selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.runbook.is_empty()))>"Runbook"</option>
                     </select>
                 </label>
                 <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| !f.runbook.is_empty()))>
@@ -612,25 +662,16 @@ pub fn Schedules() -> impl IntoView {
                             </For>
                         </select>
                     </label>
-                    {move || form.with(|f| f.as_ref().map(|f| f.inputs.iter().enumerate().map(|(index, input)| {
-                        let label = format!("{}{} ({})", input.name, if input.required { " *" } else { "" }, input.r#type);
-                        let placeholder = match input.r#type.as_str() {
-                            "List" => "a, b, c".to_string(),
-                            "Bool" => "true / false".to_string(),
-                            "Secret" => "provider:reference".to_string(),
-                            _ => String::new(),
-                        };
-                        let title = input.description.clone();
-                        view! {
-                            <label title=title>{label}
-                                <input placeholder=placeholder prop:value=input.value.clone()
-                                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.inputs[index].value = v }); } />
-                            </label>
-                        }
-                    }).collect_view()))}
+                    {move || form.with(|f| f.as_ref().filter(|f| !f.inputs.is_empty()).map(|f| {
+                    let fields = f.inputs.iter().enumerate().map(|(index, input)| view! {
+                        <crate::runbooks::InputControl input=input.clone()
+                            set=Callback::new(move |v| form.update(|f| if let Some(f) = f { f.inputs[index].value = v })) />
+                    }).collect_view();
+                    view! { <crate::runbooks::RunbookInputs runbook=f.runbook.clone()>{fields}</crate::runbooks::RunbookInputs> }
+                }))}
                     <label>"Hosts"
                         <select on:change=move |ev| { let by_labels = event_target_value(&ev) == "labels"; form.update(|f| if let Some(f) = f { f.by_labels = by_labels }); }>
-                            <option value="assignment" selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.by_labels))>"An assignment's"</option>
+                            <option value="assignment" selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.by_labels))>"Of an assignment"</option>
                             <option value="labels" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.by_labels))>"By labels"</option>
                         </select>
                     </label>
@@ -648,7 +689,7 @@ pub fn Schedules() -> impl IntoView {
                     </select>
                 </label>
                     }>
-                    <label>"Labels"</label>
+                    <span class="field-label">"Labels"</span>
                     <crate::selectorinput::SelectorInput
                         selector=Signal::derive(move || form.with(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default()))
                         set_selector=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.selector = text }))
@@ -658,8 +699,7 @@ pub fn Schedules() -> impl IntoView {
                     <select on:change=edit(|f, v| { f.cron = v == "cron"; f.on_change = v == "change"; })>
                         <option value="every" selected=move || form.with(|f| f.as_ref().is_some_and(|f| !f.cron && !f.on_change))>"Fixed interval"</option>
                         <option value="cron" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.cron))>"Cron expression"</option>
-                        <option value="change" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.on_change))
-                            title="Runs once each time the assignment changes: a new commit of its desired states or content, or an edit here">"On each change"</option>
+                        <option value="change" selected=move || form.with(|f| f.as_ref().is_some_and(|f| f.on_change))>"On each change of the assignment"</option>
                     </select>
                 </label>
                 <Show when=move || form.with(|f| f.as_ref().is_none_or(|f| !f.on_change))>
@@ -684,64 +724,75 @@ pub fn Schedules() -> impl IntoView {
                     <crate::waves::WavesFields form=waves />
                 </Show>
                 <label>"Runner pool"
-                    <input prop:value=read(|f| f.pool.clone()) placeholder="empty: each host's own pool"
+                    <input prop:value=read(|f| f.pool.clone()) placeholder="each host's own"
                         on:input=edit(|f, v| f.pool = v) />
                 </label>
-                <label>"Enabled "
+                <label class="check">
                     <input type="checkbox" prop:checked=move || form.with(|f| f.as_ref().is_some_and(|f| f.enabled))
                         on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.enabled = on }); } />
+                    " Enabled"
                 </label>
-                <p class="muted">"Missed runs are never replayed: after downtime, only the current slot runs."</p>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>
                     <button on:click=move |_| form.set(None)>"Cancel"</button>
                 </div>
             </div>
+            </crate::ux::Modal>
         </Show>
+        {move || details.get().map(|s| view! {
+            <crate::ux::Modal title=format!("Schedule {} (read-only)", s.schedule_id) on_close=move |()| details.set(None)>
+                <dl>
+                    <dt>"Source"</dt><dd>{crate::links::source(&s.source)}</dd>
+                    <dt>"Runs"</dt><dd>{work(&s)}</dd>
+                    <dt>"Hosts"</dt><dd>{targets(&s)}</dd>
+                    <dt>"Recurrence"</dt><dd><code>{recurrence_text(&s)}</code></dd>
+                    <dt>"State"</dt><dd>{if s.enabled { "Enabled" } else { "Disabled" }}</dd>
+                    <dt>"By"</dt><dd>{crate::links::who(&s.author)}</dd>
+                </dl>
+                <div class="toolbar"><button on:click=move |_| details.set(None)>"Close"</button></div>
+            </crate::ux::Modal>
+        })}
         <table>
             <thead><tr>
-                <th>"Name"</th><th>"Recurrence"</th><th title="An assignment, or labels (runbook schedules)">"Hosts"</th><th>"Runs"</th><th>"Pool"</th>
-                <th>"State"</th><th>"Next run"</th><th title="Jobs of the last hour">"Last hour"</th><th>"Author"</th><th></th>
+                <th>"Schedule"</th><th>"Runs"</th><th>"Hosts"</th><th>"Recurrence"</th>
+                <th>"State"</th><th>"Next run"</th><th>"Jobs, last hour"</th><th>"By"</th><th></th>
             </tr></thead>
             <tbody>
                 <For each=move || schedules.get() key=|o| (o.schedule_id.clone(), o.rev.clone()) let:schedule>
                     {
                         let schedule_id = schedule.schedule_id.clone();
+                        let git = !schedule.source.is_empty();
                         let (toggle, to_edit, to_delete, to_run) = (schedule.clone(), schedule.clone(), schedule_id.clone(), schedule.clone());
                         let enabled = schedule.enabled;
-                        let from_git = schedule.source.clone();
                         let next = {
                             let schedule = schedule.clone();
                             move || match (enabled, next_fire_ms(&schedule, now.get())) {
                                 (false, _) => "—".to_string(),
                                 (true, Some(ms)) => format_ms(ms),
-                                (true, None) => "per cron".to_string(),
+                                (true, None) => "—".to_string(),
                             }
                         };
                         let activity = {
                             let schedule_id = schedule_id.clone();
                             move || match recent.with(|r| r.get(&schedule_id).copied()) {
-                                None => view! { <span class="muted">"no job"</span> }.into_any(),
+                                None => ().into_any(),
                                 Some(r) => view! {
-                                    <span title=format!("last created {}", format_ms(r.last))>
-                                        {format!("{} job(s)", r.jobs)}
+                                    <a href=crate::links::jobs_url(&schedule_id) title=format!("last created {}", format_ms(r.last))>
+                                        {r.jobs}
                                         {(r.ok > 0).then(|| view! { " " <span class="badge compliant">{r.ok}</span> })}
                                         {(r.bad > 0).then(|| view! { " " <span class="badge non_compliant">{r.bad}</span> })}
-                                    </span>
+                                    </a>
                                 }.into_any(),
                             }
                         };
                         view! {
                             <tr>
-                                <td><b>{schedule_id.clone()}</b></td>
-                                <td><code>{recurrence_text(&schedule)}</code></td>
-                                <td>{if schedule.label_selector.is_empty() {
-                                    schedule.assignment.clone().into_any()
-                                } else {
-                                    view! { <code>{schedule.label_selector.clone()}</code> }.into_any()
-                                }}</td>
-                                <td>{work_text(&schedule)}</td>
-                                <td class="muted">{if schedule.pool.is_empty() { "host's".to_string() } else { schedule.pool.clone() }}</td>
+                                <td>{crate::links::schedule(&schedule_id)}
+                                    {git.then(|| view! { " " <a class="badge" href=crate::links::source_url(&schedule.source)>{format!("git: {}", schedule.source)}</a> })}</td>
+                                <td>{work(&schedule)}
+                                    {(!schedule.pool.is_empty()).then(|| view! { <div class="muted small">{format!("pool {}", schedule.pool)}</div> })}</td>
+                                <td>{targets(&schedule)}</td>
+                                <td class="nowrap"><code>{recurrence_text(&schedule)}</code></td>
                                 <td>{if enabled {
                                     view! { <span class="badge compliant">"Enabled"</span> }.into_any()
                                 } else {
@@ -749,31 +800,22 @@ pub fn Schedules() -> impl IntoView {
                                 }}</td>
                                 <td><span class="ts">{next}</span></td>
                                 <td>{activity}</td>
-                                <td class="muted">{schedule.author.clone()}</td>
+                                <td>{crate::links::who(&schedule.author)}</td>
                                 <td>
-                                    <button title="Run it once now, besides its recurrence (marked “run now” in the jobs' origin)"
-                                        on:click=move |_| run_now(session, to_run.clone())>"Run now"</button>
-                                    {if from_git.is_empty() {
-                                        view! {
+                                    <button on:click=move |_| run_now(session, to_run.clone())>"Run now"</button>
+                                    {(!git).then(|| view! {
                                     <button on:click=move |_| set_enabled(toggle.clone(), !enabled)>
                                         {if enabled { "Disable" } else { "Enable" }}
                                     </button>
-                                    <button on:click=move |_| {
-                                        message.set(None);
-                                        waves.set(crate::waves::WavesForm::from_plan(to_edit.waves.as_ref()));
-                                        form.set(Some(runbooks.with_untracked(|list| ScheduleForm::from_schedule(&to_edit, list))))
-                                    }>"Edit"</button>
-                                    <button on:click=move |_| {
+                                    <button on:click=move |_| open(&to_edit)>"Edit"</button>
+                                    <button class="danger" on:click=move |_| {
                                         let schedule_id = to_delete.clone();
                                         crate::ux::confirm_then(
                                             Ask::danger("Delete this schedule?", format!("Delete the schedule {schedule_id}? Jobs already queued still run."), "Delete"),
                                             move || remove(session, message, schedule_id, reload),
                                         );
                                     }>"Delete"</button>
-                                        }.into_any()
-                                    } else {
-                                        view! { <span class="badge unknown" title="Defined in the Git source's schedules/ folder: edited there">{format!("Git: {from_git}")}</span> }.into_any()
-                                    }}
+                                    })}
                                 </td>
                             </tr>
                         }
@@ -782,7 +824,7 @@ pub fn Schedules() -> impl IntoView {
             </tbody>
         </table>
         <Show when=move || schedules.with(Vec::is_empty) && error.with(Option::is_none)>
-            <p class="muted">"No Schedules yet."</p>
+            <p class="muted">"No schedule yet."</p>
         </Show>
     }
 }
@@ -892,7 +934,7 @@ mod tests {
         assert_eq!(work_text(&schedule), "Runbook purge");
         let back = ScheduleForm::from_schedule(&schedule, &runbooks);
         assert!(back.by_labels);
-        assert_eq!(back.inputs[0].value, "3.0");
+        assert_eq!(back.inputs[0].value, "3");
         // back to the assignment's states: no runbook, no labels
         form.pick_runbook(String::new(), &runbooks);
         let plain = form.to_schedule().unwrap();

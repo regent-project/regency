@@ -660,16 +660,13 @@ pub fn is_running(state: &str) -> bool {
     matches!(state, "PENDING" | "RUNNING" | "CANCELLING")
 }
 
-/// A host's live section: one live feed per running job, or a note.
+/// A host's live section: one live feed per running job.
 #[component]
 pub fn HostLive(#[prop(into)] running: Signal<Vec<api::JobSummary>>) -> impl IntoView {
     view! {
         <For each=move || running.get() key=|job| job.job_id.clone() let:job>
             <LiveJob job=job />
         </For>
-        <Show when=move || running.with(Vec::is_empty)>
-            <p class="muted">"No job running on this host."</p>
-        </Show>
     }
 }
 
@@ -694,7 +691,6 @@ pub fn HostTip(host: api::HostSummary, running: Option<api::JobSummary>) -> impl
                         <span class="muted">"last report " {crate::ux::when(host.state_at)}</span>
                     </div>
                     {(!host.error.is_empty()).then(|| view! { <p class="error">{crate::map::truncate(&host.error, 200)}</p> })}
-                    <p class="muted">"No job running. Click the host for its last known state."</p>
                 </div>
             }.into_any(),
         }}

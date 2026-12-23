@@ -40,7 +40,7 @@ host definition refers to the key by its path (a `files` secret reference),
 never by its content.
 
 A host defined but never run has no state yet: it shows on the map and in
-the Hosts table after its first job. Its page (`/hosts/<id>`) already shows
+the Hosts table after its first job. Opening it (`/hosts?open=<id>`) already shows
 its effective desired state, with Assess and Apply.
 
 ## Credentials

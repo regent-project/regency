@@ -30,6 +30,8 @@ The `regencyctl` MSI adds `regencyctl` to `PATH`.
 
 Runners reach Windows hosts over SSH (Windows' OpenSSH server) or SSHOQ, and
 regops runs on Windows as the service `regops`. regent-sdk's Windows support
-covers services, users, local groups, hostname, commands, line-in-file
-edits and templates; the host lock uses a lock file
+covers services, users, local groups, hostname, command checks, line-in-file
+edits, templates, IIS pools and sites and Windows features (the IIS, feature,
+probe and [runbook](../operations/runbooks.md) parts have not been exercised
+on real Windows hosts yet); the host lock uses a lock file
 (`C:\ProgramData\regent\regent.lock`).

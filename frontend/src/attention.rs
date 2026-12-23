@@ -9,7 +9,7 @@ use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
 
 use crate::client::api;
-use crate::pages::{badge, host_state, humanize};
+use crate::pages::{badge, host_state};
 
 /// Why a host needs attention, worst first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -274,8 +274,7 @@ pub fn Attention() -> impl IntoView {
         })
     });
     view! {
-        <h1>"Needs attention"</h1>
-        <p class="muted">"Hosts to act on, worst first. A host is listed once, with every reason."</p>
+        <crate::ux::PageHead title="Needs attention" />
         <Show when=move || error.get().is_some()>
             <p class="error">{move || error.get()}</p>
         </Show>
@@ -308,8 +307,8 @@ pub fn Attention() -> impl IntoView {
             if list.is_empty() {
                 return view! {
                     <div class="card empty-state">
-                        <p><b>"Nothing needs attention."</b></p>
-                        <p class="muted">"Every host checked is compliant. "<a href="/hosts">"All hosts"</a></p>
+                        <p><b>"Nothing needs attention"</b></p>
+                        <p><a href="/hosts">"All hosts"</a></p>
                     </div>
                 }.into_any();
             }
@@ -320,10 +319,14 @@ pub fn Attention() -> impl IntoView {
             let head = columns.iter().map(|id| view! { <th>{crate::columns::header(ATTENTION_COLUMNS, id)}</th> }).collect_view();
             view! {
                 <table class="attention">
-                    <thead><tr>{head}</tr></thead>
+                    <thead><tr>{head}<th></th></tr></thead>
                     <tbody>
                         {shown_rows.into_iter().map(|(reasons, host)| {
-                            let href = format!("/hosts/{}", host.host_id);
+                            let href = crate::links::host_url(&host.host_id);
+                            let (assess, apply) = (host.host_id.clone(), host.host_id.clone());
+                            // D29: no task is built until its assignments or definitions agree
+                            let runnable = !host.assignments.is_empty()
+                                && !reasons.iter().any(|r| matches!(r, Reason::Conflict | Reason::Definitions));
                             let map = format!("/?host={}", js_sys::encode_uri_component(&host.host_id));
                             view! {
                                 <tr>
@@ -332,7 +335,7 @@ pub fn Attention() -> impl IntoView {
                                             <td><a href=href.clone()>{host.host_id.clone()}</a>
                                                 // D38: the team's latest note, before the reasons
                                                 <crate::team::NoteMark host_id=host.host_id.clone() />
-                                                " " <a class="muted small" href=map.clone() title="Show it on the Live view">"map"</a></td>
+                                            </td>
                                         }.into_any(),
                                         "why" => view! {
                                             <td class="reasons">
@@ -350,16 +353,13 @@ pub fn Attention() -> impl IntoView {
                                                 {if host.assignments.is_empty() {
                                                     view! { <span class="muted">"—"</span> }.into_any()
                                                 } else {
-                                                    host.assignments.iter().map(|a| {
-                                                        let href = format!("/hosts?assignment={}", js_sys::encode_uri_component(a));
-                                                        view! { <a class="assignment-link" href=href title="Hosts of this assignment">{a.clone()}</a> " " }
-                                                    }).collect_view().into_any()
+                                                    crate::links::joined(&host.assignments, ", ", crate::links::assignment).into_any()
                                                 }}
                                             </td>
                                         }.into_any(),
                                         "report" => view! { <td>{crate::ux::when(host.state_at)}</td> }.into_any(),
                                         "seen" => view! { <td>{crate::ux::when(host.last_seen)}</td> }.into_any(),
-                                        "labels" => view! { <td>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</td> }.into_any(),
+                                        "labels" => view! { <td>{crate::links::labels(&host.labels)}</td> }.into_any(),
                                         other => {
                                             let value = crate::columns::label_key(other)
                                                 .and_then(|k| host.labels.get(k).cloned())
@@ -367,6 +367,11 @@ pub fn Attention() -> impl IntoView {
                                             view! { <td>{value}</td> }.into_any()
                                         }
                                     }).collect_view()}
+                                    <td class="actions">
+                                        <button disabled=!runnable on:click=move |_| crate::desired::run_host(session, assess.clone(), api::Mode::Assess)>"Assess"</button>
+                                        <button class="primary apply" disabled=!runnable on:click=move |_| crate::desired::run_host(session, apply.clone(), api::Mode::Apply)>{move || session.apply_label()}</button>
+                                        <a class="button" href=map>"Map"</a>
+                                    </td>
                                 </tr>
                             }
                         }).collect_view()}
@@ -375,7 +380,6 @@ pub fn Attention() -> impl IntoView {
                 <TableFoot shown=n total=total more=Callback::new(move |()| set_limit.update(|l| *l += crate::columns::page_size("attention", ATTENTION_PAGE))) />
             }.into_any()
         }}
-        <p class="muted small">{move || shown.get().map(|r| humanize(r.key()))}</p>
     }
 }
 
@@ -391,7 +395,7 @@ const ATTENTION_COLUMNS: &[crate::columns::Column] = &[
         fixed: true,
     },
     crate::pages::column("why", "Why", None, true),
-    crate::pages::column("state", "State", None, true),
+    crate::pages::column("state", "State", None, false),
     crate::pages::column("assignments", "Assignments", None, true),
     crate::pages::column("report", "Last report", None, true),
     crate::pages::column("seen", "Last seen", None, false),

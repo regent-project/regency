@@ -853,7 +853,11 @@ pub fn ReplPanel(
                 // the report may not be recorded yet: a few tries
                 for _ in 0..6 {
                     gloo_timers_sleep(1500).await;
-                    if repl.outputs.with_untracked(|o| o.contains_key(&id)) {
+                    if repl
+                        .outputs
+                        .try_with_untracked(|o| o.contains_key(&id))
+                        .unwrap_or(true)
+                    {
                         return;
                     }
                     let request = api::GetReplOutputRequest { job_id: id.clone() };
@@ -936,7 +940,8 @@ pub fn ReplPanel(
                 crate::ux::Ask::plain(
                     "Leave REPL mode?",
                     format!(
-                        "{running} REPL command(s) still running: they go on and stay in the REPL history."
+                        "{} still running: they go on without you.",
+                        crate::ux::count(running, "command")
                     ),
                     "Leave",
                 ),
@@ -949,18 +954,18 @@ pub fn ReplPanel(
         <div class="repl-panel">
             <div class="host-head">
                 <h2>"REPL mode"</h2>
-                <button title="Leave REPL mode (the map is live again)" on:click=leave>"Exit REPL"</button>
+                <button on:click=leave>"Exit"</button>
             </div>
             {move || repl.error.get().map(|e| view! { <p class="error small">{e}</p> })}
 
             <section class="repl-section">
-                <h3>"1. Targets"</h3>
+                <h3>"Hosts"</h3>
                 <crate::selectorinput::SelectorInput
                     selector=Signal::derive(move || repl.selector.get())
                     set_selector=Callback::new(move |text: String| repl.selector.set(text))
                     hosts=labelled />
                 <Show when=move || repl.clicked.with(|c| !c.is_empty())>
-                    <div class="chips" title="Hosts clicked on the map (× or a new click on the host removes it)">
+                    <div class="chips">
                         <For each=move || repl.clicked.get().into_iter() key=|h| h.clone() let:host>
                             {
                                 let id = host.clone();
@@ -989,11 +994,11 @@ pub fn ReplPanel(
             </section>
 
             <section class="repl-section">
-                <h3>"2. Mode"</h3>
+                <h3>"Run with"</h3>
                 <div class="modes" role="tablist">
-                    {[(Kind::Regent, "Regent", "One attribute of regent-sdk's own engine"),
-                      (Kind::Ansible, "Ansible", "One Ansible module call, as in ansible-console"),
-                      (Kind::Raw, "Raw", "Shell commands, as typed on each host (no engine)")]
+                    {[(Kind::Regent, "Regent", "One attribute"),
+                      (Kind::Ansible, "Ansible", "One module"),
+                      (Kind::Raw, "Raw", "Shell")]
                         .into_iter()
                         .map(|(kind, label, title)| view! {
                             <button type="button" role="tab" title=title
@@ -1005,7 +1010,7 @@ pub fn ReplPanel(
             </section>
 
             <section class="repl-section repl-details">
-                <h3>"3. Action"</h3>
+                <h3>"Command"</h3>
                 {move || match repl.kind.get() {
                     Kind::Raw => view! { <Terminal repl targets make send /> }.into_any(),
                     Kind::Regent => view! { <RegentForm repl make send /> }.into_any(),
@@ -1275,7 +1280,7 @@ fn Terminal(
         format!("{cwd}{note} $")
     };
     view! {
-        <div class="term" title="Each line runs on every selected host as typed (no automation engine, no host lock). Type help for the built-ins; Ctrl+C interrupts."
+        <div class="term" title="Type help for the built-ins"
             on:click=move |_| { if let Some(input) = input_ref.get() { let _ = input.focus(); } }>
             <div class="term-prompt">
                 <span class="prompt" title=move || repl.cwd_note.get().unwrap_or_default()>{prompt}</span>
@@ -1415,9 +1420,8 @@ fn RegentForm(
         {move || match (builder.get(), schema.get()) {
             (true, Some(schema)) => view! { <AttributeBuilder schema data /> }.into_any(),
             _ => view! {
-                <textarea class="yaml" rows="9" spellcheck="false" placeholder=PLACEHOLDER
-                    prop:value=move || yaml.get()
-                    on:input=move |ev| yaml.set(event_target_value(&ev))></textarea>
+                <crate::code::CodeEditor rows=8 language="yaml" placeholder=PLACEHOLDER
+                            value=yaml on_change=Callback::new(move |v: String| yaml.set(v)) />
             }.into_any(),
         }}
         {move || error.get().map(|e| view! { <p class="error small">{e}</p> })}
@@ -1469,15 +1473,13 @@ fn AnsibleForm(
         </div>
         {move || if yaml_form.get() {
             view! {
-                <textarea class="yaml" rows="7" spellcheck="false"
-                    placeholder="Module: ansible.builtin.copy\nArgs:\n  dest: /etc/motd\n  content: |\n    Managed by regency\nBecome: true"
-                    prop:value=move || text.get()
-                    on:input=move |ev| text.set(event_target_value(&ev))></textarea>
+                <crate::code::CodeEditor rows=7 language="yaml" placeholder="Module: ansible.builtin.copy\nArgs:\n  dest: /etc/motd\n  content: |\n    Managed by regency\nBecome: true"
+                            value=text on_change=Callback::new(move |v: String| text.set(v)) />
             }.into_any()
         } else {
             view! {
                 <input class="mono" spellcheck="false" placeholder="apt name=htop state=present"
-                    title="As in ansible-console: a module name without a dot gets ansible.builtin. Check = Ansible's check mode (command / shell are not checked)."
+
                     prop:value=move || text.get()
                     on:input=move |ev| text.set(event_target_value(&ev))
                     on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { ev.prevent_default(); run(api::Mode::Assess) } />
@@ -1922,7 +1924,7 @@ pub fn ReplResults(
                     }).collect_view()}
                 </div>
                 <div class="repl-matching">
-                    <h4 title="Hosts the filters keep, grouped by identical outcomes to every command; click a group, then a host, for its output">
+                    <h4>
                         {move || {
                             let n: usize = tabs.with(|t| t.iter().map(|t| t.hosts.len()).sum());
                             format!("Matching hosts · {n}")
@@ -1956,7 +1958,7 @@ pub fn ReplResults(
                                 </button>
                                 // the group shown: its hosts, one to look at
                                 <Show when=move || shown.get() == Some(i) && many>
-                                    <div class="chips repl-tab-hosts" title="These hosts answered the same to every command; click one for its summary, drag one onto the output to keep it open">
+                                    <div class="chips repl-tab-hosts" title="Drag a host onto the output to keep it open">
                                         {hosts.iter().map(|h| {
                                             let (id, id2, id3) = (h.clone(), h.clone(), h.clone());
                                             view! {
@@ -2251,7 +2253,7 @@ fn OutcomeView(line: String, at: String, outcome: Outcome, cols: u16) -> impl In
             </div>
             {(!outcome.error.is_empty()).then(|| view! { <div class="error small">{outcome.error.clone()}</div> })}
             {(!bytes.is_empty()).then(|| view! { <Screen bytes=Signal::derive(move || bytes.clone()) cols /> })}
-            {cut.then(|| view! { <p class="muted small">"⚠ output shown up to 512 KiB (the host page's REPL history has what was kept)"</p> })}
+            {cut.then(|| view! { <p class="muted small">"Cut at 512 KiB"</p> })}
         </div>
     }
 }
@@ -2293,7 +2295,7 @@ pub fn ReplHostTip(repl: Repl, host: String) -> impl IntoView {
             {move || {
                 let list = outcomes.get();
                 if list.is_empty() {
-                    return view! { <p class="muted small">"No REPL command on this host in this session."</p> }.into_any();
+                    return view! { <p class="muted small">"No command"</p> }.into_any();
                 }
                 list.into_iter().map(|(line, outcome)| {
                     let rendered = crate::term::render(&outcome.output, 200);
@@ -2557,6 +2559,7 @@ pub fn ReplHistory(
         (None, None) => return view! { <p class="muted">"Nothing to show."</p> }.into_any(),
     };
     let by_host = matches!(target, Target::HostId(_));
+    let opened = RwSignal::new(None::<api::ReplEntry>);
     let load = move || {
         let target = target.clone();
         spawn_local(async move {
@@ -2582,9 +2585,12 @@ pub fn ReplHistory(
     view! {
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         {move || match entries.get() {
+            None if by_host => ().into_any(),
             None => view! { <p class="muted">"Loading…"</p> }.into_any(),
-            Some(list) if list.is_empty() => view! { <p class="muted">"No REPL command within retention."</p> }.into_any(),
+            Some(list) if list.is_empty() && by_host => ().into_any(),
+            Some(list) if list.is_empty() => view! { <p class="muted">"No command"</p> }.into_any(),
             Some(list) => view! {
+                {by_host.then(|| view! { <h2>"REPL history"</h2> })}
                 <table class="table repl-history">
                     <thead><tr>
                         <th>"When"</th>
@@ -2595,20 +2601,36 @@ pub fn ReplHistory(
                         <th></th>
                     </tr></thead>
                     <tbody>
-                        {list.into_iter().map(|entry| view! { <HistoryRow entry by_host /> }).collect_view()}
+                        {list.into_iter().map(|entry| view! { <HistoryRow entry by_host opened /> }).collect_view()}
                     </tbody>
                 </table>
             }.into_any(),
         }}
+        {move || opened.get().map(|entry| view! {
+            <crate::ux::Modal size="large" on_close=move |()| opened.set(None)
+                title=format!("{} on {}", typed_line(&entry), entry.host_id)>
+                <HistoryDetail entry />
+            </crate::ux::Modal>
+        })}
     }
     .into_any()
 }
 
+/// What was typed, after its working directory for a raw command.
+fn typed_line(entry: &api::ReplEntry) -> String {
+    let info = entry.repl.clone().unwrap_or_default();
+    match (Kind::of(info.kind), info.cwd.is_empty()) {
+        (Kind::Raw, false) => format!("{} $ {}", info.cwd, info.input),
+        _ => info.input,
+    }
+}
+
 #[component]
-fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
-    let session = expect_context::<Session>();
-    let open = RwSignal::new(false);
-    let output = RwSignal::new(None::<Result<(Vec<u8>, bool), String>>);
+fn HistoryRow(
+    entry: api::ReplEntry,
+    by_host: bool,
+    opened: RwSignal<Option<api::ReplEntry>>,
+) -> impl IntoView {
     let info = entry.repl.clone().unwrap_or_default();
     let kind = Kind::of(info.kind);
     let mode = match (kind, api::Mode::try_from(entry.mode)) {
@@ -2618,10 +2640,7 @@ fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
         (Kind::Ansible, Ok(api::Mode::Apply)) => "Ansible · Run".into(),
         (Kind::Ansible, _) => "Ansible · Check".into(),
     };
-    let input = match (kind, info.cwd.is_empty()) {
-        (Kind::Raw, false) => format!("{} $ {}", info.cwd, info.input),
-        _ => info.input.clone(),
-    };
+    let input = typed_line(&entry);
     let result = {
         let mut text = if entry.result.is_empty() {
             entry.state.to_lowercase()
@@ -2639,20 +2658,34 @@ fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
         text
     };
     let who = if by_host {
-        info.principal.clone()
+        crate::links::who(&info.principal)
     } else {
-        entry.host_id.clone()
+        crate::links::host(&entry.host_id)
     };
-    let job_id = entry.job_id.clone();
+    let created_at = entry.created_at;
+    view! {
+        <tr>
+            <td>{crate::ux::when(created_at)}</td>
+            <td>{who}</td>
+            <td>{mode}</td>
+            <td><code class="repl-input-cell">{input}</code></td>
+            <td>{result}</td>
+            <td><button on:click=move |_| opened.set(Some(entry.clone()))>"Details"</button></td>
+        </tr>
+    }
+}
+
+/// A REPL command's error, changes and stored output.
+#[component]
+fn HistoryDetail(entry: api::ReplEntry) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let output = RwSignal::new(None::<Result<(Vec<u8>, bool), String>>);
+    let kind = Kind::of(entry.repl.as_ref().map(|r| r.kind).unwrap_or_default());
     let hidden = entry.output_hidden;
     let has_output = kind == Kind::Raw && entry.output_bytes > 0 && !hidden;
-    let toggle = move |_| {
-        open.update(|o| *o = !*o);
-        if output.with_untracked(Option::is_some) || !has_output {
-            return;
-        }
+    if has_output {
         let request = api::GetReplOutputRequest {
-            job_id: job_id.clone(),
+            job_id: entry.job_id.clone(),
         };
         spawn_local(async move {
             let loaded = match client()
@@ -2670,27 +2703,16 @@ fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
             };
             let _ = output.try_set(Some(loaded));
         });
-    };
+    }
     let error = entry.error.clone();
     let items = entry.items_json.clone();
     view! {
-        <tr>
-            <td>{crate::ux::when(entry.created_at)}</td>
-            <td>{who}</td>
-            <td>{mode}</td>
-            <td><code class="repl-input-cell">{input}</code></td>
-            <td>{result}</td>
-            <td><button on:click=toggle>{move || if open.get() { "Hide" } else { "Details" }}</button></td>
-        </tr>
-        <Show when=move || open.get()>
-            <tr class="report-detail">
-                <td colspan="6">
                     {(!error.is_empty()).then(|| view! { <p class="error small">{error.clone()}</p> })}
-                    {(!items.is_empty()).then(|| view! { <pre>{items.clone()}</pre> })}
+                    {(!items.is_empty()).then(|| view! { <crate::code::CodeView text=items.clone() language="json" /> })}
                     {move || match output.get() {
                         None if has_output => view! { <p class="muted">"Loading…"</p> }.into_any(),
                         None if hidden => view! {
-                            <p class="muted small" title="Reading raw REPL output needs the repl.read_raw permission">"Output hidden."</p>
+                            <p class="muted small" title="Needs the repl.read_raw permission">"Output hidden."</p>
                         }.into_any(),
                         None => view! { <p class="muted small">"No output."</p> }.into_any(),
                         Some(Err(e)) => view! { <p class="error small">{e}</p> }.into_any(),
@@ -2698,12 +2720,9 @@ fn HistoryRow(entry: api::ReplEntry, by_host: bool) -> impl IntoView {
                             <div class="term">
                                 <Screen bytes=Signal::derive(move || bytes.clone()) cols=100 />
                             </div>
-                            {truncated.then(|| view! { <p class="muted small">"⚠ output cut at the repl_output_max_bytes setting"</p> })}
+                            {truncated.then(|| view! { <p class="muted small">"Output cut"</p> })}
                         }.into_any(),
                     }}
-                </td>
-            </tr>
-        </Show>
     }
 }
 
@@ -2714,7 +2733,7 @@ pub fn ReplSessions() -> impl IntoView {
     let session = expect_context::<Session>();
     let sessions = RwSignal::new(None::<Vec<api::ReplSession>>);
     let error = RwSignal::new(None::<String>);
-    let opened = RwSignal::new(None::<String>);
+    let opened = RwSignal::new(None::<(String, String)>);
     spawn_scoped(async move {
         match client()
             .list_repl_sessions(authed(
@@ -2734,51 +2753,40 @@ pub fn ReplSessions() -> impl IntoView {
     });
     view! {
         // B2: one REPL, run on the map; this page is its history
-        <h1>"REPL"</h1>
-        <div class="card repl-intro">
-            <p>"The REPL runs commands on hosts picked by labels or clicks (Regent attribute, Ansible module, raw shell). "
-                "It opens as a temporary overlay on the Live view, the map paused; exiting brings the live map back. "
-                "Every session is kept below, apart from regular jobs (same retention)."</p>
-            <a class="button primary" href="/?repl=1">"Start REPL mode on the map"</a>
-        </div>
+        <crate::ux::PageHead title="REPL">
+            <a class="button primary" href="/?repl=1">"New session"</a>
+        </crate::ux::PageHead>
         <OutputSearch />
-        <h2>"Past sessions"</h2>
+        <h2>"Sessions"</h2>
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         {move || match sessions.get() {
             None => view! { <p class="muted">"Loading…"</p> }.into_any(),
-            Some(list) if list.is_empty() => view! { <p class="muted">"No REPL session within retention."</p> }.into_any(),
+            Some(list) if list.is_empty() => view! { <p class="muted">"No session"</p> }.into_any(),
             Some(list) => view! {
                 <table class="table">
                     <thead><tr><th>"Started"</th><th>"Last command"</th><th>"Who"</th><th>"Commands × hosts"</th><th></th></tr></thead>
                     <tbody>
                         {list.into_iter().map(|s| {
-                            let id = s.session_id.clone();
-                            let shown = {
-                                let id = id.clone();
-                                move || opened.with(|o| o.as_deref() == Some(id.as_str()))
-                            };
-                            let shown_row = shown.clone();
+                            let (id, who) = (s.session_id.clone(), s.principal.clone());
                             view! {
                                 <tr>
                                     <td>{crate::ux::when(s.started_at)}</td>
                                     <td>{crate::ux::when(s.last_at)}</td>
-                                    <td>{s.principal.clone()}</td>
+                                    <td>{crate::links::who(&s.principal)}</td>
                                     <td>{s.jobs}</td>
-                                    <td><button on:click=move |_| opened.update(|o| {
-                                        *o = if o.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
-                                    })>{move || if shown() { "Hide" } else { "Open" }}</button></td>
+                                    <td><button on:click=move |_| opened.set(Some((id.clone(), who.clone())))>"Open"</button></td>
                                 </tr>
-                                <Show when=shown_row>
-                                    <tr class="report-detail"><td colspan="5">
-                                        <ReplHistory session_id=s.session_id.clone() />
-                                    </td></tr>
-                                </Show>
                             }
                         }).collect_view()}
                     </tbody>
                 </table>
             }.into_any(),
         }}
+        {move || opened.get().map(|(session_id, principal)| view! {
+            <crate::ux::Modal size="full" title=format!("REPL session of {}", crate::team::who(&principal)) on_close=move |()| opened.set(None)>
+                <ReplHistory session_id />
+            </crate::ux::Modal>
+        })}
     }
 }
 
@@ -2818,15 +2826,14 @@ fn OutputSearch() -> impl IntoView {
         });
     };
     view! {
-        <h2>"Search raw output"</h2>
         <form class="repl-search" on:submit=move |ev| {
             ev.prevent_default();
             search();
         }>
-            <input type="search" placeholder="Text printed by raw commands, on every host"
+            <input type="search" placeholder="Search the output of every raw command"
                 prop:value=move || query.get()
                 on:input=move |ev| query.set(event_target_value(&ev)) />
-            <label title="Upper and lower case must match">
+            <label class="check">
                 <input type="checkbox" prop:checked=move || match_case.get()
                     on:change=move |ev| match_case.set(event_target_checked(&ev)) />
                 " Match case"
@@ -2838,7 +2845,7 @@ fn OutputSearch() -> impl IntoView {
         {move || result.get().map(|answer| match answer {
             Err(e) => view! { <p class="error">{e}</p> }.into_any(),
             Ok(found) if found.matches.is_empty() => view! {
-                <p class="muted">{format!("No match in {} raw commands.", found.searched)}</p>
+                <p class="muted">{format!("No match in {}", crate::ux::count(found.searched as usize, "command"))}</p>
             }.into_any(),
             Ok(found) => {
                 let summary = format!(
@@ -2848,7 +2855,7 @@ fn OutputSearch() -> impl IntoView {
                     if found.partial { ", older output not searched" } else { "" },
                 );
                 view! {
-                    <p class="muted small" title="Only hosts whose raw output you may read (repl.read_raw) are searched">{summary}</p>
+                    <p class="muted small">{summary}</p>
                     <table class="table repl-history">
                         <thead><tr><th>"When"</th><th>"Host"</th><th>"Who"</th><th>"Input"</th><th>"Matching lines"</th></tr></thead>
                         <tbody>
@@ -2867,8 +2874,8 @@ fn OutputSearch() -> impl IntoView {
                                 view! {
                                     <tr>
                                         <td>{crate::ux::when(entry.finished_at)}</td>
-                                        <td><a href=format!("/hosts/{}", entry.host_id)>{entry.host_id.clone()}</a></td>
-                                        <td>{info.principal.clone()}</td>
+                                        <td>{crate::links::host(&entry.host_id)}</td>
+                                        <td>{crate::links::who(&info.principal)}</td>
                                         <td><code class="repl-input-cell">{input}</code></td>
                                         <td><pre class="repl-match">{lines}</pre></td>
                                     </tr>

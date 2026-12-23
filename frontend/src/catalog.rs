@@ -180,7 +180,7 @@ fn source_select(
     }
 }
 
-/// When no source is editable: explain, and offer to create source `ui`.
+/// When no source is editable: offers to create source `ui`.
 fn no_source_hint(
     session: Session,
     sources: Sources,
@@ -193,19 +193,20 @@ fn no_source_hint(
     };
     view! {
         <Show when=move || sources.editable().is_empty()>
-            <span class="muted">"No API/frontend source yet: "</span>
             <button on:click=create>"Create source “ui”"</button>
         </Show>
     }
 }
 
-fn source_cell(source_id: String, kind: String) -> impl IntoView {
-    view! { <td>{source_id} " " <span class="badge">{kind}</span></td> }
-}
-
-fn revision_cell(item: &Value) -> impl IntoView + use<> {
-    let revision: String = str_of(item, "revision").chars().take(12).collect();
-    view! { <td class="muted"><code>{revision}</code></td> }
+/// A catalog item's source, with its commit for a Git one.
+pub(crate) fn source_cell(item: &Value, kind: &str) -> impl IntoView + use<> {
+    let revision =
+        (kind == "git").then(|| str_of(item, "revision").chars().take(8).collect::<String>());
+    let (source_id, kind) = (str_of(item, "source_id"), kind.to_string());
+    view! {
+        <td class="nowrap">{crate::links::source(&source_id)} " " <span class="badge">{kind}</span>
+            {revision.map(|r| view! { " " <code class="muted">{r}</code> })}</td>
+    }
 }
 
 /// D33: the engine label value of a desired state document (catalog JSON:
@@ -278,7 +279,7 @@ fn selected_hosts(selector: &LabelSelector, hosts: &[(String, HostLabels)]) -> V
         .collect()
 }
 
-/// "N host(s): a, b, …" (at most 10 names).
+/// "3 hosts: a, b, c" (at most 10 names).
 fn describe_hosts(hosts: &[String]) -> String {
     let mut shown: Vec<&str> = hosts.iter().take(10).map(String::as_str).collect();
     if hosts.len() > shown.len() {
@@ -287,7 +288,11 @@ fn describe_hosts(hosts: &[String]) -> String {
     if shown.is_empty() {
         "no host".to_string()
     } else {
-        format!("{} host(s): {}", hosts.len(), shown.join(", "))
+        format!(
+            "{}: {}",
+            crate::ux::count(hosts.len(), "host"),
+            shown.join(", ")
+        )
     }
 }
 
@@ -353,14 +358,14 @@ fn state_summary(item: &Value) -> String {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let mut text = format!("{} attribute(s)", steps.len());
+            let mut text = crate::ux::count(steps.len(), "attribute");
             let runbooks: std::collections::BTreeSet<String> = steps
                 .iter()
                 .filter_map(crate::desired::runbook_of)
                 .collect();
             if !runbooks.is_empty() {
                 let names: Vec<String> = runbooks.into_iter().collect();
-                text.push_str(&format!(" · runbooks {}", names.join(", ")));
+                text.push_str(&format!(" · runbook {}", names.join(", ")));
             }
             text
         }
@@ -380,7 +385,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
         load_catalog_with(session, "assignment", assignments, error);
         load_catalog_with(session, "source", sources.0, error);
     };
-    reload();
+    crate::ux::keep_fresh(reload);
     let form = RwSignal::new(None::<StateForm>);
     let filter = RwSignal::new(String::new());
     // the YAML as checked by api (the SDK's serde, D9 included):
@@ -423,12 +428,12 @@ pub fn DesiredStatesConfig() -> impl IntoView {
         check.set(None);
         set_timeout(
             move || {
-                if generation.get_untracked() != this {
+                if generation.try_get_untracked() != Some(this) {
                     return;
                 }
                 spawn_local(async move {
                     let result = convert(session, Input::Yaml(yaml)).await;
-                    if generation.get_untracked() == this {
+                    if generation.try_get_untracked() == Some(this) {
                         let _ = check.try_set(Some(match result {
                             Ok((_, json, None)) => Ok(serde_json::from_str::<Value>(&json)
                                 .ok()
@@ -569,12 +574,32 @@ pub fn DesiredStatesConfig() -> impl IntoView {
             let _ = busy.try_set(false);
         });
     };
+    crate::links::filter_from_url(filter);
+    crate::links::open_from_url(
+        "desired state",
+        "",
+        move |id| {
+            // read-only or not depends on its source
+            if sources.0.with(Vec::is_empty) {
+                return false;
+            }
+            let found = states.with(|s| s.iter().find(|e| reference_of(e) == id).cloned());
+            let Some(entry) = found else { return false };
+            open(
+                entry.item.clone(),
+                !sources.is_editable(&str_of(&entry.item, "source_id")),
+            );
+            true
+        },
+        move || form.with(Option::is_some),
+        move || form.set(None),
+    );
     let visible = move || {
-        let needle = filter.get().to_lowercase();
+        let needle = filter.get();
         states
             .get()
             .into_iter()
-            .filter(|e| needle.is_empty() || e.doc_id.to_lowercase().contains(&needle))
+            .filter(|e| crate::links::kept(&needle, &reference_of(e), ""))
             .map(|e| {
                 let kind = sources.kind_of(&str_of(&e.item, "source_id"));
                 (e, kind)
@@ -598,21 +623,23 @@ pub fn DesiredStatesConfig() -> impl IntoView {
     };
 
     view! {
-        <h1>"Desired states"</h1>
-        <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
-        {message_view(message)}
-        <div class="toolbar">
-            <input placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+        <crate::ux::PageHead title="Desired states">
+            <input type="search" placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+            {no_source_hint(session, sources, message, reload)}
             <button class="primary" disabled=move || sources.editable().is_empty()
                 on:click=move |_| form.set(Some(StateForm { source_id: sources.first_editable(), ..Default::default() }))>"New desired state"</button>
-            <button on:click=move |_| reload()>"Refresh"</button>
-            {no_source_hint(session, sources, message, reload)}
-        </div>
+        </crate::ux::PageHead>
+        <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
+        {message_view(message)}
         <Show when=move || form.get().is_some()>
-            <div class="card form wide-form">
-                <h2>{move || if read_only() { "Desired state (read-only: Git source)" } else { "Desired state" }}</h2>
-                <Show when=move || !form.get().is_some_and(|f| f.existing)
-                    fallback=move || view! { <p class="muted">{move || form.get().map(|f| format!("{}/{}", f.source_id, f.name)).unwrap_or_default()}</p> }>
+            <crate::ux::Modal size="large" message on_close=move |()| form.set(None)
+                title=Signal::derive(move || match form.with(|f| f.as_ref().map(|f| (f.existing, f.read_only, f.name.clone()))) {
+                    Some((true, true, name)) => format!("Desired state {name} (read-only)"),
+                    Some((true, false, name)) => format!("Desired state {name}"),
+                    _ => "New desired state".to_string(),
+                })>
+            <div class="form">
+                <Show when=move || !form.get().is_some_and(|f| f.existing)>
                     {source_select(sources,
                         move || form.get().map(|f| f.source_id).unwrap_or_default(),
                         move |v| form.update(|f| if let Some(f) = f { f.source_id = v }))}
@@ -623,12 +650,12 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                 </Show>
                 // D33: the engine of the state
                 <div class="engine-switch" role="radiogroup" aria-label="Engine">
-                    <label title="regent-sdk attributes">
+                    <label>
                         <input type="radio" name="state-engine" prop:checked=move || !is_ansible() prop:disabled=read_only
                             on:change=move |_| form.update(|f| if let Some(f) = f { f.ansible = false }) />
                         {crate::pages::engine_badge("embedded")} " Regent"
                     </label>
-                    <label title="An Ansible role of a Git source, and its vars">
+                    <label>
                         <input type="radio" name="state-engine" prop:checked=is_ansible prop:disabled=read_only
                             on:change=move |_| form.update(|f| if let Some(f) = f {
                                 f.ansible = true;
@@ -640,12 +667,10 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                     </label>
                 </div>
                 <Show when=is_ansible fallback=move || view! {
-                    <label>"Attributes (regent-sdk YAML: a list, or a whole desired state)"
-                        <textarea class="yaml" rows="18" spellcheck="false" placeholder=STATE_PLACEHOLDER
-                            prop:readonly=read_only
-                            prop:value=move || form.get().map(|f| f.yaml).unwrap_or_default()
-                            on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.yaml = v }); }></textarea>
-                    </label>
+                    <crate::code::CodeEditor label="Attributes" rows=16 language="yaml" placeholder=STATE_PLACEHOLDER
+                            read_only=Signal::derive(read_only)
+                            value=Signal::derive(move || form.get().map(|f| f.yaml).unwrap_or_default())
+                            on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.yaml = v })) />
                     // A5: what saving would change
                     {move || form.with(|f| f.as_ref().filter(|f| f.existing && f.yaml != f.original)
                         .map(|f| crate::ux::diff_view(&f.original, &f.yaml)))}
@@ -656,12 +681,12 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                                 prop:value=move || form.get().map(|f| f.role).unwrap_or_default()
                                 on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.role = v }); } />
                         </label>
-                        <label title="Or a playbook of the Git source, run as it is on each host (alone in its assignment; the vars are its extra vars)">"or Playbook"
+                        <label>"or Playbook"
                             <input placeholder="site.yml" prop:readonly=read_only
                                 prop:value=move || form.get().map(|f| f.playbook).unwrap_or_default()
                                 on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.playbook = v }); } />
                         </label>
-                        <label title="The Git source whose roles/ (and requirements.yml) hold the role; runs use its last synced commit">"Roles from"
+                        <label>"From source"
                             <select prop:disabled=move || read_only() || is_git_state()
                                 on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.content = v }); }>
                                 {move || {
@@ -678,16 +703,14 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                             </select>
                         </label>
                     </div>
-                    <label>"Vars (YAML mapping; merged shallow, last state of a stack wins, as Ansible does)"
-                        <textarea class="yaml" rows="12" spellcheck="false" placeholder="nginx_port: 8080"
-                            prop:readonly=read_only
-                            prop:value=move || form.get().map(|f| f.vars).unwrap_or_default()
-                            on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.vars = v }); }></textarea>
-                    </label>
+                    <crate::code::CodeEditor label="Vars" rows=10 language="yaml" placeholder="nginx_port: 8080"
+                            read_only=Signal::derive(read_only)
+                            value=Signal::derive(move || form.get().map(|f| f.vars).unwrap_or_default())
+                            on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.vars = v })) />
                 </Show>
                 <Show when=move || !read_only() && is_ansible()>
                     <p class="b-check">{move || match form.get().map(|f| ansible_state(&f)) {
-                        Some(Ok(_)) => view! { <span class="notice">"✓ valid Ansible state"</span> }.into_any(),
+                        Some(Ok(_)) => view! { <span class="notice">"✓ valid"</span> }.into_any(),
                         Some(Err(problem)) => view! { <span class="error">{problem}</span> }.into_any(),
                         None => ().into_any(),
                     }}</p>
@@ -695,8 +718,8 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                 <Show when=move || !read_only() && !is_ansible()>
                     <p class="b-check">{move || match check.get() {
                         None => view! { <span class="muted">"checking…"</span> }.into_any(),
-                        Some(Ok(0)) => view! { <span class="muted">"No attribute: an empty desired state."</span> }.into_any(),
-                        Some(Ok(n)) => view! { <span class="notice">{format!("✓ {n} valid attribute(s)")}</span> }.into_any(),
+                        Some(Ok(0)) => view! { <span class="muted">"No attribute"</span> }.into_any(),
+                        Some(Ok(n)) => view! { <span class="notice">{format!("✓ {}", crate::ux::count(n, "attribute"))}</span> }.into_any(),
                         Some(Err(problem)) => view! { <span class="error">{problem}</span> }.into_any(),
                     }}</p>
                 </Show>
@@ -713,9 +736,10 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                     <button on:click=move |_| form.set(None)>{move || if read_only() { "Close" } else { "Cancel" }}</button>
                 </div>
             </div>
+            </crate::ux::Modal>
         </Show>
         <table>
-            <thead><tr><th>"Desired state"</th><th>"Source"</th><th>"Content"</th><th>"Used by"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Desired state"</th><th>"Source"</th><th>"Content"</th><th>"Used by"</th><th></th></tr></thead>
             <tbody>
                 <For each=visible key=|(e, kind)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone()) let:row>
                     {
@@ -728,18 +752,18 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                         let count = state_summary(&item);
                         let usage_ref = reference.clone();
                         let delete_ref = reference.clone();
-                        let (open_item, doc_id) = (item.clone(), entry.doc_id.clone());
+                        let (edit_item, doc_id) = (item.clone(), entry.doc_id.clone());
+                        let href = crate::links::state_url(&reference);
                         view! {
                             <tr>
-                                <td>{reference.clone()}</td>
-                                {source_cell(source_id.clone(), kind.clone())}
+                                <td><a href=href>{name.clone()}</a></td>
+                                {source_cell(&item, &kind)}
                                 <td>{count}</td>
-                                <td>{move || used_by(&usage_ref).join(", ")}</td>
-                                {revision_cell(&item)}
+                                <td>{move || crate::links::joined(&used_by(&usage_ref), ", ", crate::links::assignment)}</td>
                                 <td>
-                                    <button on:click=move |_| open(open_item.clone(), !editable)>{if editable { "Edit" } else { "View" }}</button>
                                     {editable.then(|| view! {
-                                        <button on:click=move |_| {
+                                        <button on:click=move |_| open(edit_item.clone(), false)>"Edit"</button>
+                                        <button class="danger" on:click=move |_| {
                                             let users = used_by(&delete_ref);
                                             let warning = if users.is_empty() {
                                                 String::new()
@@ -1066,7 +1090,7 @@ fn stack_editor(
                 view! {
                     <span class="chip" class:missing=missing title=title>
                         <span class="chip-index">{i + 1}</span>
-                        <span class="chip-text">{reference}</span>
+                        <span class="chip-text">{crate::links::state(&reference)}</span>
                         <button type="button" class="chip-x" title="Earlier (overridden by more states)" disabled=i == 0
                             on:click=move |_| edit(Box::new(move |s| s.swap(i - 1, i)))>"◀"</button>
                         <button type="button" class="chip-x" title="Later (overrides more states)" disabled=i == last
@@ -1109,8 +1133,7 @@ fn stack_editor(
 fn selector_head() -> impl IntoView {
     view! {
         <div class="field-head">
-            <span class="field-label">"Label filters (all must hold)"</span>
-            <span class="muted small">" · no filter: every host"</span>
+            <span class="field-label" title="All must hold; no filter: every host">"Label filters"</span>
         </div>
     }
 }
@@ -1143,6 +1166,9 @@ pub(crate) fn AssignmentEditor(
     #[prop(into)] on_saved: Callback<()>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
+    if compact {
+        provide_context(crate::links::NewTab);
+    }
     let CatalogData {
         assignments,
         states,
@@ -1202,8 +1228,7 @@ pub(crate) fn AssignmentEditor(
     let common = move || {
         view! {
             <div class="form form-row">
-                <Show when=move || !form.get().is_some_and(|f| f.existing)
-                    fallback=move || view! { <p class="muted">{move || form.get().map(|f| format!("{}/{}", f.source_id, f.name)).unwrap_or_default()}</p> }>
+                <Show when=move || !form.get().is_some_and(|f| f.existing)>
                     {source_select(sources,
                         move || form.get().map(|f| f.source_id).unwrap_or_default(),
                         move |v| form.update(|f| if let Some(f) = f { f.source_id = v }))}
@@ -1212,7 +1237,7 @@ pub(crate) fn AssignmentEditor(
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name = v }); } />
                     </label>
                 </Show>
-                <label title="A host gets every assignment selecting it, applied by priority (lower first), then by name">"Priority"
+                <label title="Lower first">"Priority"
                     <input type="number" step="1" prop:value=move || form.get().map(|f| f.priority).unwrap_or_default()
                         on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.priority = v }); } />
                 </label>
@@ -1253,29 +1278,36 @@ pub(crate) fn AssignmentEditor(
     };
     let stack_head = || {
         view! {
-            <div class="field-head"><span class="field-label">"Stack (base first, the last wins)"</span></div>
+            <div class="field-head"><span class="field-label">"In order, the last wins"</span></div>
         }
     };
     // D49: waivers
     let exclude = move || {
         view! {
-            <label title="Attributes (by Name) of the final state neither assessed nor applied on this assignment's hosts, each with its reason; shown as waived and listed in the evidence export">"Excluded rules (waivers)"
-                <textarea rows="3" placeholder="sshd-permit-root: legacy backup host, CAB-1234"
-                    prop:value=move || form.get().map(|f| f.exclude).unwrap_or_default()
-                    on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.exclude = v }); }></textarea>
-            </label>
+            <crate::code::CodeEditor label="Waivers" rows=3 language="yaml" placeholder="sshd-permit-root: legacy backup host, CAB-1234"
+                            title="Attributes neither assessed nor applied, each with its reason"
+
+                            value=Signal::derive(move || form.get().map(|f| f.exclude).unwrap_or_default())
+                            on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.exclude = v })) />
+        }
+    };
+    let buttons = move || {
+        view! {
+            <div class="toolbar">
+                <button class="primary" on:click=move |_| save()>"Save"</button>
+                <button on:click=move |_| form.set(None)>"Cancel"</button>
+            </div>
         }
     };
     view! {
         <Show when=move || form.with(Option::is_some)>
-            <div class="card assignment-editor" class:compact=compact>
-                <div class="editor-head">
-                    <h2>{move || if form.with(|f| f.as_ref().is_some_and(|f| f.existing)) { "Assignment" } else { "New assignment" }}</h2>
-                    <div class="toolbar">
-                        <button class="primary" on:click=move |_| save()>"Save"</button>
-                        <button on:click=move |_| form.set(None)>"Cancel"</button>
+            <div class="assignment-editor" class:card=compact class:compact=compact>
+                {compact.then(|| view! {
+                    <div class="editor-head">
+                        <h2>{move || form.with(|f| f.as_ref().filter(|f| f.existing).map(|f| f.name.clone())).unwrap_or_else(|| "New assignment".to_string())}</h2>
+                        {buttons}
                     </div>
-                </div>
+                })}
                 {common}
                 {if compact {
                     // one column: hosts, then desired states
@@ -1316,11 +1348,18 @@ pub(crate) fn AssignmentEditor(
                             .filter(|f| f.existing)
                             .map(|f| format!("assignment:{}/{}", f.source_id, f.name))
                     });
-                    target.map(|target| view! {
-                        <h3>"Comments"</h3>
-                        <crate::team::Comments target=target />
+                    target.map(|target| {
+                        let assignment = target.trim_start_matches("assignment:").to_string();
+                        view! {
+                            {(!compact).then(|| view! {
+                                <h3>"Compliance, last 30 days"</h3>
+                                <crate::evidence::ComplianceTrend assignment />
+                            })}
+                            <crate::team::Comments target=target />
+                        }
                     })
                 }}
+                {(!compact).then_some(buttons)}
             </div>
         </Show>
     }
@@ -1339,7 +1378,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
     } = catalog;
     let message = RwSignal::new(None::<(bool, String)>);
     let reload = move || catalog.load(session);
-    reload();
+    crate::ux::keep_fresh(reload);
     let form = RwSignal::new(None::<AssignmentForm>);
     // the assignment whose details are shown
     let details = RwSignal::new(None::<String>);
@@ -1360,12 +1399,37 @@ pub fn AssignmentsConfig() -> impl IntoView {
         details.set(None);
         form.set(Some(f));
     };
+    crate::links::filter_from_url(filter);
+    crate::links::open_from_url(
+        "assignment",
+        "",
+        move |id| {
+            if sources.0.with(Vec::is_empty) {
+                return false;
+            }
+            let Some(entry) = catalog.assignment(id) else {
+                return false;
+            };
+            if sources.is_editable(&str_of(&entry.item, "source_id")) {
+                open_form(AssignmentForm::from_item(&entry.item));
+            } else {
+                form.set(None);
+                details.set(Some(id.to_string()));
+            }
+            true
+        },
+        move || form.with(Option::is_some) || details.with(Option::is_some),
+        move || {
+            form.set(None);
+            details.set(None);
+        },
+    );
     let visible = move || {
-        let needle = filter.get().to_lowercase();
+        let needle = filter.get();
         let mut rows: Vec<_> = assignments
             .get()
             .into_iter()
-            .filter(|e| needle.is_empty() || e.item.to_string().to_lowercase().contains(&needle))
+            .filter(|e| crate::links::kept(&needle, &reference_of(e), &e.item.to_string()))
             .map(|e| {
                 let kind = sources.kind_of(&str_of(&e.item, "source_id"));
                 let selected = LabelSelector::parse(&str_of(&e.item, "selector"))
@@ -1389,20 +1453,26 @@ pub fn AssignmentsConfig() -> impl IntoView {
         assignments.with(|list| list.iter().find(|e| reference_of(e) == reference).cloned())
     });
     view! {
-        <h1>"Assignments"</h1>
-        <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
-        {message_view(message)}
-        <div class="toolbar">
-            <input placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
-            <button class="primary" disabled=move || sources.editable().is_empty() || state_refs.with(Vec::is_empty)
-                on:click=move |_| open_form(AssignmentForm::new(sources.first_editable(), "{}".into()))>"New assignment"</button>
-            <button on:click=move |_| reload()>"Refresh"</button>
+        <crate::ux::PageHead title="Assignments">
+            <input type="search" placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
             {no_source_hint(session, sources, message, reload)}
             <Show when=move || state_refs.with(Vec::is_empty)>
-                <span class="muted">"Create " <a href="/states">"a desired state"</a> " first."</span>
+                <a class="button" href="/states">"Create a desired state"</a>
             </Show>
-        </div>
-        <AssignmentEditor form catalog message on_saved=move |()| { let _ = form.try_set(None); } />
+            <button class="primary" disabled=move || sources.editable().is_empty() || state_refs.with(Vec::is_empty)
+                on:click=move |_| open_form(AssignmentForm::new(sources.first_editable(), "{}".into()))>"New assignment"</button>
+        </crate::ux::PageHead>
+        <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
+        {message_view(message)}
+        <Show when=move || form.with(Option::is_some)>
+            <crate::ux::Modal size="full" message on_close=move |()| form.set(None)
+                title=Signal::derive(move || match form.with(|f| f.as_ref().map(|f| (f.existing, f.source_id.clone(), f.name.clone()))) {
+                    Some((true, source, name)) => format!("Assignment {source}/{name}"),
+                    _ => "New assignment".to_string(),
+                })>
+                <AssignmentEditor form catalog message on_saved=move |()| { let _ = form.try_set(None); } />
+            </crate::ux::Modal>
+        </Show>
         {move || shown.get().map(|entry| {
             let reference = reference_of(&entry);
             let stack = crate::desired::stack_of(&entry.item);
@@ -1410,21 +1480,20 @@ pub fn AssignmentsConfig() -> impl IntoView {
             let priority = priority_of(&entry.item);
             let waivers = exclude_text(&entry.item);
             let rows_view = stack.iter().enumerate().map(|(i, s)| view! {
-                <li><span class="index">{i + 1}</span> <span class="stack-ref">{s.clone()}</span>
-                    {(i == 0).then(|| view! { <span class="muted small">" base"</span> })}</li>
+                <li><span class="index">{i + 1}</span> <span class="stack-ref">{crate::links::state(s)}</span></li>
             }).collect::<Vec<_>>();
             view! {
-                <div class="card split-editor">
+                <crate::ux::Modal size="full" title=format!("Assignment {reference}") on_close=move |()| details.set(None)>
+                <div class="split-editor">
                     <div class="form">
-                        <h2>{format!("Assignment {reference}")}</h2>
-                        <p>"Hosts " <code>{selector.clone()}</code> " · priority " <b>{priority}</b></p>
-                        <div class="field-label">"Desired states (base first, the last wins)"</div>
+                        <p>"Hosts " {crate::links::selector(&selector)} " · priority " <b>{priority}</b></p>
+                        <div class="field-label">"Desired states, the last wins"</div>
                         <ol class="stack-list">{rows_view}</ol>
                         {(!waivers.is_empty()).then(|| view! {
-                            <div class="field-label" title="Neither assessed nor applied (D49)">"Excluded rules"</div>
-                            <pre class="small">{waivers.clone()}</pre>
+                            <div class="field-label">"Waivers"</div>
+                            <crate::code::CodeView text=waivers.clone() language="yaml" />
                         })}
-                        <div class="field-label" title="Each day of the last 30: the share of its hosts that ended it compliant">"Last 30 days"</div>
+                        <div class="field-label">"Compliance, last 30 days"</div>
                         <crate::evidence::ComplianceTrend assignment=reference.clone() />
                         <div class="toolbar"><button on:click=move |_| details.set(None)>"Close"</button></div>
                     </div>
@@ -1434,10 +1503,11 @@ pub fn AssignmentsConfig() -> impl IntoView {
                         hosts=Signal::derive(move || hosts.get())
                         version=state_version />
                 </div>
+                </crate::ux::Modal>
             }
         })}
         <table>
-            <thead><tr><th>"Priority"</th><th>"Assignment"</th><th>"Source"</th><th>"Hosts"</th><th>"Selected"</th><th>"Desired states"</th><th>"Revision"</th><th></th></tr></thead>
+            <thead><tr><th>"Priority"</th><th>"Assignment"</th><th>"Source"</th><th>"Labels"</th><th>"Hosts"</th><th>"Desired states"</th><th></th></tr></thead>
             <tbody>
                 <For each=visible key=|(e, kind, selected)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone(), selected.as_ref().map(Vec::len)) let:row>
                     {
@@ -1453,7 +1523,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
                             let missing = move || !state_refs.get().contains(&wanted);
                             view! {
                                 {(i > 0).then(|| view! { <span class="muted">" → "</span> })}
-                                {state.clone()}
+                                {crate::links::state(state)}
                                 {move || missing().then(|| view! { " " <span class="error small" title="No such desired state in the catalog">"(missing)"</span> })}
                             }
                         }).collect::<Vec<_>>();
@@ -1464,33 +1534,33 @@ pub fn AssignmentsConfig() -> impl IntoView {
                         let run = move |job: api::Mode| {
                             let label = job_label(job as i32);
                             let selector = run_selector.clone();
-                            let text = format!("{label} the {count} host(s) of assignment {run_ref} (each against its whole desired state)?");
+                            let text = format!("{label} {} of {run_ref}?", crate::ux::count(count, "host"));
                             let ask = if job == api::Mode::Apply {
-                                Ask::danger(format!("Apply {run_ref}?"), format!("{text} Apply changes these hosts."), "Apply")
+                                Ask::danger(format!("Apply {run_ref}?"), format!("{text} It changes them."), "Apply")
                             } else {
                                 Ask::plain(format!("Assess {run_ref}?"), text, "Assess")
                             };
                             crate::ux::confirm_then(ask, move || run_now(session, message, selector, job));
                         };
                         let run_apply = run.clone();
-                        let (edit_item, doc_id, delete_ref, details_ref) = (item.clone(), entry.doc_id.clone(), reference.clone(), reference.clone());
+                        let (edit_item, doc_id, delete_ref) = (item.clone(), entry.doc_id.clone(), reference.clone());
+                        let hosts_href = crate::links::hosts_url(&selector);
                         view! {
                             <tr>
                                 <td>{priority_of(&item)}</td>
-                                <td><a href="#" on:click=move |ev| { ev.prevent_default(); form.set(None); details.set(Some(details_ref.clone())); }>{reference.clone()}</a></td>
-                                {source_cell(source_id.clone(), kind.clone())}
-                                <td><code>{selector}</code>
+                                <td><a href=crate::links::assignment_url(&reference)>{str_of(&item, "name")}</a></td>
+                                {source_cell(&item, &kind)}
+                                <td>{crate::links::selector(&selector)}
                                     {selected.is_none().then(|| view! { " " <span class="error small" title="Unreadable label selector">"(invalid)"</span> })}
                                 </td>
-                                <td title=hosts_title>{count}</td>
+                                <td title=hosts_title><a href=hosts_href>{count}</a></td>
                                 <td>{stack_view}</td>
-                                {revision_cell(&item)}
                                 <td>
-                                    <button disabled=count == 0 title="Assess now every host it selects" on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
-                                    <button disabled=count == 0 title="Apply now every host it selects" on:click=move |_| run_apply(api::Mode::Apply)>{move || session.apply_label()}</button>
+                                    <button disabled=count == 0 on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
+                                    <button class="primary apply" disabled=count == 0 on:click=move |_| run_apply(api::Mode::Apply)>{move || session.apply_label()}</button>
                                 {editable.then(|| view! {
                                     <button on:click=move |_| open_form(AssignmentForm::from_item(&edit_item))>"Edit"</button>
-                                    <button on:click=move |_| {
+                                    <button class="danger" on:click=move |_| {
                                         let (doc_id, source_id) = (doc_id.clone(), source_id.clone());
                                         crate::ux::confirm_then(
                                             Ask::danger("Delete this assignment?", format!("Delete the assignment {delete_ref}? Its hosts no longer get its desired states."), "Delete"),
@@ -1526,7 +1596,7 @@ fn run_now(session: Session, message: Message, selector: api::HostSelector, job:
         };
         let result = crate::team::run_now(session, request)
             .await
-            .map(|_| format!("{} accepted: follow it in Jobs", job_label(job as i32)));
+            .map(|_| format!("{} started", job_label(job as i32)));
         report(message, session, result);
     });
 }

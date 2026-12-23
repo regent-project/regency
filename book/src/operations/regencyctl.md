@@ -88,8 +88,8 @@ regencyctl hook delete disk-full
   a paused host), a terminal asks you. In a script the command fails with
   exit code 5, unless you pass `--confirm-concurrent` / `--confirm-paused`.
 - With `--ticket CHG-1234` (or `REGENCY_TICKET`), every command carries
-  that change reference into the audit log. Instances that require one
-  refuse commands without it.
+  that [ticket](access.md#tickets) into the audit log. Instances that
+  require one refuse commands without it.
 - When your Apply becomes an approval request, the command prints the
   request's id.
 

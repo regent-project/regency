@@ -47,5 +47,5 @@ audit log apply unchanged.
   calling regency at all: the review stays in your usual tool, and
   *On each change* schedules take the merged commit to the hosts.
 - **SREs:** alert on audit entries of kind `agent` with outcome `denied`,
-  and require a change reference (`require_ticket`) so every request is
-  tied to a ticket.
+  and require a [ticket](../operations/access.md#tickets)
+  (`require_ticket`) with every request.

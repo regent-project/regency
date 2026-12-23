@@ -31,11 +31,13 @@ Ctrl-C stops them all. It runs a fleet-sized setup:
   --example dataset -- --hosts N`): API source `dataset`, 3000 hosts of 12
   kinds, labels `kind`, `env`, `region`, `role`, `team` (`platform`,
   `storage` on some), desired states `baseline`, `web`, `db`, `edge`,
-  `ssh-managed` and their assignments (D29, adding up: `baseline` at priority
+  `cache`, `ssh-managed` and their assignments (D29, adding up: `baseline` at priority
   0 on every host but `bastion`, whose hosts stay unassigned; `ssh-managed`
   at 5 on the agentless hosts only, `{kind!="bastion", source!="regops"}`, so
-  never on regops agents; `web` (web + api), `db` (`storage="db"`), `edge`
-  at 10 on top),
+  never on regops agents; `web` (web + api), `db` (`storage="db"`), `edge` and
+  `cache` at 10 on top; `cache`'s only attribute is remediated by the runbook
+  `restart-cache`, on the `kind="cache"` hosts whose cache is
+  "hung"),
   5 schedules on those assignments (one disabled), then a first
   Assess of every host against its effective state. Every host is this machine
   (Localhost) with its own files under `/tmp/regency-dev/hosts/<host>/` and

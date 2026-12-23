@@ -25,7 +25,7 @@ pub const SECTIONS: &[(&str, &[NavEntry])] = &[
             entry("/", "dashboard", "Live view"),
             entry("/attention", "warning", "Needs attention"),
             entry("/hosts", "server", "Hosts"),
-            entry("/states", "clipboard", "States"),
+            entry("/states", "clipboard", "Desired states"),
             entry("/assignments", "layers", "Assignments"),
             entry("/runbooks", "runbook", "Runbooks"),
         ],
@@ -37,7 +37,7 @@ pub const SECTIONS: &[(&str, &[NavEntry])] = &[
             entry("/approvals", "stamp", "Approvals"),
             entry("/jobs", "clock", "Jobs"),
             entry("/schedules", "calendar", "Schedules"),
-            entry("/rollouts", "layers", "Rollouts"),
+            entry("/rollouts", "waves", "Rollouts"),
             entry("/repl", "terminal", "REPL"),
         ],
     ),
@@ -51,7 +51,7 @@ pub const SECTIONS: &[(&str, &[NavEntry])] = &[
             entry("/config/secrets", "lock", "Secrets"),
             entry("/config/notifications", "bell", "Notifications"),
             entry("/config/audit", "audit", "Audit log"),
-            entry("/config/evidence", "audit", "Evidence"),
+            entry("/config/evidence", "evidence", "Evidence"),
             entry("/config/security", "shield", "Security"),
             entry("/config/settings", "sliders", "Settings"),
         ],
@@ -246,18 +246,16 @@ pub fn NavMenu() -> impl IntoView {
                 }).collect_view()
             }}
             <div class="nav-customize">
-                <button class="nav-add" title="Hide, reorder and pin sidebar entries (kept in your profile)"
-                    on:click=move |_| customizing.update(|c| *c = !*c)>
+                <button class="nav-add" on:click=move |_| customizing.update(|c| *c = !*c)>
                     <span class="nav-icon"><icons::Icon name="edit" /></span>
                     <span class="nav-label">{move || if customizing.get() { "Done" } else { "Customize" }}</span>
                 </button>
                 <Show when=move || customizing.get()>
-                    <button class="nav-add" title="Back to the usual sidebar"
-                        on:click=move |_| edit(session, |s| {
+                    <button class="nav-add" on:click=move |_| edit(session, |s| {
                             s.hidden.clear();
                             s.order.clear();
                         })>
-                        <span class="nav-label muted">"Reset order and hidden"</span>
+                        <span class="nav-label muted">"Reset"</span>
                     </button>
                 </Show>
             </div>

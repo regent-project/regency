@@ -86,7 +86,7 @@ pub fn assignment_states(host: &api::HostSummary) -> impl IntoView + use<> {
             };
             view! {
                 <li>
-                    <span class="assignment-name">{status.assignment.clone()}</span>
+                    <span class="assignment-name">{crate::links::assignment(&status.assignment)}</span>
                     " " {badge(state)} " "
                     <span class="ts muted">{when}</span>
                 </li>
@@ -109,12 +109,17 @@ pub fn severity(state: &str) -> u8 {
 /// The host's assignments, lowest priority first, and why they fail.
 pub fn assignments_line(host: &api::HostSummary) -> impl IntoView + use<> {
     let text = if host.assignments.is_empty() && !host.agent.is_empty() {
-        "none: it applies its own Git state".to_string()
+        "Its own Git state".into_any()
     } else if host.assignments.is_empty() {
-        "none: nothing is checked on this host".to_string()
+        "None".into_any()
     } else {
-        // D29: they add up
-        host.assignments.join(" + ")
+        // D29: they add up; `assignment_states` lists them once reported
+        let rest: Vec<&String> = host
+            .assignments
+            .iter()
+            .filter(|a| !host.assignment_states.iter().any(|s| s.assignment == **a))
+            .collect();
+        crate::links::joined(&rest, " + ", crate::links::assignment).into_any()
     };
     let error = host.assignment_error.clone();
     view! {
@@ -128,10 +133,11 @@ pub fn assignments_line(host: &api::HostSummary) -> impl IntoView + use<> {
 /// A host's labels; D58's collected ones (slurm_*, pbs_*, k8s_*) and D48's
 /// Ansible groups on their own lines, a stale state marked.
 pub fn label_lines(labels: &std::collections::HashMap<String, String>) -> impl IntoView + use<> {
-    let groups = labels
-        .get(crate::labels::GROUP)
-        .map(|g| g.replace(crate::labels::VALUES_SEPARATOR, ", "))
-        .unwrap_or_default();
+    let groups = crate::links::labels(
+        labels
+            .get_key_value(crate::labels::GROUP)
+            .filter(|(_, groups)| !groups.is_empty()),
+    );
     let mut pairs: Vec<(&String, &String)> = labels
         .iter()
         .filter(|(k, _)| k.as_str() != crate::labels::GROUP)
@@ -140,26 +146,20 @@ pub fn label_lines(labels: &std::collections::HashMap<String, String>) -> impl I
     let (collected, own): (Vec<_>, Vec<_>) = pairs
         .into_iter()
         .partition(|(k, _)| crate::labels::is_collected(k));
-    let text = |pairs: &[(&String, &String)]| {
-        pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let stale = collected
         .iter()
         .any(|(_, v)| v.as_str() == crate::labels::STALE);
-    let collected_text = text(&collected);
+    let has_collected = !collected.is_empty();
+    let collected = crate::links::labels(collected);
     view! {
-        <dt>"Labels"</dt><dd>{text(&own)}</dd>
+        <dt>"Labels"</dt><dd>{crate::links::labels(own)}</dd>
         {(!groups.is_empty()).then(|| view! {
             <dt title="Its groups in its source's Ansible inventory, as the label group; set by regency, not editable">"Ansible groups"</dt>
             <dd>{groups}</dd>
         })}
-        {(!collected.is_empty()).then(|| view! {
+        {has_collected.then(|| view! {
             <dt title="Read from the workload manager (Slurm, PBS, Kubernetes); set by regency, not editable">"Workload manager"</dt>
-            <dd>{collected_text}
+            <dd>{collected}
                 {stale.then(|| view! { <span class="badge warn" title="The workload manager has not been read for a while: its state is unknown">" stale"</span> })}
             </dd>
         })}
@@ -198,6 +198,7 @@ pub fn agent_lines(host: &api::HostSummary) -> impl IntoView + use<> {
         ),
     };
     let revision = short(&host.agent_revision);
+    let repo_source = host.repo_source.clone();
     let drift = host.state_drift.clone();
     let agent = format!("{} {}", host.agent, host.agent_version);
     let channel = match host.agent_channel.as_str() {
@@ -209,7 +210,8 @@ pub fn agent_lines(host: &api::HostSummary) -> impl IntoView + use<> {
         view! {
             <dt>"Agent-based"</dt><dd>{agent}</dd>
             <dt>"Channel"</dt><dd title="Tasks reach this host through its agent's connection to the agent gateway">{channel}</dd>
-            <dt>"Its state"</dt><dd>{if source.is_empty() { "—".to_string() } else { source }}</dd>
+            <dt>"Its state"</dt><dd>{if source.is_empty() { "—".to_string() } else { source }}
+                {(!repo_source.is_empty()).then(|| view! { " (source " {crate::links::source(&repo_source)} ")" })}</dd>
             <dt>"Commit"</dt><dd>
                 {if revision.is_empty() { "—".to_string() } else { revision }} " "
                 <span class=format!("badge repo-{}", host.repo_status) title=status_title>{status}</span>
@@ -240,13 +242,17 @@ pub fn engine_lines(host: &api::HostSummary) -> impl IntoView + use<> {
     } else {
         "Regent"
     };
-    let incompatible = host.incompatible_assignments.join(", ");
+    let incompatible = crate::links::joined(
+        &host.incompatible_assignments,
+        ", ",
+        crate::links::assignment,
+    );
     view! {
         <dt>"Engine"</dt><dd>{engine_badge(&engine)} " " {name}</dd>
         {(!incompatible.is_empty()).then(|| view! {
             <dt>"Other engine"</dt>
             <dd class="muted" title="selected by these assignments, bound to another engine: never run on this host">
-                {format!("not run: {incompatible}")}
+                "not run: " {incompatible}
             </dd>
         })}
     }
@@ -623,6 +629,7 @@ pub fn Hosts() -> impl IntoView {
         );
     };
     reload_catalog();
+    crate::links::after_item(reload_catalog);
     // the catalog has no live feed: refreshed while the page is open
     let refresh = set_interval_with_handle(reload_catalog, std::time::Duration::from_secs(30)).ok();
     on_cleanup(move || {
@@ -756,7 +763,8 @@ pub fn Hosts() -> impl IntoView {
                 match crate::team::run_now(session, request).await {
                     Ok(_) => {
                         crate::ux::toast(format!(
-                            "{label} of {n} host(s) accepted: follow it on the Jobs page"
+                            "{label} of {} accepted",
+                            crate::ux::count(n, "host")
                         ));
                         let _ = picked.try_set(Default::default());
                     }
@@ -767,17 +775,19 @@ pub fn Hosts() -> impl IntoView {
                 }
             });
         };
-        let text = format!(
-            "{label} the {n} selected host(s), each against every assignment selecting it?"
-        );
+        let hosts = crate::ux::count(n, "host");
         let ask = if mode == api::Mode::Apply {
             crate::ux::Ask::danger(
-                format!("Apply {n} host(s)?"),
-                format!("{text} Apply changes these hosts."),
+                format!("Apply {hosts}?"),
+                "Apply changes these hosts to match their assignments.",
                 "Apply",
             )
         } else {
-            crate::ux::Ask::plain(format!("Assess {n} host(s)?"), text, "Assess")
+            crate::ux::Ask::plain(
+                format!("Assess {hosts}?"),
+                "Assess only checks: nothing is changed.",
+                "Assess",
+            )
         };
         crate::ux::confirm_then(ask, go);
     };
@@ -852,19 +862,15 @@ pub fn Hosts() -> impl IntoView {
         }
     };
     view! {
-        <h1>"Hosts"</h1>
+        <crate::ux::PageHead title="Hosts">
+            <button class="primary" on:click=move |_| adding.set(true)>"Add host"</button>
+        </crate::ux::PageHead>
         <Show when=move || adding.get()>
             <crate::onboarding::AddHostDialog on_close=Callback::new(move |()| adding.set(false)) />
         </Show>
-        <div class="card filters">
-            <div class="filter-row">
-                <div class="filter-labels">
-                    <span class="field-label">"Labels (all filters must hold)"</span>
-                    {label_body}
-                    {move || selector.get().err().map(|e| view! { <p class="error">{format!("Label selector: {e}")}</p> })}
-                </div>
-                <button class="primary" on:click=move |_| adding.set(true)>"Add host"</button>
-            </div>
+        <div class="host-filters">
+            {label_body}
+            {move || selector.get().err().map(|e| view! { <p class="error">{e.to_string()}</p> })}
             {move || state.get().map(|name| view! {
                 <div class="filter-state">
                     <span class="chip">
@@ -879,13 +885,13 @@ pub fn Hosts() -> impl IntoView {
             <span class="muted">{move || if !ready.get() {
                 "loading…".to_string()
             } else if filtering() {
-                format!("{} of {} hosts, live", visible.with(Vec::len), hosts.with(|h| h.len()))
+                format!("{} of {} hosts", visible.with(Vec::len), hosts.with(|h| h.len()))
             } else {
-                format!("{} hosts, live", hosts.with(|h| h.len()))
+                crate::ux::count(hosts.with(|h| h.len()), "host")
             }}</span>
             <span class="muted">{move || {
                 let never = hosts.with(|h| h.values().filter(|h| h.compliance == "never_run").count());
-                if never == 0 { String::new() } else { format!("({never} defined, never run)") }
+                if never == 0 { String::new() } else { format!("({never} never run)") }
             }}</span>
             <Show when=filtering>
                 <button class="small" on:click=clear>"Clear filters"</button>
@@ -907,19 +913,17 @@ pub fn Hosts() -> impl IntoView {
                         .collect::<Vec<_>>()
                 })) />
             <span class="spacer"></span>
-            <button class="small" title="The hosts shown (filters applied, every page), as CSV" on:click=move |_| export(false)>
+            <button class="small" title="Every host listed, as CSV" on:click=move |_| export(false)>
                 <crate::icons::Icon name="download" />" CSV"</button>
-            <button class="small" title="The hosts shown (filters applied, every page), as JSON" on:click=move |_| export(true)>
+            <button class="small" title="Every host listed, as JSON" on:click=move |_| export(true)>
                 <crate::icons::Icon name="download" />" JSON"</button>
         </div>
         // A4: what to do with the picked hosts
         <Show when=move || picked.with(|p| !p.is_empty())>
             <div class="bulk-bar" role="toolbar" aria-label="Selected hosts">
                 <b>{move || format!("{} selected", picked.with(|p| p.len()))}</b>
-                <button title="Check the selected hosts against their assignments (read only)"
-                    on:click=move |_| run_picked(api::Mode::Assess)>"Assess"</button>
-                <button class="primary danger" title="Change the selected hosts to match their assignments"
-                    on:click=move |_| run_picked(api::Mode::Apply)>{move || session.apply_label()}</button>
+                <button on:click=move |_| run_picked(api::Mode::Assess)>"Assess"</button>
+                <button class="primary apply" on:click=move |_| run_picked(api::Mode::Apply)>{move || session.apply_label()}</button>
                 <button class="small" on:click=move |_| picked.set(Default::default())>"Clear selection"</button>
             </div>
         </Show>
@@ -972,9 +976,9 @@ pub fn Hosts() -> impl IntoView {
                             } /></td>
                         {cols.iter().map(|column| match column.as_str() {
                             "host" => view! {
-                                <td><a href=format!("/hosts/{}", host.host_id)>{host.host_id.clone()}</a>
-                                    {host.conflicting.then(|| view! { " " <span class="badge error">"conflicting definitions"</span> })}
-                                    {(!host.pending_fingerprints.is_empty()).then(|| view! { " " <span class="badge invalid">"certificate pending"</span> })}
+                                <td>{crate::links::host(&host.host_id)}
+                                    {host.conflicting.then(|| view! { " " <span class="badge error">"Conflicting definitions"</span> })}
+                                    {(!host.pending_fingerprints.is_empty()).then(|| view! { " " <span class="badge invalid">"Certificate pending"</span> })}
                                     // D38: commented by the team (the latest note on hover)
                                     <crate::team::NoteMark host_id=host.host_id.clone() />
                                 </td>
@@ -988,16 +992,16 @@ pub fn Hosts() -> impl IntoView {
                             "defined_by" => {
                                 let agent = agent.clone();
                                 view! {
-                                    <td>{def_sources.join(", ")}
-                                        {agent.map(|a| view! { " " <span class="badge" title="Reports by itself (agent-based host)">{a}</span> })}
-                                        {undefined.then(|| view! { <span class="muted" title="Reports only: no definition tells runners how to reach it">"—"</span> })}
+                                    <td>{crate::links::joined(&def_sources, ", ", crate::links::source)}
+                                        {agent.map(|a| view! { " " <span class="badge" title="Agent-based host">{a}</span> })}
+                                        {undefined.then(|| view! { <span class="muted" title="Not defined">"—"</span> })}
                                     </td>
                                 }.into_any()
                             }
                             "report" => view! { <td>{crate::ux::when(host.state_at)}</td> }.into_any(),
                             "seen" => view! { <td>{crate::ux::when(host.last_seen)}</td> }.into_any(),
-                            "labels" => view! { <td>{host.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")}</td> }.into_any(),
-                            "assignments" => view! { <td>{host.assignments.join(", ")}</td> }.into_any(),
+                            "labels" => view! { <td>{crate::links::labels(&host.labels)}</td> }.into_any(),
+                            "assignments" => view! { <td>{crate::links::joined(&host.assignments, ", ", crate::links::assignment)}</td> }.into_any(),
                             other => {
                                 let values = crate::columns::label_key(other)
                                     .and_then(|key| row_labels.values_of(key).map(|v| v.iter().cloned().collect::<Vec<_>>().join(", ")))
@@ -1018,6 +1022,7 @@ pub fn Hosts() -> impl IntoView {
             let shown = total.min(limit.get());
             view! { <crate::attention::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += crate::columns::page_size("hosts", PAGE))) /> }
         }}
+        <HostDialog on_closed=Callback::new(move |()| reload_catalog()) />
     }
 }
 
@@ -1105,7 +1110,14 @@ fn sync_query(path: &'static str, filters: [(&'static str, RwSignal<String>); 2]
     let navigate = leptos_router::hooks::use_navigate();
     let location = leptos_router::hooks::use_location();
     Effect::new(move |_| {
-        let params: Vec<(&str, String)> = filters.iter().map(|(k, s)| (*k, s.get())).collect();
+        let params: Vec<(&str, String)> = filters
+            .iter()
+            .map(|(k, s)| (*k, s.get()))
+            .chain([(
+                "open",
+                query.with_untracked(|q| q.get("open")).unwrap_or_default(),
+            )])
+            .collect();
         let url = page_url(path, &params);
         let current = match location.search.get_untracked() {
             search if search.is_empty() => path.to_string(),
@@ -1113,7 +1125,7 @@ fn sync_query(path: &'static str, filters: [(&'static str, RwSignal<String>); 2]
         };
         if url != current && location.pathname.get_untracked() == path {
             navigate(
-                &url,
+                &crate::links::keeping_item(&url, &location),
                 leptos_router::NavigateOptions {
                     replace: true,
                     scroll: false,
@@ -1178,11 +1190,58 @@ fn search_words(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_lowercase).collect()
 }
 
+/// `/hosts/<id>`, as notifications and bookmarks have it.
 #[component]
-pub fn HostPage() -> impl IntoView {
-    let session = expect_context::<Session>();
+pub fn HostAddress() -> impl IntoView {
     let params = use_params_map();
-    let host_id = params.read_untracked().get("id").unwrap_or_default();
+    let navigate = leptos_router::hooks::use_navigate();
+    Effect::new(move |_| {
+        if let Some(id) = params.with(|p| p.get("id")) {
+            navigate(
+                &crate::links::host_url(&id),
+                leptos_router::NavigateOptions {
+                    replace: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+}
+
+/// The host `?open=` names.
+#[component]
+pub fn HostDialog(#[prop(optional, into)] on_closed: Option<Callback<()>>) -> impl IntoView {
+    let shown = RwSignal::new(None::<String>);
+    crate::links::open_from_url(
+        "host",
+        "",
+        move |id| {
+            shown.set(Some(id.to_string()));
+            true
+        },
+        move || shown.with(Option::is_some),
+        move || shown.set(None),
+    );
+    let close = move |()| {
+        shown.set(None);
+        if let Some(on_closed) = on_closed {
+            on_closed.run(());
+        }
+    };
+    move || {
+        shown.get().map(|id| {
+            view! {
+                <crate::ux::Modal size="full" title=id.clone() on_close=close drafts_only=true>
+                    <HostView host_id=id.clone() />
+                </crate::ux::Modal>
+            }
+        })
+    }
+}
+
+#[component]
+fn HostView(host_id: String) -> impl IntoView {
+    let session = expect_context::<Session>();
     let repl_host = host_id.clone();
     let comment_host = host_id.clone();
     let hosts = RwSignal::new(BTreeMap::<String, api::HostSummary>::new());
@@ -1217,15 +1276,12 @@ pub fn HostPage() -> impl IntoView {
         let host_id = host_id.clone();
         move || host_jobs.with(|jobs| crate::live::running_jobs(jobs, &host_id))
     });
-    // history rows whose log is open (D24)
-    let logs_open = RwSignal::new(std::collections::BTreeSet::<String>::new());
 
     // history
     let reports = RwSignal::new(Vec::<api::ReportSummary>::new());
-    // expanded history rows: job id -> its report (None while loading),
-    // kept when collapsed so reopening needs no request
-    let expanded = RwSignal::new(BTreeMap::<String, Option<String>>::new());
-    let fetched = RwSignal::new(BTreeMap::<String, String>::new());
+    // the report or run log (D24) looked at
+    let opened = RwSignal::new(None::<(api::ReportSummary, bool)>);
+    let fetched = RwSignal::new(BTreeMap::<String, Result<String, String>>::new());
     let load_history = {
         let host_id = host_id.clone();
         move || {
@@ -1241,7 +1297,7 @@ pub fn HostPage() -> impl IntoView {
                     .await
                 {
                     Ok(response) => {
-                        let _ = reports.try_set(response.into_inner().reports);
+                        crate::ux::set_if_changed(reports, response.into_inner().reports);
                     }
                     Err(status) => {
                         session.check(&status);
@@ -1251,58 +1307,43 @@ pub fn HostPage() -> impl IntoView {
             });
         }
     };
-    load_history();
-    let toggle_report = move |job_id: String, month: String| {
-        if expanded.with_untracked(|e| e.contains_key(&job_id)) {
-            expanded.update(|e| {
-                e.remove(&job_id);
-            });
-            return;
-        }
-        if let Some(json) = fetched.with_untracked(|f| f.get(&job_id).cloned()) {
-            expanded.update(|e| {
-                e.insert(job_id, Some(json));
-            });
-            return;
-        }
-        expanded.update(|e| {
-            e.insert(job_id.clone(), None);
+    {
+        // read again as soon as a job of the host ends
+        let load_history = load_history.clone();
+        Effect::new(move |before: Option<usize>| {
+            let now = running.with(Vec::len);
+            if before.is_some_and(|before| now < before) {
+                load_history();
+            }
+            now
         });
+    }
+    crate::ux::keep_fresh(load_history);
+    let open_report = move |report: api::ReportSummary| {
+        let (job_id, month) = (report.job_id.clone(), report.month.clone());
+        opened.set(Some((report, false)));
+        if fetched.with_untracked(|f| matches!(f.get(&job_id), Some(Ok(_)))) {
+            return;
+        }
         spawn_local(async move {
             let key = job_id.clone();
-            match client()
-                .get_report(authed(
-                    api::GetReportRequest { job_id, month },
-                    &session.token(),
-                ))
-                .await
-            {
+            let request = api::GetReportRequest { job_id, month };
+            let result = match client().get_report(authed(request, &session.token())).await {
                 Ok(response) => {
                     let json = response.into_inner().result_json;
-                    let pretty = serde_json::from_str::<serde_json::Value>(&json)
+                    Ok(serde_json::from_str::<serde_json::Value>(&json)
                         .and_then(|v| serde_json::to_string_pretty(&v))
-                        .unwrap_or(json);
-                    let _ = fetched.try_update(|f| {
-                        f.insert(key.clone(), pretty.clone());
-                    });
-                    // only if still open (the user may have collapsed it)
-                    let _ = expanded.try_update(|e| {
-                        if let Some(slot) = e.get_mut(&key) {
-                            *slot = Some(pretty);
-                        }
-                    });
+                        .unwrap_or(json))
                 }
                 Err(status) => {
-                    let _ = expanded.try_update(|e| {
-                        e.remove(&key);
-                    });
-                    let _ = error.try_set(Some(status.message().to_string()));
+                    session.check(&status);
+                    Err(status.message().to_string())
                 }
-            }
+            };
+            let _ = fetched.try_update(|f| f.insert(key, result));
         });
     };
 
-    let message = RwSignal::new(None::<String>);
     let approve = {
         let host_id = host_id.clone();
         move |fingerprint: String| {
@@ -1313,17 +1354,15 @@ pub fn HostPage() -> impl IntoView {
                     host_id,
                     fingerprint,
                 };
-                let text = match client()
+                match client()
                     .approve_certificate(authed(request, &session.token()))
                     .await
                 {
-                    Ok(_) => {
-                        crate::ux::toast("Certificate approval accepted");
-                        "certificate approval accepted".to_string()
+                    Ok(_) => crate::ux::toast("Certificate approved"),
+                    Err(status) => {
+                        crate::ux::toast_error(format!("Approval refused: {}", status.message()))
                     }
-                    Err(status) => format!("refused: {}", status.message()),
-                };
-                let _ = message.try_set(Some(text));
+                }
             });
         }
     };
@@ -1333,7 +1372,7 @@ pub fn HostPage() -> impl IntoView {
         move || {
             let host_id = host_id.clone();
             let text = format!(
-                "Delete {host_id} and all its jobs and reports? This cannot be undone. The host comes back if it reports again."
+                "{host_id}, its jobs and its reports are deleted for good. Its definitions stay; it comes back if it runs or reports again."
             );
             crate::ux::confirm_then(
                 crate::ux::Ask::danger("Delete this host's data?", text, "Delete host data"),
@@ -1343,23 +1382,16 @@ pub fn HostPage() -> impl IntoView {
                             command_id: command_id("delete-host"),
                             host_id,
                         };
-                        let text = match client()
+                        match client()
                             .delete_host(authed(request, &session.token()))
                             .await
                         {
-                            Ok(_) => {
-                                crate::ux::toast("Deletion accepted");
-                                "deletion accepted".to_string()
-                            }
-                            Err(status) => {
-                                crate::ux::toast_error(format!(
-                                    "Deletion refused: {}",
-                                    status.message()
-                                ));
-                                format!("refused: {}", status.message())
-                            }
-                        };
-                        let _ = message.try_set(Some(text));
+                            Ok(_) => crate::ux::toast("Host data deleted"),
+                            Err(status) => crate::ux::toast_error(format!(
+                                "Deletion refused: {}",
+                                status.message()
+                            )),
+                        }
                     });
                 },
             );
@@ -1380,10 +1412,23 @@ pub fn HostPage() -> impl IntoView {
         }
     });
 
+    let pausing = RwSignal::new(false);
+    let paused =
+        Memo::new(move |_| summary.with(|h| h.as_ref().is_some_and(|h| h.pause.is_some())));
+    let (assess, apply) = (host_id.clone(), host_id.clone());
+    let map_link = format!("/?host={}", js_sys::encode_uri_component(&host_id));
     view! {
-        <h1>{host_id.clone()}</h1>
+        <div class="host-view">
+        <div class="host-actions">
+            <a class="button" href=map_link>"Map"</a>
+            <Show when=move || !paused.get()>
+                <button on:click=move |_| pausing.set(true)>"Pause Apply"</button>
+            </Show>
+            <button on:click=move |_| crate::desired::run_host(session, assess.clone(), api::Mode::Assess)>"Assess"</button>
+            <button class="primary apply" on:click=move |_| crate::desired::run_host(session, apply.clone(), api::Mode::Apply)>{move || session.apply_label()}</button>
+        </div>
         // D45: a pause is what matters first during an incident
-        <crate::pause::HostPause host_id=host_id.clone()
+        <crate::pause::HostPause host_id=host_id.clone() asking=pausing
             live=Signal::derive(move || summary.get().map(|host| host.pause)) />
         // D38: the team's notes first, before the host's state (handover)
         <section class="host-comments">
@@ -1391,7 +1436,7 @@ pub fn HostPage() -> impl IntoView {
             <crate::team::Comments target=format!("host:{comment_host}") />
         </section>
         <Show when=move || ready.get() && summary.with(Option::is_none)>
-            <p class="muted">"No report yet for this host: it appears on the map after its first job."</p>
+            <p class="muted">"Never run"</p>
         </Show>
         <Show when=move || error.get().is_some()>
             <p class="error">{move || error.get()}</p>
@@ -1402,7 +1447,7 @@ pub fn HostPage() -> impl IntoView {
                 <dl>
                     <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} {notes_mark(host.notes.as_ref())} " " <span class="muted">{host.error.clone()}</span></dd>
                     <dt>"Assignments"</dt><dd>{assignments_line(&host)}{assignment_states(&host)}</dd>
-                    <dt title="Each day of the last 30: compliant (tall green) or not, against its assignments">"Last 30 days"</dt>
+                    <dt>"Last 30 days"</dt>
                     <dd><crate::evidence::ComplianceTrend host_id=host.host_id.clone() /></dd>
                     {crate::runbooks::remediation_lines(&host)}
                     {engine_lines(&host)}
@@ -1411,107 +1456,76 @@ pub fn HostPage() -> impl IntoView {
                     <dt>"First seen"</dt><dd>{crate::ux::when(host.first_seen)}</dd>
                     <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
                     {label_lines(&host.labels)}
-                    <dt>"Certificate"</dt><dd>
-                        {if host.pinned_fingerprint.is_empty() { "—".to_string() } else { format!("pinned {}", host.pinned_fingerprint) }}
+                    {(!host.pinned_fingerprint.is_empty() || !host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Certificate"</dt><dd>
+                        {(!host.pinned_fingerprint.is_empty()).then(|| view! { <code>{host.pinned_fingerprint.clone()}</code> })}
                         {host.pending_fingerprints.iter().map(|fp| {
                             let fp = fp.clone();
                             let approve = approve.clone();
-                            view! { <div>"pending " <code>{fp.clone()}</code> " "
+                            view! { <div><span class="badge invalid">"Pending"</span> " " <code>{fp.clone()}</code> " "
                                 <button on:click=move |_| approve(fp.clone())>"Approve"</button></div> }
                         }).collect::<Vec<_>>()}
-                    </dd>
+                    </dd> })}
                 </dl>
-                <h2>"Remediations / actions"</h2>
-                <pre>{serde_json::from_str::<serde_json::Value>(&host.items_json).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or_default()}</pre>
             }
         })}
+        <Show when=move || !running.with(Vec::is_empty)>
+            <h2>"In progress"</h2>
+            <crate::live::HostLive running=running />
+        </Show>
+        <h2>"Desired state"</h2>
+        <HostStateExplorer host=explored with_last_run=true without_actions=true />
         <crate::hostdefs::HostDefinitions host_id=host_id.clone() />
-        <h2>"Live"</h2>
-        <crate::live::HostLive running=running />
-        <h2>"Effective desired state"</h2>
-        <HostStateExplorer host=explored />
-        <p class="muted">{move || message.get()}</p>
 
-        <h2>"History " <button on:click=move |_| load_history()>"Refresh"</button></h2>
+        <h2>"History"</h2>
         <table>
             <thead><tr><th>"Finished"</th><th>"Job"</th><th>"Result"</th><th>"Origin"</th><th></th></tr></thead>
             <tbody>
                 <For each=move || reports.get() key=|o| o.job_id.clone() let:report>
                     {
-                        let (job_id, month) = (report.job_id.clone(), report.month.clone());
-                        let toggle = toggle_report;
-                        let open = Memo::new({
-                            let job_id = job_id.clone();
-                            move |_| expanded.with(|e| e.contains_key(&job_id))
-                        });
-                        let body = Memo::new({
-                            let job_id = job_id.clone();
-                            move |_| expanded.with(|e| e.get(&job_id).cloned().flatten())
-                        });
-                        let log_open = Memo::new({
-                            let job_id = job_id.clone();
-                            move |_| logs_open.with(|l| l.contains(&job_id))
-                        });
+                        let (details, log) = (report.clone(), report.clone());
                         let has_log = report.run_log.is_some();
-                        let toggle_log = {
-                            let job_id = job_id.clone();
-                            move |_| logs_open.update(|l| {
-                                if !l.remove(&job_id) {
-                                    l.insert(job_id.clone());
-                                }
-                            })
-                        };
-                        let (log_job, log_month, finished_at) = (job_id.clone(), month.clone(), report.finished_at);
                         view! {
-                            <tr class:expanded=open>
+                            <tr>
                                 <td>{crate::ux::when(report.finished_at)}</td>
-                                <td>{job_label(report.mode)} {report.ad_hoc.then(|| view! { <span class="tag" title="Ad hoc attribute: kept in history, does not set the host's state">"ad hoc"</span> })}</td>
+                                <td>{job_label(report.mode)} {report.ad_hoc.then(|| view! { <span class="tag" title="Does not set the host's state">"ad hoc"</span> })}</td>
                                 <td>{badge(report.compliance.clone())} {notes_mark(report.notes.as_ref())} " " <span class="muted">{report.error.clone()}</span></td>
-                                <td class="muted">{report.origin.clone()}</td>
-                                <td><button aria-expanded=move || open.get().to_string() on:click=move |_| toggle(job_id.clone(), month.clone())>
-                                    {move || if open.get() { "Hide" } else { "Details" }}</button>
+                                <td>{crate::links::origin(&report.job_id, &report.origin)}</td>
+                                <td><button on:click=move |_| open_report(details.clone())>"Details"</button>
                                     {has_log.then(|| view! {
-                                        " " <button aria-expanded=move || log_open.get().to_string() on:click=toggle_log.clone()>
-                                            {move || if log_open.get() { "Hide log" } else { "Log" }}</button>
+                                        " " <button on:click=move |_| opened.set(Some((log.clone(), true)))>"Log"</button>
                                     })}
                                     " " {crate::live::log_badge(report.run_log.as_ref())}</td>
                             </tr>
-                            <Show when=move || log_open.get()>
-                                <tr class="report-detail">
-                                    <td colspan="5">
-                                        <crate::live::RunLogView job_id=log_job.clone() month=log_month.clone() finished_at=finished_at />
-                                    </td>
-                                </tr>
-                            </Show>
-                            <Show when=move || open.get()>
-                                <tr class="report-detail">
-                                    <td colspan="5">
-                                        {move || match body.get() {
-                                            Some(json) => view! { <pre>{json}</pre> }.into_any(),
-                                            None => view! { <p class="muted">"Loading…"</p> }.into_any(),
-                                        }}
-                                    </td>
-                                </tr>
-                            </Show>
                         }
                     }
                 </For>
             </tbody>
         </table>
+        {move || opened.get().map(|(report, log)| {
+            let what = if log { "Log" } else { "Report" };
+            let title = format!("{what} of {} on {}", job_label(report.mode), report.host_id);
+            view! {
+                <crate::ux::Modal size="full" title=title on_close=move |()| opened.set(None)>
+                    {if log {
+                        view! { <crate::live::RunLogView job_id=report.job_id month=report.month finished_at=report.finished_at /> }.into_any()
+                    } else {
+                        let job_id = report.job_id;
+                        (move || match fetched.with(|f| f.get(&job_id).cloned()) {
+                            Some(Ok(json)) => view! { <crate::code::CodeView text=json language="json" /> }.into_any(),
+                            Some(Err(e)) => view! { <p class="error">{e}</p> }.into_any(),
+                            None => view! { <p class="muted">"Loading…"</p> }.into_any(),
+                        }).into_any()
+                    }}
+                </crate::ux::Modal>
+            }
+        })}
         // D34: commands typed in REPL mode, apart from the jobs above
-        <h2>"REPL history"</h2>
         <crate::repl::ReplHistory host_id=repl_host.clone() />
         // B9: destructive actions apart from the read-only history
         <section class="danger-zone">
-            <h2>"Danger zone"</h2>
-            <div class="danger-row">
-                <div>
-                    <b>"Delete host data"</b>
-                    <p class="muted">"Removes this host, its jobs and its reports from regency. Its definitions stay; it comes back if it reports or is run again."</p>
-                </div>
-                <button class="danger" on:click=move |_| delete_host()>"Delete host data"</button>
-            </div>
+            <button class="danger" on:click=move |_| delete_host()>"Delete host data"</button>
         </section>
+        </div>
     }
 }
 
@@ -1661,7 +1675,7 @@ fn flash(flashes: RwSignal<Flashes>, hosts: Vec<String>) {
         move || {
             let now = js_sys::Date::now();
             // only notify when something expired (each flash has its timer)
-            if flashes.with_untracked(|f| f.values().any(|t| *t <= now)) {
+            if flashes.try_with_untracked(|f| f.values().any(|t| *t <= now)) == Some(true) {
                 let _ = flashes.try_update(|f| f.retain(|_, t| *t > now));
             }
         },
@@ -1694,7 +1708,9 @@ pub fn Jobs() -> impl IntoView {
             move || {
                 let current = search
                     .try_with_untracked(|s| search_words(s).into_iter().next().unwrap_or_default());
-                if current.as_ref() == Some(&word) && host_word.get_untracked() != word {
+                if current.as_ref() == Some(&word)
+                    && host_word.try_with_untracked(|w| *w != word) == Some(true)
+                {
                     host_word.set(word);
                 }
             },
@@ -1828,8 +1844,23 @@ pub fn Jobs() -> impl IntoView {
             crate::ux::download(&format!("{name}.csv"), "text/csv", &text);
         }
     };
-    // D24: rows whose live view / log is open
-    let open = RwSignal::new(std::collections::BTreeSet::<String>::new());
+    // D24: the job whose live view or log is open
+    let opened = RwSignal::new(None::<api::JobSummary>);
+    // followed live, then its log once the report is there
+    let opened_view = Memo::new(move |previous: Option<&Option<(api::JobSummary, bool)>>| {
+        let first = opened.get()?;
+        let job = jobs
+            .with(|j| j.get(&first.job_id).cloned())
+            .or_else(|| host_jobs.with(|j| j.get(&first.job_id).cloned()))
+            .unwrap_or(first);
+        let log = !crate::live::is_running(&job.state) && !job.report_month.is_empty();
+        match previous {
+            Some(Some((shown, was_log))) if shown.job_id == job.job_id && *was_log == log => {
+                Some((shown.clone(), log))
+            }
+            _ => Some((job, log)),
+        }
+    });
     // D38: comments on jobs
     let comment_counts = RwSignal::new(BTreeMap::<String, usize>::new());
     let commenting = RwSignal::new(None::<(String, String)>);
@@ -1841,7 +1872,16 @@ pub fn Jobs() -> impl IntoView {
                 crate::team::load_job_comment_counts(session, comment_counts);
             }) />
         })}
-        <h1>"Jobs " <span class="muted">"(last 24 h, live)"</span></h1>
+        {move || opened_view.get().map(|(job, log)| view! {
+            <crate::ux::Modal size="full" title=format!("{} on {}", job_label(job.mode), job.host_id) on_close=move |()| opened.set(None)>
+                {if log {
+                    view! { <crate::live::RunLogView job_id=job.job_id month=job.report_month finished_at=job.updated_at /> }.into_any()
+                } else {
+                    view! { <crate::live::LiveJob job=job /> }.into_any()
+                }}
+            </crate::ux::Modal>
+        })}
+        <crate::ux::PageHead title="Jobs, last 24 hours" />
         <Show when=move || error.get().is_some()>
             <p class="error">{move || error.get()}</p>
         </Show>
@@ -1860,19 +1900,19 @@ pub fn Jobs() -> impl IntoView {
                 let mut total = 0;
                 each_job(&mut |_| total += 1);
                 let shown = filtered.with(Vec::len);
-                if shown == total { format!("{total} jobs") } else { format!("{shown} of {total} jobs") }
+                if shown == total { crate::ux::count(total, "job") } else { format!("{shown} of {total} jobs") }
             }}</span>
             <Show when=move || truncated.get()>
-                <span class="muted" title="On a busy fleet the list holds the newest jobs of the last 24 h only. A search also reads every job of the hosts whose id holds its first word.">
-                    "· newest jobs only: search a host for all of its jobs"</span>
+                <span class="muted" title="Search a host for all of its jobs">
+                    "(newest only)"</span>
             </Show>
             <span class="spacer"></span>
             <crate::team::SavedViews page="jobs" path="/jobs" />
             <crate::columns::ColumnsMenu table="jobs" all=JOB_COLUMNS sort=sort default_page=JOBS_PAGE
                 label_keys=Signal::derive(Vec::new) />
-            <button class="small" title="The jobs shown (filters applied, every page), as CSV" on:click=move |_| export(false)>
+            <button class="small" title="Every job listed, as CSV" on:click=move |_| export(false)>
                 <crate::icons::Icon name="download" />" CSV"</button>
-            <button class="small" title="The jobs shown (filters applied, every page), as JSON" on:click=move |_| export(true)>
+            <button class="small" title="Every job listed, as JSON" on:click=move |_| export(true)>
                 <crate::icons::Icon name="download" />" JSON"</button>
         </div>
         {move || {
@@ -1892,41 +1932,24 @@ pub fn Jobs() -> impl IntoView {
                         let live = crate::live::is_running(&job.state);
                         let has_report = !job.report_month.is_empty();
                         let job_id = job.job_id.clone();
-                        let is_open = Memo::new({
-                            let job_id = job_id.clone();
-                            move |_| open.with(|o| o.contains(&job_id))
-                        });
-                        let toggle = {
-                            let job_id = job_id.clone();
-                            move |_| open.update(|o| {
-                                if !o.remove(&job_id) {
-                                    o.insert(job_id.clone());
-                                }
-                            })
-                        };
-                        let detail_job = job.clone();
-                        let span = (job_columns.len() + 1).to_string();
+                        let to_open = job.clone();
                         view! {
                             <tr>
                                 {job_columns.iter().map(|column| match column.as_str() {
                                     "created" => view! { <td>{crate::ux::when(job.created_at)}</td> }.into_any(),
-                                    "host" => view! { <td><a href=format!("/hosts/{}", job.host_id)>{job.host_id.clone()}</a></td> }.into_any(),
-                                    "job" => view! { <td>{job_label(job.mode)}</td> }.into_any(),
+                                    "host" => view! { <td>{crate::links::host(&job.host_id)}</td> }.into_any(),
+                                    "job" => view! { <td>{crate::links::job(&job)}</td> }.into_any(),
                                     "state" => view! { <td>{badge(job.state.clone())}</td> }.into_any(),
                                     "result" => view! { <td>{(!job.compliance.is_empty()).then(|| badge(job.compliance.clone()))} {notes_mark(job.notes.as_ref())} " " <span class="muted">{job.error.clone()}</span></td> }.into_any(),
-                                    "origin" => view! { <td class="muted">{origin_label(&job.origin)}</td> }.into_any(),
+                                    "origin" => view! { <td>{crate::links::origin(&job.job_id, &job.origin)}</td> }.into_any(),
                                     "updated" => view! { <td>{crate::ux::when(job.updated_at)}</td> }.into_any(),
                                     "job_id" => view! { <td class="muted small"><code>{job.job_id.clone()}</code></td> }.into_any(),
                                     _ => view! { <td></td> }.into_any(),
                                 }).collect_view()}
                                 <td>
                                     {(live || has_report).then(|| view! {
-                                        <button aria-expanded=move || is_open.get().to_string() on:click=toggle.clone()>
-                                            {move || match (is_open.get(), live) {
-                                                (true, _) => "Hide",
-                                                (false, true) => "Live",
-                                                (false, false) => "Log",
-                                            }}</button> " "
+                                        <button on:click=move |_| opened.set(Some(to_open.clone()))>
+                                            {if live { "Live" } else { "Log" }}</button> " "
                                     })}
                                     {running.then(|| view! { <button on:click=move |_| cancel(job_id.clone())>"Cancel"</button> })}
                                     {
@@ -1934,7 +1957,7 @@ pub fn Jobs() -> impl IntoView {
                                         let (comment_job, comment_host) = (job.job_id.clone(), job.host_id.clone());
                                         let count_job = job.job_id.clone();
                                         view! {
-                                            <button class="small" title="Comments on this job"
+                                            <button
                                                 on:click=move |_| commenting.set(Some((comment_job.clone(), comment_host.clone())))>
                                                 {move || match comment_counts.with(|c| c.get(&count_job).copied().unwrap_or(0)) {
                                                     0 => "Comment".to_string(),
@@ -1945,20 +1968,6 @@ pub fn Jobs() -> impl IntoView {
                                     }
                                 </td>
                             </tr>
-                            <Show when=move || is_open.get()>
-                                <tr class="report-detail">
-                                    <td colspan=span.clone()>
-                                        {
-                                            let job = detail_job.clone();
-                                            if live {
-                                                view! { <crate::live::LiveJob job=job /> }.into_any()
-                                            } else {
-                                                view! { <crate::live::RunLogView job_id=job.job_id.clone() month=job.report_month.clone() finished_at=job.updated_at /> }.into_any()
-                                            }
-                                        }
-                                    </td>
-                                </tr>
-                            </Show>
                         }
                     }
                 </For>

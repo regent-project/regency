@@ -106,7 +106,7 @@ no assignment selects is *unassigned*: nothing runs on it.
 
 ## 3. Assess
 
-On the assignment's row, or on the host's page (`/hosts/web-01`), click
+On the assignment's row, or on the host's page (**Hosts →** `web-01`), click
 **Assess**. The job appears in **Jobs** (`PENDING` → `RUNNING` →
 `COMPLETED`), the host appears on the **Live view** with its colour, and its
 page shows the remediations that would be needed and the report history.

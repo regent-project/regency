@@ -8,7 +8,6 @@ use leptos::task::spawn_local;
 
 use crate::Session;
 use crate::client::{api, authed, client, command_id};
-use crate::team::who;
 use crate::ux;
 
 /// The plan as typed.
@@ -91,25 +90,25 @@ impl WavesForm {
 pub fn WavesFields(form: RwSignal<WavesForm>) -> impl IntoView {
     view! {
         <fieldset class="waves">
-            <label class="check" title="Apply a few hosts first, then more, stopping by itself when a wave fails (like Ansible's serial)">
+            <label class="check" title="A few hosts first, then more; stops when a wave fails">
                 <input type="checkbox" prop:checked=move || form.with(|f| f.on)
                     on:change=move |ev| form.update(|f| f.on = event_target_checked(&ev)) />
                 "In waves"
             </label>
             <Show when=move || form.with(|f| f.on)>
-                <label title="Hosts per wave; the last size repeats until every host is done">"Wave sizes"
+                <label>"Wave sizes"
                     <input type="text" placeholder="1, 10%, 50%" prop:value=move || form.with(|f| f.sizes.clone())
                         on:input=move |ev| form.update(|f| f.sizes = event_target_value(&ev)) /></label>
-                <label title="The rollout stops when a wave has more failed hosts than this">"Failures allowed per wave"
+                <label>"Failures allowed per wave"
                     <input type="text" placeholder="0" prop:value=move || form.with(|f| f.max_failures.clone())
                         on:input=move |ev| form.update(|f| f.max_failures = event_target_value(&ev)) /></label>
-                <label title="Between waves: empty = none, a duration (10m), or manual (wait for Continue)">"Pause between waves"
+                <label>"Pause between waves"
                     <input type="text" placeholder="none, 10m or manual" prop:value=move || form.with(|f| f.pause.clone())
                         on:input=move |ev| form.update(|f| f.pause = event_target_value(&ev)) /></label>
-                <label title="Label selector of the hosts going first (canaries)">"First"
+                <label>"First hosts (canaries)"
                     <input type="text" placeholder=r#"{canary="true"}"# prop:value=move || form.with(|f| f.first.clone())
                         on:input=move |ev| form.update(|f| f.first = event_target_value(&ev)) /></label>
-                <label class="check" title="By default a host still non-compliant after its Apply counts as failed">
+                <label class="check">
                     <input type="checkbox" prop:checked=move || form.with(|f| f.non_compliant_ok)
                         on:change=move |ev| form.update(|f| f.non_compliant_ok = event_target_checked(&ev)) />
                     "Still non-compliant is not a failure"
@@ -158,7 +157,7 @@ fn load(session: Session, rollouts: RwSignal<Vec<api::Rollout>>, active_only: bo
             .await
         {
             Ok(response) => {
-                let _ = rollouts.try_set(response.into_inner().rollouts);
+                ux::set_if_changed(rollouts, response.into_inner().rollouts);
             }
             Err(status) => session.check(&status),
         }
@@ -204,8 +203,8 @@ pub fn RolloutsPage() -> impl IntoView {
                 ux::Ask::danger(
                     "Start the next wave?",
                     format!(
-                        "{} more host(s) get their Apply now.",
-                        rollout.next_hosts.len()
+                        "{} changed now.",
+                        ux::count(rollout.next_hosts.len(), "more host")
                     ),
                     "Continue",
                 ),
@@ -233,7 +232,11 @@ pub fn RolloutsPage() -> impl IntoView {
                     Ok(_) => {
                         ux::toast(format!("{label}: done"));
                         set_timeout(
-                            move || load(session, rollouts, active_only.get_untracked()),
+                            move || {
+                                if let Some(active_only) = active_only.try_get_untracked() {
+                                    load(session, rollouts, active_only);
+                                }
+                            },
                             Duration::from_millis(1500),
                         );
                     }
@@ -246,26 +249,27 @@ pub fn RolloutsPage() -> impl IntoView {
         });
     };
     view! {
-        <h1>"Rollouts"</h1>
-        <p class="muted small">"Applies in waves: a few hosts first, then more; a wave failing on more hosts than allowed stops the rollout."</p>
-        <div class="toolbar">
+        <ux::PageHead title="Rollouts">
             <label class="check"><input type="checkbox" prop:checked=move || active_only.get()
                 on:change=move |ev| {
                     active_only.set(event_target_checked(&ev));
                     load(session, rollouts, event_target_checked(&ev));
                 } />"In progress only"</label>
-        </div>
-        <section class="card">
-            <table class="table">
+        </ux::PageHead>
+            <table class="table" class:hidden=move || rollouts.with(Vec::is_empty)>
                 <thead><tr><th>"Started"</th><th>"By"</th><th>"What"</th><th>"Plan"</th><th>"Waves"</th><th>"Current wave"</th><th>"State"</th><th></th></tr></thead>
                 <tbody>
                     {move || rollouts.get().into_iter().map(|r| {
                         let state = r.state.clone();
                         let active = matches!(state.as_str(), "RUNNING" | "PAUSED" | "WAITING");
                         let what = if r.schedule_id.is_empty() {
-                            format!("run of {}", if r.assignments.is_empty() { "hosts".to_string() } else { r.assignments.join(", ") })
+                            if r.assignments.is_empty() {
+                                "run of hosts".into_any()
+                            } else {
+                                view! { "run of " {crate::links::joined(&r.assignments, ", ", crate::links::assignment)} }.into_any()
+                            }
                         } else {
-                            format!("schedule {}", r.schedule_id)
+                            view! { "schedule " {crate::links::schedule(&r.schedule_id)} }.into_any()
                         };
                         let current = r.waves.last().map(|w| {
                             let mut text = format!("{} ok · {} failed", w.ok, w.failed);
@@ -279,17 +283,17 @@ pub fn RolloutsPage() -> impl IntoView {
                         view! {
                             <tr>
                                 <td>{ux::when(r.created_at)}</td>
-                                <td><b>{who(&r.author)}</b></td>
-                                <td>{what}<div class="muted small">{format!("{} host(s)", r.hosts)}</div></td>
+                                <td>{crate::links::who(&r.author)}</td>
+                                <td>{what}<div class="muted small">{ux::count(r.hosts as usize, "host")}</div></td>
                                 <td class="small">{plan_text(r.plan.as_ref())}</td>
                                 <td>{format!("{} / {}", r.waves.len(), r.planned_waves)}</td>
                                 <td class="small">{current}</td>
-                                <td><span class=format!("badge {}", state_class(&state))>{state.to_lowercase()}</span>
+                                <td><span class=format!("badge {}", state_class(&state))>{crate::pages::humanize(&state)}</span>
                                     {until.map(|u| view! { <span class="muted small">{u}</span> })}
                                     {(!r.reason.is_empty()).then(|| view! { <div class="muted small">{r.reason.clone()}</div> })}
                                 </td>
                                 <td class="actions">
-                                    {waiting.then(|| view! { <button class="apply" on:click=move |_| control(go.clone(), "continue")>"Continue"</button> })}
+                                    {waiting.then(|| view! { <button class="primary apply" on:click=move |_| control(go.clone(), "continue")>"Continue"</button> })}
                                     {active.then(|| view! {
                                         <button on:click=move |_| control(stop.clone(), "stop")>"Stop"</button>
                                         <button class="danger" on:click=move |_| control(cancel_all.clone(), "stop_and_cancel")>"Stop and cancel"</button>
@@ -304,9 +308,8 @@ pub fn RolloutsPage() -> impl IntoView {
                 </tbody>
             </table>
             <Show when=move || rollouts.with(Vec::is_empty)>
-                <p class="muted">"No rollout. Choose “In waves” when you Apply an assignment, or on an Apply schedule."</p>
+                <p class="muted">"No rollout yet"</p>
             </Show>
-        </section>
     }
 }
 

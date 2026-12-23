@@ -70,6 +70,6 @@ browser) or a **CSV**. It holds:
   state;
 - exceptions: the waivers and paused hosts in force when it is made;
 - who changed what: the period's accepted commands from the audit log,
-  with their change references (needs `audit.read`; the audit log is kept
+  with their [tickets](access.md#tickets) (needs `audit.read`; the audit log is kept
   `audit_retention_months`, 13 by default);
 - notes on what it cannot show (retention, read limits).

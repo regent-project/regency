@@ -296,7 +296,9 @@ pub fn view_href(view: &api::SavedView) -> String {
 fn on_live_view() -> bool {
     web_sys::window().is_some_and(|w| {
         let location = w.location();
-        location.pathname().is_ok_and(|p| p == "/") && location.search().is_ok_and(|s| s.is_empty())
+        location.pathname().is_ok_and(|p| p == "/")
+            && location.search().is_ok_and(|s| s.is_empty())
+            && location.hash().is_ok_and(|h| h.is_empty())
     })
 }
 
@@ -352,7 +354,7 @@ fn StartPageChoice(value: RwSignal<String>) -> impl IntoView {
         }
     });
     view! {
-        <label>"Start page (when opening regency)"
+        <label>"Start page"
             <select on:change=move |ev| value.set(event_target_value(&ev))>
                 {START_PAGES.iter().map(|(key, text)| {
                     let selected = move || {
@@ -466,7 +468,6 @@ fn DisplayCard() -> impl IntoView {
     view! {
         <section class="card form">
             <h2>"Display"</h2>
-            <p class="muted small">"Only how regency looks for you: nothing here changes what you may do. Changes apply at once."</p>
             {live_choice("Density", &DENSITIES, move || current().density,
                 move |v| change(session, move |p| p.density = if v == "comfortable" { String::new() } else { v }))}
             {live_choice("Absolute dates", &DATE_FORMATS, move || current().date_format,
@@ -497,11 +498,11 @@ fn DisplayCard() -> impl IntoView {
                 <p class="small">{move || {
                     let map = map_of(&current());
                     match map.display.as_str() {
-                        "" => "Opens as you last left it in this browser. Use Make default in its toolbar to choose.".to_string(),
-                        "labels" => format!("Opens by labels ({}), links {}.",
+                        "" => "As you left it".to_string(),
+                        "labels" => format!("By labels ({}), links {}",
                             if map.label_keys.is_empty() { "no key".to_string() } else { map.label_keys.join(", ") },
                             if map.links == "per_host" { "per host" } else { "grouped" }),
-                        _ => format!("Opens by assignment, links {}.", if map.links == "per_host" { "per host" } else { "grouped" }),
+                        _ => format!("By assignment, links {}", if map.links == "per_host" { "per host" } else { "grouped" }),
                     }
                 }}
                     " " <button class="link small" on:click=move |_| edit_map(session, |m| {
@@ -542,9 +543,9 @@ fn DisplayCard() -> impl IntoView {
                 <p class="small">{move || {
                     let s = current().sidebar.unwrap_or_default();
                     if s.hidden.is_empty() && s.order.is_empty() && s.pinned.is_empty() {
-                        "As shipped. Customize it at the bottom of the sidebar.".to_string()
+                        "Default".to_string()
                     } else {
-                        format!("{} hidden, {} reordered, {} pinned.", s.hidden.len(), s.order.len(), s.pinned.len())
+                        format!("{} hidden, {} reordered, {} pinned", s.hidden.len(), s.order.len(), s.pinned.len())
                     }
                 }}
                     " " <button class="link small" on:click=move |_| change(session, |p| p.sidebar = None)>"Reset"</button>
@@ -557,9 +558,9 @@ fn DisplayCard() -> impl IntoView {
                     view! {
                         <p class="small">{*name}": "
                             {move || if crate::columns::customized(&current(), table) {
-                                "your columns, rows or sort"
+                                "customized"
                             } else {
-                                "as shipped (Columns menu above the table)"
+                                "default"
                             }}
                             " " <button class="link small" on:click=move |_| change(session, move |p| crate::columns::reset(p, table))>"Reset"</button>
                         </p>
@@ -571,7 +572,7 @@ fn DisplayCard() -> impl IntoView {
                 {move || {
                     let defaults = current().default_views;
                     if defaults.is_empty() {
-                        view! { <p class="small muted">"None: pages open without filters. Make default in a page's Views menu."</p> }.into_any()
+                        view! { <p class="small muted">"None"</p> }.into_any()
                     } else {
                         defaults.into_iter().map(|d| {
                             let page = d.page.clone();
@@ -596,7 +597,7 @@ fn DisplayCard() -> impl IntoView {
                 }}
             </fieldset>
             <div class="toolbar">
-                <button on:click=move |_| change(session, reset_display)>"Reset the whole display"</button>
+                <button on:click=move |_| change(session, reset_display)>"Reset display"</button>
             </div>
         </section>
     }
@@ -604,10 +605,10 @@ fn DisplayCard() -> impl IntoView {
 
 fn via_text(via: &str) -> &'static str {
     match via {
-        "session" => "password (session)",
+        "session" => "Password",
         "api_token" => "API token",
-        "oidc" => "identity provider (OIDC)",
-        "anonymous" => "no credentials (security level 0)",
+        "oidc" => "Identity provider",
+        "anonymous" => "Anonymous",
         _ => "unknown",
     }
 }
@@ -749,7 +750,7 @@ pub fn ProfilePage() -> impl IntoView {
     };
 
     view! {
-        <h1>"Profile"</h1>
+        <ux::PageHead title="Profile" />
         <div class="profile">
         {move || profile.get().map(|p| {
             let groups = if p.groups.is_empty() { "none".to_string() } else { p.groups.join(", ") };
@@ -763,12 +764,12 @@ pub fn ProfilePage() -> impl IntoView {
                     <h2>"Account"</h2>
                     <dl>
                         <dt>"Name"</dt><dd><b>{p.name.clone()}</b>
-                            {p.bootstrap_admin.then(|| view! { " " <span class="badge unknown" title="Created at installation; always authorized; can be disabled, not deleted">"bootstrap admin"</span> })}
+                            {p.bootstrap_admin.then(|| view! { " " <span class="badge unknown" title="Always authorized">"Bootstrap admin"</span> })}
                         </dd>
                         <dt>"Principal"</dt><dd><code>{p.principal.clone()}</code></dd>
                         <dt>"Groups"</dt><dd>{groups}</dd>
                         <dt>"Signed in with"</dt><dd>{via_text(&p.authenticated_by)}</dd>
-                        <dt>"Account"</dt><dd>{if local { "local account of regency" } else { "managed by your identity provider" }}</dd>
+                        <dt>"Account"</dt><dd>{if local { "Local" } else { "Identity provider" }}</dd>
                         {(p.password_changed_at > 0).then(|| view! {
                             <dt>"Password changed"</dt><dd>{ux::when(p.password_changed_at * 1000)}</dd>
                         })}
@@ -776,18 +777,17 @@ pub fn ProfilePage() -> impl IntoView {
                             <dt>"Password expires"</dt><dd>{crate::client::format_ms(p.password_expires_at * 1000)}</dd>
                         })}
                         {p.mfa_required.then(|| view! {
-                            <dt>"Second factor"</dt><dd>"required for every local user"</dd>
+                            <dt>"Second factor"</dt><dd>"Required"</dd>
                         })}
                     </dl>
                 </section>
                 <section class="card form">
                     <h2>"Preferences"</h2>
-                    <p class="muted small">"Kept by regency: they follow you to every browser."</p>
                     {choice("Theme", &THEMES, theme)}
                     {choice("Timestamps", &TIMESTAMPS, timestamps)}
                     {choice("Time zone", &TIMEZONES, timezone)}
                     <StartPageChoice value=start_page />
-                    <div class="toolbar"><button class="primary" on:click=save_preferences>"Save preferences"</button></div>
+                    <div class="toolbar"><button class="primary" on:click=save_preferences>"Save"</button></div>
                 </section>
                 <DisplayCard />
                 {password.then(|| view! {
@@ -808,7 +808,6 @@ pub fn ProfilePage() -> impl IntoView {
                         {move || problem.get().map(|p| view! { <p class="error small">{p}</p> })}
                         <div class="toolbar">
                             <button class="primary" disabled=move || !can_change() on:click=change_password>"Change password"</button>
-                            <span class="muted small">"Your other sessions are signed out."</span>
                         </div>
                     </section>
                 })}
@@ -820,17 +819,13 @@ pub fn ProfilePage() -> impl IntoView {
                 {(local && !password).then(|| view! {
                     <section class="card">
                         <h2>"Password"</h2>
-                        <p class="muted">"Password login is disabled for this account at this security level (D19 level 3): use OIDC or an API token."</p>
+                        <p class="muted">"Password login is disabled at this security level."</p>
                     </section>
                 })}
                 {session_user.then(|| view! {
                     <section class="card">
                         <h2>"Sessions"</h2>
-                        <p class="muted small">{if reset > 0 {
-                            view! { "Other sessions last signed out " {ux::when(reset * 1000)} "." }.into_any()
-                        } else {
-                            view! { "Sessions end on their own after a while; end the others if you lost a device or left a session open." }.into_any()
-                        }}</p>
+                        {(reset > 0).then(|| view! { <p class="muted small">"Others signed out " {ux::when(reset * 1000)}</p> })}
                         <SessionList />
                         {sessions.then(|| view! {
                             <div class="toolbar">
@@ -887,7 +882,7 @@ fn SessionList() -> impl IntoView {
         {move || match list.get() {
             None => view! { <p class="muted small">"Loading…"</p> }.into_any(),
             Some(items) if items.is_empty() => view! {
-                <p class="muted small">"No session recorded yet."</p>
+                <p class="muted small">"No session"</p>
             }.into_any(),
             Some(items) => view! {
                 <table class="table compact">

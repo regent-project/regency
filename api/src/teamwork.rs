@@ -36,7 +36,7 @@ pub(crate) enum ApplyPath {
 /// D47: what [`Api::gate_apply`] decided.
 pub(crate) enum Gate {
     /// Publish the run; the audit log notes this.
-    Run(&'static str),
+    Run(String),
     Answered(Response<api::Accepted>),
 }
 use crate::api::{Api, EventStream, Pipe, internal, require, rpc_span, until_shutdown};
@@ -191,7 +191,7 @@ impl Api {
         reason: &str,
     ) -> Result<Gate, Status> {
         if run.mode != Mode::Apply {
-            return Ok(Gate::Run(""));
+            return Ok(Gate::Run(String::new()));
         }
         // a retried request whose approval was already asked
         if self.view.collab.approval(command_id).is_some() {
@@ -223,8 +223,14 @@ impl Api {
             .change_freeze()
             .await?
             .filter(|f| f.active_at(Utc::now()));
+        let reason: String = reason.trim().chars().take(1000).collect();
+        let noted = |note: &str| match (note.is_empty(), reason.is_empty()) {
+            (_, true) => note.to_string(),
+            (true, false) => format!("comment: {reason}"),
+            (false, false) => format!("{note}; comment: {reason}"),
+        };
         let note = match (path, &freeze) {
-            (ApplyPath::Unattended, None) => return Ok(Gate::Run("")),
+            (ApplyPath::Unattended, None) => return Ok(Gate::Run(noted(""))),
             // the bootstrap admin is never exempt from a freeze
             (ApplyPath::Unattended, Some(_))
                 if !caller.bootstrap
@@ -234,11 +240,12 @@ impl Api {
                         &Resource::Settings,
                     ) =>
             {
-                return Ok(Gate::Run("change freeze bypassed (freeze.bypass)"));
+                return Ok(Gate::Run(noted("change freeze bypassed (freeze.bypass)")));
             }
             (ApplyPath::Unattended, Some(_)) => "approval required: change freeze",
             (ApplyPath::Request, _) => "approval required: apply.request",
         };
+        let note = noted(note);
         require(command_id, "command_id")?;
         let now = Utc::now();
         let approval = ApprovalDoc {
@@ -250,7 +257,7 @@ impl Api {
             run: run.clone(),
             summary: run.command_target(),
             hosts: hosts.iter().take(1000).cloned().collect(),
-            reason: reason.chars().take(1000).collect(),
+            reason,
             freeze_reason: freeze.map(|f| f.reason).unwrap_or_default(),
             status: ApprovalStatus::Pending,
             decision: None,
@@ -261,7 +268,7 @@ impl Api {
                 caller,
                 command_id,
                 CommandBody::ApprovalRequest(Box::new(approval)),
-                note,
+                &note,
             )
             .await?
             .into_inner();
