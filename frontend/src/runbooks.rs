@@ -75,7 +75,7 @@ pub struct RunbookForm {
     from: String,
     timeout: String,
     description: String,
-    /// Declared inputs as YAML (name → Type, Required, Default, Description).
+    /// Declared inputs as YAML (name → Type, Default, Description).
     inputs: String,
     actions: Vec<ActionForm>,
 }
@@ -1089,7 +1089,7 @@ mod tests {
             "description": "recycle when hung",
             "runbook": {
                 "Name": "recycle", "From": "Host", "Timeout": "5m",
-                "Inputs": { "pool": { "Type": "String", "Required": true },
+                "Inputs": { "pool": { "Type": "String" },
                             "dbs": { "Type": "List", "Default": ["sales", "stock"] } },
                 "Actions": [
                     { "Name": "check", "Become": "Sudo", "ContinueOnError": true,

@@ -49,6 +49,7 @@ Three rules shape everything:
 | [runner](services.md#runner) | runs tasks against agentless hosts (and hands those of agent-based hosts to the agent gateway), publishes reports | none |
 | [agent_gateway](services.md#agent-gateway) | gRPC gateway of agent-based hosts (regops), mTLS: their reports, their desired state, the jobs sent to them | none |
 | [sourcesync](services.md#sourcesync) | syncs Git sources into the catalog | Git clones (cache) |
+| [notifier](services.md#notifier) | follows CouchDB, sends notifications (e-mail, Slack, PagerDuty, webhook) | none |
 | [recorder](services.md#recorder) | writes everything to CouchDB, retention | none |
 | [api](services.md#api) | API (gRPC, gRPC-Web), authentication, authorization, live views, web client | none |
 | web client | Leptos single-page application (WebAssembly), served by api or any web server | — |

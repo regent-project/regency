@@ -65,6 +65,8 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile
           target: aio
+          # LTO links take several GB each: more jobs can kill the hosted runner
+          build-args: CARGO_BUILD_JOBS=2
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max

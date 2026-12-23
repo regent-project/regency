@@ -1623,7 +1623,7 @@ external = 1
         body: CatalogBody::Runbook(RunbookDef {
             source_id: source.clone(),
             runbook: regent_sdk::Runbook::from_yaml(&format!(
-                "Name: {runbook_name}\nFrom: Host\nInputs:\n  Mount: {{ Type: String, Required: true }}\nActions:\n  - Detail: !Command {{ Cmd: 'true' }}\n"
+                "Name: {runbook_name}\nFrom: Host\nInputs:\n  Mount: {{ Type: String }}\nActions:\n  - Detail: !Command {{ Cmd: 'true' }}\n"
             ))
             .unwrap(),
             description: String::new(),

@@ -48,7 +48,7 @@ Several modes available :
 
 ## The AutomationEngine abstraction
 
-Regency is built on the [AutomationEngine](https://docs.rs/regent-sdk/0.35.0/regent_sdk/engine/trait.AutomationEngine.html) abstraction. This means we can use both regent-sdk and ansible automations from the same application. One part of the fleet can be handled with ansible and the rest with the embedded engine.
+Regency is built on the [AutomationEngine](https://docs.rs/regent-sdk/0.36.0/regent_sdk/engine/trait.AutomationEngine.html) abstraction. This means we can use both regent-sdk and ansible automations from the same application. One part of the fleet can be handled with ansible and the rest with the embedded engine.
 
 ## Built for teams, not just individuals
 

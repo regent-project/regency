@@ -461,7 +461,7 @@ mod tests {
                 "source_id": "ui",
                 "runbook": { "Name": "purge", "From": "Host", "Inputs": {
                     "Days": { "Type": "Number", "Default": 7 },
-                    "Mount": { "Type": "String", "Required": true }
+                    "Mount": { "Type": "String" }
                 } }
             }),
         }]

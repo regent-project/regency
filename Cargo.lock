@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agent-gateway"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -246,7 +246,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "api"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "frontend"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -3781,7 +3781,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.17.2",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -6720,7 +6720,7 @@ dependencies = [
 
 [[package]]
 name = "notifier"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8142,7 +8142,7 @@ dependencies = [
 
 [[package]]
 name = "recorder"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8199,7 +8199,7 @@ dependencies = [
 
 [[package]]
 name = "regency-aio"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "chrono",
  "clap",
@@ -8218,7 +8218,7 @@ dependencies = [
 
 [[package]]
 name = "regency-client"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "prost",
  "serde",
@@ -8229,7 +8229,7 @@ dependencies = [
 
 [[package]]
 name = "regencyctl"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8254,7 +8254,7 @@ dependencies = [
 
 [[package]]
 name = "regencylib"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "argon2",
  "axum",
@@ -8296,9 +8296,9 @@ dependencies = [
 
 [[package]]
 name = "regent-sdk"
-version = "0.35.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98bed85a0dd31bb42fb532193790e909dc926ce81cbea628ba21b5dd353aaa35"
+checksum = "4e0842be9d429a7290dbcd575c789c929d81bb637d3e1eb2567206a0af723719"
 dependencies = [
  "aws-config",
  "aws-sdk-secretsmanager",
@@ -8526,7 +8526,7 @@ dependencies = [
 
 [[package]]
 name = "runner"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -8841,7 +8841,7 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "scheduler"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9433,7 +9433,7 @@ dependencies = [
 
 [[package]]
 name = "sourcesync"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "chrono",

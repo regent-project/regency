@@ -45,7 +45,6 @@ impl Runbooks {
     }
 
     pub fn insert(&mut self, def: RunbookDef, revision: String) {
-        let def = requiring(def);
         let named = self
             .by_name
             .entry(def.name().to_string())
@@ -114,7 +113,6 @@ impl Runbooks {
     /// Another source's definition of `def`'s name that differs from it
     /// (api refuses saving it: names are unique fleet-wide, D64).
     pub fn clashing_with(&self, def: &RunbookDef) -> Option<String> {
-        let def = &requiring(def.clone());
         self.by_name.get(def.name()).and_then(|named| {
             named
                 .defs
@@ -129,15 +127,6 @@ impl Runbooks {
             .values()
             .flat_map(|named| named.defs.iter().map(|(_, def, _)| def))
     }
-}
-
-/// An input without a default is required, whatever the definition says
-/// (regent-sdk does it by itself from 0.36.0).
-fn requiring(mut def: RunbookDef) -> RunbookDef {
-    for decl in def.runbook.inputs.values_mut() {
-        decl.required = decl.default.is_none();
-    }
-    def
 }
 
 fn clash_message(name: &str, named: &Named) -> String {
