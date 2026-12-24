@@ -118,8 +118,9 @@ pub async fn expand_run(
             Some(Ok(state)) => Some(state),
             None => None,
         };
-        // D63, D64: the runbooks named, found by name whatever their source
+        // D66: as accepted by api; else (older api) found by name (D64)
         let runbooks = match (&run.runbook, &ad_hoc) {
+            _ if !run.runbooks.is_empty() => Ok(run.runbooks.clone()),
             (Some(call), _) => assignments
                 .runbooks()
                 .get(&call.name)

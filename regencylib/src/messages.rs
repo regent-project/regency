@@ -658,6 +658,11 @@ pub struct RunCommand {
     /// exclusive lock, history only; then `ad_hoc` is unused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runbook: Option<regent_sdk::RunbookCall>,
+    /// D66: the runbooks named by `runbook` or `ad_hoc`, as they were when
+    /// api accepted the run: an approved run uses the version its approver
+    /// saw. Empty from an older api (up to 0.22.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbooks: Vec<regent_sdk::Runbook>,
 }
 
 impl RunCommand {

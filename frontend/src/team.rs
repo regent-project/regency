@@ -642,6 +642,14 @@ pub fn ApprovalsPage() -> impl IntoView {
                                 <td>{crate::links::run(&a.summary)}
                                     {(!a.reason.is_empty()).then(|| view! { <div class="muted small">{format!("Why: {}", a.reason)}</div> })}
                                     {(!a.note.is_empty()).then(|| view! { <div class="muted small">{format!("Note: {}", a.note)}</div> })}
+                                    {a.runbooks.iter().filter(|r| !r.definition_yaml.is_empty()).map(|r| view! {
+                                        <details>
+                                            <summary class="small">{format!("Runbook {}", r.name)}
+                                                {r.changed.then(|| view! { <span class="muted">" (edited since; this version runs)"</span> })}
+                                            </summary>
+                                            <pre>{r.definition_yaml.clone()}</pre>
+                                        </details>
+                                    }).collect_view()}
                                 </td>
                                 <td title=host_list><a href=crate::links::hosts_url(&crate::links::selector_of_hosts(&a.hosts))>{hosts}</a></td>
                                 <td><span class=format!("badge {}", status_class(&a.status))>{capitalized(&a.status)}</span>

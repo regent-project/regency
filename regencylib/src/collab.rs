@@ -667,6 +667,7 @@ mod tests {
                 waves: None,
                 author_groups: Vec::new(),
                 runbook: None,
+                runbooks: Vec::new(),
             },
             summary: String::new(),
             hosts: Vec::new(),

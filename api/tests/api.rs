@@ -1734,6 +1734,9 @@ external = 1
                 regent_sdk::runbook::InputValue::Text("/var".into())
             );
             assert_eq!(run.selector.hosts, BTreeSet::from([hooked.clone()]));
+            // D66: the run carries the definition it was accepted with
+            assert_eq!(run.runbooks.len(), 1);
+            assert_eq!(run.runbooks[0].name, runbook_name);
         }
         other => panic!("unexpected {other:?}"),
     }

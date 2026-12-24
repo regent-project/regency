@@ -1471,6 +1471,15 @@ message Approval {
   Mode mode = 13;
   bool can_decide = 14;    // someone else's, pending, and allowed
   bool mine = 15;
+  repeated ApprovalRunbook runbooks = 16;  // D66: those the run uses
+}
+
+message ApprovalRunbook {
+  string name = 1;
+  // What runs once approved (YAML), of a pending request, for its requester
+  // and whoever may decide.
+  string definition_yaml = 2;
+  bool changed = 3;  // the catalog's definition differs since the request
 }
 
 message ListApprovalsRequest {

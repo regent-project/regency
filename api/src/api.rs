@@ -827,6 +827,21 @@ impl Api {
             }
             Some(state)
         };
+        // D66: the definitions this run uses, whatever changes before it runs
+        let runbooks = {
+            let assignments = self.view.assignments();
+            match (&runbook, &ad_hoc) {
+                (Some(call), _) => assignments
+                    .runbooks()
+                    .get(&call.name)
+                    .map(|definition| vec![definition.clone()]),
+                (None, Some(state)) => assignments
+                    .ad_hoc_state(state)
+                    .and_then(|state| assignments.runbooks().for_state(&state)),
+                (None, None) => Ok(Vec::new()),
+            }
+            .map_err(Status::failed_precondition)?
+        };
         // D16: Cedar checks the resolved hosts
         let (hostdefs, assignment_defs) = self.view.hostdefs();
         let resolution = resolve_with_agents(
@@ -944,6 +959,7 @@ impl Api {
             pool: (!pool.is_empty()).then_some(pool),
             repl: None,
             runbook,
+            runbooks,
             ignore_pause: !paused.is_empty(),
             author_groups: if waves.is_some() {
                 caller.principal.groups.clone()
@@ -5019,6 +5035,7 @@ impl Regency for Api {
                 pool: (!pool.is_empty()).then_some(pool),
                 repl: Some(repl_request),
                 runbook: None,
+                runbooks: Vec::new(),
                 ignore_pause: false,
                 waves: None,
                 author_groups: Vec::new(),

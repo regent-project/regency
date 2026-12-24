@@ -826,6 +826,7 @@ impl Api {
                 })
                 .collect();
             docs.sort_by_key(|d| std::cmp::Reverse(d.requested_at));
+            let assignments = self.view.assignments();
             let mut response = api::ListApprovalsResponse::new();
             for doc in docs {
                 let mut message = api::Approval::new();
@@ -855,7 +856,26 @@ impl Api {
                 }
                 message.set_mode(mode_to(doc.run.mode));
                 message.set_can_decide(can_decide);
-                message.set_mine(doc.requested_by == principal);
+                let mine = doc.requested_by == principal;
+                message.set_mine(mine);
+                for runbook in &doc.run.runbooks {
+                    let mut entry = api::ApprovalRunbook::new();
+                    entry.set_name(runbook.name.as_str());
+                    if open && (mine || can_decide) {
+                        entry.set_definition_yaml(
+                            yaml_serde::to_string(runbook)
+                                .map_err(|e| Status::internal(e.to_string()))?,
+                        );
+                    }
+                    entry.set_changed(
+                        assignments
+                            .runbooks()
+                            .get(&runbook.name)
+                            .ok()
+                            .is_none_or(|current| current != runbook),
+                    );
+                    message.runbooks_mut().push(entry);
+                }
                 response.approvals_mut().push(message);
             }
             response.set_freeze(freeze_message(self.change_freeze().await?.as_ref()));

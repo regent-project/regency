@@ -260,6 +260,7 @@ apply_partitions = 2
             pool: None,
             repl: None,
             runbook: None,
+            runbooks: Vec::new(),
             ignore_pause: false,
             waves: None,
             author_groups: Vec::new(),
@@ -333,6 +334,7 @@ apply_partitions = 2
             pool: None,
             repl: None,
             runbook: None,
+            runbooks: Vec::new(),
             ignore_pause: false,
             waves: Some(regencylib::rollout::WavePlan::with_sizes("1").unwrap()),
             author_groups: Vec::new(),
@@ -394,6 +396,45 @@ apply_partitions = 2
     let mut both = vec![host.clone(), second.clone()];
     both.sort();
     assert_eq!(purged, both, "every host the selector matches");
+
+    // D66: a run uses the runbook as accepted, not the catalog's
+    let accepted = regent_sdk::Runbook::from_yaml(
+        "Name: purge\nFrom: Host\nActions:\n  - Detail: !Command { Cmd: 'echo approved' }\n",
+    )
+    .unwrap();
+    let approved_id = unique("cmd");
+    let command = Command::new(
+        approved_id.clone(),
+        "User::\"admin\"",
+        CommandBody::Run(RunCommand {
+            selector: HostSelector::hosts([host.clone()]),
+            ad_hoc: None,
+            mode: Mode::Apply,
+            pool: None,
+            repl: None,
+            runbook: Some(regent_sdk::RunbookCall::new("purge")),
+            runbooks: vec![accepted.clone()],
+            ignore_pause: false,
+            waves: None,
+            author_groups: Vec::new(),
+        }),
+    );
+    publisher
+        .publish_json(EX_COMMANDS, "run", &command.to_bytes().unwrap())
+        .await
+        .unwrap();
+    let mut ran = None;
+    while let Ok(Some(Ok(delivery))) =
+        tokio::time::timeout(Duration::from_secs(15), tasks.next()).await
+    {
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        let envelope = TaskEnvelope::from_bytes(&delivery.data).unwrap();
+        if envelope.task.idempotency_key() == run_key(&approved_id, &host, None) {
+            ran = Some(envelope.task.runbooks().to_vec());
+            break;
+        }
+    }
+    assert_eq!(ran, Some(vec![accepted]), "the accepted version");
 
     child.kill().await.unwrap();
     for q in [

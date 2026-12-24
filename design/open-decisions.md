@@ -37,6 +37,13 @@ drain / undrain GPU or HPC nodes with D58 labels) and **notifier events**
 as triggers (e.g. `host_failed`; risk of loops between remediation and
 notification).
 
+### Idea — artefacts saved and passed between a runbook's actions
+Kept for later (user, 2026-12-24), as CI/CD tools do: an action declares
+the files it produces; regency saves them, passes them to the next actions
+and offers them for download after the run (e.g. the dump of a hung
+application). To settle then: storage and size limits, retention, who may
+read them (a dump can hold secrets), agent-based hosts.
+
 ### TODO-32 — SAML: which XML signature implementation
 D53 decided SAML sign-in; it is not implemented because checking a SAML
 response's signature (XML-DSig, exclusive canonicalization, protection

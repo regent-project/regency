@@ -8,21 +8,18 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.22.0
+# Release v0.23.0
 
-Updated to regent-sdk v0.36.0 (from v0.35.0).
+Approvals cover the content of runbooks.
 
 ## scheduler
 
-- Tasks are built with regent-sdk 0.36.0: upgrade the runners in the same
-  rollout. A runner still on 0.21.0 refuses these tasks and records an error
-  report instead of running them (and the other way around).
+- A runbook run, or an ad hoc attribute remediated by a runbook, uses the
+  runbook sent with the run instead of the catalog's current one.
 
 ## runner
 
-- Runs tasks of regent-sdk 0.36.0 only (see scheduler).
-- A runbook input without a `Default` is required, checked by regent-sdk
-  itself; `Required` in a runbook is accepted and ignored.
+No change.
 
 ## recorder
 
@@ -30,13 +27,17 @@ No change.
 
 ## api
 
-No change.
+- **Approvals cover the runbook's content.** A request kept only the
+  runbook's name: an edit made before the approved run started ran without
+  having been approved. The request now holds the runbook as it was when
+  asked. Upgrade api and scheduler together; requests pending during the
+  upgrade still use the current runbook: withdraw them and ask again.
+- An ad hoc attribute naming an unknown runbook is refused at once (the run
+  was accepted, then dropped by the scheduler).
 
 ## agent-gateway
 
-- Agent-based hosts: upgrade regops to 0.25.0. An older regops still runs the
-  runbooks it receives, but leaves an input that has no `Default` and no value
-  unset instead of refusing the run.
+No change.
 
 ## sourcesync
 
@@ -52,7 +53,8 @@ No change.
 
 ## frontend
 
-No change.
+- The Approvals page shows the runbook a request will run, and says when it
+  has been edited since.
 
 ## all-in-one
 

@@ -101,7 +101,9 @@ asks for confirmation first.
 
 A request waits for someone else's approval: a person with `apply.approve`
 on every host it selects (admins in the shipped roles); never its
-requester. Approving runs it at once; requests expire after 24 hours. When
+requester. Approving runs it at once; requests expire after 24 hours. A
+request keeps the runbook it asks for: editing the runbook afterwards does
+not change what an approval runs, the new version needs its own request. When
 `apply.unattended` covers only some of a run's hosts, the whole run becomes
 a request. A principal with neither action cannot Apply.
 
