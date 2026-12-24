@@ -40,6 +40,7 @@ fn job_doc(id: &str, origin: &str, state: JobState) -> JobDoc {
         details: Default::default(),
         repl: None,
         runbook: None,
+        runbooks: Vec::new(),
         terminal_refused: false,
     }
 }

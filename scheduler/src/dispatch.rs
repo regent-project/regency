@@ -14,6 +14,7 @@ use regencylib::hashing::bucket;
 use regencylib::messages::{JobState, LifecycleEvent, SCHEMA_VERSION, TaskEnvelope, TaskHeader};
 use regencylib::model::{HostPause, Remediations};
 use regencylib::repl::{self, RawTaskEnvelope, ReplAction, ReplRequest};
+use regencylib::runbooks::{RunbookVersion, Runbooks};
 use regencylib::selector::{DefaultPools, ResolvedHost};
 use regencylib::topology::{self, EX_LIFECYCLE, EX_TASKS, TopologyConfig};
 use regencylib::validate::reject_inline_secrets;
@@ -37,9 +38,25 @@ pub enum Body<'a> {
     },
     /// An ad hoc raw state, the same for every host, whatever its engine
     /// (D33: allowed, history only), with the runbooks it names (D63).
-    AdHoc(&'a EngineState, &'a [Runbook]),
+    AdHoc(&'a EngineState, &'a Attached),
     /// D64: a runbook run on its own on every host (an Apply, history only).
-    Runbook(&'a RunbookCall, &'a [Runbook]),
+    Runbook(&'a RunbookCall, &'a Attached),
+}
+
+/// The runbooks a task carries, and their versions (D66).
+#[derive(Debug, Clone, Default)]
+pub struct Attached {
+    pub runbooks: Vec<Runbook>,
+    pub versions: Vec<RunbookVersion>,
+}
+
+impl Attached {
+    pub fn current(runbooks: Vec<Runbook>, catalog: &Runbooks) -> Self {
+        Self {
+            versions: catalog.versions(&runbooks),
+            runbooks,
+        }
+    }
 }
 
 /// One task to publish: a host and what it checks.
@@ -51,7 +68,7 @@ struct Item<'a> {
     state: EngineState,
     /// (assignment, revision); `None` for an ad hoc state.
     checked: Option<(String, String)>,
-    runbooks: Vec<Runbook>,
+    attached: Attached,
     /// D64: the runbook run on its own instead of `state`.
     call: Option<RunbookCall>,
 }
@@ -159,7 +176,7 @@ impl Dispatcher {
     fn items<'t>(&self, targets: &'t [ResolvedHost], plan: &Plan<'_>) -> Vec<Item<'t>> {
         let mut items = Vec::new();
         let (assignments, scope) = match &plan.body {
-            Body::AdHoc(state, runbooks) => {
+            Body::AdHoc(state, attached) => {
                 return targets
                     .iter()
                     .map(|target| Item {
@@ -167,12 +184,12 @@ impl Dispatcher {
                         pool: self.pool_for(target, state),
                         state: (*state).clone(),
                         checked: None,
-                        runbooks: runbooks.to_vec(),
+                        attached: (*attached).clone(),
                         call: None,
                     })
                     .collect();
             }
-            Body::Runbook(call, runbooks) => {
+            Body::Runbook(call, attached) => {
                 // runbooks run on any host, whatever its engine (D63)
                 return targets
                     .iter()
@@ -181,7 +198,7 @@ impl Dispatcher {
                         pool: target.pool.clone(),
                         state: EngineState::Embedded(regent_sdk::DesiredState::new()),
                         checked: None,
-                        runbooks: runbooks.to_vec(),
+                        attached: (*attached).clone(),
                         call: Some((*call).clone()),
                     })
                     .collect();
@@ -189,8 +206,7 @@ impl Dispatcher {
             Body::Assignments { assignments, scope } => (*assignments, *scope),
         };
         // the same for every host (D30), composed once
-        let mut finals: HashMap<String, Option<(EngineState, String, Vec<Runbook>)>> =
-            HashMap::new();
+        let mut finals: HashMap<String, Option<(EngineState, String, Attached)>> = HashMap::new();
         for target in targets {
             // D33: assignments of another engine are never run on the host
             for assignment in assignments.incompatible(&target.labels) {
@@ -230,18 +246,19 @@ impl Dispatcher {
                         .final_state(&assignment)
                         .and_then(|(state, revision)| {
                             let runbooks = assignments.runbooks().for_state(&state)?;
-                            Ok((state, revision, runbooks))
+                            let attached = Attached::current(runbooks, assignments.runbooks());
+                            Ok((state, revision, attached))
                         })
                         .inspect_err(|reason| warn!(assignment, reason, "assignment skipped"))
                         .ok()
                 });
-                if let Some((state, revision, runbooks)) = entry {
+                if let Some((state, revision, attached)) = entry {
                     items.push(Item {
                         target,
                         pool: self.pool_for(target, state),
                         state: state.clone(),
                         checked: Some((assignment, revision.clone())),
-                        runbooks: runbooks.clone(),
+                        attached: attached.clone(),
                         call: None,
                     });
                 }
@@ -359,6 +376,7 @@ impl Dispatcher {
                         engine: EngineKind::Embedded,
                         repl: Some(info.clone()),
                         runbook: None,
+                        runbooks: Vec::new(),
                         ignore_pause: false,
                         route: target.route,
                     },
@@ -421,7 +439,7 @@ impl Dispatcher {
             pool,
             state: desired_state,
             checked,
-            runbooks,
+            attached: Attached { runbooks, versions },
             call,
         } = item;
         let key = (plan.key)(&target.host_id, checked.as_ref().map(|(a, _)| a.as_str()));
@@ -454,6 +472,7 @@ impl Dispatcher {
         }
         let envelope = TaskEnvelope::new(task, plan.created_at, plan.origin)
             .checking(checked)
+            .with_runbook_versions(versions)
             .ignoring_pause(plan.ignore_pause)
             .routed(target.route);
         if let Some(pause) = plan.pauses.get(&target.host_id) {

@@ -4,6 +4,7 @@ use regencylib::assignment::Effective;
 use regencylib::model::{CatalogState, HostDoc, JobDoc, ReportDoc, Schedule};
 use regencylib::proto as api;
 use regencylib::recurrence::Recurrence;
+use regencylib::runbooks::{RunbookVersion, ScriptVersion};
 use regencylib::selector::HostSelector;
 use regent_sdk::Attribute;
 use regent_sdk::state::DesiredState;
@@ -416,7 +417,45 @@ pub fn job_summary(doc: &JobDoc) -> api::JobSummary {
     }
     summary.set_terminal_refused(doc.terminal_refused);
     summary.set_runbook(doc.runbook.clone().unwrap_or_default());
+    for version in &doc.runbooks {
+        summary.runbooks_mut().push(runbook_version_to(version));
+    }
     summary
+}
+
+pub fn runbook_version_to(version: &RunbookVersion) -> api::RunbookVersion {
+    let mut out = api::RunbookVersion::new();
+    out.set_name(version.name.as_str());
+    out.set_revision(version.revision.as_str());
+    for script in &version.scripts {
+        out.scripts_mut().push(script_version_to(script));
+    }
+    out
+}
+
+pub fn script_version_to(script: &ScriptVersion) -> api::ScriptVersion {
+    let mut out = api::ScriptVersion::new();
+    out.set_source(script.source.as_str());
+    out.set_ref(script.r#ref.as_deref().unwrap_or_default());
+    out.set_entrypoint(script.entrypoint.as_str());
+    out.set_commit(script.commit.as_str());
+    out
+}
+
+pub fn linked_file_to(
+    path: &str,
+    file: &regent_sdk::runbook::ScriptFile,
+) -> Result<api::LinkedFile, String> {
+    let bytes = file.bytes().map_err(|e| e.to_string())?;
+    let mut out = api::LinkedFile::new();
+    out.set_path(path);
+    out.set_size(bytes.len() as u64);
+    out.set_executable(file.is_executable());
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => out.set_text(text),
+        Err(_) => out.set_binary(true),
+    }
+    Ok(out)
 }
 
 /// D63 notes of a state.

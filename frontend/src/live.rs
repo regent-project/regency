@@ -474,6 +474,7 @@ pub fn RunLogView(
             })}
             <Show when=move || log.with(|l| matches!(l, Some(Ok(r)) if r.found))>
                 <LogLines entries=entries />
+                <crate::guide::FailedActionGuides entries=entries />
             </Show>
         </div>
     }

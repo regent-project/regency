@@ -7,7 +7,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=proto");
     println!("cargo:rerun-if-env-changed=PROTOC");
-    let mut inputs = vec!["regency/v1/envelope.proto"];
+    let mut inputs = vec!["regency/v1/runbook.proto", "regency/v1/envelope.proto"];
     if cfg!(feature = "api") {
         inputs.push("regency/v1/api.proto");
     }

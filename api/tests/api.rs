@@ -1550,6 +1550,7 @@ external = 1
         details: BTreeMap::new(),
         repl: None,
         runbook: None,
+        runbooks: Vec::new(),
         terminal_refused: false,
     };
     let mut docs: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
@@ -1616,6 +1617,192 @@ external = 1
         "a host filter finds it"
     );
 
+    // D66: scripts linked to a Git source
+    let dana = unique("dana");
+    couch
+        .put(
+            DB_USERS,
+            &Stored::new(
+                user_doc_id(&dana),
+                UserDoc {
+                    name: dana.clone(),
+                    account: AccountKind::User,
+                    password_hash: Some(regencylib::passwords::hash("dana-password-123").unwrap()),
+                    tokens: vec![],
+                    groups: BTreeSet::from(["admins".to_string()]),
+                    disabled: false,
+                    bootstrap: false,
+                    sessions_after: None,
+                    mfa: None,
+                    password_changed_at: None,
+                    password_history: Vec::new(),
+                    must_change_password: false,
+                    kind: None,
+                    scim: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut login = api::LoginRequest::new();
+    login.set_username(dana.as_str());
+    login.set_password("dana-password-123");
+    let mut signed_in = client.login(login.clone()).await;
+    for _ in 0..8 {
+        if signed_in.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        signed_in = client.login(login.clone()).await;
+    }
+    let admin_token = signed_in
+        .expect("an admin signs in")
+        .into_inner()
+        .token()
+        .to_string();
+    let tools = unique("tools");
+    let git_source: CatalogItem = serde_json::from_value(serde_json::json!({
+        "type": "source", "revision": "1", "source_id": tools, "kind": "git",
+        "repo": "https://git.example/tools.git",
+    }))
+    .unwrap();
+    let linked = |from: &str| {
+        CatalogItem {
+        body: CatalogBody::Runbook(RunbookDef {
+            source_id: source.clone(),
+            runbook: regent_sdk::Runbook::from_yaml(&format!(
+                "Name: linked-{tools}\nFrom: Host\nActions:\n  - Detail: !Script {{ Interpreter: Sh, Source: {from}, Entrypoint: a.sh }}\n"
+            ))
+            .unwrap(),
+        }),
+        revision: "1".into(),
+    }
+    };
+    let files = regencylib::model::RunbookFiles {
+        source_id: tools.clone(),
+        runbook: format!("{source}/linked-{tools}"),
+        scripts: vec![regencylib::model::LinkedScript {
+            link: regencylib::model::ScriptLink {
+                r#ref: None,
+                entrypoint: "a.sh".to_string(),
+                include: Vec::new(),
+                exclude: Vec::new(),
+            },
+            commit: "c1".to_string(),
+            files: BTreeMap::from([(
+                "a.sh".to_string(),
+                regent_sdk::runbook::ScriptFile::new(b"echo hi".to_vec(), true),
+            )]),
+            error: None,
+        }],
+    }
+    .into_item();
+    let mut ran = job(unique("run"), &host, chrono::Utc::now());
+    ran.runbook = Some(format!("linked-{tools}"));
+    ran.runbooks = vec![regencylib::runbooks::RunbookVersion {
+        name: format!("linked-{tools}"),
+        revision: "former".to_string(),
+        scripts: Vec::new(),
+    }];
+    let month = regencylib::model::month_of(ran.created_at);
+    couch
+        .put(
+            &regencylib::model::jobs_db(&month),
+            &Stored::new(regencylib::model::job_doc_id(&ran.job_id), &ran),
+        )
+        .await
+        .unwrap();
+    for item in [&git_source, &linked(&tools), &files] {
+        couch
+            .put(DB_CATALOG, &Stored::new(item.doc_id(), item))
+            .await
+            .unwrap();
+    }
+    let upsert = |item: &CatalogItem| {
+        let mut request = api::UpsertCatalogItemRequest::new();
+        request.set_command_id(unique("cmd").as_str());
+        request.set_item_json(serde_json::to_string(item).unwrap().as_str());
+        authed(request, &admin_token)
+    };
+    let mut saved = client.upsert_catalog_item(upsert(&linked(&tools))).await;
+    for _ in 0..50 {
+        if saved.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        saved = client.upsert_catalog_item(upsert(&linked(&tools))).await;
+    }
+    saved.expect("a runbook linked to a Git source is saved");
+    let mut describe = api::DescribeRunbookRequest::new();
+    describe.set_source_id(source.as_str());
+    describe.set_name(format!("linked-{tools}"));
+    let mut described = client
+        .describe_runbook(authed(describe.clone(), &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
+    for _ in 0..50 {
+        if described.has_current() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        described = client
+            .describe_runbook(authed(describe.clone(), &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
+    }
+    assert_eq!(described.error().to_string(), "");
+    let script = described.scripts().get(0).unwrap();
+    assert_eq!(script.version().commit().to_string(), "c1");
+    let file = script.files().get(0).unwrap();
+    assert_eq!(file.text().to_string(), "echo hi");
+    assert!(file.executable());
+    assert_eq!(described.last_run().job_id().to_string(), ran.job_id);
+    assert!(described.changed_since(), "another version ran last");
+    for (item, code, why) in [
+        (
+            linked("nowhere"),
+            tonic::Code::FailedPrecondition,
+            "not a Git source",
+        ),
+        (files.clone(), tonic::Code::InvalidArgument, "D66"),
+    ] {
+        let refused = client.upsert_catalog_item(upsert(&item)).await.unwrap_err();
+        assert_eq!(refused.code(), code, "{}", refused.message());
+        assert!(refused.message().contains(why), "{}", refused.message());
+    }
+    for (doc_id, why) in [
+        (git_source.doc_id(), "holds scripts of 1 runbook"),
+        (files.doc_id(), "go with its runbook"),
+    ] {
+        let mut request = api::DeleteCatalogItemRequest::new();
+        request.set_command_id(unique("cmd").as_str());
+        request.set_doc_id(doc_id.as_str());
+        let mut refused = client
+            .delete_catalog_item(authed(request.clone(), &admin_token))
+            .await;
+        for _ in 0..50 {
+            if !matches!(&refused, Err(status) if status.code() == tonic::Code::NotFound) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            refused = client
+                .delete_catalog_item(authed(request.clone(), &admin_token))
+                .await;
+        }
+        let refused = refused.unwrap_err();
+        assert!(refused.message().contains(why), "{}", refused.message());
+    }
+    for (value, valid) in [("524288", true), ("0", false), ("1048577", false)] {
+        let mut request = api::SetSettingsRequest::new();
+        request.set_command_id(unique("cmd").as_str());
+        request.set_key("runbook_files_max_bytes");
+        request.set_value_json(value);
+        let answer = client.set_settings(authed(request, &admin_token)).await;
+        assert_eq!(answer.is_ok(), valid, "{value}");
+    }
+
     // D65: an incoming webhook runs its runbook on the alerting host, once
     // per cooldown window
     let runbook_name = unique("purge");
@@ -1626,7 +1813,6 @@ external = 1
                 "Name: {runbook_name}\nFrom: Host\nInputs:\n  Mount: {{ Type: String }}\nActions:\n  - Detail: !Command {{ Cmd: 'true' }}\n"
             ))
             .unwrap(),
-            description: String::new(),
         }),
         revision: "1".into(),
     };

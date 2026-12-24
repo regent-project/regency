@@ -496,7 +496,17 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             let is_source = matches!(item.body, CatalogBody::Source(_));
             check_owner(couch, item.source_id(), issuer, is_source).await?;
             let id = item.doc_id();
-            if put_if_changed(couch, DB_CATALOG, &id, item).await? {
+            let mut item = item.clone();
+            // D66: a runbook's revision is that of what it runs: editing its
+            // documentation outdates no host
+            if let CatalogBody::Runbook(def) = &item.body
+                && let Some(stored) = couch.get::<CatalogItem>(DB_CATALOG, &id).await?
+                && let CatalogBody::Runbook(before) = &stored.doc.body
+                && def.runs_the_same(before)
+            {
+                item.revision = stored.doc.revision;
+            }
+            if put_if_changed(couch, DB_CATALOG, &id, &item).await? {
                 info!(doc_id = %id, source_id = item.source_id(), revision = %item.revision, "catalog item written");
             }
         }

@@ -41,8 +41,12 @@ pub fn api_url() -> String {
     })
 }
 
+/// The catalog's runbooks carry their files (D66): over tonic's 4 MB default.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn client() -> Regency {
     api::regency_client::RegencyClient::new(Client::new(api_url()))
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
 }
 
 /// D60: what is kept of a cookie session: its CSRF value, prefixed.

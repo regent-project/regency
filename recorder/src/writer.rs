@@ -142,6 +142,7 @@ impl Writer {
                 .and_then(|status| status.runbook())
                 .map(|report| report.runbook.clone())
         });
+        fresh.runbooks = decoded.runbooks.clone();
         let mut attachments: Vec<(&str, &str, &[u8])> = vec![(
             OUTCOME_ATTACHMENT,
             "application/x-protobuf",

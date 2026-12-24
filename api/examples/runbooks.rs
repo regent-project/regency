@@ -607,7 +607,6 @@ async fn main() -> anyhow::Result<()> {
             source_id: SOURCE.into(),
             runbook: regent_sdk::Runbook::from_yaml(yaml)
                 .map_err(|e| anyhow::anyhow!("runbook {name}: {e:?}"))?,
-            description: "dev rbcheck".into(),
         }))
         .await?;
     }
@@ -1290,7 +1289,6 @@ async fn main() -> anyhow::Result<()> {
                     "Name: {GIT_RUNBOOK}\nFrom: Host\nActions:\n  - Detail: !Command {{ Cmd: 'true' }}\n"
                 ))
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?,
-                description: String::new(),
             }))
             .await
             .err();

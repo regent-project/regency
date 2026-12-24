@@ -427,6 +427,14 @@ impl View {
     }
 
     /// D39: sign-in rules of the settings document.
+    /// D66
+    pub fn runbook_files_max_bytes(&self) -> u64 {
+        self.settings
+            .read()
+            .expect("settings")
+            .runbook_files_max_bytes()
+    }
+
     pub fn identity(&self) -> regencylib::identity::IdentitySettings {
         regencylib::identity::IdentitySettings::from_doc(&self.settings.read().expect("settings"))
     }

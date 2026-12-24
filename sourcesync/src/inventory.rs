@@ -284,6 +284,7 @@ mod tests {
         File {
             path: path.to_string(),
             content: content.as_bytes().to_vec(),
+            executable: false,
         }
     }
 

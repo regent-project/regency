@@ -647,6 +647,8 @@ pub fn ApprovalsPage() -> impl IntoView {
                                             <summary class="small">{format!("Runbook {}", r.name)}
                                                 {r.changed.then(|| view! { <span class="muted">" (edited since; this version runs)"</span> })}
                                             </summary>
+                                            {r.version.as_ref().map(|v| crate::scripts::versions_view(std::slice::from_ref(v)))}
+                                            <crate::guide::DocumentationView doc=crate::guide::Documentation::of_yaml(&r.definition_yaml) />
                                             <pre>{r.definition_yaml.clone()}</pre>
                                         </details>
                                     }).collect_view()}

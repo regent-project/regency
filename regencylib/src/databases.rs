@@ -9,7 +9,7 @@
 //! | `regency_api` | reads settings, users, policies, catalog, state, jobs, reports, audit (D37) |
 //! | `regency_scheduler` | reads schedules, policies, catalog, state (agent channels, D51) |
 //! | `regency_agent_gateway` | reads settings (deny list), state (pins, agents' labels), catalog and schedules (pauses): agents' desired states (D51) |
-//! | `regency_sourcesync` | reads catalog |
+//! | `regency_sourcesync` | reads catalog, schedules, policies, settings |
 //! | `regency_runner` | reads config, settings (run log limit, D24) |
 //! | `regency_notifier` | reads collab (subscriptions), schedules (pauses, D45), state, catalog, settings, jobs (D38) |
 //!
@@ -34,13 +34,15 @@ pub const ROLE_NOTIFIER: &str = "regency_notifier";
 /// Reader roles of a database (D8 table).
 pub fn reader_roles(db: &str) -> Vec<&'static str> {
     match db {
-        // scheduler: D59 rollouts wait during a change freeze
+        // scheduler: D59 rollouts wait during a change freeze; sourcesync:
+        // D66 size limit of runbooks' files
         DB_SETTINGS => vec![
             ROLE_API,
             ROLE_AGENT_GATEWAY,
             ROLE_RUNNER,
             ROLE_NOTIFIER,
             ROLE_SCHEDULER,
+            ROLE_SOURCESYNC,
         ],
         // agent gateway: host pauses sent to agents (D51)
         DB_ORDERS => vec![
@@ -121,6 +123,10 @@ pub fn design(db: &str) -> Value {
         views.insert(
             "by_state".into(),
             json!({ "map": "function (doc) { if (doc.type === 'job') emit([doc.state, doc.created_at], null); }" }),
+        );
+        views.insert(
+            "by_runbook".into(),
+            json!({ "map": "function (doc) { if (doc.type === 'job' && doc.runbook) emit([doc.runbook, doc.created_at], null); }" }),
         );
         // D34: REPL commands, apart from regular jobs
         views.insert(

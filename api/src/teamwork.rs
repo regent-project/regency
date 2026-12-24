@@ -42,7 +42,7 @@ pub(crate) enum Gate {
 use crate::api::{Api, EventStream, Pipe, internal, require, rpc_span, until_shutdown};
 use crate::audit::Entry;
 use crate::auth::Caller;
-use crate::convert::{mode_to, ms};
+use crate::convert::{mode_to, ms, runbook_version_to};
 
 /// The activity stream is sent in batches at most this often.
 const ACTIVITY_FLUSH: Duration = Duration::from_millis(500);
@@ -858,9 +858,12 @@ impl Api {
                 message.set_can_decide(can_decide);
                 let mine = doc.requested_by == principal;
                 message.set_mine(mine);
-                for runbook in &doc.run.runbooks {
+                for (index, runbook) in doc.run.runbooks.iter().enumerate() {
                     let mut entry = api::ApprovalRunbook::new();
                     entry.set_name(runbook.name.as_str());
+                    if let Some(version) = doc.run.runbook_versions.get(index) {
+                        entry.set_version(runbook_version_to(version));
+                    }
                     if open && (mine || can_decide) {
                         entry.set_definition_yaml(
                             yaml_serde::to_string(runbook)

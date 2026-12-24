@@ -6,15 +6,18 @@
 //! `sync` on, also its `schedules/` and `policies/` (`schedule.*`,
 //! `policy.*`), followed in their databases to diff them. D58: it also
 //! reads its `slurm` / `pbs` / `kubernetes` sources (`collect`) and
-//! publishes the labels they give hosts (`catalog.labels`).
+//! publishes the labels they give hosts (`catalog.labels`). D66: it reads
+//! the scripts runbooks take from a Git source (`links`).
 
 mod collect;
 mod git;
 mod inventory;
+mod links;
 mod parse;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,8 +29,9 @@ use regencylib::couch::{Couch, Since, follow};
 use regencylib::hashing::bucket;
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
-    CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, PolicyDoc, Schedule, SourceDef,
-    SourceHeadDoc, SourceKind,
+    CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, DB_SETTINGS,
+    DEFAULT_RUNBOOK_FILES_MAX_BYTES, PolicyDoc, SETTINGS_DOC_ID, Schedule, ScriptLink, SettingsDoc,
+    SourceDef, SourceHeadDoc, SourceKind, files_bytes, runbook_files_doc_id,
 };
 use regencylib::services::sourcesync::Config;
 use regencylib::shard::{self, ShardSpec, Watchdog};
@@ -90,11 +94,44 @@ async fn async_main(args: Args) -> i32 {
     regencylib::central::exit_code()
 }
 
-/// Catalog copy (`regency_catalog` `_changes`).
+/// Catalog copy (`regency_catalog` `_changes`), and whether it is complete:
+/// what is missing from a partial copy would be deleted.
 #[derive(Default)]
-struct Catalog(RwLock<HashMap<String, CatalogItem>>);
+struct Catalog(RwLock<HashMap<String, CatalogItem>>, AtomicBool);
 
 impl Catalog {
+    /// D66: the links to a source, and what is stored for them.
+    fn links_to(
+        &self,
+        source_id: &str,
+    ) -> (
+        BTreeMap<String, links::Links>,
+        BTreeMap<String, CatalogItem>,
+    ) {
+        let items = self.0.read().expect("catalog");
+        let stored = items
+            .values()
+            .filter_map(|item| match &item.body {
+                CatalogBody::RunbookFiles(files) if files.source_id == source_id => {
+                    Some((files.runbook.clone(), item.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        (links::wanted(items.values(), source_id), stored)
+    }
+
+    /// Changes when a runbook's link to the source does: it is then read at
+    /// once.
+    fn links_mark(&self, source_id: &str) -> String {
+        let items = self.0.read().expect("catalog");
+        let wanted: BTreeMap<String, Vec<ScriptLink>> = links::wanted(items.values(), source_id)
+            .into_iter()
+            .map(|(runbook, links)| (runbook, links.into_iter().map(|(link, _)| link).collect()))
+            .collect();
+        serde_json::to_string(&wanted).unwrap_or_default()
+    }
+
     fn git_sources(&self) -> Vec<SourceDef> {
         self.0
             .read()
@@ -168,6 +205,7 @@ impl Catalog {
                             | CatalogBody::SourceRevision(_)
                             | CatalogBody::Labels(_)
                             | CatalogBody::CollectorStatus(_)
+                            | CatalogBody::RunbookFiles(_)
                     )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -287,6 +325,7 @@ impl Owned {
 }
 
 struct Syncer {
+    couch: Couch,
     catalog: Arc<Catalog>,
     owned: Arc<Owned>,
     /// D19 external level: minimum security of Git sources.
@@ -298,6 +337,116 @@ struct Syncer {
 }
 
 impl Syncer {
+    async fn send(
+        &self,
+        publisher: &Publisher,
+        command_id: String,
+        body: CommandBody,
+    ) -> Result<(), String> {
+        let command = Command::new(command_id, ISSUER, body);
+        publisher
+            .publish_json(
+                EX_COMMANDS,
+                command.routing_key(),
+                &command.to_bytes().map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// D66: the setting, read at each synchronization.
+    async fn files_max_bytes(&self) -> u64 {
+        match self
+            .couch
+            .get::<SettingsDoc>(DB_SETTINGS, SETTINGS_DOC_ID)
+            .await
+        {
+            Ok(Some(stored)) => stored.doc.runbook_files_max_bytes(),
+            Ok(None) => DEFAULT_RUNBOOK_FILES_MAX_BYTES,
+            Err(e) => {
+                warn!(error = %e, "settings not read, default runbook_files_max_bytes used");
+                DEFAULT_RUNBOOK_FILES_MAX_BYTES
+            }
+        }
+    }
+
+    /// Write what was read for each runbook linked to the source, and drop
+    /// what no link asks for any more. Returns how many links failed.
+    async fn write_links(
+        &self,
+        publisher: &Publisher,
+        source_id: &str,
+        reads: BTreeMap<String, Vec<(ScriptLink, links::Read)>>,
+        stored: &BTreeMap<String, CatalogItem>,
+        max_bytes: u64,
+    ) -> Result<usize, String> {
+        let mut failed = 0;
+        for runbook in stored
+            .keys()
+            .filter(|runbook| !reads.contains_key(*runbook))
+        {
+            let doc_id = runbook_files_doc_id(source_id, runbook);
+            self.send(
+                publisher,
+                format!("sync:{source_id}:{doc_id}:delete"),
+                CommandBody::CatalogDelete {
+                    doc_id,
+                    source_id: source_id.to_string(),
+                },
+            )
+            .await?;
+        }
+        for (runbook, reads) in reads {
+            let before = stored.get(&runbook).and_then(|item| match &item.body {
+                CatalogBody::RunbookFiles(files) => Some(files),
+                _ => None,
+            });
+            let files = links::merge(before, source_id, &runbook, reads, max_bytes);
+            for script in &files.scripts {
+                if let Some(problem) = &script.error {
+                    failed += 1;
+                    warn!(runbook = %runbook, entrypoint = %script.link.entrypoint, problem, "linked script not read");
+                }
+            }
+            if before == Some(&files) {
+                continue;
+            }
+            let item = files.into_item();
+            self.send(
+                publisher,
+                format!("sync:{source_id}:{}:{}", item.doc_id(), item.revision),
+                CommandBody::CatalogUpsert(item),
+            )
+            .await?;
+        }
+        Ok(failed)
+    }
+
+    /// The source could not be read: links never read say so (the others
+    /// keep their files).
+    async fn links_unread(&self, publisher: &Publisher, source_id: &str) {
+        let (wanted, stored) = self.catalog.links_to(source_id);
+        for (runbook, links) in wanted {
+            if stored.contains_key(&runbook) {
+                continue;
+            }
+            let why =
+                format!("source {source_id} could not be synchronized (see sourcesync's log)");
+            let reads = links
+                .into_iter()
+                .map(|(link, _)| (link, Err(why.clone())))
+                .collect();
+            let item = links::merge(None, source_id, &runbook, reads, 0).into_item();
+            let id = format!("sync:{source_id}:{}:unread", item.doc_id());
+            if let Err(e) = self
+                .send(publisher, id, CommandBody::CatalogUpsert(item))
+                .await
+            {
+                warn!(error = %e, "linked script's error not published");
+            }
+        }
+    }
+
     async fn sync(&self, publisher: &Publisher, source: &SourceDef) -> Result<(), String> {
         let repo = source.repo.clone().ok_or("git source without repo")?;
         regencylib::security::check_git_url(self.git_level, &repo)?;
@@ -318,7 +467,18 @@ impl Syncer {
         let started = Instant::now();
         let (fetch_repo, fetch_branch) = (repo.clone(), branch.clone());
         let inventory = source.ansible_inventory.clone();
-        let (sha, files) = tokio::task::spawn_blocking(move || {
+        let max_bytes = self.files_max_bytes().await;
+        let (wanted_links, stored_links) = self.catalog.links_to(&source.source_id);
+        let scripts: Vec<_> = wanted_links
+            .values()
+            .flatten()
+            .map(|(_, script)| script.clone())
+            .collect();
+        let git::Fetched {
+            sha,
+            files,
+            links: reads,
+        } = tokio::task::spawn_blocking(move || {
             git::fetch(
                 &fetch_repo,
                 &fetch_branch,
@@ -326,6 +486,8 @@ impl Syncer {
                 inventory.as_deref(),
                 &dir,
                 token,
+                &scripts,
+                max_bytes,
             )
         })
         .await
@@ -358,6 +520,40 @@ impl Syncer {
                 None => true,
             }
         });
+        items.retain(|item| {
+            let CatalogBody::Runbook(def) = &item.body else {
+                return true;
+            };
+            let size: u64 = def
+                .runbook
+                .scripts()
+                .map(|script| files_bytes(&script.files))
+                .sum();
+            if size > max_bytes {
+                errors.push(format!(
+                    "runbooks/{}: its files are {size} bytes, more than runbook_files_max_bytes ({max_bytes})",
+                    def.name()
+                ));
+            }
+            size <= max_bytes
+        });
+        let mut reads = reads.into_iter();
+        let reads = wanted_links
+            .into_iter()
+            .map(|(runbook, links)| {
+                let links = links.into_iter().map(|(link, _)| link);
+                (runbook, links.zip(reads.by_ref()).collect())
+            })
+            .collect();
+        let links_failed = self
+            .write_links(
+                publisher,
+                &source.source_id,
+                reads,
+                &stored_links,
+                max_bytes,
+            )
+            .await?;
         for problem in &errors {
             warn!(sha = %sha, problem, "file skipped");
         }
@@ -466,7 +662,11 @@ impl Syncer {
             .await
             .map_err(|e| e.to_string())?;
         self.syncs
-            .with_label_values(&[if errors.is_empty() { "ok" } else { "partial" }])
+            .with_label_values(&[if errors.is_empty() && links_failed == 0 {
+                "ok"
+            } else {
+                "partial"
+            }])
             .inc();
         info!(
             sha = %sha,
@@ -475,6 +675,7 @@ impl Syncer {
             deletes,
             owned_changes,
             file_errors = errors.len(),
+            links_failed,
             duration_ms = started.elapsed().as_millis() as u64,
             "source synchronized"
         );
@@ -528,7 +729,10 @@ async fn run(
                         items.insert(change.id, item);
                     }
                 },
-                || health.ready("catalog"),
+                || {
+                    catalog.1.store(true, Ordering::Release);
+                    health.ready("catalog")
+                },
             )
             .await;
         });
@@ -572,6 +776,7 @@ async fn run(
         });
     }
     let syncer = Arc::new(Syncer {
+        couch: couch.clone(),
         catalog: catalog.clone(),
         owned,
         git_level: config.common.security.external,
@@ -646,8 +851,15 @@ async fn run(
         };
         let polling = async {
             let mut next: HashMap<String, Instant> = HashMap::new();
+            let mut linked: HashMap<String, String> = HashMap::new();
             loop {
                 watchdog.tick();
+                if !catalog.1.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                }
                 let owned = owned_rx.borrow().clone();
                 for source in catalog.git_sources() {
                     if !owned.contains(&bucket(&source.source_id, spec.count)) {
@@ -655,17 +867,22 @@ async fn run(
                         continue;
                     }
                     let forced = refresh.lock().expect("refresh").remove(&source.source_id);
+                    let mark = catalog.links_mark(&source.source_id);
+                    let relinked = linked.get(&source.source_id) != Some(&mark);
                     if !forced
+                        && !relinked
                         && next
                             .get(&source.source_id)
                             .is_some_and(|at| Instant::now() < *at)
                     {
                         continue;
                     }
+                    linked.insert(source.source_id.clone(), mark);
                     let span = info_span!("sync", source_id = %source.source_id, repo = source.repo.as_deref().unwrap_or(""));
                     if let Err(e) = syncer.sync(&publisher, &source).instrument(span).await {
                         warn!(source_id = %source.source_id, error = %e, "synchronization failed");
                         syncer.syncs.with_label_values(&["failed"]).inc();
+                        syncer.links_unread(&publisher, &source.source_id).await;
                     }
                     watchdog.tick();
                     next.insert(

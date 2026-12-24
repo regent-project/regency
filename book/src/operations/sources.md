@@ -95,8 +95,8 @@ until one of them changes.
 
 A runbook ([regent-sdk](../concepts/regent-sdk.md#remediation-re-check-and-runbooks))
 is named after its file, which must match its `Name`; an optional
-`Description` is shown in the UI. A script may sit in its own file, given
-relative to `runbooks/` and stored inline when synced:
+`Description` is shown in the UI. A script may sit in its own file, with the
+files it needs, given relative to `runbooks/`:
 
 ```yaml
 # runbooks/recycle-myapp.yaml
@@ -108,8 +108,11 @@ Inputs:
 Actions:
   - Detail: !IisAppPool { Name: '{{ inputs.pool }}', Do: Recycle }
   - Name: dump the state
-    Detail: !Script { Interpreter: Pwsh, File: scripts/dump.ps1 }
+    Detail: !Script { Interpreter: Pwsh, Entrypoint: scripts/dump.ps1, Include: ['scripts/lib/*'] }
 ```
+
+For scripts elsewhere in the repository, or in another one, name their
+source: [Scripts from Git](runbooks.md#scripts-from-git).
 
 Inputs and one example per interpreter:
 [Writing runbooks](runbooks.md).

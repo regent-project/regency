@@ -75,7 +75,12 @@ impl HostStateUpdate {
         for reference in references {
             let (state, revision) = final_state(&reference)?;
             // D64: the runbooks are part of the revision already
-            let runbooks = assignments.runbooks().for_state(&state)?;
+            let runbooks = assignments
+                .runbooks()
+                .for_state(&state)?
+                .into_iter()
+                .map(Runbook::without_documentation)
+                .collect();
             states.push((reference, revision, state, runbooks));
         }
         let pause = pause.filter(|p| p.is_active(Utc::now()));
@@ -358,6 +363,7 @@ mod tests {
             repl: None,
             ignore_pause: false,
             runbook: None,
+            runbooks: Vec::new(),
             route: Route::Agent,
         };
         let builder = regent_sdk::ManagedHostBuilder::new("web-01", "localhost", None);
@@ -422,6 +428,7 @@ mod tests {
             repl: None,
             ignore_pause: false,
             runbook: None,
+            runbooks: Vec::new(),
             route: Route::Agent,
         };
         let mut history = regent_sdk::runbook::RemediationHistory::new();

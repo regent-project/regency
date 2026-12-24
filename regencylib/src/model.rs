@@ -7,11 +7,12 @@
 use crate::labels::LabelSelector;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::runbooks::RunbookVersion;
 use chrono::{DateTime, Datelike, Months, Utc};
 use regent_sdk::engine::ansible::AnsibleLayer;
 use regent_sdk::engine::{EngineInfo, EngineKind};
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
-use regent_sdk::runbook::{RemediationHistory, Runbook};
+use regent_sdk::runbook::{RemediationHistory, Runbook, ScriptAction, ScriptFile};
 use regent_sdk::secrets::SecretReference;
 use regent_sdk::state::DesiredState;
 use regent_sdk::state::compliance::ManagedHostStatus;
@@ -170,6 +171,9 @@ pub struct JobDoc {
     /// D64: a runbook run on its own: the runbook (never a host's state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runbook: Option<String>,
+    /// D66: versions of the runbooks the job could run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbooks: Vec<RunbookVersion>,
 }
 
 impl JobDoc {
@@ -189,6 +193,7 @@ impl JobDoc {
             repl: event.repl.clone(),
             terminal_refused: false,
             runbook: event.runbook.clone(),
+            runbooks: event.runbooks.clone(),
         };
         if let Some(details) = &event.details {
             doc.details.insert(event.state, details.clone());
@@ -229,6 +234,7 @@ impl JobDoc {
             repl: None,
             terminal_refused: false,
             runbook: None,
+            runbooks: Vec::new(),
         }
     }
 
@@ -257,6 +263,7 @@ impl JobDoc {
             repl: doc.repl.clone(),
             terminal_refused: doc.raw.as_ref().is_some_and(|raw| raw.terminal_refused),
             runbook: doc.runbook.clone(),
+            runbooks: doc.runbooks.clone(),
         }
     }
 
@@ -320,6 +327,7 @@ impl JobDoc {
             repl: self.repl.clone().or_else(|| other.repl.clone()),
             terminal_refused: self.terminal_refused || other.terminal_refused,
             runbook: self.runbook.clone().or_else(|| other.runbook.clone()),
+            runbooks: self.runbooks.clone().max(other.runbooks.clone()),
         }
     }
 }
@@ -548,6 +556,9 @@ pub struct ReportDoc {
     /// D64: a runbook run on its own: the runbook.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runbook: Option<String>,
+    /// D66: versions of the runbooks the job could run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbooks: Vec<RunbookVersion>,
     /// D63: the remediation failure counts an Apply returned (the next
     /// Apply's input, kept on the host doc per assignment).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,6 +658,7 @@ impl ReportDoc {
             engine: None,
             repl: Some(raw.repl.clone()),
             runbook: None,
+            runbooks: Vec::new(),
             remediation_history: None,
             raw: Some(RawSummary {
                 exit_status: match &result.outcome {
@@ -696,6 +708,7 @@ impl ReportDoc {
             repl: None,
             raw: None,
             runbook: None,
+            runbooks: Vec::new(),
             remediation_history: result
                 .host_status()
                 .and_then(|status| status.remediation_history())
@@ -1259,6 +1272,16 @@ impl SettingsDoc {
             .get(crate::repl::SETTING_OUTPUT_MAX_BYTES)
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(crate::repl::DEFAULT_OUTPUT_MAX_BYTES)
+    }
+
+    /// D66: total size of the files sent with a runbook, at most
+    /// [`RUNBOOK_FILES_MAX_BYTES_CEILING`].
+    pub fn runbook_files_max_bytes(&self) -> u64 {
+        self.values
+            .get(RUNBOOK_FILES_MAX_BYTES_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(DEFAULT_RUNBOOK_FILES_MAX_BYTES)
+            .min(RUNBOOK_FILES_MAX_BYTES_CEILING)
     }
 
     /// D44: absent = the default; `None` if set but not an integer (no
@@ -1847,14 +1870,37 @@ impl CredentialDef {
 
 /// D63/D64: `runbook:{source_id}:{name}`, actions run on a host (an
 /// attribute's remediation, or an ad hoc run). Names are unique fleet-wide
-/// ([`crate::runbooks`]); scripts are stored inline (sourcesync reads a
-/// script's `File`).
+/// ([`crate::runbooks`]). A script holds its text or its files; one linked
+/// to a Git source (D66) holds the link only, its files are in
+/// [`RunbookFiles`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredRunbookDef")]
 pub struct RunbookDef {
     pub source_id: String,
     pub runbook: Runbook,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
+}
+
+/// Up to 0.23.0 the description was next to the runbook.
+#[derive(Deserialize)]
+struct StoredRunbookDef {
+    source_id: String,
+    runbook: Runbook,
+    #[serde(default)]
+    description: String,
+}
+
+impl From<StoredRunbookDef> for RunbookDef {
+    fn from(stored: StoredRunbookDef) -> Self {
+        let StoredRunbookDef {
+            source_id,
+            mut runbook,
+            description,
+        } = stored;
+        if runbook.description.is_none() && !description.is_empty() {
+            runbook.description = Some(description);
+        }
+        Self { source_id, runbook }
+    }
 }
 
 impl RunbookDef {
@@ -1867,25 +1913,145 @@ impl RunbookDef {
         format!("{}/{}", self.source_id, self.runbook.name)
     }
 
+    /// D66: the Git sources its scripts are linked to.
+    pub fn linked_sources(&self) -> BTreeSet<String> {
+        self.runbook
+            .scripts()
+            .filter_map(|script| script.source.clone())
+            .collect()
+    }
+
+    /// Same actions, whatever the documentation (D66).
+    pub fn runs_the_same(&self, other: &Self) -> bool {
+        self.runbook == other.runbook
+            || self.runbook.clone().without_documentation()
+                == other.runbook.clone().without_documentation()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let name = &self.runbook.name;
         if name.is_empty() || name.contains(['/', ':']) {
             return Err("runbook name must be non-empty, without '/' or ':'".to_string());
         }
         self.runbook.check().map_err(|e| e.to_string())?;
-        let form = serde_json::to_value(&self.runbook).unwrap_or_default();
-        let unloaded = form["Actions"].as_array().is_some_and(|actions| {
-            actions
-                .iter()
-                .any(|action| action["Detail"]["Script"].get("File").is_some())
-        });
-        if unloaded {
-            return Err(format!(
-                "runbook {name}: a script's File must be loaded into Inline"
-            ));
+        for script in self.runbook.scripts() {
+            let entrypoint = script.entrypoint.as_deref().unwrap_or_default();
+            match &script.source {
+                Some(source) if source.is_empty() || source.contains(['/', ':']) => {
+                    return Err(format!(
+                        "runbook {name}: Source {source:?} is not a source id"
+                    ));
+                }
+                Some(source) if !script.files.is_empty() => {
+                    return Err(format!(
+                        "runbook {name}: script {entrypoint}: its files come from source {source}, not from the runbook"
+                    ));
+                }
+                None if !script.is_resolved() => {
+                    return Err(format!(
+                        "runbook {name}: script {entrypoint}: give the Source it comes from, or its files"
+                    ));
+                }
+                Some(_) | None => {}
+            }
         }
         Ok(())
     }
+}
+
+/// D66: the setting limiting the files of one runbook, and its bounds.
+pub const RUNBOOK_FILES_MAX_BYTES_KEY: &str = "runbook_files_max_bytes";
+pub const DEFAULT_RUNBOOK_FILES_MAX_BYTES: u64 = 256 * 1024;
+pub const RUNBOOK_FILES_MAX_BYTES_CEILING: u64 = 1024 * 1024;
+
+pub type ScriptFiles = BTreeMap<String, ScriptFile>;
+
+pub fn files_bytes(files: &ScriptFiles) -> u64 {
+    files
+        .values()
+        .map(|file| file.bytes().map_or(0, |bytes| bytes.len() as u64))
+        .sum()
+}
+
+/// What a script asks of a Git source (D66).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ScriptLink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<String>,
+    pub entrypoint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+impl ScriptLink {
+    /// The source `script` is linked to, and what it asks of it.
+    pub fn of(script: &ScriptAction) -> Option<(&str, Self)> {
+        let source = script.source.as_deref()?;
+        Some((
+            source,
+            Self {
+                r#ref: script.r#ref.clone(),
+                entrypoint: script.entrypoint.clone()?,
+                include: script.include.clone(),
+                exclude: script.exclude.clone(),
+            },
+        ))
+    }
+}
+
+/// The files of one link, as last read from Git.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedScript {
+    pub link: ScriptLink,
+    /// The commit these files were first read at; empty = never read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: ScriptFiles,
+    /// Why the last read failed; the files stay the last good ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// D66: `runbook_files:{source_id}:{runbook source}:{name}`: what a Git
+/// source gives the scripts of one runbook linked to it. Written by
+/// sourcesync only; its item's `revision` covers the files, not the commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunbookFiles {
+    pub source_id: String,
+    /// `{source_id}/{name}` of the runbook.
+    pub runbook: String,
+    pub scripts: Vec<LinkedScript>,
+}
+
+impl RunbookFiles {
+    /// What was read for this very link: after an edit of the link, the
+    /// files of the former one are never used.
+    pub fn script(&self, link: &ScriptLink) -> Option<&LinkedScript> {
+        self.scripts.iter().find(|script| script.link == *link)
+    }
+
+    pub fn into_item(self) -> CatalogItem {
+        let content: Vec<(&ScriptLink, &ScriptFiles)> = self
+            .scripts
+            .iter()
+            .map(|script| (&script.link, &script.files))
+            .collect();
+        let content = serde_json::to_string(&content).unwrap_or_default();
+        CatalogItem {
+            revision: format!("{:016x}", crate::hashing::stable_hash(&content)),
+            body: CatalogBody::RunbookFiles(self),
+        }
+    }
+}
+
+pub fn runbook_files_doc_id(source_id: &str, runbook: &str) -> String {
+    format!(
+        "runbook_files:{source_id}:{}",
+        runbook.replacen('/', ":", 1)
+    )
 }
 
 pub fn credential_doc_id(reference: &str) -> Option<String> {
@@ -2239,6 +2405,8 @@ pub enum CatalogBody {
     Credential(CredentialDef),
     /// D63/D64: a runbook.
     Runbook(RunbookDef),
+    /// D66: the files of a runbook's linked scripts.
+    RunbookFiles(RunbookFiles),
 }
 
 /// D58: `labels:{source_id}:{host_id}`, written by recorder from
@@ -2355,6 +2523,13 @@ impl CatalogItem {
             CatalogBody::CollectorStatus(d) => name_ok("source id", &d.source_id),
             CatalogBody::Credential(d) => d.validate(),
             CatalogBody::Runbook(d) => d.validate(),
+            CatalogBody::RunbookFiles(d) => match split_ref(&d.runbook) {
+                Some(_) => name_ok("source id", &d.source_id),
+                None => Err(format!(
+                    "runbook {:?} must be <source_id>/<name>",
+                    d.runbook
+                )),
+            },
             CatalogBody::Hostdef(d) => {
                 name_ok("host id", &d.host_id)?;
                 if let Some(credential) = &d.credential
@@ -2391,6 +2566,7 @@ impl CatalogItem {
             CatalogBody::CollectorStatus(d) => &d.source_id,
             CatalogBody::Credential(d) => &d.source_id,
             CatalogBody::Runbook(d) => &d.source_id,
+            CatalogBody::RunbookFiles(d) => &d.source_id,
         }
     }
 
@@ -2406,6 +2582,7 @@ impl CatalogItem {
             CatalogBody::CollectorStatus(d) => collector_status_doc_id(&d.source_id),
             CatalogBody::Credential(d) => format!("credential:{}:{}", d.source_id, d.name),
             CatalogBody::Runbook(d) => format!("runbook:{}:{}", d.source_id, d.runbook.name),
+            CatalogBody::RunbookFiles(d) => runbook_files_doc_id(&d.source_id, &d.runbook),
         }
     }
 }

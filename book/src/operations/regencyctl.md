@@ -48,9 +48,10 @@ regencyctl get hosts                         # every host and its state
 regencyctl get hosts -l env=prod,role=~web   # label filters, as in the web client
 regencyctl get hosts --state non_compliant
 regencyctl get jobs --since-hours 2
-regencyctl get assignments | states | sources | schedules | rollouts | pauses | approvals | instances | users | hooks
+regencyctl get assignments | states | sources | schedules | rollouts | pauses | approvals | instances | users | hooks | runbooks
 regencyctl describe host web-01
 regencyctl describe job <job id>
+regencyctl describe runbook purge-logs   # files and commits of its scripts, last run
 regencyctl logs <job id>                     # what the job did on its host
 regencyctl logs -f <job id>                  # live
 ```

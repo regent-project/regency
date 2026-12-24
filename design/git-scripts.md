@@ -2,8 +2,10 @@
 
 Status: written 2026-12-24 for the user's review, from the discussion of
 2026-12-23/24. Every *Proposed* item (gathered in §9) was approved by the
-user (2026-12-24). Done: approvals (section 6) and the regent-sdk part
-(section 4; 0.37.0, its `design/runbooks.md` section 15).
+user (2026-12-24). Done: approvals (section 6), the regent-sdk part
+(section 4; 0.37.0, its `design/runbooks.md` section 15), regops and reg,
+sync and storage (section 5; see section 11), versions and UI (sections 6
+and 7; see section 12). The lab tests of section 8 were not run (user, 2026-12-24).
 
 **Goal:** a team that already has scripts in a Git repository runs them
 from regency **unchanged, from where they live**. The scripts stay in Git;
@@ -201,3 +203,44 @@ name is kept (not "script" nor "workflow") and the human part is added:
   between two actions.
 - Shown on the runbook's page, in the run dialog, to the approver, and
   next to the step that failed.
+
+## 11. Implementation notes (sync and storage, 2026-12-24)
+
+- Resolved files are the catalog item `runbook_files:{linked source}:
+  {runbook source}:{name}` (`model::RunbookFiles`): per link (`Ref`,
+  `Entrypoint`, `Include`, `Exclude`), its files, the commit that brought
+  them and the last error. `Runbooks` uses files only for the exact link they
+  were read for: an edited link never runs the former files.
+- No `source.refresh` on saving: sourcesync watches the catalog's links and
+  synchronizes a source when they change (within about 2 s).
+- The item's revision covers links and files, not the commit nor the error:
+  a commit touching none of them, or a failed read, outdates no host.
+- `runbook_files_max_bytes` covers the files of one runbook taken from one
+  source (a runbook linked to two sources can reach twice the limit).
+- An unreachable repository writes an error only for links never read.
+- recorder keeps a runbook's revision when only its documentation changes.
+- sourcesync reads `regency_settings` (new reader role), and waits for the
+  whole catalog before its first synchronization.
+- `ListCatalog` returns `runbook_files:` items only when asked by type.
+
+## 12. Implementation notes (versions and UI, 2026-12-24)
+
+- `runbooks::RunbookVersion { name, revision, scripts }`: the revision hashes
+  what runs (files included, documentation and commits left out); each linked
+  script names its source, ref, entrypoint and commit. Carried by the task
+  header, lifecycle events, the report envelope (field 17), job and report docs,
+  for every Apply that may run runbooks, remediations included. An Assess
+  names none.
+- The commit is the one a script's files were first read at, so a commit
+  touching none of them does not show.
+- `RunCommand.runbook_versions`: an approved run records the version its
+  approver saw.
+- api `DescribeRunbook`; the last run comes from the view `by_runbook` of
+  the jobs databases (runs on their own only, hosts the caller may read).
+  Jobs from before this version never count as changed.
+- Web client: `guide.rs` (Markdown by `pulldown-cmark`: raw HTML shown as
+  text, no image, `http` / `https` links only), `scripts.rs`. Arguments and
+  patterns are one per line; a script whose arguments hold a line break stays
+  edited as YAML.
+- The guide of a failed action is the catalog's current one, shown only if the
+  action still has the same name, else the runbook's.

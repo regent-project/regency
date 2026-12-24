@@ -64,6 +64,7 @@ pub fn stubs() {
         .method(method("export_evidence", "ExportEvidence", "ExportEvidenceRequest", "ExportEvidenceResponse", false))
         .method(method("get_compliance_history", "GetComplianceHistory", "GetComplianceHistoryRequest", "GetComplianceHistoryResponse", false))
         .method(method("list_catalog", "ListCatalog", "ListCatalogRequest", "ListCatalogResponse", false))
+        .method(method("describe_runbook", "DescribeRunbook", "DescribeRunbookRequest", "DescribeRunbookResponse", false))
         .method(method("get_effective_state", "GetEffectiveState", "GetEffectiveStateRequest", "GetEffectiveStateResponse", false))
         .method(method("compose_states", "ComposeStates", "ComposeStatesRequest", "ComposeStatesResponse", false))
         .method(method("get_attribute_schema", "GetAttributeSchema", "GetAttributeSchemaRequest", "GetAttributeSchemaResponse", false))

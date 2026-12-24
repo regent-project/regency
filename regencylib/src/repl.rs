@@ -345,6 +345,7 @@ mod wire {
             }),
             ignore_pause: false,
             runbook: None,
+            runbooks: Vec::new(),
             route: crate::messages::Route::Direct,
         }
     }

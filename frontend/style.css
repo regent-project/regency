@@ -1340,3 +1340,19 @@ td a > code { color: inherit; }
 .host-actions { position: sticky; top: -1.25rem; z-index: 4; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin: -1.25rem -1.5rem 1rem; padding: .7rem 1.5rem; background: var(--panel); border-bottom: 1px solid var(--line); }
 .host-actions a.button { color: var(--fg); }
 .host-actions a.button:hover { text-decoration: none; }
+
+/* D66: runbook documentation, scripts from Git */
+.guide { padding: .5rem .8rem; border-left: 3px solid var(--line); overflow-wrap: anywhere; }
+.guide > :first-child { margin-top: 0; }
+.guide > :last-child { margin-bottom: 0; }
+.guide h1, .guide h2, .guide h3 { font-size: 1rem; margin: .6rem 0 .3rem; }
+.guide pre { overflow-x: auto; }
+.failed-step { margin-top: .75rem; }
+.runbook-action details.more { margin-top: .5rem; }
+.runbook-action details.more > summary, .form details.more > summary { cursor: pointer; }
+.form details.more textarea, .runbook-action .form-row textarea { width: 100%; box-sizing: border-box; font-family: var(--mono, monospace); }
+.runbook-action .form-row label:has(textarea) { flex: 1; }
+.page-tabs button { border: 0; border-radius: 0; margin: 0; padding: .3rem .9rem; font-size: 13px; background: var(--panel-2); color: inherit; }
+.page-tabs button.active { background: var(--primary); color: #fff; }
+.linked-files { margin: .4rem 0; }
+.linked-file pre { max-height: 20rem; overflow: auto; }

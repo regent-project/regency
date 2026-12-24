@@ -11,18 +11,21 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 use crate::Session;
-use crate::catalog::{CatalogData, catalog_hosts};
+use crate::catalog::{CatalogData, Sources, catalog_hosts};
 use crate::client::{api, command_id};
 use crate::code::{CodeEditor, language_of, picked_text};
 use crate::config::{
     Entry, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
 };
+use crate::guide::{Documentation, DocumentationView, Guide};
 use crate::labels::{HostLabels, LabelSelector};
+use crate::scripts::{Described, LastRunLine, LinkedFiles, load_described, suggested};
 use crate::ux::Ask;
 
 const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(1200);
 
-pub const INTERPRETERS: [&str; 6] = ["Sh", "Bash", "Pwsh", "PowerShell", "Python", "Cmd"];
+/// `Other`: a program named next to it.
+pub const INTERPRETERS: [&str; 7] = ["Sh", "Bash", "Pwsh", "PowerShell", "Python", "Cmd", "Other"];
 const KINDS: [(&str, &str); 4] = [
     ("Script", "Script"),
     ("Service", "Service"),
@@ -56,13 +59,31 @@ pub struct ActionForm {
     /// `Script`, `Service`, `IisAppPool` or `Other`.
     kind: String,
     interpreter: String,
+    /// Interpreter `Other`.
+    program: String,
     script: String,
     render: bool,
+    /// D66: the script is a file of `git_source`.
+    from_git: bool,
+    git_source: String,
+    git_ref: String,
+    entrypoint: String,
+    /// One pattern per line.
+    include: String,
+    exclude: String,
+    /// One argument per line.
+    args: String,
+    run_past_errors: bool,
+    working_directory: String,
+    guide: String,
     /// Service or pool name.
     target: String,
     act: String,
-    /// `Other`: the action's `Detail` as YAML (`Http: {Url: …}`).
+    /// `Other`: the action's `Detail` as YAML (`Http: {Url: …}`), also for a
+    /// script this form cannot show.
     other: String,
+    /// The stored action: what the form does not show is kept.
+    stored: Value,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -75,9 +96,13 @@ pub struct RunbookForm {
     from: String,
     timeout: String,
     description: String,
+    runbook_url: String,
+    guide: String,
     /// Declared inputs as YAML (name → Type, Default, Description).
     inputs: String,
     actions: Vec<ActionForm>,
+    /// The stored runbook: what the form does not show is kept.
+    stored: Value,
 }
 
 fn new_action(key: u64) -> ActionForm {
@@ -89,6 +114,128 @@ fn new_action(key: u64) -> ActionForm {
         act: "Restart".into(),
         ..Default::default()
     }
+}
+
+/// A list as lines; `None` when an item would not survive it.
+fn lines_of(list: &Value) -> Option<String> {
+    let items: Vec<&str> = match list {
+        Value::Null => return Some(String::new()),
+        Value::Array(items) => items.iter().map(Value::as_str).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    items
+        .iter()
+        .all(|item| !item.is_empty() && !item.contains(['\n', '\r']))
+        .then(|| items.join("\n"))
+}
+
+fn list_of(lines: &str) -> Vec<&str> {
+    lines.lines().filter(|line| !line.is_empty()).collect()
+}
+
+/// Fill the script part of the form; `false`: this form cannot show it.
+fn read_script(form: &mut ActionForm, script: &Value) -> bool {
+    let (Some(args), Some(include), Some(exclude)) = (
+        lines_of(&script["Args"]),
+        lines_of(&script["Include"]),
+        lines_of(&script["Exclude"]),
+    ) else {
+        return false;
+    };
+    let interpreter = &script["Interpreter"];
+    if let Some(name) = interpreter.as_str() {
+        form.interpreter = name.to_string();
+    } else if let Some(program) = interpreter["Other"]["Program"].as_str() {
+        form.interpreter = "Other".into();
+        form.program = program.to_string();
+    } else {
+        return false;
+    }
+    form.from_git = script["Entrypoint"].is_string();
+    if !form.from_git && !script["Inline"].is_string() {
+        return false;
+    }
+    form.script = str_of(script, "Inline");
+    form.git_source = str_of(script, "Source");
+    form.git_ref = str_of(script, "Ref");
+    form.entrypoint = str_of(script, "Entrypoint");
+    form.working_directory = str_of(script, "WorkingDirectory");
+    form.render = script["Render"].as_bool().unwrap_or(false);
+    form.run_past_errors = script["StopOnError"].as_bool() == Some(false);
+    (form.args, form.include, form.exclude) = (args, include, exclude);
+    true
+}
+
+/// The `Script` of a form, or why it cannot be saved.
+fn script_of(action: &ActionForm) -> Result<Value, String> {
+    let mut script = action.stored["Detail"]["Script"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for shown in [
+        "Interpreter",
+        "Inline",
+        "Source",
+        "Ref",
+        "Entrypoint",
+        "Include",
+        "Exclude",
+        "Files",
+        "Args",
+        "StopOnError",
+        "WorkingDirectory",
+        "Render",
+    ] {
+        script.remove(shown);
+    }
+    let interpreter = if action.interpreter == "Other" {
+        if action.program.trim().is_empty() {
+            return Err("which program runs the script?".into());
+        }
+        json!({ "Other": { "Program": action.program.trim() } })
+    } else {
+        json!(action.interpreter)
+    };
+    script.insert("Interpreter".into(), interpreter);
+    let mut text = |key: &str, value: &str| {
+        if !value.trim().is_empty() {
+            script.insert(key.into(), json!(value.trim()));
+        }
+    };
+    text("WorkingDirectory", &action.working_directory);
+    if action.from_git {
+        if action.git_source.is_empty() {
+            return Err("pick the Git source of the script".into());
+        }
+        if action.entrypoint.trim().is_empty() {
+            return Err("which file is the script?".into());
+        }
+        text("Source", &action.git_source);
+        text("Ref", &action.git_ref);
+        text("Entrypoint", &action.entrypoint);
+        for (key, lines) in [("Include", &action.include), ("Exclude", &action.exclude)] {
+            let patterns = list_of(lines);
+            if !patterns.is_empty() {
+                script.insert(key.into(), json!(patterns));
+            }
+        }
+    } else {
+        if action.script.trim().is_empty() {
+            return Err("the script is empty".into());
+        }
+        script.insert("Inline".into(), json!(action.script));
+    }
+    let args = list_of(&action.args);
+    if !args.is_empty() {
+        script.insert("Args".into(), json!(args));
+    }
+    if action.run_past_errors {
+        script.insert("StopOnError".into(), json!(false));
+    }
+    if action.render {
+        script.insert("Render".into(), json!(true));
+    }
+    Ok(json!({ "Script": script }))
 }
 
 fn yaml_of(value: &Value) -> String {
@@ -110,11 +257,14 @@ pub fn form_of(item: &Value, read_only: bool) -> RunbookForm {
             form.become_ = action["Become"].as_str().unwrap_or("None").to_string();
             form.continue_on_error = action["ContinueOnError"].as_bool().unwrap_or(false);
             form.timeout = str_of(action, "Timeout");
+            form.stored = action.clone();
             let detail = &action["Detail"];
-            if let Some(script) = detail.get("Script").filter(|s| s.get("File").is_none()) {
-                form.interpreter = str_of(script, "Interpreter");
-                form.script = str_of(script, "Inline");
-                form.render = script["Render"].as_bool().unwrap_or(false);
+            form.guide = str_of(action, "Guide");
+            if detail
+                .get("Script")
+                .is_some_and(|script| read_script(&mut form, script))
+            {
+                form.kind = "Script".into();
             } else if let Some(service) = detail.get("Service") {
                 form.kind = "Service".into();
                 form.target = str_of(service, "Name");
@@ -125,7 +275,11 @@ pub fn form_of(item: &Value, read_only: bool) -> RunbookForm {
                 form.act = str_of(pool, "Do");
             } else {
                 form.kind = "Other".into();
-                form.other = yaml_of(detail);
+                let mut detail = detail.clone();
+                if read_only && let Some(script) = detail["Script"].as_object_mut() {
+                    script.remove("Files");
+                }
+                form.other = yaml_of(&detail);
             }
             form
         })
@@ -142,9 +296,12 @@ pub fn form_of(item: &Value, read_only: bool) -> RunbookForm {
         name: str_of(runbook, "Name"),
         from: str_of(runbook, "From"),
         timeout: str_of(runbook, "Timeout"),
-        description: str_of(item, "description"),
+        description: str_of(runbook, "Description"),
+        runbook_url: str_of(runbook, "RunbookUrl"),
+        guide: str_of(runbook, "Guide"),
         inputs,
         actions,
+        stored: runbook.clone(),
     }
 }
 
@@ -164,7 +321,19 @@ pub fn item_of(form: &RunbookForm) -> Result<Value, String> {
     if form.actions.is_empty() {
         return Err("a runbook needs at least one action".into());
     }
-    let mut runbook = Map::new();
+    let mut runbook = form.stored.as_object().cloned().unwrap_or_default();
+    for shown in ["Description", "RunbookUrl", "Guide", "Timeout", "Inputs"] {
+        runbook.remove(shown);
+    }
+    if !form.description.trim().is_empty() {
+        runbook.insert("Description".into(), json!(form.description.trim()));
+    }
+    if !form.runbook_url.trim().is_empty() {
+        runbook.insert("RunbookUrl".into(), json!(form.runbook_url.trim()));
+    }
+    if !form.guide.trim().is_empty() {
+        runbook.insert("Guide".into(), json!(form.guide));
+    }
     runbook.insert("Name".into(), json!(name));
     runbook.insert("From".into(), json!(form.from));
     if !form.timeout.trim().is_empty() {
@@ -183,15 +352,7 @@ pub fn item_of(form: &RunbookForm) -> Result<Value, String> {
         let number = index + 1;
         let detail = match action.kind.as_str() {
             "Script" => {
-                if action.script.trim().is_empty() {
-                    return Err(format!("action {number}: the script is empty"));
-                }
-                let mut script =
-                    json!({ "Interpreter": action.interpreter, "Inline": action.script });
-                if action.render {
-                    script["Render"] = json!(true);
-                }
-                json!({ "Script": script })
+                script_of(action).map_err(|problem| format!("action {number}: {problem}"))?
             }
             "Service" | "IisAppPool" => {
                 if action.target.trim().is_empty() {
@@ -210,9 +371,15 @@ pub fn item_of(form: &RunbookForm) -> Result<Value, String> {
                 detail
             }
         };
-        let mut entry = Map::new();
+        let mut entry = action.stored.as_object().cloned().unwrap_or_default();
+        for shown in ["Name", "Guide", "Become", "ContinueOnError", "Timeout"] {
+            entry.remove(shown);
+        }
         if !action.name.trim().is_empty() {
             entry.insert("Name".into(), json!(action.name.trim()));
+        }
+        if !action.guide.trim().is_empty() {
+            entry.insert("Guide".into(), json!(action.guide));
         }
         if action.become_ != "None" && !action.become_.is_empty() {
             entry.insert("Become".into(), json!(action.become_));
@@ -227,15 +394,11 @@ pub fn item_of(form: &RunbookForm) -> Result<Value, String> {
         actions.push(Value::Object(entry));
     }
     runbook.insert("Actions".into(), Value::Array(actions));
-    let mut item = json!({
+    Ok(json!({
         "type": "runbook",
         "source_id": form.source_id,
         "runbook": Value::Object(runbook),
-    });
-    if !form.description.trim().is_empty() {
-        item["description"] = json!(form.description.trim());
-    }
-    Ok(item)
+    }))
 }
 
 /// A declared input of a runbook, as the run form shows it.
@@ -433,7 +596,9 @@ pub fn RunbookInputs(runbook: String, children: Children) -> impl IntoView {
 
 #[derive(Clone, Debug, Default)]
 struct RunForm {
+    source_id: String,
     runbook: String,
+    doc: Documentation,
     selector: String,
     comment: String,
     inputs: Vec<InputField>,
@@ -452,7 +617,12 @@ fn options(values: &[&'static str], current: String) -> impl IntoView + use<> {
 }
 
 #[component]
-fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
+fn ActionCard(
+    form: RwSignal<Option<RunbookForm>>,
+    key: u64,
+    sources: Sources,
+    described: Described,
+) -> impl IntoView {
     let field = move |read: fn(&ActionForm) -> String| {
         form.with(|f| {
             f.as_ref()
@@ -473,6 +643,17 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
     };
     let read_only = move || form.with(|f| f.as_ref().is_some_and(|f| f.read_only));
     let kind = Memo::new(move |_| field(|a| a.kind.clone()));
+    let flag = move |read: fn(&ActionForm) -> bool| {
+        form.with(|f| {
+            f.as_ref()
+                .and_then(|f| f.actions.iter().find(|a| a.key == key))
+                .is_some_and(read)
+        })
+    };
+    let from_git = Memo::new(move |_| flag(|a| a.from_git));
+    let opened_more = untrack(|| {
+        flag(|a| !a.args.is_empty() || !a.working_directory.is_empty() || a.run_past_errors)
+    });
     let index = move || {
         form.with(|f| {
             f.as_ref()
@@ -544,12 +725,18 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
                                 {move || options(&INTERPRETERS, field(|a| a.interpreter.clone()))}
                             </select>
                         </label>
+                        <Show when=move || field(|a| a.interpreter.clone()) == "Other">
+                            <label title="A name on PATH or an absolute path">"Program"
+                                <input placeholder="perl" prop:readonly=read_only prop:value=move || field(|a| a.program.clone())
+                                    on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.program = v)); } />
+                            </label>
+                        </Show>
                         <label class="check" title="Render the script as a Tera template with the host's vars and the inputs first">
                             <input type="checkbox" prop:disabled=read_only prop:checked=move || form.with(|f| f.as_ref().and_then(|f| f.actions.iter().find(|a| a.key == key)).is_some_and(|a| a.render))
                                 on:change=move |ev| { let v = event_target_checked(&ev); update(Box::new(move |a| a.render = v)); } />
                             "Template"
                         </label>
-                        <Show when=move || !read_only()>
+                        <Show when=move || !read_only() && !from_git.get()>
                             <label class="upload" title="Replace the script with a file's content">"Upload…"
                                 <input type="file" on:change=upload />
                             </label>
@@ -557,12 +744,40 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
                     </div>
                     {move || interpreter_warning(&field(|a| a.interpreter.clone()))
                         .map(|warning| view! { <p class="warning">"⚠ " {warning}</p> })}
-                    <CodeEditor
-                        value=Signal::derive(move || field(|a| a.script.clone()))
-                        on_change=Callback::new(move |text: String| update(Box::new(move |a| a.script = text)))
-                        language=Signal::derive(move || language_of(&field(|a| a.interpreter.clone())))
-                        read_only=Signal::derive(read_only)
-                        placeholder="set -e\nsystemctl restart app" />
+                    <div class="page-tabs">
+                        <button type="button" class:active=move || !from_git.get() disabled=read_only
+                            on:click=move |_| update(Box::new(|a| a.from_git = false))>"Write here"</button>
+                        <button type="button" class:active=move || from_git.get() disabled=read_only
+                            on:click=move |_| update(Box::new(|a| a.from_git = true))>"From Git"</button>
+                    </div>
+                    <Show when=move || from_git.get() fallback=move || view! {
+                        <CodeEditor
+                            value=Signal::derive(move || field(|a| a.script.clone()))
+                            on_change=Callback::new(move |text: String| update(Box::new(move |a| a.script = text)))
+                            language=Signal::derive(move || language_of(&field(|a| a.interpreter.clone())))
+                            read_only=Signal::derive(read_only)
+                            placeholder="set -e\nsystemctl restart app" />
+                    }>
+                        <GitScript form=form key=key sources=sources described=described />
+                    </Show>
+                    <details class="more" open=opened_more>
+                        <summary>"Arguments and directory"</summary>
+                        <div class="form-row">
+                            <label title="One argument per line, passed as is (never split); {{ … }} is replaced">"Arguments"
+                                <textarea rows="3" placeholder="--days\n{{ inputs.days }}" prop:readonly=read_only prop:value=move || field(|a| a.args.clone())
+                                    on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.args = v)); }></textarea>
+                            </label>
+                            <label title="Default: the root of the script's files">"Working directory"
+                                <input placeholder="/srv/app" prop:readonly=read_only prop:value=move || field(|a| a.working_directory.clone())
+                                    on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.working_directory = v)); } />
+                            </label>
+                            <label class="check" title="Run the script as written: only its exit code decides">
+                                <input type="checkbox" prop:disabled=read_only prop:checked=move || flag(|a| a.run_past_errors)
+                                    on:change=move |ev| { let v = event_target_checked(&ev); update(Box::new(move |a| a.run_past_errors = v)); } />
+                                "Do not stop at a failing line"
+                            </label>
+                        </div>
+                    </details>
                 }.into_any(),
                 "Service" | "IisAppPool" => {
                     let choices: &'static [&'static str] = if kind.get() == "Service" { &SERVICE_DO } else { &POOL_DO };
@@ -589,7 +804,123 @@ fn ActionCard(form: RwSignal<Option<RunbookForm>>, key: u64) -> impl IntoView {
                         read_only=Signal::derive(read_only) />
                 }.into_any(),
             }}
+            <GuideField value=Signal::derive(move || field(|a| a.guide.clone())) read_only=Signal::derive(read_only)
+                set=Callback::new(move |text: String| update(Box::new(move |a| a.guide = text))) />
         </div>
+    }
+}
+
+/// Markdown for people, shown as they will read it once it is left.
+#[component]
+fn GuideField(
+    #[prop(into)] value: Signal<String>,
+    #[prop(into)] read_only: Signal<bool>,
+    set: Callback<String>,
+) -> impl IntoView {
+    let open = untrack(|| !value.with(String::is_empty));
+    view! {
+        <Show when=move || !read_only.get() || !value.with(String::is_empty)>
+            <details class="more" open=open>
+                <summary title="For people: when to use it, what to check, what to do if it fails. Never run.">"Guide"</summary>
+                <Show when=move || !read_only.get()>
+                    <textarea rows="4" placeholder="Markdown" prop:value=move || value.get()
+                        on:input=move |ev| set.run(event_target_value(&ev))></textarea>
+                </Show>
+                {move || view! { <Guide text=value.get() /> }}
+            </details>
+        </Show>
+    }
+}
+
+/// A script linked to a declared Git source.
+#[component]
+fn GitScript(
+    form: RwSignal<Option<RunbookForm>>,
+    key: u64,
+    sources: Sources,
+    described: Described,
+) -> impl IntoView {
+    let field = move |read: fn(&ActionForm) -> String| {
+        form.with(|f| {
+            f.as_ref()
+                .and_then(|f| f.actions.iter().find(|a| a.key == key))
+                .map(read)
+                .unwrap_or_default()
+        })
+    };
+    let update = move |write: Box<dyn FnOnce(&mut ActionForm)>| {
+        form.update(|f| {
+            if let Some(action) = f
+                .as_mut()
+                .and_then(|f| f.actions.iter_mut().find(|a| a.key == key))
+            {
+                write(action);
+            }
+        })
+    };
+    let read_only = move || form.with(|f| f.as_ref().is_some_and(|f| f.read_only));
+    let git_sources = move || {
+        sources.0.with(|list| {
+            list.iter()
+                .filter(|s| str_of(&s.item, "kind") == "git")
+                .map(|s| str_of(&s.item, "source_id"))
+                .collect::<Vec<_>>()
+        })
+    };
+    view! {
+        <div class="form-row">
+            <label>"Git source"
+                <select prop:disabled=read_only on:change=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.git_source = v)); }>
+                    {move || {
+                        let current = field(|a| a.git_source.clone());
+                        let mut ids = git_sources();
+                        if !current.is_empty() && !ids.contains(&current) {
+                            ids.push(current.clone());
+                        }
+                        let own = if read_only() { "this runbook's" } else { "— choose —" };
+                        view! {
+                            <option value="" selected=current.is_empty() disabled=true>{own}</option>
+                            {ids.into_iter().map(|id| {
+                                let selected = id == current;
+                                view! { <option value=id.clone() selected=selected>{id.clone()}</option> }
+                            }).collect_view()}
+                        }
+                    }}
+                </select>
+            </label>
+            <label title="Empty: follows the source's branch, whoever pushes to it changes what runs. A commit never moves; a tag can be moved.">"Tag or commit"
+                <input placeholder="follow the branch" prop:readonly=read_only prop:value=move || field(|a| a.git_ref.clone())
+                    on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.git_ref = v)); } />
+            </label>
+            <label title="The script's file, relative to the source's path">"Entrypoint"
+                <input placeholder="bin/purge.sh" prop:readonly=read_only prop:value=move || field(|a| a.entrypoint.clone())
+                    on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.entrypoint = v)); }
+                    on:change=move |_| update(Box::new(|a| {
+                        if let Some((interpreter, program)) = suggested(&a.entrypoint, &a.interpreter) {
+                            a.interpreter = interpreter.to_string();
+                            a.program = program.to_string();
+                        }
+                    })) />
+            </label>
+        </div>
+        <div class="form-row">
+            <label title="The other files the script needs, one path or pattern per line (*, ?, **). Files not listed are not sent; packages are not installed.">"Include"
+                <textarea rows="3" placeholder="lib/**\nconf/*.json" prop:readonly=read_only prop:value=move || field(|a| a.include.clone())
+                    on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.include = v)); }></textarea>
+            </label>
+            <label title="Left out of Include, one path or pattern per line">"Exclude"
+                <textarea rows="3" placeholder="lib/tests/**" prop:readonly=read_only prop:value=move || field(|a| a.exclude.clone())
+                    on:input=move |ev| { let v = event_target_value(&ev); update(Box::new(move |a| a.exclude = v)); }></textarea>
+            </label>
+        </div>
+        <Show when=move || !read_only() && git_sources().is_empty()>
+            <p class="warning">"⚠ No Git source is declared: add one in Sources first."</p>
+        </Show>
+        <LinkedFiles described=described link=Signal::derive(move || (
+            field(|a| a.git_source.clone()),
+            field(|a| a.git_ref.trim().to_string()),
+            field(|a| a.entrypoint.trim().to_string()),
+        )) />
     }
 }
 
@@ -638,6 +969,21 @@ pub fn RunbooksPage() -> impl IntoView {
     let form = RwSignal::new(None::<RunbookForm>);
     let run = RwSignal::new(None::<RunForm>);
     let filter = RwSignal::new(String::new());
+    // of the runbook opened, edited or about to run
+    let described: Described = RwSignal::new(None);
+    let shown = Memo::new(move |_| {
+        form.with(|f| {
+            f.as_ref()
+                .filter(|f| f.existing)
+                .map(|f| (f.source_id.clone(), f.name.clone()))
+        })
+        .or_else(|| run.with(|r| r.as_ref().map(|r| (r.source_id.clone(), r.runbook.clone()))))
+    });
+    Effect::new(move |_| {
+        shown.track();
+        described.set(None);
+        load_described(session, shown, described);
+    });
     let next_key = StoredValue::new(1000u64);
     let live = expect_context::<crate::feeds::Feeds>().hosts;
     // the agents' labels included, and hosts known by their agent only
@@ -827,6 +1173,7 @@ pub fn RunbooksPage() -> impl IntoView {
                     _ => "New runbook".to_string(),
                 })>
             <div class="form">
+                <LastRunLine described=described />
                 <div class="form-row">
                     <Show when=move || !form.with(|f| f.as_ref().is_some_and(|f| f.existing))>
                         <label>"Source"
@@ -869,6 +1216,15 @@ pub fn RunbooksPage() -> impl IntoView {
                     <input prop:readonly=read_only prop:value=move || form_field(|f| f.description.clone())
                         on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.description = v }); } />
                 </label>
+                <label title="The procedure in your documentation (wiki, Git…)">"Documentation URL"
+                    <input placeholder="https://wiki.example/purge-logs" prop:readonly=read_only prop:value=move || form_field(|f| f.runbook_url.clone())
+                        on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.runbook_url = v }); } />
+                </label>
+                <Show when=move || read_only() && !form_field(|f| f.runbook_url.clone()).is_empty()>
+                    <p>{move || crate::guide::runbook_link(&form_field(|f| f.runbook_url.clone()))}</p>
+                </Show>
+                <GuideField value=Signal::derive(move || form_field(|f| f.guide.clone())) read_only=Signal::derive(read_only)
+                    set=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.guide = text })) />
                 <CodeEditor label="Inputs" rows=3
                     value=Signal::derive(move || form_field(|f| f.inputs.clone()))
                     on_change=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.inputs = text }))
@@ -876,7 +1232,7 @@ pub fn RunbooksPage() -> impl IntoView {
                     read_only=Signal::derive(read_only)
                     placeholder=INPUTS_PLACEHOLDER />
                 <For each=action_keys key=|k| *k let:key>
-                    <ActionCard form=form key=key />
+                    <ActionCard form=form key=key sources=sources described=described />
                 </For>
                 <div class="toolbar">
                     <Show when=move || !read_only()>
@@ -892,6 +1248,8 @@ pub fn RunbooksPage() -> impl IntoView {
             <crate::ux::Modal message on_close=move |()| run.set(None)
                 title=Signal::derive(move || run.with(|r| r.as_ref().map(|r| format!("Run {}", r.runbook)).unwrap_or_default()))>
             <div class="form">
+                <LastRunLine described=described />
+                {move || run.with(|r| r.as_ref().map(|r| view! { <DocumentationView doc=r.doc.clone() /> }))}
                 <label>"Comment"
                     <input prop:value=move || run.with(|r| r.as_ref().map(|r| r.comment.clone()).unwrap_or_default())
                         on:input=move |ev| { let v = event_target_value(&ev); run.update(|r| if let Some(r) = r { r.comment = v }); } />
@@ -939,7 +1297,7 @@ pub fn RunbooksPage() -> impl IntoView {
                         let count = item["runbook"]["Actions"].as_array().map(Vec::len).unwrap_or(0);
                         let inputs: Vec<String> = item["runbook"]["Inputs"].as_object()
                             .map(|o| o.keys().cloned().collect()).unwrap_or_default();
-                        let description = str_of(&item, "description");
+                        let description = str_of(&item["runbook"], "Description");
                         let (usage_name, delete_name, history) = (name.clone(), name.clone(), format!("/jobs?q=runbook:{name}"));
                         let (edit_item, run_item, doc_id) = (item.clone(), item.clone(), entry.doc_id.clone());
                         let href = crate::links::runbook_url(&reference(&item));
@@ -969,7 +1327,9 @@ pub fn RunbooksPage() -> impl IntoView {
                                 }</td>
                                 <td>
                                     <button class="apply" on:click=move |_| run.set(Some(RunForm {
+                                        source_id: str_of(&run_item, "source_id"),
                                         runbook: str_of(&run_item["runbook"], "Name"),
+                                        doc: Documentation::of_item(&run_item),
                                         inputs: input_fields(&run_item),
                                         ..Default::default()
                                     }))>"Run"</button>
@@ -1086,14 +1446,18 @@ mod tests {
     fn stored() -> Value {
         json!({
             "type": "runbook", "source_id": "ui", "revision": "abc",
-            "description": "recycle when hung",
             "runbook": {
+                "Description": "recycle when hung", "Guide": "**careful**",
                 "Name": "recycle", "From": "Host", "Timeout": "5m",
                 "Inputs": { "pool": { "Type": "String" },
                             "dbs": { "Type": "List", "Default": ["sales", "stock"] } },
                 "Actions": [
                     { "Name": "check", "Become": "Sudo", "ContinueOnError": true,
-                      "Detail": { "Script": { "Interpreter": "Pwsh", "Inline": "Get-Date" } } },
+                      "Guide": "first", "Detail": { "Script": { "Interpreter": "Pwsh", "Inline": "Get-Date", "Args": ["-x"] } } },
+                    { "Detail": { "Script": { "Interpreter": { "Other": { "Program": "perl" } }, "Source": "tools",
+                      "Ref": "v1", "Entrypoint": "a.pl", "Include": ["lib/**", "b.json"], "Exclude": ["lib/t"],
+                      "StopOnError": false, "WorkingDirectory": "lib" } } },
+                    { "Detail": { "Script": { "Interpreter": "Sh", "Inline": "x", "Args": ["a\nb"] } } },
                     { "Detail": { "IisAppPool": { "Name": "app", "Do": "Recycle" } } },
                     { "Detail": { "Http": { "Url": { "Raw": "https://x" }, "Status": [200] } } }
                 ]
@@ -1105,16 +1469,30 @@ mod tests {
     fn a_stored_runbook_round_trips_through_the_form() {
         let item = stored();
         let form = form_of(&item, false);
-        assert_eq!(form.actions.len(), 3);
-        assert_eq!(form.actions[0].kind, "Script");
-        assert_eq!(form.actions[1].kind, "IisAppPool");
-        assert_eq!(form.actions[2].kind, "Other");
+        let kinds: Vec<&str> = form.actions.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, ["Script", "Script", "Other", "IisAppPool", "Other"]);
+        assert!(form.actions[1].from_git && !form.actions[0].from_git);
         let mut back = item_of(&form).unwrap();
         let mut expected = item;
         expected.as_object_mut().unwrap().remove("revision");
         // the inputs went through YAML: compare as values
         back["runbook"]["Inputs"] = expected["runbook"]["Inputs"].clone();
         assert_eq!(back, expected);
+    }
+
+    #[test]
+    fn a_script_is_written_here_or_taken_from_git() {
+        let mut form = form_of(&stored(), false);
+        form.actions[1].from_git = false;
+        assert!(item_of(&form).unwrap_err().contains("script is empty"));
+        form.actions[1].script = "echo".into();
+        let saved = item_of(&form).unwrap();
+        let script = &saved["runbook"]["Actions"][1]["Detail"]["Script"];
+        assert_eq!(script["Inline"], "echo");
+        assert!(script["Source"].is_null() && script["Include"].is_null());
+        form.actions[1].from_git = true;
+        form.actions[1].git_source.clear();
+        assert!(item_of(&form).unwrap_err().contains("Git source"));
     }
 
     #[test]

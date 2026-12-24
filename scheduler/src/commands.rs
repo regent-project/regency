@@ -11,7 +11,7 @@ use regencylib::selector::resolve_with_agents;
 use regent_sdk::task::Mode;
 use tracing::{Instrument, error, info, info_span, warn};
 
-use crate::dispatch::{Body, Dispatcher, Plan};
+use crate::dispatch::{Attached, Body, Dispatcher, Plan};
 use crate::state::State;
 
 pub async fn handle(
@@ -129,9 +129,18 @@ pub async fn expand_run(
             (None, None) => Ok(Vec::new()),
         }
         .map_err(RunError::Refused)?;
+        // an approved run may use a version that is no longer the catalog's
+        let attached = if run.runbooks.is_empty() {
+            Attached::current(runbooks, assignments.runbooks())
+        } else {
+            Attached {
+                runbooks,
+                versions: run.runbook_versions.clone(),
+            }
+        };
         let body = match (&run.runbook, &ad_hoc) {
-            (Some(call), _) => Body::Runbook(call, &runbooks),
-            (None, Some(ad_hoc)) => Body::AdHoc(ad_hoc, &runbooks),
+            (Some(call), _) => Body::Runbook(call, &attached),
+            (None, Some(ad_hoc)) => Body::AdHoc(ad_hoc, &attached),
             (None, None) => Body::Assignments {
                 assignments: &assignments,
                 scope: (!scope.is_empty()).then_some(&scope),

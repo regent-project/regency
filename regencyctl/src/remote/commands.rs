@@ -126,6 +126,7 @@ pub enum GetKind {
     Instances,
     Users,
     Hooks,
+    Runbooks,
 }
 
 #[derive(Args, Debug)]
@@ -158,6 +159,8 @@ pub enum DescribeKind {
     Assignment,
     Schedule,
     Rollout,
+    /// By name: its scripts from Git, last run.
+    Runbook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1104,6 +1107,28 @@ async fn get(client: &mut Client, args: GetArgs, format: Format) -> anyhow::Resu
                 rows,
             )
         }
+        GetKind::Runbooks => {
+            let rows = catalog(client, "runbook")
+                .await?
+                .into_iter()
+                .map(|(name, item)| Row {
+                    cells: vec![
+                        name.clone(),
+                        text(&item, "/runbook/From"),
+                        text(&item, "/runbook/Description"),
+                    ],
+                    wide: vec![text(&item, "/runbook/RunbookUrl")],
+                    name,
+                    item,
+                })
+                .collect();
+            output::print(
+                format,
+                &["runbook", "from", "description"],
+                &["documentation"],
+                rows,
+            )
+        }
         GetKind::Hooks => {
             let hooks = client
                 .api
@@ -1303,6 +1328,35 @@ async fn describe(
                 .await?
                 .into_inner();
             output::print_one(format, &rollout)
+        }
+        DescribeKind::Runbook => {
+            // `source/name`, or the name alone: it is unique fleet-wide (D64)
+            let (reference, item) = catalog(client, "runbook")
+                .await?
+                .into_iter()
+                .find(|(reference, item)| reference == name || text(item, "/runbook/Name") == name)
+                .ok_or_else(not_found)?;
+            let (source_id, name) = reference.split_once('/').ok_or_else(not_found)?;
+            let known = client
+                .api
+                .describe_runbook(client.req(api::DescribeRunbookRequest {
+                    source_id: source_id.to_string(),
+                    name: name.to_string(),
+                }))
+                .await?
+                .into_inner();
+            output::print_one(
+                format,
+                &serde_json::json!({
+                    "source_id": source_id,
+                    "definition": item.pointer("/runbook"),
+                    "error": known.error,
+                    "current": known.current,
+                    "scripts": known.scripts,
+                    "last_run": known.last_run,
+                    "changed_since": known.changed_since,
+                }),
+            )
         }
     }
 }

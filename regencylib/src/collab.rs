@@ -668,6 +668,7 @@ mod tests {
                 author_groups: Vec::new(),
                 runbook: None,
                 runbooks: Vec::new(),
+                runbook_versions: Vec::new(),
             },
             summary: String::new(),
             hosts: Vec::new(),

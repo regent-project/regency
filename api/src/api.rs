@@ -18,8 +18,8 @@ use regencylib::model::{
     AUDIT_PREFIX, AccountKind, AuditEvent, AuditOutcome, CatalogBody, CatalogItem, CatalogState,
     DB_ORDERS, DB_SETTINGS, HostPause, JOBS_PREFIX, JobDoc, MfaChange, MfaDoc, OUTCOME_ATTACHMENT,
     OUTCOMES_PREFIX, PendingStep, PolicyDoc, Preferences, ProfileDoc, RUN_LOG_ATTACHMENT,
-    ReportDoc, SETTINGS_DOC_ID, Schedule, SecurityKeyDoc, SettingsDoc, SourceDef, SourceKind,
-    TokenHash, UserDoc, assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset,
+    ReportDoc, RunbookDef, SETTINGS_DOC_ID, Schedule, SecurityKeyDoc, SettingsDoc, SourceDef,
+    SourceKind, TokenHash, UserDoc, assignment_doc_id, audit_db, job_doc_id, jobs_db, month_offset,
     outcomes_db, report_doc_id,
 };
 use regencylib::policy::{
@@ -46,6 +46,11 @@ use crate::view::{HostChange, View};
 use regencylib::identity::ActorKind;
 use regencylib::policy::APPLY_UNATTENDED;
 use regencylib::rollout::RolloutDoc;
+use regencylib::runbooks::ScriptVersion;
+
+/// Newest runs of a runbook looked through, per month, for one on a host the
+/// caller may read.
+const LAST_RUNS_READ: usize = 50;
 
 pub(crate) type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
@@ -842,6 +847,7 @@ impl Api {
             }
             .map_err(Status::failed_precondition)?
         };
+        let runbook_versions = self.view.assignments().runbooks().versions(&runbooks);
         // D16: Cedar checks the resolved hosts
         let (hostdefs, assignment_defs) = self.view.hostdefs();
         let resolution = resolve_with_agents(
@@ -959,6 +965,7 @@ impl Api {
             pool: (!pool.is_empty()).then_some(pool),
             repl: None,
             runbook,
+            runbook_versions,
             runbooks,
             ignore_pause: !paused.is_empty(),
             author_groups: if waves.is_some() {
@@ -1068,7 +1075,108 @@ impl Api {
             CatalogBody::Credential(d) => Resource::Source(d.source_id.clone()),
             // D64: in its source
             CatalogBody::Runbook(d) => Resource::Source(d.source_id.clone()),
+            CatalogBody::RunbookFiles(d) => Resource::Source(d.source_id.clone()),
         }
+    }
+
+    /// D66: a runbook links to Git sources its author may read; its own
+    /// files stay within the size limit.
+    fn check_links(&self, caller: &Caller, def: &RunbookDef) -> Result<(), Status> {
+        for source in def.linked_sources() {
+            let git = self
+                .view
+                .catalog_item(&format!("source:{source}"))
+                .is_some_and(|item| {
+                    matches!(item.body, CatalogBody::Source(source) if source.kind == SourceKind::Git)
+                });
+            if !git {
+                return Err(Status::failed_precondition(format!(
+                    "{source} is not a Git source of the catalog"
+                )));
+            }
+            self.allow(caller, "read", &Resource::Source(source))?;
+        }
+        let max = self.view.runbook_files_max_bytes();
+        let size: u64 = def
+            .runbook
+            .scripts()
+            .map(|script| regencylib::model::files_bytes(&script.files))
+            .sum();
+        if size > max {
+            return Err(Status::invalid_argument(format!(
+                "the runbook's files are {size} bytes, more than runbook_files_max_bytes ({max})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The newest run of the runbook on its own, among the hosts the caller
+    /// may read ([`LAST_RUNS_READ`]).
+    async fn last_runbook_run(
+        &self,
+        caller: &Caller,
+        name: &str,
+    ) -> Result<Option<JobDoc>, Status> {
+        let authorizer = self.view.authorizer();
+        let mut cache = DecisionCache::default();
+        for month in self.report_months().await? {
+            let rows = self
+                .view
+                .couch
+                .view::<Value, Value>(
+                    &jobs_db(&month),
+                    "regency",
+                    "by_runbook",
+                    &[
+                        ("startkey", json!([name, {}])),
+                        ("endkey", json!([name])),
+                        ("descending", json!(true)),
+                        ("include_docs", json!(true)),
+                        ("limit", json!(LAST_RUNS_READ)),
+                    ],
+                )
+                .await;
+            let rows = match rows {
+                Ok(rows) => rows,
+                // a month kept from before this view
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(internal(e)),
+            };
+            let last = rows
+                .into_iter()
+                .filter_map(|row| serde_json::from_value::<JobDoc>(row.doc?).ok())
+                .find(|job| {
+                    caller.bootstrap
+                        || cache.allowed(
+                            &authorizer,
+                            &caller.principal,
+                            &self.host_resource(&job.host_id),
+                        )
+                });
+            if last.is_some() {
+                return Ok(last);
+            }
+        }
+        Ok(None)
+    }
+
+    /// D66: a source runbooks take scripts from stays until they leave it.
+    fn check_unlinked(&self, source_id: &str) -> Result<(), Status> {
+        let assignments = self.view.assignments();
+        let users: Vec<String> = assignments
+            .runbooks()
+            .iter()
+            .filter(|def| def.source_id != source_id && def.linked_sources().contains(source_id))
+            .map(RunbookDef::reference)
+            .collect();
+        if users.is_empty() {
+            return Ok(());
+        }
+        Err(Status::failed_precondition(format!(
+            "source {source_id} holds scripts of {} runbook(s): {}",
+            users.len(),
+            users.join(", ")
+        )))
     }
 
     /// D61: a definition names an existing credential that fits its
@@ -1129,6 +1237,9 @@ impl Api {
             CatalogBody::SourceRevision(_) => Err(Status::invalid_argument(
                 "a source's revision is set by its synchronization only",
             )),
+            CatalogBody::RunbookFiles(_) => Err(Status::invalid_argument(
+                "a linked script's files are read by its source's synchronization only (D66)",
+            )),
             CatalogBody::Labels(_) | CatalogBody::CollectorStatus(_) => {
                 Err(Status::invalid_argument(
                     "collected labels are written by their source's collector only (D58)",
@@ -1172,7 +1283,8 @@ impl Api {
                             | CatalogBody::Labels(_)
                             | CatalogBody::CollectorStatus(_)
                             | CatalogBody::Credential(_)
-                            | CatalogBody::Runbook(_) => false,
+                            | CatalogBody::Runbook(_)
+                            | CatalogBody::RunbookFiles(_) => false,
                         });
                     if !git {
                         return Err(Status::failed_precondition(format!(
@@ -3458,6 +3570,8 @@ impl Regency for Api {
             for (doc_id, item) in items {
                 if (!source.is_empty() && item.source_id() != source)
                     || (!kind.is_empty() && !doc_id.starts_with(&format!("{kind}:")))
+                    // D66: up to 1 MB each
+                    || (kind.is_empty() && matches!(item.body, CatalogBody::RunbookFiles(_)))
                 {
                     continue;
                 }
@@ -3480,6 +3594,65 @@ impl Regency for Api {
         .instrument(rpc_span("ListCatalog"))
         .await
         .pipe(|r| self.done("ListCatalog", started, r))
+    }
+
+    async fn describe_runbook(
+        &self,
+        request: Request<api::DescribeRunbookRequest>,
+    ) -> Result<Response<api::DescribeRunbookResponse>, Status> {
+        let started = Instant::now();
+        async {
+            let caller = self.caller(&request).await?;
+            let source = request.get_ref().source_id().to_string();
+            let name = request.get_ref().name().to_string();
+            self.allow(&caller, "read", &Resource::Source(source.clone()))?;
+            let mut response = api::DescribeRunbookResponse::new();
+            let current = {
+                let assignments = self.view.assignments();
+                let runbooks = assignments.runbooks();
+                let def = runbooks
+                    .iter()
+                    .find(|def| def.source_id == source && def.name() == name)
+                    .ok_or_else(|| Status::not_found("no such runbook"))?;
+                for (source, link, read) in runbooks.linked_scripts(def) {
+                    let mut script = api::LinkedScript::new();
+                    script.set_version(script_version_to(&ScriptVersion {
+                        source: source.to_string(),
+                        r#ref: link.r#ref,
+                        entrypoint: link.entrypoint,
+                        commit: read.map(|read| read.commit.clone()).unwrap_or_default(),
+                    }));
+                    script.set_error(match read {
+                        Some(read) => read.error.clone().unwrap_or_default(),
+                        None => "not read yet".to_string(),
+                    });
+                    for (path, file) in read.iter().flat_map(|read| &read.files) {
+                        script
+                            .files_mut()
+                            .push(linked_file_to(path, file).map_err(internal)?);
+                    }
+                    response.scripts_mut().push(script);
+                }
+                runbooks.version(&name).cloned()
+            };
+            match &current {
+                Ok(version) => response.set_current(runbook_version_to(version)),
+                Err(why) => response.set_error(why.as_str()),
+            }
+            if let Some(last) = self.last_runbook_run(&caller, &name).await? {
+                // jobs recorded before D66 name no version
+                let ran = last.runbooks.iter().find(|version| version.name == name);
+                response.set_changed_since(match (&current, ran) {
+                    (Ok(current), Some(ran)) => current.revision != ran.revision,
+                    (Ok(_) | Err(_), _) => false,
+                });
+                response.set_last_run(job_summary(&last));
+            }
+            Ok(Response::new(response))
+        }
+        .instrument(rpc_span("DescribeRunbook"))
+        .await
+        .pipe(|r| self.done("DescribeRunbook", started, r))
     }
 
     async fn get_effective_state(
@@ -4143,6 +4316,17 @@ impl Regency for Api {
                     "run_log_max_bytes must be an integer >= 0 (0 = no log kept)",
                 ));
             }
+            // D66
+            if key == regencylib::model::RUNBOOK_FILES_MAX_BYTES_KEY
+                && !value.as_u64().is_some_and(|bytes| {
+                    (1..=regencylib::model::RUNBOOK_FILES_MAX_BYTES_CEILING).contains(&bytes)
+                })
+            {
+                return Err(Status::invalid_argument(format!(
+                    "{key} must be an integer between 1 and {}",
+                    regencylib::model::RUNBOOK_FILES_MAX_BYTES_CEILING
+                )));
+            }
             // D34
             if key == regencylib::repl::SETTING_OUTPUT_MAX_BYTES && value.as_u64().is_none()
             {
@@ -4525,6 +4709,7 @@ impl Regency for Api {
             // D64: names are unique fleet-wide
             if let CatalogBody::Runbook(def) = &item.body {
                 self.allow(&caller, RUNBOOK_EDIT, &self.catalog_resource(&item))?;
+                self.check_links(&caller, def)?;
                 if let Some(other) = self.view.assignments().runbooks().clashing_with(def) {
                     return Err(Status::failed_precondition(format!(
                         "runbook {other} already has this name with another content \
@@ -4572,6 +4757,15 @@ impl Regency for Api {
                 named => named,
             };
             self.allow(&caller, "catalog.delete", &self.catalog_resource(&item))?;
+            if let CatalogBody::Source(source) = &item.body {
+                self.check_unlinked(&source.source_id)?;
+            }
+            // D66: only its source's synchronization removes them
+            if let CatalogBody::RunbookFiles(_) = &item.body {
+                return Err(Status::failed_precondition(
+                    "a linked script's files go with its runbook",
+                ));
+            }
             // D64: the last definition of a runbook stays while states name it
             if let CatalogBody::Runbook(def) = &item.body {
                 self.allow(&caller, RUNBOOK_EDIT, &self.catalog_resource(&item))?;
@@ -5036,6 +5230,7 @@ impl Regency for Api {
                 repl: Some(repl_request),
                 runbook: None,
                 runbooks: Vec::new(),
+                runbook_versions: Vec::new(),
                 ignore_pause: false,
                 waves: None,
                 author_groups: Vec::new(),

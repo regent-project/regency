@@ -446,6 +446,9 @@ fn doc_id(body: &CatalogBody) -> String {
         CatalogBody::CollectorStatus(c) => format!("collector:{}", c.source_id),
         CatalogBody::Credential(c) => format!("credential:{}:{}", c.source_id, c.name),
         CatalogBody::Runbook(r) => format!("runbook:{}:{}", r.source_id, r.name()),
+        CatalogBody::RunbookFiles(f) => {
+            regencylib::model::runbook_files_doc_id(&f.source_id, &f.runbook)
+        }
     }
 }
 
@@ -736,11 +739,12 @@ async fn main() -> anyhow::Result<()> {
             "Restarts a hung cache: remediation of the desired state cache",
         ),
     ] {
+        let mut runbook = regent_sdk::Runbook::from_yaml(yaml)
+            .map_err(|e| anyhow::anyhow!("runbook ({description}): {e:?}"))?;
+        runbook.description = Some(description.into());
         items.push(CatalogBody::Runbook(RunbookDef {
             source_id: SOURCE.into(),
-            runbook: regent_sdk::Runbook::from_yaml(yaml)
-                .map_err(|e| anyhow::anyhow!("runbook ({description}): {e:?}"))?,
-            description: description.into(),
+            runbook,
         }));
     }
     for (name, selector, priority, states) in ASSIGNMENTS {

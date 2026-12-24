@@ -1198,6 +1198,9 @@ const DEFAULT_RUN_LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// D34 setting (same key and default as `regencylib::repl`).
 const REPL_OUTPUT_MAX_BYTES: &str = "repl_output_max_bytes";
 const DEFAULT_REPL_OUTPUT_MAX_BYTES: u64 = 1024 * 1024;
+/// D66 setting (same key and default as `regencylib::model`).
+const RUNBOOK_FILES_MAX_BYTES: &str = "runbook_files_max_bytes";
+const DEFAULT_RUNBOOK_FILES_MAX_BYTES: u64 = 256 * 1024;
 
 /// Sends each setting (key, JSON value) in turn, until one is refused.
 async fn save_settings(
@@ -1231,6 +1234,8 @@ pub fn SettingsConfig() -> impl IntoView {
     let agent_gateway_url = RwSignal::new(String::new());
     // D34: REPL output kept per host (KiB)
     let repl_output_kib = RwSignal::new(String::new());
+    // D66: files sent with a runbook (KiB)
+    let runbook_files_kib = RwSignal::new(String::new());
     let message = RwSignal::new(None::<(bool, String)>);
     spawn_scoped(async move {
         if let Ok(response) = client()
@@ -1254,6 +1259,10 @@ pub fn SettingsConfig() -> impl IntoView {
                 .as_u64()
                 .unwrap_or(DEFAULT_REPL_OUTPUT_MAX_BYTES);
             let _ = repl_output_kib.try_set((bytes / 1024).to_string());
+            let bytes = values[RUNBOOK_FILES_MAX_BYTES]
+                .as_u64()
+                .unwrap_or(DEFAULT_RUNBOOK_FILES_MAX_BYTES);
+            let _ = runbook_files_kib.try_set((bytes / 1024).to_string());
         }
     });
     let save = move || {
@@ -1261,7 +1270,19 @@ pub fn SettingsConfig() -> impl IntoView {
         let kib = run_log_kib.get_untracked().trim().to_string();
         let url = agent_gateway_url.get_untracked().trim().to_string();
         let repl_kib = repl_output_kib.get_untracked().trim().to_string();
+        let files_kib = runbook_files_kib.get_untracked().trim().to_string();
         spawn_local(async move {
+            let Some(files_kib) = files_kib
+                .parse::<u64>()
+                .ok()
+                .filter(|kib| (1..=1024).contains(kib))
+            else {
+                let _ = message.try_set(Some((
+                    false,
+                    "the limit of a runbook's files must be between 1 and 1024 KiB".into(),
+                )));
+                return;
+            };
             let Ok(repl_kib) = repl_kib.parse::<u64>() else {
                 let _ = message.try_set(Some((
                     false,
@@ -1287,6 +1308,7 @@ pub fn SettingsConfig() -> impl IntoView {
                     REPL_OUTPUT_MAX_BYTES,
                     repl_kib.saturating_mul(1024).to_string(),
                 ),
+                (RUNBOOK_FILES_MAX_BYTES, (files_kib * 1024).to_string()),
             ];
             save_settings(session, message, values).await;
         });
@@ -1304,6 +1326,9 @@ pub fn SettingsConfig() -> impl IntoView {
             </label>
             <label>"REPL output kept per host and command (KiB)"
                 <input type="number" min="0" prop:value=move || repl_output_kib.get() on:input=move |ev| repl_output_kib.set(event_target_value(&ev)) />
+            </label>
+            <label title="Scripts and files taken from Git, sent to every host of a run">"Files of a runbook (KiB, at most 1024)"
+                <input type="number" min="1" max="1024" prop:value=move || runbook_files_kib.get() on:input=move |ev| runbook_files_kib.set(event_target_value(&ev)) />
             </label>
             <label title="Empty: this address, with the agent gateway's port">"Agent gateway URL"
                 <input placeholder="https://regency.example.com:8443" prop:value=move || agent_gateway_url.get() on:input=move |ev| agent_gateway_url.set(event_target_value(&ev)) />

@@ -4,6 +4,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=../regencylib/proto/regency/v1/api.proto");
+    println!("cargo:rerun-if-changed=../regencylib/proto/regency/v1/runbook.proto");
     tonic_prost_build::configure()
         .build_server(false)
         .build_transport(false)

@@ -892,6 +892,7 @@ mod tests {
             repl: None,
             terminal_refused: false,
             runbook: None,
+            runbooks: Vec::new(),
         }
     }
 

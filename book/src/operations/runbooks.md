@@ -32,6 +32,52 @@ Actions:
   unless it has `ContinueOnError: true`.
 - Actions: `!Script`, `!Command`, `!Service`, `!Http`, `!IisAppPool`.
 
+## Scripts from Git
+
+Existing scripts run unchanged from the Git repository where they live.
+Declare the repository as a [Git source](sources.md) (it needs none of
+regency's folders), then link the script to it: *From Git* in the runbook
+editor ([step by step](existing-scripts.md)). As YAML:
+
+```yaml
+Detail: !Script
+  Interpreter: Bash
+  Source: infra-tools                  # the Git source
+  Ref: v2.3                            # optional: a tag or a commit
+  Entrypoint: tools/purge.sh           # relative to the source's path
+  Include: ['tools/lib/**', 'tools/config/*.txt']
+  Exclude: ['*_test.sh']
+  Args: ['--days', '{{ inputs.days }}']
+  StopOnError: false                   # the script's own exit code decides
+```
+
+- **Read at synchronization, never when the runbook runs.** Every host gets the
+  same version, and Git being unreachable stops no run. Hosts and runners
+  need no access to the repository.
+- Without `Ref`, the source's branch is followed: **whoever can push to it
+  changes what runs.** A commit cannot move; a tag can.
+- **When a read fails** (file gone, pattern matching nothing, too large), the
+  last good files are kept. A link never read cannot run, and the run is
+  refused with the reason.
+- A saved link is read within seconds. If you edit it, the former files are not
+  used any more.
+- `*` stays within one folder in `Include`, `**` crosses folders. Hidden
+  files need the dot written. Symbolic links and submodules are refused.
+- The files of a runbook are limited to 256 KiB (*Settings*,
+  `runbook_files_max_bytes`, at most 1 MiB), as every host of a run gets a copy.
+- Opening a runbook shows the files read and their commit, its last run, and
+  whether what it runs changed since. Each job names the commits it ran.
+- Linking needs `runbook.edit`, and `read` on the linked source. A source
+  other runbooks take scripts from cannot be deleted.
+- Regency installs nothing: the interpreter and the packages a script needs must
+  be on the host, or on the runner for `From: Runner`.
+
+`Description`, `RunbookUrl` and `Guide` (Markdown, on the runbook and on each
+action) are for people. They never run, and editing them outdates no host.
+They are shown before a run, to its approver, and under the log of a run
+that failed (the failed action's guide, else the runbook's). HTML and images
+are left out of guides.
+
 ## Inputs
 
 | `Type` | Written as | In the environment | In the JSON file |

@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 
-use crate::dispatch::{Body, Dispatcher, Plan};
+use crate::dispatch::{Attached, Body, Dispatcher, Plan};
 use crate::state::State;
 
 pub struct Skips(pub prometheus::IntCounterVec);
@@ -400,7 +400,7 @@ pub async fn fire(
                             name: call.name.clone(),
                             inputs,
                         },
-                        vec![runbook.clone()],
+                        Attached::current(vec![runbook.clone()], assignments.runbooks()),
                     )
                 })
                 .map_err(|e| e.to_string())
@@ -415,7 +415,7 @@ pub async fn fire(
         None => None,
     };
     let body = match &runbook {
-        Some((call, runbooks)) => Body::Runbook(call, runbooks),
+        Some((call, attached)) => Body::Runbook(call, attached),
         None => Body::Assignments {
             assignments: &assignments,
             scope: Some(&scope),

@@ -1,0 +1,18 @@
+// D66: which version of a runbook ran, in report envelopes and the api API.
+
+syntax = "proto3";
+
+package regency.v1;
+
+message RunbookVersion {
+  string name = 1;
+  string revision = 2;  // hash of what runs (no documentation, no commit)
+  repeated ScriptVersion scripts = 3;  // those taken from Git sources
+}
+
+message ScriptVersion {
+  string source = 1;
+  string ref = 2;  // tag or commit asked for; empty: the source's branch
+  string entrypoint = 3;
+  string commit = 4;  // the one its files were first read at
+}

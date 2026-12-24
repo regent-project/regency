@@ -473,6 +473,7 @@ mod tests {
             details: Map::new(),
             repl: None,
             runbook: None,
+            runbooks: Vec::new(),
             terminal_refused: false,
         }
     }

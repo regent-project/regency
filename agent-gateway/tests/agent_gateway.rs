@@ -490,6 +490,7 @@ external = 1
         engine: regent_sdk::engine::EngineKind::Embedded,
         repl: None,
         runbook: None,
+        runbooks: Vec::new(),
         ignore_pause: false,
         route: regencylib::messages::Route::Agent,
     };

@@ -415,6 +415,56 @@ first_cleanup_delay_sec = 0
     })
     .await;
     assert_eq!(head.doc.revision, "def456");
+    // D66: editing a runbook's documentation keeps its revision
+    let source_id = unique("ui");
+    let source: CatalogItem = serde_json::from_value(serde_json::json!({
+        "type": "source", "revision": "1", "source_id": source_id, "kind": "api",
+    }))
+    .unwrap();
+    let runbook = |revision: &str, yaml: &str| CatalogItem {
+        body: CatalogBody::Runbook(regencylib::model::RunbookDef {
+            source_id: source_id.clone(),
+            runbook: regent_sdk::Runbook::from_yaml(&format!("Name: purge\nFrom: Host\n{yaml}"))
+                .unwrap(),
+        }),
+        revision: revision.into(),
+    };
+    let action = |cmd: &str| format!("Actions:\n  - Detail: !Command {{ Cmd: '{cmd}' }}\n");
+    let documented = format!("Guide: careful\n{}", action("true"));
+    for (item, revision, guide) in [
+        (source.clone(), "1", false),
+        (runbook("a", &action("true")), "a", false),
+        (runbook("b", &documented), "a", true),
+        (runbook("c", &action("false")), "c", false),
+    ] {
+        let command = Command::new(
+            unique("c"),
+            "User::\"admin\"",
+            CommandBody::CatalogUpsert(item.clone()),
+        );
+        publisher
+            .publish_json(
+                EX_COMMANDS,
+                command.routing_key(),
+                &command.to_bytes().unwrap(),
+            )
+            .await
+            .unwrap();
+        eventually("catalog item", || async {
+            couch
+                .get::<CatalogItem>(regencylib::model::DB_CATALOG, &item.doc_id())
+                .await
+                .ok()?
+                .filter(|stored| {
+                    stored.doc.revision == revision
+                        && match &stored.doc.body {
+                            CatalogBody::Runbook(def) => def.runbook.guide.is_some() == guide,
+                            _ => true,
+                        }
+                })
+        })
+        .await;
+    }
     // re-applying the same schedule keeps its revision (D3 keys stay stable)
     publisher
         .publish_json(

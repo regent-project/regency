@@ -18,6 +18,7 @@ use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{CatalogItem, PolicyDoc, ProfileDoc, Schedule, UserDoc};
+use crate::runbooks::{RunbookVersion, ScriptVersion};
 use crate::selector::HostSelector;
 
 /// Current version of every regency message layout.
@@ -91,6 +92,9 @@ pub struct TaskHeader {
     /// D64: the runbook a runbook task runs on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runbook: Option<String>,
+    /// D66: versions of the runbooks an Apply may run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbooks: Vec<RunbookVersion>,
     /// D51: how the runner reaches the host.
     #[serde(default, skip_serializing_if = "Route::is_direct")]
     pub route: Route,
@@ -161,6 +165,7 @@ impl TaskEnvelope {
                 repl: None,
                 ignore_pause: false,
                 runbook: task.runbook_run().map(|call| call.name.clone()),
+                runbooks: Vec::new(),
                 route: Route::Direct,
             },
             task,
@@ -170,6 +175,14 @@ impl TaskEnvelope {
     /// D45
     pub fn ignoring_pause(mut self, ignore: bool) -> Self {
         self.header.ignore_pause = ignore;
+        self
+    }
+
+    /// D66: nothing runs in an Assess, so it names no version.
+    pub fn with_runbook_versions(mut self, versions: Vec<RunbookVersion>) -> Self {
+        if self.header.mode == Mode::Apply {
+            self.header.runbooks = versions;
+        }
         self
     }
 
@@ -262,6 +275,45 @@ pub fn set_checked(envelope: &mut crate::proto::ReportEnvelope, header: &TaskHea
     if let Some(runbook) = &header.runbook {
         envelope.set_runbook(runbook.as_str());
     }
+    for version in &header.runbooks {
+        envelope.runbooks_mut().push(version_to_proto(version));
+    }
+}
+
+fn version_to_proto(version: &RunbookVersion) -> crate::proto::RunbookVersion {
+    let mut proto = crate::proto::RunbookVersion::new();
+    proto.set_name(version.name.as_str());
+    proto.set_revision(version.revision.as_str());
+    for script in &version.scripts {
+        let mut entry = crate::proto::ScriptVersion::new();
+        entry.set_source(script.source.as_str());
+        entry.set_ref(script.r#ref.as_deref().unwrap_or_default());
+        entry.set_entrypoint(script.entrypoint.as_str());
+        entry.set_commit(script.commit.as_str());
+        proto.scripts_mut().push(entry);
+    }
+    proto
+}
+
+fn versions_from_proto(envelope: &crate::proto::ReportEnvelope) -> Vec<RunbookVersion> {
+    envelope
+        .runbooks()
+        .iter()
+        .map(|version| RunbookVersion {
+            name: version.name().to_string(),
+            revision: version.revision().to_string(),
+            scripts: version
+                .scripts()
+                .iter()
+                .map(|script| ScriptVersion {
+                    source: script.source().to_string(),
+                    r#ref: Some(script.r#ref().to_string()).filter(|r| !r.is_empty()),
+                    entrypoint: script.entrypoint().to_string(),
+                    commit: script.commit().to_string(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 fn repl_to_proto(info: &crate::repl::ReplInfo) -> crate::proto::ReplInfo {
@@ -393,6 +445,7 @@ pub struct DecodedReport {
     pub repl: Option<crate::repl::ReplInfo>,
     /// D64: a runbook run's report (its runbook).
     pub runbook: Option<String>,
+    pub runbooks: Vec<RunbookVersion>,
 }
 
 /// Attach a run's log (regent-sdk `RunLog`, D24) to its report envelope.
@@ -430,6 +483,7 @@ pub fn decode_report(bytes: &[u8]) -> Result<DecodedReport, MessageError> {
         run_log_bytes: Some(envelope.run_log().to_vec()).filter(|b| !b.is_empty()),
         repl: repl_from_proto(&envelope),
         runbook: Some(envelope.runbook().to_string()).filter(|r| !r.is_empty()),
+        runbooks: versions_from_proto(&envelope),
     })
 }
 
@@ -503,6 +557,8 @@ pub struct LifecycleEvent {
     /// D64: copied from a runbook run's task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runbook: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbooks: Vec<RunbookVersion>,
 }
 
 impl LifecycleEvent {
@@ -526,6 +582,7 @@ impl LifecycleEvent {
             details: None,
             repl: None,
             runbook: None,
+            runbooks: Vec::new(),
         }
     }
 
@@ -541,6 +598,7 @@ impl LifecycleEvent {
         );
         event.repl = header.repl.clone();
         event.runbook = header.runbook.clone();
+        event.runbooks = header.runbooks.clone();
         event
     }
 
@@ -663,6 +721,9 @@ pub struct RunCommand {
     /// saw. Empty from an older api (up to 0.22.0).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runbooks: Vec<regent_sdk::Runbook>,
+    /// D66: versions of `runbooks`, same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbook_versions: Vec<RunbookVersion>,
 }
 
 impl RunCommand {
@@ -1422,8 +1483,27 @@ mod tests {
         let mut bytes = result.to_proto_bytes().unwrap();
         // an unknown field from a newer regent-sdk must survive
         bytes.extend_from_slice(&[0xba, 0x3e, 3, b'n', b'e', b'w']);
-        let envelope = report_envelope(bytes.clone(), Vec::new(), now, "regops", "agent-gateway/a");
+        let mut envelope =
+            report_envelope(bytes.clone(), Vec::new(), now, "regops", "agent-gateway/a");
+        let versions = vec![RunbookVersion {
+            name: "purge".to_string(),
+            revision: "r1".to_string(),
+            scripts: vec![ScriptVersion {
+                source: "tools".to_string(),
+                r#ref: Some("v1".to_string()),
+                entrypoint: "purge.sh".to_string(),
+                commit: "c1".to_string(),
+            }],
+        }];
+        let task = regent_sdk::task::RegentTask::from(
+            regent_sdk::hosts::managed_host::ManagedHostBuilder::new("web-01", "localhost", None),
+            regent_sdk::DesiredState::new(),
+            Mode::Apply,
+        );
+        let task = TaskEnvelope::new(task, now, "run").with_runbook_versions(versions.clone());
+        set_checked(&mut envelope, &task.header);
         let decoded = decode_report(&encode_report(&envelope).unwrap()).unwrap();
+        assert_eq!(decoded.runbooks, versions);
         assert_eq!(decoded.result_bytes, bytes);
         assert_eq!(decoded.result.host_id(), "web-01");
         assert_eq!(decoded.origin, "regops");

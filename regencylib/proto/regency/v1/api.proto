@@ -18,6 +18,8 @@ syntax = "proto3";
 
 package regency.v1;
 
+import "regency/v1/runbook.proto";
+
 service Regency {
   // --- authentication
   rpc Login(LoginRequest) returns (LoginResponse);
@@ -79,6 +81,8 @@ service Regency {
   // D49: daily compliance of a host or an assignment (read on it)
   rpc GetComplianceHistory(GetComplianceHistoryRequest) returns (GetComplianceHistoryResponse);
   rpc ListCatalog(ListCatalogRequest) returns (ListCatalogResponse);
+  // D66: a runbook as it would run now, and its last run
+  rpc DescribeRunbook(DescribeRunbookRequest) returns (DescribeRunbookResponse);
   rpc GetEffectiveState(GetEffectiveStateRequest) returns (GetEffectiveStateResponse);
   // D27: the final state of a stack of desired states (an assignment being
   // edited), with the blame of each attribute and the suspected conflicts.
@@ -630,6 +634,36 @@ message JobSummary {
   reserved "failed_actions";  // D63
   StateNotes notes = 15;
   string runbook = 16;  // D64: a runbook run on its own: its runbook
+  // D66: versions of the runbooks an Apply could run
+  repeated RunbookVersion runbooks = 17;
+}
+
+message DescribeRunbookRequest {
+  string source_id = 1;
+  string name = 2;
+}
+
+message DescribeRunbookResponse {
+  RunbookVersion current = 1;  // absent: it cannot run (`error`)
+  string error = 2;
+  repeated LinkedScript scripts = 3;  // in the actions' order
+  JobSummary last_run = 4;  // on its own, among hosts the caller may read
+  bool changed_since = 5;   // what runs differs from `last_run`
+}
+
+// A script linked to a Git source, as last read.
+message LinkedScript {
+  ScriptVersion version = 1;
+  string error = 2;  // the last read failed; `files` are the last good ones
+  repeated LinkedFile files = 3;
+}
+
+message LinkedFile {
+  string path = 1;
+  uint64 size = 2;
+  bool executable = 3;
+  bool binary = 4;  // then `text` is empty
+  string text = 5;
 }
 
 message WatchJobsRequest {
@@ -1480,6 +1514,7 @@ message ApprovalRunbook {
   // and whoever may decide.
   string definition_yaml = 2;
   bool changed = 3;  // the catalog's definition differs since the request
+  RunbookVersion version = 4;
 }
 
 message ListApprovalsRequest {

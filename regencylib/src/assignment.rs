@@ -252,6 +252,10 @@ impl Assignments {
                 CatalogBody::Runbook(def) => {
                     this.runbooks.insert(def.clone(), item.revision.clone());
                 }
+                CatalogBody::RunbookFiles(files) => {
+                    this.runbooks
+                        .insert_files(files.clone(), item.revision.clone());
+                }
                 CatalogBody::Hostdef(_)
                 | CatalogBody::Inventory(_)
                 | CatalogBody::Labels(_)

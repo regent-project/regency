@@ -8,6 +8,8 @@ syntax = "proto3";
 
 package regency.v1;
 
+import "regency/v1/runbook.proto";
+
 message ReportEnvelope {
   // Envelope layout version (currently 1).
   uint32 schema_version = 1;
@@ -53,6 +55,8 @@ message ReportEnvelope {
   // D64: a runbook run on its own (`RegentTask::runbook`): the runbook's
   // name (never the host's state, like `ad_hoc`).
   string runbook = 16;
+  // D66: versions of the runbooks an Apply could run.
+  repeated RunbookVersion runbooks = 17;
 }
 
 // D34: who ran what, in which REPL session.

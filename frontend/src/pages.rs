@@ -1874,6 +1874,7 @@ pub fn Jobs() -> impl IntoView {
         })}
         {move || opened_view.get().map(|(job, log)| view! {
             <crate::ux::Modal size="full" title=format!("{} on {}", job_label(job.mode), job.host_id) on_close=move |()| opened.set(None)>
+                {crate::scripts::versions_view(&job.runbooks)}
                 {if log {
                     view! { <crate::live::RunLogView job_id=job.job_id month=job.report_month finished_at=job.updated_at /> }.into_any()
                 } else {
