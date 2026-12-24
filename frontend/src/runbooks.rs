@@ -1057,7 +1057,10 @@ pub fn RunbooksPage() -> impl IntoView {
         };
         let selector = current.selector.trim().to_string();
         if selector.is_empty() {
-            message.set(Some((false, "pick hosts by their labels".into())));
+            message.set(Some((
+                false,
+                "pick hosts by their labels, or All hosts".into(),
+            )));
             return;
         }
         let request = api::RunNowRequest {
@@ -1259,7 +1262,8 @@ pub fn RunbooksPage() -> impl IntoView {
                     <crate::selectorinput::SelectorInput
                         selector=Signal::derive(run_selector)
                         set_selector=Callback::new(move |text: String| run.update(|r| if let Some(r) = r { r.selector = text }))
-                        hosts=Signal::derive(move || hosts.get()) />
+                        hosts=Signal::derive(move || hosts.get())
+                        all_hosts=true />
                     {move || matching.get().map(|n| view! { <span class="muted small">{crate::ux::count(n, "host")}</span> })}
                 </div>
                 {move || run.with(|r| r.as_ref().filter(|r| !r.inputs.is_empty()).map(|r| {

@@ -963,7 +963,8 @@ pub fn ReplPanel(
                 <crate::selectorinput::SelectorInput
                     selector=Signal::derive(move || repl.selector.get())
                     set_selector=Callback::new(move |text: String| repl.selector.set(text))
-                    hosts=labelled />
+                    hosts=labelled
+                    all_hosts=true />
                 <Show when=move || repl.clicked.with(|c| !c.is_empty())>
                     <div class="chips">
                         <For each=move || repl.clicked.get().into_iter() key=|h| h.clone() let:host>

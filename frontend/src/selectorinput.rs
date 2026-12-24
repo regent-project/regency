@@ -20,6 +20,10 @@ const OPERATORS: [(&str, &str); 4] = [
     ("!~", "does not match the regex"),
 ];
 
+/// The selector of every host.
+const EVERY_HOST: &str = "{}";
+const ALL_HOSTS: &str = "All hosts";
+
 /// One suggestion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -378,6 +382,36 @@ pub fn pairs_of(text: &str) -> Result<Vec<Draft>, String> {
     }
 }
 
+/// Every host, as typed in the field: `*`, `all` (Ansible's patterns) or `{}`.
+fn is_all_hosts(text: &str) -> bool {
+    let text = text.trim();
+    ["*", "all", ALL_HOSTS, EVERY_HOST]
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word))
+}
+
+/// Add "All hosts" to the suggestions for `text`: first in an empty field
+/// (only when no filter is set) or for `*`, after the label keys while `all`
+/// is being typed.
+fn suggest_all_hosts(completion: &mut Completion, text: &str, filtered: bool, count: usize) {
+    let typed = text.trim().to_ascii_lowercase();
+    let first = typed.is_empty() || is_all_hosts(&typed);
+    if (typed.is_empty() && filtered)
+        || !(first || ALL_HOSTS.to_ascii_lowercase().starts_with(&typed))
+    {
+        return;
+    }
+    let item = Item {
+        label: ALL_HOSTS.to_string(),
+        detail: hosts_text(count),
+        insert: EVERY_HOST.to_string(),
+        cursor: EVERY_HOST.len(),
+    };
+    completion
+        .items
+        .insert(if first { 0 } else { completion.items.len() }, item);
+}
+
 /// The selector field, like Grafana's stream selector in its log view: the
 /// pairs already set as chips (click: edit, ×: remove), then the pair being
 /// typed, with autocompletion (keys, operators, values from `hosts`, each
@@ -386,6 +420,8 @@ pub fn pairs_of(text: &str) -> Result<Vec<Draft>, String> {
 /// `empty`: the selector without any pair (`""`: none; `"{}"`: every host).
 /// `labels`: the field edits a host's own labels, not a selector: `=` only,
 /// no built-in key, one value per key (a key set again replaces it).
+/// `all_hosts`: for fields where no pair means no host, every host can be
+/// picked (a chip, replaced by the first pair set).
 #[component]
 pub fn SelectorInput(
     selector: Signal<String>,
@@ -393,6 +429,7 @@ pub fn SelectorInput(
     #[prop(into)] hosts: Signal<Vec<(String, HostLabels)>>,
     #[prop(optional)] empty: &'static str,
     #[prop(optional)] labels: bool,
+    #[prop(optional)] all_hosts: bool,
 ) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
     // the pairs set: those of the selector
@@ -400,6 +437,13 @@ pub fn SelectorInput(
         LabelSelector::parse(&selector.get())
             .map(|s| drafts_of(&s))
             .unwrap_or_default()
+    });
+    let every_host = Memo::new(move |_| {
+        all_hosts
+            && selector.with(|text| {
+                !text.trim().is_empty()
+                    && LabelSelector::parse(text).is_ok_and(|s| s.matchers.is_empty())
+            })
     });
     let write = move |pairs: Vec<Draft>| {
         set_selector.run(if pairs.is_empty() {
@@ -413,6 +457,8 @@ pub fn SelectorInput(
     let cursor = RwSignal::new(0usize);
     let open = RwSignal::new(false);
     let active = RwSignal::new(0usize);
+    // the suggestion was reached with the arrows
+    let moved = RwSignal::new(false);
     // shown once the user validates a pair that is not one (never mid-typing)
     let error = RwSignal::new(None::<String>);
     let completion = Memo::new(move |_| {
@@ -424,7 +470,19 @@ pub fn SelectorInput(
         if labels {
             completion.items.retain(own_label_item);
         }
+        if all_hosts && !every_host.get() {
+            let filtered = chips.with(|c| !c.is_empty());
+            suggest_all_hosts(&mut completion, &text, filtered, hosts.with(Vec::len));
+        }
         completion
+    });
+    // the suggestion Enter and Tab accept: never every host by merely going
+    // through an empty field
+    let ready = Memo::new(move |_| {
+        let item = completion.with(|c| c.items.get(active.get()).cloned())?;
+        let passing =
+            item.insert == EVERY_HOST && draft.with(|d| d.trim().is_empty()) && !moved.get();
+        (!passing).then_some(item)
     });
     let read_cursor = move || {
         if let Some(el) = input.get_untracked() {
@@ -448,6 +506,12 @@ pub fn SelectorInput(
     let commit = move |quiet: bool| -> bool {
         let text = draft.get_untracked();
         if text.trim().is_empty() {
+            return true;
+        }
+        if all_hosts && is_all_hosts(&text) {
+            set_selector.run(EVERY_HOST.to_string());
+            set_field("", 0);
+            error.set(None);
             return true;
         }
         match pairs_of(&text).and_then(|pairs| {
@@ -477,10 +541,19 @@ pub fn SelectorInput(
         }
     };
     let take = move |item: Item| {
+        if item.insert == EVERY_HOST {
+            set_field(EVERY_HOST, EVERY_HOST.len());
+            commit(true);
+            active.set(0);
+            moved.set(false);
+            open.set(false);
+            return;
+        }
         let text = draft.get_untracked();
         let done = completion.with_untracked(|c| accept(&text, c, &item));
         set_field(&done.0, done.1);
         active.set(0);
+        moved.set(false);
         // a value picked: the pair is set
         if item.insert.starts_with('"') {
             commit(true);
@@ -514,6 +587,13 @@ pub fn SelectorInput(
     view! {
         <div class="selector-input">
             <div class="selector-box" on:click=move |_| { if let Some(el) = input.get_untracked() { let _ = el.focus(); } }>
+                <Show when=move || every_host.get()>
+                    <span class="chip">
+                        <span class="chip-text">{ALL_HOSTS}</span>
+                        <button type="button" class="chip-x" title="Select no host" aria-label="Remove All hosts"
+                            on:click=move |ev| { ev.stop_propagation(); write(Vec::new()); }>"×"</button>
+                    </span>
+                </Show>
                 {move || chips.get().into_iter().enumerate().map(|(index, pair)| view! {
                     <span class="chip">
                         <button type="button" class="chip-text" title=if labels { "Edit this label" } else { "Edit this filter" }
@@ -525,7 +605,7 @@ pub fn SelectorInput(
                     </span>
                 }).collect_view()}
                 <input node_ref=input class="mono selector-pair" spellcheck="false" autocomplete="off"
-                    placeholder=move || match (labels, chips.with(Vec::is_empty)) {
+                    placeholder=move || match (labels, chips.with(Vec::is_empty) && !every_host.get()) {
                         (true, true) => r#"labels, e.g. env="prod""#,
                         (true, false) => "+ label",
                         (false, true) => r#"label filter, e.g. env="prod""#,
@@ -537,8 +617,9 @@ pub fn SelectorInput(
                         error.set(None);
                         open.set(true);
                         active.set(0);
+                        moved.set(false);
                     }
-                    on:focus=move |_| { read_cursor(); open.set(true); }
+                    on:focus=move |_| { read_cursor(); open.set(true); active.set(0); moved.set(false); }
                     on:click=move |_| { read_cursor(); open.set(true); }
                     on:keyup=move |ev: web_sys::KeyboardEvent| {
                         if matches!(ev.key().as_str(), "ArrowLeft" | "ArrowRight" | "Home" | "End") {
@@ -558,16 +639,20 @@ pub fn SelectorInput(
                         match ev.key().as_str() {
                             "ArrowDown" if count > 0 => {
                                 ev.prevent_default();
-                                active.update(|a| *a = (*a + 1) % count);
+                                // the first press only lights a suggestion not ready yet
+                                if ready.with_untracked(Option::is_some) {
+                                    active.update(|a| *a = (*a + 1) % count);
+                                }
+                                moved.set(true);
                             }
                             "ArrowUp" if count > 0 => {
                                 ev.prevent_default();
                                 active.update(|a| *a = (*a + count - 1) % count);
+                                moved.set(true);
                             }
-                            "Enter" | "Tab" if count > 0 && open.get_untracked() => {
+                            "Enter" | "Tab" if ready.with_untracked(Option::is_some) => {
                                 ev.prevent_default();
-                                let item = completion.with_untracked(|c| c.items.get(active.get_untracked()).cloned());
-                                if let Some(item) = item {
+                                if let Some(item) = ready.get_untracked() {
                                     take(item);
                                 }
                             }
@@ -583,6 +668,9 @@ pub fn SelectorInput(
                                 if last > 0 {
                                     ev.prevent_default();
                                     edit(last - 1);
+                                } else if every_host.get_untracked() {
+                                    ev.prevent_default();
+                                    write(Vec::new());
                                 }
                             }
                             "Escape" if open.get_untracked() => {
@@ -604,7 +692,7 @@ pub fn SelectorInput(
                     {move || completion.get().items.into_iter().enumerate().map(|(i, item)| {
                         let (label, detail) = (item.label.clone(), item.detail.clone());
                         view! {
-                            <li role="option" class:active=move || active.get() == i
+                            <li role="option" class:active=move || active.get() == i && ready.with(Option::is_some)
                                 // before the field's blur
                                 on:mousedown=move |ev| { ev.prevent_default(); take(item.clone()); }
                                 on:mouseenter=move |_| active.set(i)>
@@ -832,6 +920,40 @@ mod tests {
         assert!(labels_of_text(r#"{env!="prod"}"#).is_err());
         assert!(labels_of_text(r#"{host="a"}"#).is_err());
         assert!(own_labels(&pairs_of("slurm_state=idle").unwrap()).is_err());
+    }
+
+    #[test]
+    fn all_hosts_is_suggested_where_it_can_be_meant() {
+        let suggested = |text: &str, filtered: bool| {
+            let mut c = complete_pair(text, text.len(), &hosts());
+            suggest_all_hosts(&mut c, text, filtered, 3);
+            c.items
+                .iter()
+                .position(|i| i.label == ALL_HOSTS)
+                .map(|at| (at, c.items.len(), c.items[at].detail.clone()))
+        };
+        let (at, _, detail) = suggested("", false).unwrap();
+        assert_eq!((at, detail.as_str()), (0, "3 hosts"));
+        assert_eq!(suggested("", true), None, "adding a second filter");
+        assert_eq!(suggested("*", true).unwrap().0, 0);
+        assert_eq!(suggested("All", false).unwrap().0, 0);
+        assert!(suggested("al", false).is_some());
+        assert_eq!(suggested("env", false), None);
+        assert_eq!(suggested(r#"env="""#, false), None);
+    }
+
+    #[test]
+    fn all_hosts_typed() {
+        for text in ["*", " * ", "all", "ALL", "all hosts", "{}"] {
+            assert!(is_all_hosts(text), "{text}");
+        }
+        for text in ["", "a", "al", "all=1", r#"{env="prod"}"#] {
+            assert!(!is_all_hosts(text), "{text}");
+        }
+        assert_eq!(
+            LabelSelector::parse(EVERY_HOST).unwrap(),
+            LabelSelector::all()
+        );
     }
 
     #[test]

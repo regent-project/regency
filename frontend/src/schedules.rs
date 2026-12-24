@@ -232,7 +232,7 @@ impl ScheduleForm {
         }
         let by_labels = self.by_labels && !self.runbook.is_empty();
         if by_labels && self.selector.trim().is_empty() {
-            return Err("pick the labels of its hosts".into());
+            return Err("pick its hosts by their labels, or All hosts".into());
         }
         if !by_labels && self.assignment.is_empty() {
             return Err("pick an assignment".into());
@@ -693,7 +693,8 @@ pub fn Schedules() -> impl IntoView {
                     <crate::selectorinput::SelectorInput
                         selector=Signal::derive(move || form.with(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default()))
                         set_selector=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.selector = text }))
-                        hosts=Signal::derive(move || hosts.get()) />
+                        hosts=Signal::derive(move || hosts.get())
+                        all_hosts=true />
                 </Show>
                 <label>"Recurrence"
                     <select on:change=edit(|f, v| { f.cron = v == "cron"; f.on_change = v == "change"; })>

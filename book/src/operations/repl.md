@@ -26,6 +26,9 @@ mode.
   is picked or when you press Enter (`env=prod` works too); click a chip to
   edit it, × to remove it, Backspace in the empty field to take the last one
   back.
+- **All hosts**, first suggestion of the empty field (or type `*` or `all`):
+  every host, whatever its labels. Adding a label filter replaces it. An
+  empty field selects no host.
 - **Clicks on the map**: a click adds or removes a host. Clicked hosts are
   listed as chips and added to what the selector matches.
 

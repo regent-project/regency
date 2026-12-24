@@ -108,7 +108,7 @@ impl HookForm {
             return Err("pick a runbook".into());
         }
         if self.selector.trim().is_empty() {
-            return Err("pick the labels of the hosts it may touch ({} for any host)".into());
+            return Err("pick the hosts it may touch, by labels or All hosts".into());
         }
         let mut inputs = Map::new();
         let literal: Vec<InputField> = self
@@ -338,7 +338,8 @@ pub fn Webhooks() -> impl IntoView {
                 <crate::selectorinput::SelectorInput
                     selector=Signal::derive(move || form.with(|f| f.as_ref().map(|f| f.selector.clone()).unwrap_or_default()))
                     set_selector=Callback::new(move |text: String| form.update(|f| if let Some(f) = f { f.selector = text }))
-                    hosts=Signal::derive(move || hosts.get()) />
+                    hosts=Signal::derive(move || hosts.get())
+                    all_hosts=true />
                 {move || form.with(|f| f.as_ref().filter(|f| !f.inputs.is_empty()).map(|f| {
                     let fields = f.inputs.iter().enumerate().map(|(index, input)| {
                         let from_alert = input.from_alert;
