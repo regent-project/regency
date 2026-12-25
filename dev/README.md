@@ -20,7 +20,8 @@ All at once: `dev/run_locally` starts RabbitMQ and CouchDB, builds the
 services and the web client, runs `regencyctl init`, then every service, with
 prefixed logs in the terminal and in `dev/logs/<instance>.log`; a service
 exiting with status 3 (central configuration changed, D21) is restarted;
-Ctrl-C stops them all. It runs a fleet-sized setup:
+Ctrl-C stops them all. The web client is rebuilt when its files change: reload
+the page once `frontend` logs success (`--no-frontend` turns it off). It runs a fleet-sized setup:
 
 - **12 runners** (`runner-01` = `dev/runner.toml`, the others with their own
   instance name and health port 9121…; the last two in the `edge` pool,

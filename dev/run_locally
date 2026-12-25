@@ -8,6 +8,8 @@
 # api is ready, loads a representative dataset (api/examples/
 # dataset.rs: thousands of hosts, all of them this machine under
 # /tmp/regency-dev, labels, desired states, assignments, schedules).
+# The web client is rebuilt when its files change (reload the page once
+# "frontend" logs success); a build error leaves the services running.
 #
 #   dev/run_locally [options]          (from anywhere)
 #
@@ -17,7 +19,7 @@
 #   --recorders N   number of recorders (default 3)
 #   --hosts N       hosts of the dataset (default 3000)
 #   --no-dataset    do not load the dataset
-#   --no-frontend   do not (re)build the web client (frontend/dist)
+#   --no-frontend   do not build nor watch the web client (frontend/dist)
 #   --no-agent-gateway   do not start the agent gateway (started only if dev/tls/ exists)
 #   --down          also stop RabbitMQ and CouchDB on exit (data kept)
 #   --reset         wipe RabbitMQ and CouchDB data first (removes the containers)
@@ -98,6 +100,7 @@ if [[ $dataset == 1 ]]; then
 fi
 bin="target/$profile"
 
+watch=0
 if [[ $frontend == 1 ]]; then
   if command -v trunk >/dev/null; then
     say "building the web client (trunk, $profile)"
@@ -106,6 +109,7 @@ if [[ $frontend == 1 ]]; then
     trunk_flags=()
     [[ $profile == release ]] && trunk_flags+=(--release)
     (cd frontend && PATH="$wasm_path:$PATH" trunk build "${trunk_flags[@]}")
+    watch=1
   else
     say "trunk not found: web client not built (install it, or use --no-frontend)"
   fi
@@ -143,6 +147,23 @@ supervise() {
   done
 }
 
+# Rebuild the web client when a file it is made of changes: its own, the gRPC
+# client's, and those it includes from regencylib. Folders, not files: editors
+# replace a file when saving, which ends a watch on the file itself.
+watcher=
+watch_frontend() {
+  local prefix
+  prefix=$(printf '\033[1;35m%-10s\033[0m|' frontend)
+  (
+    cd frontend
+    PATH="$wasm_path:$PATH" exec trunk watch "${trunk_flags[@]}" \
+      --watch . --watch ../regency-client \
+      --watch ../regencylib/src --watch ../regencylib/proto
+  ) > >(tee -a "$logs/frontend.log" | sed -u "s/^/$prefix /") 2>&1 &
+  watcher=$!
+  say "watching the web client's files"
+}
+
 stopping=0
 cleanup() {
   [[ $stopping == 1 ]] && return
@@ -150,7 +171,12 @@ cleanup() {
   trap '' INT TERM
   say "stopping the services"
   for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
-  wait "${pids[@]}" 2>/dev/null || true
+  if [[ -n $watcher ]]; then
+    # its running cargo too
+    pkill -TERM -P "$watcher" 2>/dev/null || true
+    kill -TERM "$watcher" 2>/dev/null || true
+  fi
+  wait "${pids[@]}" ${watcher:+"$watcher"} 2>/dev/null || true
   if [[ $down == 1 ]]; then
     # stop, not down: removed containers would lose their data
     say "stopping RabbitMQ and CouchDB (data kept; --reset wipes it)"
@@ -216,6 +242,8 @@ for s in "${services[@]}"; do
     *) start "$s" "$s" ;;
   esac
 done
+
+if [[ $watch == 1 ]]; then watch_frontend; fi
 
 # Announce the UI once api is ready (health port of dev/api.toml).
 (
