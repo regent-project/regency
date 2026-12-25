@@ -8,54 +8,36 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.24.0
+# Release v0.25.0
 
-Runbooks run existing scripts from Git repositories, unchanged
-(regent-sdk 0.37.0).
-
-**Upgrade the agents to regops 0.26.0 or later first:** an older one
-refuses a runbook using the new fields. Upgrade every service together, as
-tasks need the same regent-sdk on the scheduler and the runners.
+A simpler web client: the Live view and the REPL show less and lead straight to
+hosts and assignments. Nothing to do when upgrading from 0.24.0.
 
 ## scheduler
 
-- Runs a linked script with the files read from its Git source. A script never
-  read is refused, with the reason.
-- Tasks, jobs and reports name the version of the runbooks an Apply may run,
-  with the commit of each script taken from Git.
+No change.
 
 ## runner
 
-- regent-sdk 0.37.0.
+No change.
 
 ## recorder
 
-- Editing a runbook's `Description`, `RunbookUrl` or `Guide` no longer
-  marks hosts as outdated.
+No change.
 
 ## api
 
-- A script can be linked to a declared Git source: `Source`, `Ref` (tag or
-  commit), `Entrypoint`, `Include`, `Exclude`. It needs `runbook.edit`, and
-  `read` on the source. A source whose scripts are used by other runbooks cannot
-  be deleted.
-- New RPC `DescribeRunbook`: files and commit of the linked scripts, last read
-  error, last run, and whether what runs changed since.
-- New setting `runbook_files_max_bytes` (default 256 KiB, at most 1 MiB).
+- The start-page preference `attention` is gone: it is read as the default
+  page (Live view).
+- The map preference `links` is gone; stored values are ignored.
 
 ## agent-gateway
 
-- regent-sdk 0.37.0.
+No change.
 
 ## sourcesync
 
-- Reads linked scripts at each synchronization, and within seconds of a link
-  being saved. A failed read keeps the last good files. Tags are fetched too.
-- Runbooks of a source's `runbooks/` folder can take several files
-  (`Include`, `Exclude`).
-- **Breaking:** in `runbooks/`, a script's `File` is now `Entrypoint`. Until
-  it is renamed, the file is reported as an error and the runbook
-  synchronized before stays in use.
+No change.
 
 ## notifier
 
@@ -63,19 +45,39 @@ No change.
 
 ## regencyctl
 
-- `get runbooks` and `describe runbook <name>`.
+No change.
 
 ## frontend
 
-- Runbook editor: a script is written here or taken **from Git** (source, tag
-  or commit, entrypoint, files to include), with the files read, their commit
-  and the last error. Arguments, working directory and other interpreters
-  (`perl`, `ruby`…) too.
-- `Description`, `RunbookUrl` and `Guide` (Markdown): edited with the runbook,
-  shown in the run dialog, to approvers, and under the log of a failed run.
-- A runbook shows its last run and whether it changed since; a job's log
-  names the commit of the scripts it ran.
-- *Settings*: size limit of a runbook's files.
+- **All hosts** in the label filters of the REPL, runbook runs, runbook
+  schedules and webhooks: first suggestion of the empty field, or type `*` or
+  `all`. An empty field still selects no host.
+- The **Needs attention** page is removed, with its menu entry, its `g a`
+  shortcut and its start-page choice. The top bar's host states all open the
+  Hosts page filtered on that state; `/attention` redirects to Hosts.
+- REPL results are simpler: progress bar, label filters and a plain list of
+  hosts. Label statistics and the grouping of identical outputs are gone. A
+  host's details are the tooltip of its name and of its tab. Its name, and
+  the ⓘ of its tab, open the host above the map.
+- The REPL's bottom panel lists the hosts the **next command** goes to, before
+  anything is run (*not run*), apart from the session's other hosts, 100 per page.
+- Live view: a click on a host opens it above the map, no longer in the right
+  panel. A host found with the search box, or opened with `/?host=<id>`, is
+  ringed and centred.
+- Assignment cards on the Live view have **Assess**, **Apply** and **Edit**,
+  which opens the assignment above the map (**Open** when it comes from Git).
+  *Delete* is on the Assignments page only. *Run* and its ad hoc dialog are
+  gone: use the REPL to run one attribute or one Ansible module.
+- Assignment cards on the Live view show the assignment's **priority** and a
+  compliance bar in place of the percentage circle. A new **Assignment order**
+  panel, at the top left of the map, lists every assignment by priority.
+- Simpler Live view toolbar: the *Links grouped / per host* choice, the
+  *Fold / Unfold* button and *+ Assignment* are gone. Links are always grouped
+  (hover a host or click a ribbon for the hosts' own links), a click on a
+  group's caption still folds that group, and assignments are created on the
+  Assignments page. The *REPL* button stays at the right end.
+- The *REPL mode* banner over the map and the REPL panel's *Exit* are gone:
+  *Exit REPL* in the toolbar leaves, asking first while commands are running.
 
 ## all-in-one
 
