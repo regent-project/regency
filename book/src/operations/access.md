@@ -138,7 +138,7 @@ preferences*), whatever their role; no policy is needed for it:
   - **default views**: *Make default* on a saved view opens its page with
     it when you open the page without filters;
   - the **Live view**: *Make default* in its toolbar keeps the display
-    (by assignment or by labels, with its keys) and the links mode. The
+    (by assignment or by labels, with its keys). The
     Display card also turns the moving flow off, chooses from which zoom
     host names appear, and which badges are drawn.
 - **Password** (local accounts): give the current one and a new one of at

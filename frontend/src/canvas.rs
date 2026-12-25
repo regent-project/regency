@@ -18,7 +18,7 @@ use js_sys::wasm_bindgen::closure::Closure;
 use js_sys::wasm_bindgen::{JsCast, JsValue};
 use web_sys::CanvasRenderingContext2d as Ctx;
 
-use crate::map::{DOT, Layout, Links, Rings, Tone};
+use crate::map::{DOT, Layout, Rings, Tone};
 
 /// Height of host names, in map units (a dot is `2 * DOT` wide).
 const NAME_FONT: f64 = 4.0;
@@ -132,8 +132,6 @@ pub struct Frame<'a> {
     pub focus: &'a [usize],
     /// Assignment nodes clicked (labels display: only their links drawn).
     pub clicked: &'a [usize],
-    /// D31: how links are drawn.
-    pub links: Links,
     /// D31: the ribbon under the pointer (index in the layout's bundles):
     /// its hosts' links fan out.
     pub hovered_bundle: Option<usize>,
@@ -143,9 +141,6 @@ pub struct Frame<'a> {
     pub selected: Option<&'a str>,
     /// Hosts picked on the map (Ctrl + click, Shift + drag): indices in `layout.hosts`.
     pub picked: &'a [usize],
-    /// D32: hosts the assignment being edited would select: indices in
-    /// `layout.hosts`.
-    pub preview: &'a [usize],
     /// Ribbons (indices in `layout.bundles`) with a job of their assignment
     /// in progress on some of their hosts: drawn in the job colour.
     pub busy_ribbons: &'a [usize],
@@ -187,19 +182,9 @@ fn fanned(f: &Frame) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Whether `bundle` is drawn as a ribbon: grouped links (per host: only
-/// zoomed far out or folded), unless its hosts' own links fan out.
-fn ribbon_drawn(
-    f: &Frame,
-    bundle: &crate::map::Bundle,
-    tiny: bool,
-    fanned: &[(usize, usize)],
-) -> bool {
-    let folded = f.layout.folded(bundle.cluster);
-    if f.links == Links::PerHost && !(tiny || folded) {
-        return false;
-    }
-    folded || !fanned.contains(&(bundle.cluster, bundle.node))
+/// Whether `bundle` is drawn as a ribbon: unless its hosts' own links fan out.
+fn ribbon_drawn(f: &Frame, bundle: &crate::map::Bundle, fanned: &[(usize, usize)]) -> bool {
+    f.layout.folded(bundle.cluster) || !fanned.contains(&(bundle.cluster, bundle.node))
 }
 
 /// Pixels between two chevrons of the flow, and their speed (pixels per
@@ -236,7 +221,7 @@ pub fn draw_flow(
     ctx.set_line_join("round");
     ctx.set_line_width(1.4 / vp.k);
     for (i, bundle) in f.layout.bundles.iter().enumerate() {
-        if !ribbon_drawn(f, bundle, tiny, &fanned) {
+        if !ribbon_drawn(f, bundle, &fanned) {
             continue;
         }
         let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
@@ -404,16 +389,14 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     let solid = dash(&[]);
 
     // D31 links: host -> each of its assignments' nodes, in the host's
-    // colour for that assignment (D30). Grouped (default): one plain
+    // colour for that assignment (D30). Grouped: one plain
     // ribbon per (cluster, assignment), its width the number of hosts (the
     // hosts show their colours); its statistics only when its assignment
     // is hovered or selected; a host's own links only on demand (hovered
-    // host, a ribbon opened by a click). Per host: every link (ribbons
-    // only when zoomed far out, or for folded clusters).
+    // host, a ribbon opened by a click).
     let tiny = DOT * vp.k < 3.0;
     if f.layout.links {
         let on_demand = f.layout.on_demand;
-        let per_host = f.links == Links::PerHost && !on_demand;
         let fanned = fanned(f);
         let highlighted = |p: &crate::map::Placed, node: usize| {
             if on_demand {
@@ -430,60 +413,12 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             Tone::Unknown,
             Tone::Unassigned,
         ];
-        if per_host && !tiny {
-            ctx.set_line_width(1.0 / vp.k);
-            ctx.set_global_alpha(0.35);
-            for tone in tones {
-                ctx.set_stroke_style_str(palette.tone(tone));
-                ctx.begin_path();
-                for (index, p) in f.layout.hosts.iter().enumerate() {
-                    for &(node, t) in &p.links {
-                        if t != tone {
-                            continue;
-                        }
-                        // drawn below, in the job colour
-                        if f.busy_links.contains(&(index, node)) {
-                            continue;
-                        }
-                        let Some((nx, ny)) = f.layout.center(node) else {
-                            continue;
-                        };
-                        let (ex, ey) = link_end(p.x, p.y, nx, ny);
-                        if vp.segment_seen(p.x, p.y, ex, ey) {
-                            ctx.move_to(p.x, p.y);
-                            ctx.line_to(ex, ey);
-                        }
-                    }
-                }
-                ctx.stroke();
-            }
-            // links with a job in progress, in the job colour
-            if !f.busy_links.is_empty() {
-                ctx.set_global_alpha(0.8);
-                ctx.set_stroke_style_str(&palette.job);
-                ctx.begin_path();
-                for &(index, node) in f.busy_links {
-                    let (Some(p), Some((nx, ny))) =
-                        (f.layout.hosts.get(index), f.layout.center(node))
-                    else {
-                        continue;
-                    };
-                    let (ex, ey) = link_end(p.x, p.y, nx, ny);
-                    if vp.segment_seen(p.x, p.y, ex, ey) {
-                        ctx.move_to(p.x, p.y);
-                        ctx.line_to(ex, ey);
-                    }
-                }
-                ctx.stroke();
-            }
-            ctx.set_global_alpha(1.0);
-        }
         // ribbons; something hovered: the others fade; a job of its
         // assignment in progress on some of its hosts: the job colour
         let focus = !f.focus.is_empty() || f.hovered_bundle.is_some();
         ctx.set_line_cap("butt");
         for (i, bundle) in f.layout.bundles.iter().enumerate() {
-            if !ribbon_drawn(f, bundle, tiny, &fanned) {
+            if !ribbon_drawn(f, bundle, &fanned) {
                 continue;
             }
             let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
@@ -732,18 +667,6 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
         }
         ctx.stroke();
     }
-    // D32: selected by the assignment being edited: a solid ring
-    if !f.preview.is_empty() {
-        ctx.set_stroke_style_str(&palette.accent);
-        ctx.set_line_width(vp.line(2.5 / vp.k).max(2.0));
-        ctx.begin_path();
-        for p in f.preview.iter().filter_map(|i| f.layout.hosts.get(*i)) {
-            if vp.seen(p.x, p.y) {
-                circle(ctx, p.x, p.y, (DOT + 5.5).max(7.0 / vp.k));
-            }
-        }
-        ctx.stroke();
-    }
     // picked (Ctrl + click, Shift + drag): a dashed ring
     if !f.picked.is_empty() {
         ctx.set_stroke_style_str(&palette.accent);
@@ -771,10 +694,7 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
     // D31: statistics of the ribbons of the hovered or selected
     // assignments, and of the hovered ribbon, at their middle, over
     // everything else
-    if f.layout.links
-        && f.links == Links::Grouped
-        && (!f.focus.is_empty() || f.hovered_bundle.is_some())
-    {
+    if f.layout.links && (!f.focus.is_empty() || f.hovered_bundle.is_some()) {
         for (_, bundle) in f
             .layout
             .bundles

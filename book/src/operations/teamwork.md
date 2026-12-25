@@ -40,7 +40,7 @@ name, for you, for a group (a team) or for everyone; sharing needs
 can also be sent as a link.
 
 On the map, a view holds the display (by assignment or by labels, with
-its label keys and the *Assignments* tick box), the links mode, the
+its label keys and the *Assignments* tick box), the
 assignment cards clicked open, the find box and the selected host. Where
 you moved cards and hosts, and the panels' sizes, stay in your browser.
 

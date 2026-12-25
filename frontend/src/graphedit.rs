@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::catalog::{CatalogData, reference_of};
 use crate::client::api;
-use crate::config::{Entry, delete_item, str_of, upsert_item};
+use crate::config::{Entry, str_of, upsert_item};
 use crate::labels::{HostLabels, LabelSelector, Matcher, Op, RESERVED};
 
 /// Above this many hosts, a selector suggestion never lists host names.
@@ -242,14 +242,6 @@ pub fn shared(hosts: &[&EditHost]) -> BTreeMap<String, String> {
 fn host_list(hosts: &[&EditHost], op: Op) -> Option<Matcher> {
     let names: Vec<String> = hosts.iter().map(|h| regex::escape(&h.id)).collect();
     Matcher::new(crate::labels::HOST, op, &names.join("|")).ok()
-}
-
-/// The selector of the labels `hosts` share, as text; `{}` (every host)
-/// when they share none.
-pub fn shared_selector(hosts: &[&EditHost]) -> String {
-    LabelSelector::equal(&shared(hosts))
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// A selector selecting `current` and `added`: the labels they all share,
@@ -684,54 +676,6 @@ pub fn ArrowDialog(
     }
 }
 
-/// D32: delete an assignment, confirmed with its host count.
-#[component]
-pub fn DeleteAssignmentDialog(
-    edit: GraphEdit,
-    assignment: String,
-    hosts: usize,
-    #[prop(into)] on_close: Callback<()>,
-) -> impl IntoView {
-    let session = expect_context::<Session>();
-    let entry = StoredValue::new(edit.catalog.assignment(&assignment));
-    let failed = RwSignal::new(None::<String>);
-    let name = assignment.clone();
-    let remove = move || {
-        let Some(entry) = entry.get_value() else {
-            return;
-        };
-        let name = name.clone();
-        spawn_local(async move {
-            let source = str_of(&entry.item, "source_id");
-            match delete_item(session, entry.doc_id, source).await {
-                Ok(_) => {
-                    edit.done(session, format!("assignment {name} deleted"));
-                    on_close.run(());
-                }
-                Err(status) => {
-                    session.check(&status);
-                    let _ = failed.try_set(Some(status.message().to_string()));
-                }
-            }
-        });
-    };
-    crate::ux::dialog_layer(on_close);
-    view! {
-        <div class="overlay" on:click=move |_| on_close.run(())>
-            <form class="dialog" on:click=|ev| { ev.stop_propagation(); }
-                on:submit=move |ev| { ev.prevent_default(); remove(); }>
-                <h2>{format!("Delete assignment {assignment}?")}</h2>
-                <p>{format!("{} will no longer be checked against it.", crate::ux::count(hosts, "host"))}</p>
-                {move || failed.get().map(|e| view! { <p class="error">{e}</p> })}
-                <div class="actions">
-                    <button type="button" on:click=move |_| on_close.run(())>"Cancel"</button>
-                    <button class="primary danger" type="submit">"Delete"</button>
-                </div>
-            </form>
-        </div>
-    }
-}
-
 /// D32: a cluster in the right panel: the labels its hosts share (its
 /// "selector"), editable; applying relabels them all, after the preview.
 #[component]
@@ -739,9 +683,6 @@ pub fn ClusterPanel(
     edit: GraphEdit,
     /// Its assignments (empty: the unassigned hosts).
     signature: Vec<String>,
-    /// A new assignment from these hosts: its selector.
-    #[prop(into)]
-    on_new: Callback<String>,
     #[prop(into)] on_close: Callback<()>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
@@ -766,7 +707,6 @@ pub fn ClusterPanel(
             .collect::<Vec<_>>()
     }));
     let original = mine.with_value(|m| shared(&m.iter().collect::<Vec<_>>()));
-    let selector = mine.with_value(|m| shared_selector(&m.iter().collect::<Vec<_>>()));
     let rows = RwSignal::new(
         original
             .iter()
@@ -848,9 +788,7 @@ pub fn ClusterPanel(
     } else {
         signature.join(" + ")
     };
-    let can_create = move || !edit.catalog.sources.editable().is_empty();
     let indices = move || rows.with(|r| (0..r.len()).collect::<Vec<usize>>());
-    let selector_text = selector.clone();
     view! {
         <div class="cluster-panel">
             <div class="host-head">
@@ -886,7 +824,6 @@ pub fn ClusterPanel(
                 <button class="primary" disabled=move || !can_apply() on:click=move |_| apply()>
                     {move || if busy.get() { format!("Saving… {}", progress.get()) } else { "Relabel the hosts".to_string() }}
                 </button>
-                <button disabled=move || !can_create() on:click=move |_| on_new.run(selector_text.clone())>"New assignment"</button>
             </div>
         </div>
     }
@@ -974,7 +911,6 @@ mod tests {
         assert_eq!(narrowed(&sel("{}"), &[&b], &[&c]), r#"{role!="db"}"#);
         let d = host("d", &[("role", "web"), ("env", "dev")], Ok("ui"));
         assert_eq!(narrowed(&sel("{}"), &[&b], &[&d]), r#"{host!~"d"}"#);
-        assert_eq!(shared_selector(&[&b, &c]), r#"{env="dev"}"#);
     }
 
     #[test]

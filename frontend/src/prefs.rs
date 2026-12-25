@@ -493,16 +493,14 @@ fn DisplayCard() -> impl IntoView {
                     let map = map_of(&current());
                     match map.display.as_str() {
                         "" => "As you left it".to_string(),
-                        "labels" => format!("By labels ({}), links {}",
-                            if map.label_keys.is_empty() { "no key".to_string() } else { map.label_keys.join(", ") },
-                            if map.links == "per_host" { "per host" } else { "grouped" }),
-                        _ => format!("By assignment, links {}", if map.links == "per_host" { "per host" } else { "grouped" }),
+                        "labels" => format!("By labels ({})",
+                            if map.label_keys.is_empty() { "no key".to_string() } else { map.label_keys.join(", ") }),
+                        _ => "By assignment".to_string(),
                     }
                 }}
                     " " <button class="link small" on:click=move |_| edit_map(session, |m| {
                         m.display.clear();
                         m.label_keys.clear();
-                        m.links.clear();
                     })>"Reset"</button>
                 </p>
                 {live_choice("Moving links (flow)", &MAP_FLOW, move || map_of(&current()).flow,

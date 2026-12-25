@@ -26,7 +26,6 @@ mod ux;
 mod waves;
 mod webhooks;
 // D26: the same label selectors as the services (regencylib), for previews
-mod adhoc;
 mod audit;
 mod evidence;
 #[path = "../../regencylib/src/labels.rs"]

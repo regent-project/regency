@@ -1637,7 +1637,6 @@ fn preferences_message(preferences: &Preferences) -> api::Preferences {
     for key in &map.label_keys {
         map_message.label_keys_mut().push(key.as_str());
     }
-    map_message.set_links(map.links.as_str());
     map_message.set_flow(map.flow.as_str());
     map_message.set_names(map.names.as_str());
     for badge in &map.hidden_badges {
@@ -1706,7 +1705,6 @@ fn preferences_of(message: api::PreferencesView<'_>) -> Preferences {
         map: regencylib::model::MapPrefs {
             display: map.display().to_string(),
             label_keys: strings(map.label_keys()),
-            links: map.links().to_string(),
             flow: map.flow().to_string(),
             names: map.names().to_string(),
             hidden_badges: strings(map.hidden_badges()),

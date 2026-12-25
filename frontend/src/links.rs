@@ -177,14 +177,33 @@ pub fn destination(ev: &web_sys::MouseEvent, href: &str, location: &Location) ->
             leaves: true,
         };
     }
-    let page = if search.is_empty() {
-        here
-    } else {
-        format!("{here}?{search}")
-    };
     Destination {
-        url: format!("{page}#{href}"),
+        url: above_here(href, location),
         leaves: within,
+    }
+}
+
+/// The current page with the item `href` open above it.
+fn above_here(href: &str, location: &Location) -> String {
+    let here = location.pathname.get_untracked();
+    match location.search.get_untracked() {
+        search if search.is_empty() => format!("{here}#{href}"),
+        search => format!("{here}?{search}#{href}"),
+    }
+}
+
+/// Opens an item (its link) above the calling page, for what is not a link.
+pub fn open_above() -> impl Fn(&str) + Clone + 'static {
+    let navigate = use_navigate();
+    let location = use_location();
+    move |href| {
+        navigate(
+            &above_here(href, &location),
+            NavigateOptions {
+                scroll: false,
+                ..Default::default()
+            },
+        );
     }
 }
 

@@ -8,14 +8,14 @@
 //! lies between its assignments' nodes, its hosts on rings inside a soft
 //! outline with a caption shown while the pointer is on it (one line per
 //! assignment, then the counts; a visual helper, never a card; folded, a
-//! small pie badge). Links ([`Links`]): grouped by default, one ribbon per
+//! small pie badge). Links are grouped: one ribbon per
 //! (cluster, assignment), plain and as wide as its hosts (their dots show
 //! their colours), an arrow from the assignment to the hosts it constrains (faint
 //! chevrons slide along it, on a canvas of their own: [`canvas::draw_flow`];
 //! none with prefers-reduced-motion); hovering or clicking an assignment's card shows its ribbons'
 //! statistics (hosts per state); a host's own links (in its colour for
 //! each assignment) show on demand: hovering the host, hovering or
-//! clicking a ribbon (Escape closes them), or Links: per host. Hosts stay in name order in
+//! clicking a ribbon (Escape closes them). Hosts stay in name order in
 //! their cluster (they never move when a state changes). A host with a job
 //! in progress (PENDING, RUNNING or CANCELLING) is drawn in the job
 //! colour, without animation (redrawing rings every frame cost too much at
@@ -32,17 +32,14 @@
 //! D32 ([`crate::graphedit`]): assignments and labels are edited on the
 //! graph: an arrow drawn from a card's handle to hosts, or a selected
 //! ribbon's ×, opens [`ArrowDialog`] (relabel the hosts or change the
-//! selector, with a preview); + Assignment, Edit and Delete open the
-//! assignment form in the right panel (the hosts its selector selects
-//! ringed) or [`DeleteAssignmentDialog`]; a click inside a cluster opens
-//! [`ClusterPanel`] (its shared labels).
+//! selector, with a preview); a click inside a cluster opens
+//! [`ClusterPanel`] (its shared labels) in the right panel.
 //!
-//! Shown as "Live view". The legend is a layer on top of the map; one panel,
-//! on the right: groups and the selected host (the fleet counts and the
-//! jobs-in-progress chart are in the masthead, `crate::feeds`; jobs in
-//! progress and their Cancel on the Jobs page). Clicking a host
-//! selects it (`/?host=<id>`): its summary and desired state explorer show
-//! in the right panel, "Details" opens the host page.
+//! Shown as "Live view". The legend is a layer on top of the map; the right
+//! panel shows a cluster's labels, the run asked last or the REPL (the fleet
+//! counts and the jobs-in-progress chart are in the masthead,
+//! `crate::feeds`). A click on a host, or an assignment's Edit, opens it
+//! above the map ([`crate::links`]). `/?host=<id>` rings and centers a host.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -54,18 +51,14 @@ use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_navigate, use_query_map};
 
-use crate::adhoc::AdHocDialog;
 use crate::canvas::{self, Frame, Palette, View};
-use crate::catalog::{AssignmentEditor, AssignmentForm, CatalogData};
+use crate::catalog::CatalogData;
 use crate::client::{api, authed, client, command_id};
-use crate::config::message_view;
-use crate::desired::{
-    AssignmentEntry, GroupTarget, HostStateExplorer, describe_selector, job_label,
-};
+use crate::desired::{AssignmentEntry, GroupTarget, describe_selector, job_label};
 use crate::feeds::Feeds;
-use crate::graphedit::{ArrowDialog, ClusterPanel, DeleteAssignmentDialog, GraphEdit};
-use crate::live::{HostLive, HostTip, running_jobs};
-use crate::pages::{assignments_line, badge, host_state};
+use crate::graphedit::{ArrowDialog, ClusterPanel, GraphEdit};
+use crate::live::{HostTip, running_jobs};
+use crate::pages::host_state;
 use crate::runs::{ActiveRun, KeptRun, Progress, RunPanel, RunStatus, watch_run_over};
 use crate::{Session, Theme};
 
@@ -103,39 +96,6 @@ pub fn map_state(state: &str) -> &str {
         "remediated" => "compliant",
         "failed" => "non_compliant",
         other => other,
-    }
-}
-
-/// D31 graph display: how host → assignment links are drawn.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Links {
-    /// One plain ribbon per (cluster, assignment), as wide as its hosts;
-    /// its statistics when its assignment is hovered or selected; a host's
-    /// own links only on demand (hovering it, a ribbon opened by a click).
-    #[default]
-    Grouped,
-    /// Every host's links (bundled only when zoomed far out or folded).
-    PerHost,
-}
-
-impl Links {
-    const KEY: &str = "regency.map.links";
-
-    fn saved() -> Self {
-        match crate::client::storage().and_then(|s| s.get_item(Self::KEY).ok().flatten()) {
-            Some(v) if v == "per-host" => Links::PerHost,
-            _ => Links::Grouped,
-        }
-    }
-
-    fn save(self) {
-        if let Some(storage) = crate::client::storage() {
-            let value = match self {
-                Links::Grouped => "grouped",
-                Links::PerHost => "per-host",
-            };
-            let _ = storage.set_item(Self::KEY, value);
-        }
     }
 }
 
@@ -204,14 +164,6 @@ impl Ring {
             "RUNNING" => Some(Ring::Started),
             "CANCELLING" => Some(Ring::Cancelling),
             _ => None,
-        }
-    }
-
-    fn state(self) -> &'static str {
-        match self {
-            Ring::Pending => "PENDING",
-            Ring::Started => "RUNNING",
-            Ring::Cancelling => "CANCELLING",
         }
     }
 }
@@ -551,19 +503,12 @@ impl Layout {
             .map(|(i, _)| i)
     }
 
-    /// D31: the ribbon nearest to (`x`, `y`) among those `drawn`, within
+    /// D31: the ribbon nearest to (`x`, `y`) within
     /// its half width plus a few pixels (`k`: map units per pixel).
-    pub fn bundle_at(
-        &self,
-        x: f64,
-        y: f64,
-        k: f64,
-        drawn: impl Fn(&Bundle) -> bool,
-    ) -> Option<usize> {
+    pub fn bundle_at(&self, x: f64, y: f64, k: f64) -> Option<usize> {
         self.bundles
             .iter()
             .enumerate()
-            .filter(|(_, b)| drawn(b))
             .filter_map(|(i, b)| {
                 let ((ax, ay), (bx, by)) = self.bundle_ends(b)?;
                 let (vx, vy) = (bx - ax, by - ay);
@@ -954,7 +899,6 @@ impl Display {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct MapQuery {
     pub display: Display,
-    pub links: Links,
     /// Assignment cards clicked open.
     pub chosen: BTreeSet<String>,
     pub find: String,
@@ -977,10 +921,6 @@ impl MapQuery {
                 by_labels: display == "labels",
                 keys: list("keys"),
                 assignments: get("cards").as_deref() == Some("1"),
-            },
-            links: match get("links").as_deref() {
-                Some("per-host") => Links::PerHost,
-                _ => Links::Grouped,
             },
             chosen: list("chosen").into_iter().collect(),
             find: get("find").unwrap_or_default(),
@@ -1016,13 +956,6 @@ impl MapQuery {
                     "1".to_string()
                 } else {
                     String::new()
-                },
-            ),
-            (
-                "links",
-                match (by_labels, self.links) {
-                    (false, Links::PerHost) => "per-host".to_string(),
-                    _ => String::new(),
                 },
             ),
             ("chosen", join(&mut self.chosen.iter())),
@@ -1923,8 +1856,38 @@ pub fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-/// The legend folded or not (`open` / `folded`), remembered by the browser.
+/// The layers folded or not (`open` / `folded`), remembered by the browser.
 const LEGEND_KEY: &str = "regency.map.legend";
+const ORDER_KEY: &str = "regency.map.order";
+
+/// A layer in a corner of the map (`place`: its class): open on a first visit, then as the user
+/// left it (B6; `key`: where the browser keeps it).
+#[component]
+fn MapLayer(
+    title: &'static str,
+    key: &'static str,
+    place: &'static str,
+    children: Children,
+) -> impl IntoView {
+    let open = crate::client::storage()
+        .and_then(|s| s.get_item(key).ok().flatten())
+        .is_none_or(|v| v != "folded");
+    view! {
+        <details class=format!("map-layer {place}") prop:open=open
+            on:toggle=move |ev| {
+                let open = ev.target()
+                    .and_then(|t| js_sys::Reflect::get(&t, &"open".into()).ok())
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(storage) = crate::client::storage() {
+                    let _ = storage.set_item(key, if open { "open" } else { "folded" });
+                }
+            }>
+            <summary>{title}</summary>
+            {children()}
+        </details>
+    }
+}
 /// Hosts suggested by the find box.
 const FIND_SUGGESTIONS: usize = 50;
 /// Zoom (at least) on a found host.
@@ -1942,15 +1905,6 @@ struct PendingRun {
 const TIP_DELAY_MS: u64 = 150;
 const TIP_WIDTH: f64 = 380.0;
 const TIP_HEIGHT: f64 = 260.0;
-
-/// D32: what the right panel edits.
-#[derive(Clone, PartialEq)]
-enum Editing {
-    /// The assignment of the form (a new one or from the catalog).
-    Assignment,
-    /// A cluster's labels (its signature).
-    Cluster(Vec<String>),
-}
 
 /// D32: where an arrow drawn from an assignment's handle would land.
 #[derive(Clone, PartialEq, Debug)]
@@ -2048,6 +2002,23 @@ pub fn Map() -> impl IntoView {
             entries
         })
     });
+    let priorities = Memo::new(move |_| {
+        assignments.with(|list| {
+            list.iter()
+                .map(|a| (a.reference.clone(), a.priority))
+                .collect::<HashMap<String, i32>>()
+        })
+    });
+    // D29: the order they are applied in
+    let order = Memo::new(move |_| {
+        assignments.with(|list| {
+            let mut list: Vec<&AssignmentEntry> = list.iter().collect();
+            list.sort_by_key(|a| (a.priority, &a.name, &a.source_id));
+            list.into_iter()
+                .map(|a| (a.reference.clone(), a.priority))
+                .collect::<Vec<_>>()
+        })
+    });
     // D32: the assignments regency may edit (not from Git)
     let editable = Memo::new(move |_| {
         catalog.assignments.with(|list| {
@@ -2061,22 +2032,13 @@ pub fn Map() -> impl IntoView {
                 .collect::<BTreeSet<String>>()
         })
     });
-    // D32: an arrow being drawn, the dialogs, and what the right panel edits
+    // changed in the item opened above the map
+    crate::links::after_item(move || catalog.load(session));
+    // D32: an arrow being drawn, its dialog, and the cluster whose labels
+    // the right panel edits (its signature)
     let connecting = RwSignal::new(None::<Connecting>);
     let arrow = RwSignal::new(None::<(String, Vec<String>, bool)>);
-    let deleting = RwSignal::new(None::<(String, usize)>);
-    let editing = RwSignal::new(None::<Editing>);
-    let form = RwSignal::new(None::<AssignmentForm>);
-    let catalog_message = RwSignal::new(None::<(bool, String)>);
-    // the form closed (saved or cancelled): so is its panel
-    Effect::new(move |_| {
-        if form.with(Option::is_none) && editing.with_untracked(|e| *e == Some(Editing::Assignment))
-        {
-            editing.set(None);
-        }
-    });
-    // D32: the hosts the assignment being edited would select, ringed on
-    // the graph
+    let editing = RwSignal::new(None::<Vec<String>>);
     let host_sources = Memo::new(move |_| {
         catalog.hostdefs.with(|defs| {
             let mut map = BTreeMap::<String, Vec<String>>::new();
@@ -2097,41 +2059,6 @@ pub fn Map() -> impl IntoView {
             want_repl.set_value(false);
             repl.enter(hosts.get_untracked());
         }
-    });
-    let previewed = Memo::new(move |_| {
-        if editing.with(|e| *e != Some(Editing::Assignment)) {
-            return BTreeSet::new();
-        }
-        let Some(Ok(selector)) = form.with(|f| {
-            f.as_ref()
-                .map(|f| crate::labels::LabelSelector::parse(&f.selector))
-        }) else {
-            return BTreeSet::new();
-        };
-        host_sources.with(|sources| {
-            hosts.with(|hosts| {
-                hosts
-                    .values()
-                    .filter(|h| {
-                        let mut from: Vec<&str> = sources
-                            .get(&h.host_id)
-                            .map(|v| v.iter().map(String::as_str).collect())
-                            .unwrap_or_default();
-                        if !h.agent.is_empty() {
-                            from.push(&h.agent);
-                        }
-                        let own: BTreeMap<String, String> = h.labels.clone().into_iter().collect();
-                        selector.matches(&crate::labels::HostLabels::new(
-                            &h.host_id,
-                            from,
-                            crate::pages::engine_of(h),
-                            &own,
-                        ))
-                    })
-                    .map(|h| h.host_id.clone())
-                    .collect()
-            })
-        })
     });
     // reference -> host selector, for the assignment groups' Assess / Apply
     let selectors = Memo::new(move |_| {
@@ -2191,9 +2118,8 @@ pub fn Map() -> impl IntoView {
     // cards and hosts are moved by dragging them (no mode to enter); several
     // are picked with Ctrl / Cmd + click or a Shift + drag rectangle and
     // dragged together; Escape or a click on empty space drops the picks
-    // D31: how links are drawn; the ribbon under the pointer and the ones
+    // D31: the ribbon under the pointer and the ones
     // opened by a click (cluster, node names): their hosts' links fan out
-    let links_mode = RwSignal::new(Links::saved());
     let hovered_bundle = RwSignal::new(None::<(String, String)>);
     let opened = RwSignal::new(BTreeSet::<(String, String)>::new());
     // D31: assignment nodes selected by a click on their card (their
@@ -2203,8 +2129,8 @@ pub fn Map() -> impl IntoView {
     // a card or host pressed: it becomes a drag once the pointer moves
     let pressed = StoredValue::new(None::<Grab>);
     let escape = window_event_listener(leptos::ev::keydown, move |ev| {
-        // D32: Delete removes the selected arrow (one opened ribbon), else
-        // the selected assignment (not while typing, nor under a dialog)
+        // D32: Delete removes the selected arrow (one opened ribbon; not
+        // while typing, nor under a dialog)
         let typing = ev
             .target()
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
@@ -2229,17 +2155,6 @@ pub fn Map() -> impl IntoView {
                 {
                     let targets = hosts.with_untracked(|h| signature_hosts(h, &signature));
                     arrow.set(Some((reference, targets, false)));
-                }
-                return;
-            }
-            let node = chosen
-                .with_untracked(|c| (c.len() == 1).then(|| c.iter().next().cloned()).flatten());
-            if let Some(node) = node {
-                let reference = node.strip_prefix("a:").unwrap_or(&node).to_string();
-                if editable.with_untracked(|e| e.contains(&reference)) {
-                    let count =
-                        map.with_untracked(|m| m.group_named(&node).map_or(0, |(_, g)| g.total));
-                    deleting.set(Some((reference, count)));
                 }
             }
             return;
@@ -2358,13 +2273,11 @@ pub fn Map() -> impl IntoView {
             h,
         );
         let k = view.units_per_pixel(w, h);
-        let per_host = links_mode.get_untracked() == Links::PerHost;
-        let tiny = DOT / k < 3.0;
         map.with_untracked(|m| {
             if !m.links {
                 return None;
             }
-            let i = m.bundle_at(x, y, k, |b| !per_host || tiny || m.folded(b.cluster))?;
+            let i = m.bundle_at(x, y, k)?;
             m.bundle_names(i)
         })
     };
@@ -2385,13 +2298,6 @@ pub fn Map() -> impl IntoView {
     let hovered_node = RwSignal::new(None::<String>);
     // D31: hovered cluster (name, signature): its assignments' cards stand out
     let hovered_cluster = RwSignal::new(None::<(String, Vec<String>)>);
-    let host_with_job = move |id: &str| {
-        let job = rings.with(|rings| rings.get(id).map(|r| r.state().to_string()));
-        hosts
-            .with(|hosts| hosts.get(id).cloned())
-            .map(|host| (host, job))
-    };
-
     // D24: the hover tip follows the cursor; it opens (and starts its live
     // stream) only once the pointer rests on a host, so sweeping across
     // thousands of hosts opens nothing
@@ -2446,24 +2352,12 @@ pub fn Map() -> impl IntoView {
         format!("left:{left}px;top:{top}px;width:{TIP_WIDTH}px")
     };
 
-    // selected host (clicked): shown in the right panel, kept in the URL
-    // (`/?host=<id>`) so it can be shared and survives a reload
+    // the host found (toolbar, `/?host=<id>`): ringed, in the URL
     let selected = RwSignal::new(use_query_map().read_untracked().get("host"));
-    let selected_host =
-        Memo::new(move |_| selected.with(|id| id.as_deref().and_then(host_with_job)));
-    // D24: the selected host's running jobs (live)
-    let selected_running = Signal::derive(move || {
-        selected.with(|id| {
-            id.as_deref()
-                .map(|id| jobs.with(|jobs| running_jobs(jobs, id)))
-                .unwrap_or_default()
-        })
-    });
+    // a click on a host or an assignment's Edit opens it above the map
+    let open_above = StoredValue::new_local(crate::links::open_above());
+    let open_host = move |id: &str| open_above.with_value(|open| open(&crate::links::host_url(id)));
     let navigate = use_navigate();
-    // B6: the legend, open until the user folds it
-    let legend_open = crate::client::storage()
-        .and_then(|s| s.get_item(LEGEND_KEY).ok().flatten())
-        .is_none_or(|v| v != "folded");
     // A2: the toolbar's find box
     let find_text = RwSignal::new(String::new());
     let find_suggestions = Memo::new(move |_| {
@@ -2479,6 +2373,20 @@ pub fn Map() -> impl IntoView {
                 .cloned()
                 .collect::<Vec<_>>()
         })
+    });
+    let show_at = move |at: (f64, f64)| {
+        scale.set(scale.get_untracked().max(FIND_ZOOM));
+        center.set(Some(at));
+    };
+    // a host selected from elsewhere (the URL) is shown once it is drawn
+    Effect::new(move |shown: Option<Option<String>>| {
+        let id = selected.get()?;
+        if shown.flatten().as_ref() == Some(&id) {
+            return Some(id);
+        }
+        let at = map.with(|m| m.placements(&id).next().map(|p| (p.x, p.y)))?;
+        show_at(at);
+        Some(id)
     });
     let find_host = move |text: String| {
         let text = text.trim().to_string();
@@ -2500,10 +2408,7 @@ pub fn Map() -> impl IntoView {
             selected.set(Some(id.clone()));
         }
         match at {
-            Some((x, y)) => {
-                scale.set(scale.get_untracked().max(FIND_ZOOM));
-                center.set(Some((x, y)));
-            }
+            Some(at) => show_at(at),
             None => crate::ux::toast(format!("{id} is not drawn in this display")),
         }
         find_text.set(id);
@@ -2535,7 +2440,6 @@ pub fn Map() -> impl IntoView {
             chosen.track();
             hovered_bundle.track();
             opened.track();
-            links_mode.track();
             selected.track();
             rings.track();
             working.track();
@@ -2543,7 +2447,6 @@ pub fn Map() -> impl IntoView {
             theme.track();
             grab.track();
             picks.track();
-            previewed.track();
             repl_frame.track();
             notes.track();
             dirty.store(true, Ordering::Relaxed);
@@ -2712,23 +2615,10 @@ pub fn Map() -> impl IntoView {
                         let open: Vec<usize> = opened.with_untracked(|o| {
                             o.iter().filter_map(|b| layout.bundle_index(b)).collect()
                         });
-                        let preview: Vec<usize> = previewed.with_untracked(|ids| {
-                            if ids.is_empty() {
-                                return Vec::new();
-                            }
-                            layout
-                                .hosts
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| ids.contains(&p.host_id))
-                                .map(|(i, _)| i)
-                                .collect()
-                        });
                         let (busy_ribbons, busy_links) =
                             working.with_untracked(|w| layout.working(w));
                         let frame = Frame {
                             layout,
-                            preview: &preview,
                             busy_ribbons: &busy_ribbons,
                             busy_links: &busy_links,
                             rings,
@@ -2737,7 +2627,6 @@ pub fn Map() -> impl IntoView {
                             hovered: hovered.as_deref(),
                             focus: &focus,
                             clicked: &clicked,
-                            links: links_mode.get_untracked(),
                             hovered_bundle: bundle,
                             opened: &open,
                             selected: selected.as_deref(),
@@ -2774,34 +2663,11 @@ pub fn Map() -> impl IntoView {
         hosts,
         message,
     };
-    // D32: open an assignment in the right panel
     let edit_assignment = Callback::new(move |reference: String| {
-        if moved.get_untracked() {
-            return;
-        }
-        if let Some(entry) = catalog.assignment(&reference) {
-            selected.set(None);
-            catalog_message.set(None);
-            form.set(Some(AssignmentForm::from_item(&entry.item)));
-            editing.set(Some(Editing::Assignment));
-        }
-    });
-    let remove_assignment = Callback::new(move |(reference, count): (String, usize)| {
         if !moved.get_untracked() {
-            deleting.set(Some((reference, count)));
+            open_above.with_value(|open| open(&crate::links::assignment_url(&reference)));
         }
     });
-    let new_assignment = move |selector: String| {
-        selected.set(None);
-        catalog_message.set(None);
-        form.set(Some(AssignmentForm::new(
-            catalog.sources.first_editable(),
-            selector,
-        )));
-        editing.set(Some(Editing::Assignment));
-    };
-    // ad hoc attribute dialog (D23), opened from an assignment's dialog
-    let ad_hoc = RwSignal::new(None::<(GroupTarget, usize)>);
     let ask = move |target: GroupTarget, job: api::Mode, count: usize| {
         if moved.get_untracked() {
             return;
@@ -2811,14 +2677,6 @@ pub fn Map() -> impl IntoView {
             job,
             hosts: count,
         }));
-    };
-    // Run on an assignment's card: one attribute written by hand, run once
-    // on its hosts (D23)
-    let run_attribute = move |target: GroupTarget, hosts: usize| {
-        if moved.get_untracked() {
-            return;
-        }
-        ad_hoc.set(Some((target, hosts)));
     };
     // the run asked last: followed live in the right panel
     let active_run = RwSignal::new(None::<ActiveRun>);
@@ -2865,7 +2723,7 @@ pub fn Map() -> impl IntoView {
         let status =
             page_owner.with_value(|owner| owner.with(|| RwSignal::new(RunStatus::Sending)));
         // the panel opens at once, before api answers
-        selected.set(None);
+        editing.set(None);
         let active = ActiveRun {
             command_id: id.clone(),
             mode: run.job,
@@ -2902,16 +2760,10 @@ pub fn Map() -> impl IntoView {
             let _ = status.try_set(result);
         });
     };
-    // the right panel shows the selected host, else the run
-    let showing_host = Memo::new(move |_| selected.with(Option::is_some));
     let panel_open = Memo::new(move |_| {
-        repl.active.get()
-            || showing_host.get()
-            || editing.with(Option::is_some)
-            || active_run.with(Option::is_some)
+        repl.active.get() || editing.with(Option::is_some) || active_run.with(Option::is_some)
     });
 
-    // the host panel is open whenever a host is selected
     let right_open = RwSignal::new(true);
     // panel widths: set by dragging the splitters between the panels and the
     // map (double click: default width), remembered by the browser
@@ -3020,19 +2872,6 @@ pub fn Map() -> impl IntoView {
         (true, false) => "map-page",
         (false, _) => "map-page no-panel",
     };
-    // only clusters fold (D31)
-    let all_folded = move || {
-        map.with(|m| {
-            collapsed.with(|c| {
-                let mut clusters = m
-                    .groups
-                    .iter()
-                    .filter(|g| matches!(g.kind, Kind::Cluster { .. }))
-                    .peekable();
-                clusters.peek().is_some() && clusters.all(|g| c.contains(&g.name))
-            })
-        })
-    };
     let svg_class = move || {
         let mut class = String::from("map");
         if hovered.get().is_some() || hovered_bundle.with(Option::is_some) {
@@ -3132,30 +2971,13 @@ pub fn Map() -> impl IntoView {
                 }
             }));
         }
-        let links = match prefs.links.as_str() {
-            "per_host" => Some(Links::PerHost),
-            "grouped" => Some(Links::Grouped),
-            _ => None,
-        };
-        if let Some(links) = links
-            && links_mode.get_untracked() != links
-        {
-            opened.set(BTreeSet::new());
-            links_mode.set(links);
-        }
     });
     let make_default = move |_| {
         let (by_labels, keys) = display.with_untracked(|d| (d.by_labels, d.keys.clone()));
-        let links = links_mode.get_untracked();
         crate::prefs::change(session, move |p| {
             let mut map = p.map.clone().unwrap_or_default();
             map.display = if by_labels { "labels" } else { "assignments" }.to_string();
             map.label_keys = if by_labels { keys } else { Vec::new() };
-            map.links = match links {
-                Links::Grouped => "grouped",
-                Links::PerHost => "per_host",
-            }
-            .to_string();
             p.map = Some(map);
         });
         crate::ux::toast("The map will open like this");
@@ -3167,18 +2989,12 @@ pub fn Map() -> impl IntoView {
         let (view, host) = query.with(|q| (MapQuery::parse(|key| q.get(key)), q.get("host")));
         if let Some(MapQuery {
             display: wanted,
-            links,
             chosen: cards,
             find,
         }) = view
         {
             if display.with_untracked(|d| *d != wanted) {
                 set_display(Box::new(move |d: &mut Display| *d = wanted));
-            }
-            if links_mode.get_untracked() != links {
-                links.save();
-                opened.set(BTreeSet::new());
-                links_mode.set(links);
             }
             if chosen.with_untracked(|c| *c != cards) {
                 chosen.set(cards);
@@ -3198,7 +3014,6 @@ pub fn Map() -> impl IntoView {
         move |_| {
             let view = MapQuery {
                 display: display.get(),
-                links: links_mode.get(),
                 chosen: chosen.get(),
                 find: find_text.get(),
             };
@@ -3358,31 +3173,6 @@ pub fn Map() -> impl IntoView {
                             " Assignments"
                         </label>
                     </Show>
-                    <Show when=move || !display.with(|d| d.by_labels)>
-                        <select aria-label="Links"
-                            on:change=move |ev| {
-                                let value = if event_target_value(&ev) == "per-host" { Links::PerHost } else { Links::Grouped };
-                                value.save();
-                                opened.set(BTreeSet::new());
-                                links_mode.set(value);
-                            }>
-                            <option value="grouped" selected=move || links_mode.get() == Links::Grouped>"Links grouped"</option>
-                            <option value="per-host" selected=move || links_mode.get() == Links::PerHost>"Links per host"</option>
-                        </select>
-                    // one button: fold every group, or unfold them all once all are folded
-                    <button
-                        on:click=move |_| {
-                            hold_view();
-                            glide();
-                            if all_folded() {
-                                collapsed.set(BTreeSet::new());
-                            } else {
-                                collapsed.set(map.with_untracked(|m| m.groups.iter().filter(|g| matches!(g.kind, Kind::Cluster { .. })).map(|g| g.name.clone()).collect()));
-                            }
-                        }>
-                        {move || if all_folded() { "Unfold" } else { "Fold" }}
-                    </button>
-                    </Show>
                     <button title="Fit everything in view"
                         on:click=move |_| {
                             scale.set(1.0);
@@ -3406,27 +3196,6 @@ pub fn Map() -> impl IntoView {
                             "Auto-arrange"
                         </button>
                     </Show>
-                    <button
-                        disabled=move || catalog.sources.0.with(|_| catalog.sources.editable().is_empty())
-                        on:click=move |_| new_assignment("{}".to_string())>
-                        "+ Assignment"
-                    </button>
-                    // D34
-                    <button class="repl-toggle" class:active=move || repl.active.get()
-                        title="Run commands on hosts"
-                        on:click=move |_| {
-                            if repl.active.get_untracked() {
-                                repl.leave();
-                                crate::repl::set_url_flag(false);
-                            } else {
-                                selected.set(None);
-                                editing.set(None);
-                                repl.enter(hosts.get_untracked());
-                                crate::repl::set_url_flag(true);
-                            }
-                        }>
-                        <crate::icons::Icon name="terminal" />{move || if repl.active.get() { " Exit REPL" } else { " REPL" }}
-                    </button>
                     <span class="muted">{move || (!ready.get()).then_some("loading…")}</span>
                     <span class="muted">{move || message.get()}</span>
                     // runs not over: their panel, whatever happened since
@@ -3435,7 +3204,7 @@ pub fn Map() -> impl IntoView {
                         {
                         let shown = {
                             let id = run.command_id.clone();
-                            move || !showing_host.get()
+                            move || editing.with(Option::is_none)
                                 && active_run.with(|a| a.as_ref().is_some_and(|a| a.command_id == id))
                         };
                         // the run is forgotten (button gone) once its jobs ended, panel
@@ -3448,7 +3217,7 @@ pub fn Map() -> impl IntoView {
                         view! {
                             <button class="run-chip" class:active=shown title="In progress"
                                 on:click=move |_| {
-                                    selected.set(None);
+                                    editing.set(None);
                                     let id = run.command_id.clone();
                                     if !active_run.with_untracked(|a| a.as_ref().is_some_and(|a| a.command_id == id)) {
                                         reopen(&run);
@@ -3460,18 +3229,26 @@ pub fn Map() -> impl IntoView {
                         }
                     </For>
                     </span>
+                    // D34
+                    <button class="repl-toggle" class:active=move || repl.active.get()
+                        title="Read–Eval–Print Loop mode : directly manage hosts"
+                        on:click=move |_| {
+                            if repl.active.get_untracked() {
+                                repl.ask_leave();
+                            } else {
+                                selected.set(None);
+                                editing.set(None);
+                                repl.enter(hosts.get_untracked());
+                                crate::repl::set_url_flag(true);
+                            }
+                        }>
+                        <crate::icons::Icon name="terminal" />{move || if repl.active.get() { " Exit REPL" } else { " REPL" }}
+                    </button>
                 </div>
                 <Show when=move || error.get().is_some()>
                     <p class="error">{move || error.get()}</p>
                 </Show>
                 <div class="map-view">
-                // B2: REPL mode is a temporary overlay on a paused map
-                <Show when=move || repl.active.get()>
-                    <div class="repl-banner" role="status">
-                        <crate::icons::Icon name="terminal" />
-                        <b>"REPL mode"</b>
-                    </div>
-                </Show>
                 <canvas node_ref=canvas_ref />
                 <canvas class="flow" node_ref=flow_ref />
                 <svg class=svg_class viewBox=view_box
@@ -3668,22 +3445,26 @@ pub fn Map() -> impl IntoView {
                                 }
                             }));
                             if let Some(signature) = signature {
-                                selected.set(None);
-                                editing.set(Some(Editing::Cluster(signature)));
+                                editing.set(Some(signature));
                                 return;
                             }
-                            if editing.with_untracked(|e| matches!(e, Some(Editing::Cluster(_)))) {
-                                editing.set(None);
-                            }
+                            editing.set(None);
                         }
-                        // a host: show it in the right panel; empty space: deselect
+                        // a host: opened above the map; empty space: deselect
                         if host.is_none()
                             && !display.with_untracked(|d| d.by_labels)
                             && chosen.with_untracked(|c| !c.is_empty())
                         {
                             chosen.set(BTreeSet::new());
                         }
-                        selected.set(host);
+                        match host {
+                            Some(id) => {
+                                // no hover tip over it
+                                hovered.set(None);
+                                open_host(&id);
+                            }
+                            None => selected.set(None),
+                        }
                         if picks.with_untracked(|p| !p.is_empty()) {
                             picks.set(Picks::new());
                         }
@@ -3801,7 +3582,7 @@ pub fn Map() -> impl IntoView {
                             (g.name.clone(), g.total, g.ok, g.bad, *running, g.collapsed, g.target.is_some(), at)
                         }
                         let:entry>
-                        {card(entry.0, entry.1, CardSignals { cards, picks, moved, hovered_node, hovered_cluster, chosen, editable, connecting, firing, edit: edit_assignment, remove: remove_assignment }, toggle_group, CardActions { ask, run_attribute })}
+                        {card(entry.0, entry.1, CardSignals { cards, picks, moved, hovered_node, hovered_cluster, chosen, editable, priorities, connecting, firing, edit: edit_assignment }, toggle_group, ask)}
                     </For>
                     // D32: the arrow being drawn, from the card's handle
                     {move || connecting.get().map(|c| {
@@ -3849,19 +3630,28 @@ pub fn Map() -> impl IntoView {
                             width=(x1 - x0).abs() height=(y1 - y0).abs() />
                     })}
                 </svg>
-                // legend: a layer on top of the hosts, bottom left
-                        // B6: open on a first visit, then as the user left it
-                        <details class="map-legend" prop:open=legend_open
-                            on:toggle=move |ev| {
-                                let open = ev.target()
-                                    .and_then(|t| js_sys::Reflect::get(&t, &"open".into()).ok())
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                                if let Some(storage) = crate::client::storage() {
-                                    let _ = storage.set_item(LEGEND_KEY, if open { "open" } else { "folded" });
-                                }
-                            }>
-                            <summary>"Legend"</summary>
+                // layers on top of the hosts, on the left: under the find box,
+                // and at the bottom
+                    <Show when=move || order.with(|o| !o.is_empty())>
+                        <MapLayer title="Assignment order" key=ORDER_KEY place="top">
+                            <p class="muted small">"Lower priority first, then by name"</p>
+                            <ol class="assignment-order">
+                                {move || order.get().into_iter().map(|(reference, priority)| {
+                                    let node = format!("a:{reference}");
+                                    view! {
+                                        <li on:mouseenter=move |_| hovered_node.set(Some(node.clone()))
+                                            on:mouseleave=move |_| hovered_node.set(None)>
+                                            <span class="order-row">
+                                                {crate::links::assignment(&reference)}
+                                                <span class="order-priority">{priority}</span>
+                                            </span>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ol>
+                        </MapLayer>
+                    </Show>
+                    <MapLayer title="Legend" key=LEGEND_KEY place="bottom">
                             <ul class="legend">
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--ok)" /></svg> " Compliant"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--bad)" /></svg> " Not compliant, failed"</li>
@@ -3874,92 +3664,35 @@ pub fn Map() -> impl IntoView {
                                 <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="var(--unknown)" /></svg> " Agent-based host"</li>
                                 <li><svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="none" stroke="var(--warn)" stroke-width="2" /></svg> " Behind its repository"</li>
                             </ul>
-                        </details>
+                    </MapLayer>
                 </div>
             </section>
             // D34: the REPL results, below the map and the right panel
             <Show when=move || repl.active.get()>
                 <section class="repl-bottom">
                     {repl_handle()}
-                    <crate::repl::ReplResults repl sources=host_sources />
+                    <crate::repl::ReplResults repl sources=host_sources targets=repl_targets />
                 </section>
             </Show>
-            // the right panel: a selected host (a click on it), else the
-            // run asked last
+            // the right panel: the REPL, a cluster's labels, else the run
+            // asked last
             <Show when=move || panel_open.get()>
             {splitter(right_width, right_open, -1.0)}
             <aside class="map-side map-right" class:repl-side=move || repl.active.get()>
                 {
                 move || if repl.active.get() {
                     view! {
-                        <crate::repl::ReplPanel repl targets=repl_targets sources=host_sources
-                            on_exit=Callback::new(move |()| {
-                                repl.leave();
-                                crate::repl::set_url_flag(false);
-                            }) />
+                        <crate::repl::ReplPanel repl targets=repl_targets sources=host_sources />
                     }.into_any()
-                } else if showing_host.get() {
+                } else if let Some(signature) = editing.get() {
                     view! {
-                    {move || {
-                        let back = if editing.with(Option::is_some) {
-                            Some("← Back to the edit")
-                        } else {
-                            active_run.with(Option::is_some).then_some("← Back to the run")
-                        };
-                        back.map(|text| view! { <button class="small back" on:click=move |_| selected.set(None)>{text}</button> })
-                    }}
-                    <div class="host-head">
-                        <h2>{move || selected.get().unwrap_or_default()}</h2>
-                        <a class="button" href=move || crate::links::host_url(&selected.get().unwrap_or_default())>"Open"</a>
-                        <button on:click=move |_| if let Some(id) = selected.get_untracked() {
-                            crate::desired::run_host(session, id, api::Mode::Assess);
-                        }>"Assess"</button>
-                        <button class="primary apply" on:click=move |_| if let Some(id) = selected.get_untracked() {
-                            crate::desired::run_host(session, id, api::Mode::Apply);
-                        }>{move || session.apply_label()}</button>
-                        <button title="Close" aria-label="Close" on:click=move |_| selected.set(None)>"×"</button>
-                    </div>
-                    // D38: the team's notes on this host, before its state
-                    {move || selected.get().map(|id| view! {
-                        <crate::team::HostNotes host_id=id.clone() />
-                        <details class="panel-comments">
-                            <summary>"Comments"</summary>
-                            <crate::team::Comments target=format!("host:{id}") />
-                        </details>
-                    })}
-                    {move || match selected_host.get() {
-                        None => view! { <p class="muted">"Not on the map"</p> }.into_any(),
-                        Some((host, job)) => view! {
-                            {host_summary(host, job, false)}
-                        }.into_any(),
-                    }}
-                    <Show when=move || !selected_running.with(Vec::is_empty)>
-                        <h2>"In progress"</h2>
-                        <HostLive running=selected_running />
-                    </Show>
-                    <h2>"Desired state"</h2>
-                    <HostStateExplorer with_last_run=true without_actions=true host=Signal::derive(move || selected_host.with(|h| h.as_ref().map(|(host, _)| host.clone()))) />
+                        <ClusterPanel edit signature on_close=move |()| editing.set(None) />
                     }.into_any()
-                } else if let Some(what) = editing.get() {
-                    match what {
-                        Editing::Assignment => view! {
-                            {message_view(catalog_message)}
-                            <AssignmentEditor form catalog message=catalog_message compact=true
-                                on_saved=move |()| {
-                                                                        let _ = form.try_set(None);
-                                } />
-                        }.into_any(),
-                        Editing::Cluster(signature) => view! {
-                            <ClusterPanel edit signature
-                                on_new=move |selector: String| new_assignment(selector)
-                                on_close=move |()| editing.set(None) />
-                        }.into_any(),
-                    }
                 } else {
                     active_run.get().map(|run| view! {
                         <RunPanel run=run
                             on_close=Callback::new(move |()| active_run.set(None))
-                            on_host=Callback::new(move |id: String| selected.set(Some(id))) />
+                            on_host=Callback::new(move |id: String| open_host(&id)) />
                     }).into_any()
                 }
                 }
@@ -3990,37 +3723,12 @@ pub fn Map() -> impl IntoView {
                 }
             })}
         </Show>
-        {move || ad_hoc.get().map(|(target, hosts_count)| {
-            // D33: the engines of the hosts it runs on (warning when another)
-            let crate::desired::GroupTarget::Assignment(reference, _) = &target;
-            let reference = reference.clone();
-            let engines: Vec<String> = hosts.with_untracked(|all| {
-                all.values()
-                    .filter(|h| {
-                        h.assignments
-                            .iter()
-                            .chain(&h.incompatible_assignments)
-                            .any(|a| *a == reference)
-                    })
-                    .map(|h| crate::pages::engine_of(h).to_string())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
-            });
-            view! {
-                <AdHocDialog target hosts=hosts_count engines on_close=Callback::new(move |_| ad_hoc.set(None)) />
-            }
-        })}
         {move || arrow.get().map(|(assignment, targets, adding)| view! {
             <ArrowDialog edit assignment targets adding on_close=move |()| arrow.set(None) />
-        })}
-        {move || deleting.get().map(|(assignment, hosts)| view! {
-            <DeleteAssignmentDialog edit assignment hosts on_close=move |()| deleting.set(None) />
         })}
     }
 }
 
-/// A host's summary in the right panel (live: rebuilt on every update).
 /// A side panel's width in pixels: at least 180, at most 45 % of the window
 /// (the map keeps room).
 fn clamp_panel(width: f64) -> f64 {
@@ -4029,27 +3737,6 @@ fn clamp_panel(width: f64) -> f64 {
         .and_then(|w| w.as_f64())
         .unwrap_or(1920.0);
     width.clamp(180.0, (window * 0.45).max(180.0))
-}
-
-fn host_summary(host: api::HostSummary, job: Option<String>, with_name: bool) -> impl IntoView {
-    view! {
-        <dl>
-            {with_name.then(|| view! { <dt>"Host"</dt><dd><b>{host.host_id.clone()}</b></dd> })}
-            <dt>"State"</dt><dd>{badge(host_state(&host).to_string())}</dd>
-            {crate::pause::lines(host.pause.as_ref())}
-            <dt>"Assignments"</dt><dd>{assignments_line(&host)}{crate::pages::assignment_states(&host)}</dd>
-            {crate::pages::engine_lines(&host)}
-            {crate::pages::agent_lines(&host)}
-            {job.map(|state| view! { <dt>"Job"</dt><dd>{badge(state)}</dd> })}
-            {host.conflicting.then(|| view! { <dt>"Flag"</dt><dd>"Conflicting definitions"</dd> })}
-            {(!host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Flag"</dt><dd>"Certificate pending"</dd> })}
-            <dt>"Last report"</dt><dd>{crate::ux::when(host.state_at)}</dd>
-            <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
-            {crate::pages::label_lines(&host.labels)}
-        </dl>
-        {crate::pages::notes_mark(host.notes.as_ref())}
-        {(!host.error.is_empty()).then(|| view! { <p class="error">{host.error.clone()}</p> })}
-    }
 }
 
 /// The map's state a group card reads.
@@ -4069,21 +3756,14 @@ struct CardSignals {
     /// shown).
     chosen: RwSignal<BTreeSet<String>>,
     /// D32: the assignments regency may edit (references), the arrow being
-    /// drawn, and what the card's Edit / Delete do.
+    /// drawn, and what the card's Edit does.
     editable: Memo<BTreeSet<String>>,
+    /// Each assignment's priority (D29), by reference.
+    priorities: Memo<HashMap<String, i32>>,
     /// The schedules firing now, by assignment.
     firing: Memo<BTreeMap<String, Vec<ScheduledRun>>>,
     connecting: RwSignal<Option<Connecting>>,
     edit: Callback<String>,
-    remove: Callback<(String, usize)>,
-}
-
-/// What an assignment's buttons do: `ask` confirms an Assess / Apply,
-/// `run_attribute` opens the ad hoc dialog (D23).
-#[derive(Clone, Copy)]
-struct CardActions<A, R> {
-    ask: A,
-    run_attribute: R,
 }
 
 /// A group's card: an assignment's node, or a cluster's chip / card.
@@ -4092,13 +3772,10 @@ fn card(
     running: usize,
     signals: CardSignals,
     toggle_group: impl Fn(String) + Copy + 'static,
-    actions: CardActions<
-        impl Fn(GroupTarget, api::Mode, usize) + Copy + 'static,
-        impl Fn(GroupTarget, usize) + Copy + 'static,
-    >,
+    ask: impl Fn(GroupTarget, api::Mode, usize) + Copy + 'static,
 ) -> AnyView {
     match &group.kind {
-        Kind::Node => group_card(group, running, signals, actions).into_any(),
+        Kind::Node => group_card(group, running, signals, ask).into_any(),
         Kind::Cluster { .. } => cluster_chip(group, running, signals, toggle_group).into_any(),
         Kind::Box { .. } => label_box(group, running).into_any(),
     }
@@ -4263,17 +3940,13 @@ fn label_box(group: Group, running: usize) -> impl IntoView {
     }
 }
 
-/// An assignment's node: name, host count (and jobs running), counts and
-/// compliance donut, then Assess, Apply and Run (one attribute written by
-/// hand, run once on its hosts).
+/// An assignment's node: name, host count (and jobs running), priority,
+/// compliance (counts and bar), then Assess, Apply and Edit.
 fn group_card(
     group: Group,
     running: usize,
     signals: CardSignals,
-    actions: CardActions<
-        impl Fn(GroupTarget, api::Mode, usize) + Copy + 'static,
-        impl Fn(GroupTarget, usize) + Copy + 'static,
-    >,
+    ask: impl Fn(GroupTarget, api::Mode, usize) + Copy + 'static,
 ) -> impl IntoView {
     let CardSignals {
         picks,
@@ -4281,18 +3954,20 @@ fn group_card(
         hovered_cluster,
         chosen,
         editable,
+        priorities,
         edit,
-        remove,
         firing,
         cards: _,
         moved: _,
         connecting: _,
     } = signals;
-    let CardActions { ask, run_attribute } = actions;
     let session = expect_context::<crate::Session>();
     let reference = group.label.clone();
-    let related =
-        move || hovered_cluster.with(|c| c.as_ref().is_some_and(|c| c.1.contains(&reference)));
+    let hovered_as = group.name.clone();
+    let related = move || {
+        hovered_cluster.with(|c| c.as_ref().is_some_and(|c| c.1.contains(&reference)))
+            || hovered_node.with(|n| n.as_ref() == Some(&hovered_as))
+    };
     let (w, h) = (CARD_W, CARD_H);
     let (left, top) = (-w / 2.0, -h / 2.0);
     let picked_as = Grab::Group(group.name.clone());
@@ -4300,31 +3975,36 @@ fn group_card(
     let name_for_title = group.label.clone();
     let transform = card_transform(signals.cards, &group);
     let (enter, leave) = (group.name.clone(), group.name.clone());
-    let total = group.total.max(1) as f64;
-    let (ok, bad) = (group.ok as f64 / total, group.bad as f64 / total);
-    let other = 1.0 - ok - bad;
-    // the donut on the right, under the title, beside the counts
-    let (dx, dy, dr) = (-left - 32.0, top + 58.0, 17.0);
-    let pct = if group.total == 0 {
-        "—".to_string()
-    } else {
-        format!("{}%", (ok * 100.0).round())
+    let priority = {
+        let reference = group.label.clone();
+        Memo::new(move |_| priorities.with(|p| p.get(&reference).copied()))
     };
-    let sub = format!(
-        "{} host{}",
-        group.total,
-        if group.total == 1 { "" } else { "s" },
-    );
-    let running_text = (running > 0).then(|| {
-        view! { <tspan class="running">{format!(" · {running} running")}</tspan> }
-    });
+    // compliance bar: compliant, not compliant, then the rest (the track)
+    let bar_w = w - 24.0;
+    let share = |n: usize| bar_w * n as f64 / group.total.max(1) as f64;
+    let (ok_w, bad_w) = (share(group.ok), share(group.bad));
+    let unchecked = group.total.saturating_sub(group.ok + group.bad);
+    // short enough for the priority beside it
+    let sub = if running > 0 {
+        view! { <tspan class="running">{format!("{running}/{} running", group.total)}</tspan> }
+            .into_any()
+    } else {
+        crate::ux::count(group.total, "host").into_any()
+    };
+    // both counts on one line, whatever the fleet's size
+    let digits = group.ok.to_string().len() + group.bad.to_string().len();
+    let ok_word = if digits > 5 { "ok" } else { "compliant" };
     let buttons = group.target.clone().map(|target| {
         let (gap, pad) = (6.0, 12.0);
         let bw = (w - 2.0 * pad - 2.0 * gap) / 3.0;
         let by = top + h - 30.0;
         let x = |i: f64| left + pad + i * (bw + gap);
         let count = group.total;
-        let (t1, t2, t3) = (target.clone(), target.clone(), target);
+        let (t1, t2) = (target.clone(), target);
+        let edited = group.label.clone();
+        let editable_as = group.label.clone();
+        let can_edit = Memo::new(move |_| editable.with(|e| e.contains(&editable_as)));
+        let can_edit = move || can_edit.get();
         view! {
             <g class="btn assess" on:click=move |ev| { ev.stop_propagation(); ask(t1.clone(), api::Mode::Assess, count); }>
                 <rect x=x(0.0) y=by width=bw height="22" rx="6" />
@@ -4340,36 +4020,24 @@ fn group_card(
                     "Apply this assignment's desired state on its hosts: changes them (only this assignment)"
                 }}</title>
             </g>
-            <g class="btn run" on:click=move |ev| { ev.stop_propagation(); run_attribute(t3.clone(), count); }>
+            <g class="btn edit" on:click=move |ev| { ev.stop_propagation(); edit.run(edited.clone()); }>
                 <rect x=x(2.0) y=by width=bw height="22" rx="6" />
-                <text x=x(2.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">"Run"</text>
-                <title>"Write one attribute by hand and run it once on this assignment's hosts (Assess or Apply)"</title>
+                <text x=x(2.0) + bw / 2.0 y=by + 15.0 text-anchor="middle">{move || if can_edit() { "Edit" } else { "Open" }}</text>
+                <title>{move || if can_edit() {
+                    "Edit this assignment: hosts (label selector), priority, desired states"
+                } else {
+                    "Open this assignment (read only: defined in Git)"
+                }}</title>
             </g>
         }
     });
-    // D32: above the card (hovered or selected), Edit / Delete; at its
-    // bottom, the handle arrows are drawn from (React Flow like)
+    // D32: at the card's bottom (hovered or selected), the handle arrows are
+    // drawn from (React Flow like)
     let tools = {
         let reference = group.label.clone();
-        let count = group.total;
-        let (tw, th, ty) = (64.0, 22.0, top - 28.0);
         move || {
-            let (r1, r2) = (reference.clone(), reference.clone());
             if editable.with(|e| e.contains(&reference)) {
                 view! {
-                    <g class="node-tools">
-                        <rect class="tools-bridge" x=left y=ty width=w height=28.0 />
-                        <g class="btn tool" on:click=move |ev| { ev.stop_propagation(); edit.run(r1.clone()); }>
-                            <rect x=-tw - 3.0 y=ty width=tw height=th rx="6" />
-                            <text x=-tw / 2.0 - 3.0 y=ty + 15.0 text-anchor="middle">"Edit"</text>
-                            <title>"Edit this assignment: hosts (label selector), priority, desired states"</title>
-                        </g>
-                        <g class="btn tool danger" on:click=move |ev| { ev.stop_propagation(); remove.run((r2.clone(), count)); }>
-                            <rect x="3" y=ty width=tw height=th rx="6" />
-                            <text x=tw / 2.0 + 3.0 y=ty + 15.0 text-anchor="middle">"Delete"</text>
-                            <title>"Delete this assignment (Delete key)"</title>
-                        </g>
-                    </g>
                     <circle class="handle" cx="0" cy=top + h r="6">
                         <title>"Drag to a cluster or a host: this assignment selects them too"</title>
                     </circle>
@@ -4378,7 +4046,7 @@ fn group_card(
             } else {
                 view! {
                     <g class="node-tools">
-                        <text class="tools-note" x="0" y=ty + 15.0 text-anchor="middle">"Read only: defined in Git"</text>
+                        <text class="tools-note" x="0" y=top - 13.0 text-anchor="middle">"Read only: defined in Git"</text>
                     </g>
                 }
                 .into_any()
@@ -4485,14 +4153,26 @@ fn group_card(
             <rect class="card" x=left y=top width=w height=h rx="10" />
             <rect class="band" x=left + 8.0 y=top width=w - 16.0 height="4" />
             <text class="title" x=left + 12.0 y=top + 24.0>{truncate(&group.label, 20)}</text>
-            <text class="sub" x=left + 12.0 y=top + 40.0>{sub}{running_text}</text>
-            <circle class="donut-track" cx=dx cy=dy r=dr />
-            {(group.ok > 0).then(|| arc(dx, dy, dr, 0.0, ok, "var(--ok)"))}
-            {(group.bad > 0).then(|| arc(dx, dy, dr, ok, bad, "var(--bad)"))}
-            {(other > 0.001 && group.total > 0).then(|| arc(dx, dy, dr, ok + bad, other, "var(--unknown)"))}
-            <text class="pct" x=dx y=dy + 3.5 text-anchor="middle">{pct}</text>
-            <text class="count-ok" x=left + 12.0 y=top + 60.0>{format!("{} compliant", group.ok)}</text>
-            <text class=bad_class x=left + 12.0 y=top + 75.0>{format!("{} not compliant", group.bad)}</text>
+            <text class="sub" x=left + 12.0 y=top + 40.0>{sub}</text>
+            {move || priority.get().map(|priority| {
+                let text = format!("priority {priority}");
+                let pill = text.len() as f64 * 5.2 + 14.0;
+                view! {
+                    <g class="priority">
+                        <title>"Lower is applied first"</title>
+                        <rect x=-left - 12.0 - pill y=top + 29.0 width=pill height="16" rx="8" />
+                        <text x=-left - 12.0 - pill / 2.0 y=top + 40.5 text-anchor="middle">{text}</text>
+                    </g>
+                }
+            })}
+            <text class="count-ok" x=left + 12.0 y=top + 61.0>{format!("{} {ok_word}", group.ok)}</text>
+            <text class=bad_class x=-left - 12.0 y=top + 61.0 text-anchor="end">{format!("{} not compliant", group.bad)}</text>
+            <g class="compliance-bar">
+                <title>{format!("{} compliant, {} not compliant, {unchecked} not checked or outdated", group.ok, group.bad)}</title>
+                <rect class="rest" x=left + 12.0 y=top + 68.0 width=bar_w height="7" />
+                <rect class="ok" x=left + 12.0 y=top + 68.0 width=ok_w height="7" />
+                <rect class="bad" x=left + 12.0 + ok_w y=top + 68.0 width=bad_w height="7" />
+            </g>
             {buttons}
             {bars}
             {clock}
@@ -4522,7 +4202,6 @@ mod tests {
                 keys: vec!["env".into(), "role".into()],
                 assignments: true,
             },
-            links: Links::Grouped,
             chosen: BTreeSet::from(["git/web".to_string()]),
             find: "web-0".into(),
         };
@@ -4540,10 +4219,11 @@ mod tests {
         let written: Vec<_> = params.iter().filter(|(_, v)| !v.is_empty()).collect();
         assert_eq!(written, vec![&("display", "graph".to_string())]);
         assert_eq!(MapQuery::parse(query_of(&[("host", "web-01")])), None);
-        let per_host = MapQuery::parse(query_of(&[("display", "graph"), ("links", "per-host")]))
-            .expect("a view");
-        assert_eq!(per_host.links, Links::PerHost);
-        assert!(!per_host.display.by_labels);
+        // a former view with the links mode still opens
+        assert_eq!(
+            MapQuery::parse(query_of(&[("display", "graph"), ("links", "per-host")])),
+            Some(MapQuery::default())
+        );
     }
 
     #[test]
@@ -5403,11 +5083,10 @@ mod tests {
             assert!((d - c.radius).abs() < 1e-6, "{d} vs {}", c.radius);
             // a ribbon is found at its middle (that one, or one as near)
             let (mx, my) = ((sx + ex) / 2.0, (sy + ey) / 2.0);
-            let found = map.bundle_at(mx, my, 1.0, |_| true).unwrap();
+            let found = map.bundle_at(mx, my, 1.0).unwrap();
             let names = map.bundle_names(found).unwrap();
             assert_eq!(map.bundle_index(&names), Some(found));
             // nothing drawn, nothing found
-            assert!(map.bundle_at(mx, my, 1.0, |_| false).is_none());
         }
     }
 }

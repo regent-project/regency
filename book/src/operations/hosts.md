@@ -120,7 +120,9 @@ picked up by the next firing.
   *(unassigned)*). A host has a state for each of its assignments, and
   its dot shows the worst of them ([Assignments](assignments.md)): grey
   when unassigned, never checked, or checked against an older version of
-  an assignment. The map is a graph: each assignment a card, close to the
+  an assignment. The map is a graph: each assignment a card (its hosts, its
+  priority, and a bar of its compliant, not compliant and not checked
+  hosts), close to the
   assignments it shares many hosts with; each
   group of hosts inside a light outline between its assignments' cards
   (point at it to see its assignments, one per line, and its counts), a small pie when folded. Links are
@@ -132,14 +134,15 @@ picked up by the next firing.
   Hover a ribbon to see the same statistics for that ribbon only. Hover a
   host, or click a ribbon, to see the hosts' own links,
   each coloured with the host's state for that assignment only; Escape
-  closes them; the toolbar's **Links: per host** shows them all. In a
+  closes them. In a
   group with both kinds, agent-based hosts (regops) are on the left and
   agentless ones (reached by runners) on the right: two half-ring lobes
   either side of the group, like ∞.
   **Assess** and **Apply** (an assignment's card) run that assignment's desired state only, on its hosts: the
   hosts' other assignments are not touched; Apply, which changes the
-  hosts, stands out in orange. **Run** on the card writes one attribute
-  by hand and runs it once on the assignment's hosts. Once confirmed, the run opens in the right panel and
+  hosts, stands out in orange.
+  **Edit** opens the assignment above the map (**Open** when it comes from
+  Git: read only). Once confirmed, the run opens in the right panel and
   is followed live: whether the command was accepted, LIVE then COMPLETED,
   a progress bar, counts and its hosts (those needing attention first;
   click one to see it). The browser keeps a run until all its jobs have
@@ -167,14 +170,14 @@ picked up by the next firing.
   statistics are greyed out; all this goes away once every job of that
   firing has ended. Zoom with the wheel, pan by dragging;
   hovering a host shows a tip next to the cursor; clicking it opens the
-  right panel: its summary, what runs on it live, and its **Last known
-  state**, the attributes of its effective state each coloured with its
-  report in the host's last job (green compliant or fixed, red not
-  compliant or failed, amber cancelled, grey not checked); unfold one for
-  its definition and what the last job did with it. **Details** opens
-  its page. The right panel floats over the map; drag its left edge to
+  host above the map, which stays as it is. The right panel (a run, a
+  group's labels, the REPL) floats over the map; drag its left edge to
   resize it. Agent-based hosts
   are diamonds ([Agent-based hosts](agent-based-hosts.md)).
+- **Assignment order**: a panel at the top left of the map, under the search
+  box, lists every assignment with its priority, in the order they are
+  applied (lower first, then by name). Point at one to highlight its card,
+  click it to open it. It folds, like the legend; the browser remembers it.
 - **Map by labels**: the toolbar's first choice switches the map from
   *By assignment* (the graph above) to *By labels*. Pick label keys with
   **+ label**: hosts are drawn in boxes, one per value of the first key
@@ -254,12 +257,9 @@ either the hosts or the selector, and the map asks which each time:
   again when it runs them.
 - **A group's labels:** click inside a group of hosts: the labels they
   share, editable; applying changes them on every host of the group (same
-  preview). **New assignment from these hosts** opens a new assignment
-  selecting those labels.
-- **Assignments:** **+ Assignment** in the toolbar, **Edit** and
-  **Delete** above a card (or Delete on a selected card). The form is the
-  Assignments page's, in the right panel; while it is open, the hosts its
-  selector would select are ringed on the map.
+  preview).
+- **Assignments:** **Edit** on a card opens the assignment above the map.
+  They are created and deleted on the Assignments page.
 
 Relabelling writes a host's definition, and only when the host has exactly
 one, from an API/frontend source: hosts defined in Git, by several sources

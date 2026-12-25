@@ -13,7 +13,7 @@ use leptos::task::spawn_local;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::adhoc::{Input, convert};
+use crate::builder::{Input, convert};
 use crate::client::{api, authed, client, command_id};
 use crate::config::{
     Entry, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
@@ -1155,20 +1155,15 @@ fn selector_body(
 
 /// The form of an assignment (shown while `form` holds one): source, name,
 /// priority, hosts (label filters or Code, matching hosts) and the stack
-/// of desired states with its final state. `compact`: one column (the
-/// map's right panel, D32). `on_saved` runs once api accepted it.
+/// of desired states with its final state. `on_saved` runs once api accepted it.
 #[component]
 pub(crate) fn AssignmentEditor(
     form: RwSignal<Option<AssignmentForm>>,
     catalog: CatalogData,
     message: Message,
-    #[prop(optional)] compact: bool,
     #[prop(into)] on_saved: Callback<()>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
-    if compact {
-        provide_context(crate::links::NewTab);
-    }
     let CatalogData {
         assignments,
         states,
@@ -1301,32 +1296,9 @@ pub(crate) fn AssignmentEditor(
     };
     view! {
         <Show when=move || form.with(Option::is_some)>
-            <div class="assignment-editor" class:card=compact class:compact=compact>
-                {compact.then(|| view! {
-                    <div class="editor-head">
-                        <h2>{move || form.with(|f| f.as_ref().filter(|f| f.existing).map(|f| f.name.clone())).unwrap_or_else(|| "New assignment".to_string())}</h2>
-                        {buttons}
-                    </div>
-                })}
+            <div class="assignment-editor">
                 {common}
-                {if compact {
-                    // one column: hosts, then desired states
-                    view! {
-                        <div class="assignment-stacked">
-                            <h3>"Hosts"</h3>
-                            {selector_head()}
-                            {selector_body(form, hosts)}
-                            {matching}
-                            <h3>"Desired states"</h3>
-                            {stack_head}
-                            {stack_editor(form, state_refs)}
-                            {final_state}
-                            {exclude}
-                        </div>
-                    }.into_any()
-                } else {
-                    // a sheet: each row lines up across the two columns
-                    view! {
+                // a sheet: each row lines up across the two columns
                         <div class="assignment-grid">
                             <h3 class="cell">"Hosts"</h3>
                             <h3 class="cell right">"Desired states"</h3>
@@ -1339,8 +1311,6 @@ pub(crate) fn AssignmentEditor(
                             <div class="cell"></div>
                             <div class="cell right">{exclude}</div>
                         </div>
-                    }.into_any()
-                }}
                 // D38: the team's notes on this assignment
                 {move || {
                     let target = form.with(|f| {
@@ -1351,15 +1321,13 @@ pub(crate) fn AssignmentEditor(
                     target.map(|target| {
                         let assignment = target.trim_start_matches("assignment:").to_string();
                         view! {
-                            {(!compact).then(|| view! {
-                                <h3>"Compliance, last 30 days"</h3>
-                                <crate::evidence::ComplianceTrend assignment />
-                            })}
+                            <h3>"Compliance, last 30 days"</h3>
+                            <crate::evidence::ComplianceTrend assignment />
                             <crate::team::Comments target=target />
                         }
                     })
                 }}
-                {(!compact).then_some(buttons)}
+                {buttons}
             </div>
         </Show>
     }

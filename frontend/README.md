@@ -43,11 +43,8 @@ Pages:
   colour instead, without animation.
   Cards have Assess/Apply buttons (a plain confirmation: each host runs its
   own effective state; the run then opens in the right panel, followed
-  live through `WatchJobs` on its command id, `src/runs.rs`; kept in localStorage until its jobs end, `KeptRun`, so a reload or another page does not lose it); an assignment's dialog also offers "Run an
-  attribute…", the ad hoc dialog (`src/oneshot.rs`: YAML attribute, Assess
-  or Apply once on the assignment's hosts, live per-host results and
-  reports, the last 20 runs remembered by the browser; history only, never
-  a host's colour). Like Grafana's query editor it has two modes: **Builder**
+  live through `WatchJobs` on its command id, `src/runs.rs`; kept in localStorage until its jobs end, `KeptRun`, so a reload or another page does not lose it); Edit opens the assignment above the map.
+  The REPL runs one attribute by hand. Like Grafana's query editor, attributes have two modes: **Builder**
   (`src/builder.rs`: forms generated from regent-sdk's attribute JSON Schema,
   api `GetAttributeSchema`; pickers for `oneOf`/`enum`, optional fields
   on demand, flattened enums, lists, maps, raw JSON as a fallback; checked
@@ -57,10 +54,9 @@ Pages:
   test fails if a nature of the schema fixture has none). It starts empty
   (user's request): a blank
   attribute, choices not made ("choose…"), blank fields
-  (`Schema::blank_for`); "To fill in: …" (`Schema::missing`) until valid. Builder tests use `src/testdata/attribute.schema.json`
+  (`Schema::blank_for`). Builder tests use `src/testdata/attribute.schema.json`
   (regent-sdk 0.23.0's schema, as api serves it; regenerate it when the
-  SDK pin moves). A click on a card folds it; the toolbar's Fold / Unfold button folds
-  every group, or unfolds them all once all are folded. Zoom (wheel, around
+  SDK pin moves). A click on a card folds it. Zoom (wheel, around
   the cursor), pan (drag), hover a host for a glance. The legend is a
   folded layer at the bottom left of the map. One panel, on the right: the
   groups (a click centres the map on one) and the selected host (jobs in
@@ -70,18 +66,9 @@ Pages:
   running now, the curve over the chosen range, hover for a time slot's
   values), from app-wide live feeds (`src/feeds.rs`: every host and the
   last hour's jobs, restarted 5 s after they end, finished jobs pruned
-  after an hour) that the Live view and the Hosts page reuse. Clicking a host selects it (`/?host=<id>`, shareable) and
-  shows its summary (state, assignments) and its effective desired state
-  (`expected::HostStateExplorer`: its assignment and stack of expected
-  states, base first, then the attributes tagged with their state and the
-  states they override, and the suspected conflicts, from `GetEffectiveState`) in
-  the right panel's "Last known state", each attribute coloured with its
-  report in the host's last job and showing that job's lines for it when
-  unfolded (`live::LastRun`, from the job's `GetRunLog`, matched by index and
-  name), with Assess/Apply and a Details button to the host page; clicking empty space
-  deselects it. The panel shrinks to a thin rail (its › button; click the
-  rail to bring it back) and is resized by dragging its edge; the browser
-  remembers both (local storage).
+  after an hour) that the Live view and the Hosts page reuse. Clicking a host opens it
+  above the map; `/?host=<id>` rings and centres it. The right panel (a run,
+  a cluster's labels, the REPL) is resized by dragging its edge.
   A second display ("Display: areas", also remembered): each group is a
   rectangle holding its hosts in a grid, with its card (same
   counts, Assess/Apply, fold on click) in the top right corner; a host in

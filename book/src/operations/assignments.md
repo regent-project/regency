@@ -164,35 +164,9 @@ Schedules reference an assignment, a mode and a schedule (see
 
 ## Ad hoc attributes
 
-To check or fix something once, without adding it to a desired state,
-click **Run** on an assignment's card on the map. Write the attributes one of two ways, like a
-query in Grafana, and switch at any time:
-
-- **Builder**: a form. Pick the attribute's **nature** (LineInFile, Apt,
-  Service, Iptables, … every one regent-sdk has, grouped by category as in
-  the SDK: ai, container, gpu, network, observability, package, shell,
-  system, utilities), then fill in its fields; choices
-  are lists, optional fields are added with their **+** button, and each
-  field explains itself. The form comes from regent-sdk's own description of
-  its attributes, so it always matches what the runners accept, and the
-  attributes are checked as you type ("✓ valid attributes" or the problem).
-- **Code**: the YAML (one attribute, a list, or a whole desired state).
-
-The dialog starts empty: nothing is pre-filled, neither an example nor the
-assignment's desired state. In the builder, picking a type or a choice
-only adds its fields, blank, and lists what is still to fill in until the
-attributes are valid; Run is enabled then.
-
-Switching converts between the two (YAML the form cannot hold is reported
-and stays in Code; an unfinished form switches to Code without changing
-its text). Then pick Assess or Apply and run it on the
-assignment's hosts. The dialog follows the jobs live, with each host's
-result and report.
-
-Ad hoc reports are kept in the hosts' history (their origin is the
-command id) but **never change a host's colour**. Inline credentials are
-refused, as everywhere. The browser remembers the last 20 runs, to show
-their results again.
+To check or fix something once, without adding it to a desired state, use
+the [REPL](repl.md) in *Regent* mode: it runs one attribute (Assess or
+Apply) on the hosts you select and never changes a host's colour.
 
 ## Agent-based hosts
 

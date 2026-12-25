@@ -27,13 +27,6 @@ pub fn mark(pause: Option<&api::HostPauseInfo>) -> Option<impl IntoView + use<>>
     })
 }
 
-/// One `<dt>/<dd>` pair for host summaries.
-pub fn lines(pause: Option<&api::HostPauseInfo>) -> Option<impl IntoView + use<>> {
-    pause.map(|pause| {
-        view! { <dt>"Apply"</dt><dd class="paused-line">{line(pause)}</dd> }
-    })
-}
-
 const DURATIONS: [(&str, i64); 5] = [
     ("1 hour", 3_600_000),
     ("4 hours", 4 * 3_600_000),

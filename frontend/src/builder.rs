@@ -1,4 +1,4 @@
-//! Attribute builder (D23 ad hoc; user's request, like Grafana's query
+//! Attribute builder (desired states, REPL; user's request, like Grafana's query
 //! "builder" next to its "code" view): forms generated from regent-sdk's
 //! JSON Schema of an `Attribute` (feature `schema`, served by api's
 //! `GetAttributeSchema`), so they follow the SDK's types. The value edited is
@@ -20,6 +20,9 @@ use std::sync::Arc;
 
 use leptos::prelude::*;
 use serde_json::{Map, Value, json};
+
+use crate::Session;
+use crate::client::{api, authed, client};
 
 /// A step into a JSON value.
 #[derive(Clone, Debug, PartialEq)]
@@ -362,103 +365,6 @@ impl Schema {
             }
         }
         Value::Object(out)
-    }
-
-    /// What the user still has to fill in, as readable paths (`Become`,
-    /// `LineInFile › State`): required values left blank, choices not made.
-    pub fn missing(&self, schema: &Value, value: &Value) -> Vec<String> {
-        let mut out = Vec::new();
-        self.missing_at(schema, value, "", &mut out, 0);
-        out
-    }
-
-    fn missing_at(
-        &self,
-        schema: &Value,
-        value: &Value,
-        path: &str,
-        out: &mut Vec<String>,
-        depth: usize,
-    ) {
-        let schema = self.resolve(schema);
-        if depth > 24 || schema.get("const").is_some() {
-            return;
-        }
-        let join = |key: &str| {
-            let key = display_name(key);
-            if path.is_empty() {
-                key.to_string()
-            } else {
-                format!("{path} › {key}")
-            }
-        };
-        if schema.get("properties").is_none()
-            && let Some(alts) = self.alternatives(schema)
-        {
-            let Some(index) = (!value.is_null())
-                .then(|| self.which(&alts, value))
-                .flatten()
-            else {
-                out.push(if path.is_empty() {
-                    "the choice".to_string()
-                } else {
-                    path.to_string()
-                });
-                return;
-            };
-            let alt = self.resolve(&alts[index].schema);
-            if value.as_str() == Some("") {
-                // a text chosen but left empty
-                out.push(if path.is_empty() {
-                    "the value".to_string()
-                } else {
-                    path.to_string()
-                });
-                return;
-            }
-            if let Some(key) = external_tag(alt) {
-                let inner = &alt["properties"][&key];
-                let child = value.get(&key).unwrap_or(&Value::Null);
-                self.missing_at(inner, child, &join(&key), out, depth + 1);
-            } else if alt.get("properties").is_some() {
-                self.missing_at(alt, value, path, out, depth + 1);
-            }
-            return;
-        }
-        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-            for key in required(schema) {
-                let Some(prop) = props.get(&key) else {
-                    continue;
-                };
-                if self.resolve(prop).get("const").is_some() {
-                    continue;
-                }
-                match value.get(&key) {
-                    None | Some(Value::Null) => out.push(join(&key)),
-                    Some(Value::String(text)) if text.is_empty() => out.push(join(&key)),
-                    Some(child) => self.missing_at(prop, child, &join(&key), out, depth + 1),
-                }
-            }
-            // a flattened enum next to the properties
-            if let Some(alts) = schema
-                .get("oneOf")
-                .and_then(|o| self.alternatives(&json!({ "oneOf": o })))
-            {
-                match self.which(&alts, value) {
-                    Some(index) => {
-                        let alt = self.resolve(&alts[index].schema).clone();
-                        self.missing_at(&alt, value, path, out, depth + 1);
-                    }
-                    None => out.push(join("(choice)")),
-                }
-            }
-            return;
-        }
-        if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
-            for (i, item) in values.iter().enumerate() {
-                self.missing_at(items, item, &join(&format!("#{}", i + 1)), out, depth + 1);
-            }
-        }
     }
 
     /// The properties of every choice of a flattened enum (removed when the
@@ -1199,6 +1105,44 @@ fn raw_json(ctx: Ctx, path: Path, label: String, help: Option<String>) -> AnyVie
     .into_any()
 }
 
+pub(crate) enum Input {
+    Yaml(String),
+    Json(String),
+}
+
+/// Both forms of the attributes, by api (the SDK's serde): `(yaml,
+/// json, problem)`; `Err` when they are not attributes at all.
+pub(crate) async fn convert(
+    session: Session,
+    input: Input,
+) -> Result<(String, String, Option<String>), String> {
+    use api::convert_attributes_request::Input as Field;
+    let request = api::ConvertAttributesRequest {
+        input: Some(match input {
+            Input::Yaml(yaml) => Field::Yaml(yaml),
+            Input::Json(json) => Field::Json(json),
+        }),
+    };
+    match client()
+        .convert_attributes(authed(request, &session.token()))
+        .await
+    {
+        Ok(response) => {
+            let response = response.into_inner();
+            let problem = (!response.error.is_empty()).then_some(response.error);
+            if response.json.is_empty() {
+                Err(problem.unwrap_or_else(|| "not an attribute".into()))
+            } else {
+                Ok((response.yaml, response.json, problem))
+            }
+        }
+        Err(status) => {
+            session.check(&status);
+            Err(status.message().to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,38 +1224,6 @@ mod tests {
         let rule = &schema.resolve(&states[0].schema)["oneOf"];
         let tables = schema.alternatives(&json!({ "oneOf": rule })).unwrap();
         assert!(tables.iter().any(|t| t.label == "Filter"), "{tables:?}");
-    }
-
-    #[test]
-    fn missing_lists_what_to_fill_in() {
-        let schema = schema();
-        let root = schema.root().clone();
-        let fresh = schema.blank_for(&root);
-        assert_eq!(schema.missing(&root, &fresh), ["Become", "Nature"]);
-        let started = json!({"Become": "None",
-            "Detail": {"LineInFile": {"FilePath": "", "State": null, "Line": null}}});
-        assert_eq!(
-            schema.missing(&root, &started),
-            [
-                "Nature › LineInFile › FilePath",
-                "Nature › LineInFile › State",
-                "Nature › LineInFile › Line"
-            ]
-        );
-        let done = json!({"Become": "None", "Detail": {"LineInFile": {"FilePath": "/etc/motd",
-            "State": {"Present": {"Position": {"InsertAfter": "EOF"}}}, "Line": {"Raw": "hello"}}}});
-        assert!(
-            schema.missing(&root, &done).is_empty(),
-            "{:?}",
-            schema.missing(&root, &done)
-        );
-        // an empty text chosen in a picker (Line › Raw › text) is still to fill in
-        let mut empty_line = done.clone();
-        empty_line["Detail"]["LineInFile"]["Line"] = json!({"Raw": ""});
-        assert_eq!(
-            schema.missing(&root, &empty_line),
-            ["Nature › LineInFile › Line › Raw"]
-        );
     }
 
     #[test]

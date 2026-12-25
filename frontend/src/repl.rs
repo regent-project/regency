@@ -140,18 +140,34 @@ impl Repl {
         self.active.set(true);
     }
 
-    pub fn leave(&self) {
+    fn leave(self) {
         self.active.set(false);
         self.frozen.set(None);
+        set_url_flag(false);
     }
 
-    /// Commands still pending or running.
-    pub fn running(&self) -> usize {
-        self.jobs.with(|jobs| {
+    /// Leave REPL mode, after a confirmation while commands are running.
+    pub fn ask_leave(self) {
+        let running = self.jobs.with_untracked(|jobs| {
             jobs.values()
                 .filter(|j| crate::live::is_running(&j.state))
                 .count()
-        })
+        });
+        if running == 0 {
+            self.leave();
+            return;
+        }
+        crate::ux::confirm_then(
+            crate::ux::Ask::plain(
+                "Leave REPL mode?",
+                format!(
+                    "{} still running: they go on without you.",
+                    crate::ux::count(running, "command")
+                ),
+                "Leave",
+            ),
+            move || self.leave(),
+        );
     }
 
     /// A click on a host of the frozen map: in or out of the explicit list.
@@ -497,27 +513,100 @@ pub fn latest_dots(commands: &[Cmd], dot: impl Fn(&Cmd, &str) -> Dot) -> BTreeMa
     latest
 }
 
-/// The hosts of `latest` the selector keeps (all of them when it is empty
-/// or not a selector).
+/// Those of `hosts` the selector keeps (all of them when it is empty or not
+/// a selector).
 pub fn by_selector(
-    latest: &BTreeMap<String, Dot>,
+    hosts: BTreeSet<String>,
     labels: &[(String, HostLabels)],
     selector: &str,
 ) -> BTreeSet<String> {
-    let selector = LabelSelector::parse(selector)
-        .ok()
-        .filter(|s| !s.matchers.is_empty());
-    latest
-        .keys()
-        .filter(|host| match &selector {
-            None => true,
-            Some(selector) => labels
-                .iter()
-                .find(|(id, _)| id == *host)
-                .is_some_and(|(_, l)| selector.matches(l)),
-        })
-        .cloned()
-        .collect()
+    match LabelSelector::parse(selector) {
+        Ok(selector) if !selector.matchers.is_empty() => labels
+            .iter()
+            .filter(|(id, l)| hosts.contains(id) && selector.matches(l))
+            .map(|(id, _)| id.clone())
+            .collect(),
+        _ => hosts,
+    }
+}
+
+/// The results' list: the hosts the next command goes to, then the other
+/// hosts of the session. Among `kept` only, and in the state `wanted` (no
+/// host without a result then).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Listed {
+    next: Vec<String>,
+    others: Vec<String>,
+    next_total: usize,
+    others_total: usize,
+}
+
+impl Listed {
+    fn of(
+        targets: &BTreeSet<String>,
+        latest: &BTreeMap<String, Dot>,
+        kept: &BTreeSet<String>,
+        wanted: Option<Dot>,
+    ) -> Self {
+        let visible = |h: &&String| {
+            kept.contains(*h) && wanted.is_none_or(|dot| latest.get(*h) == Some(&dot))
+        };
+        let others = || latest.keys().filter(|h| !targets.contains(*h));
+        Self {
+            next: targets.iter().filter(visible).cloned().collect(),
+            others: others().filter(visible).cloned().collect(),
+            next_total: targets.len(),
+            others_total: others().count(),
+        }
+    }
+
+    fn hosts(&self) -> impl Iterator<Item = &String> {
+        self.next.iter().chain(&self.others)
+    }
+}
+
+/// Hosts listed at once, in each group of the results' list.
+const HOSTS_PAGE: usize = 100;
+
+/// The items of page `page` (from 0) among `len`: the last page when the list
+/// got shorter.
+fn page_range(len: usize, page: usize) -> std::ops::Range<usize> {
+    let last = len.saturating_sub(1) / HOSTS_PAGE;
+    let start = page.min(last) * HOSTS_PAGE;
+    start..(start + HOSTS_PAGE).min(len)
+}
+
+/// The page buttons of a group, when it takes several pages.
+#[component]
+fn Pager(#[prop(into)] len: Signal<usize>, page: RwSignal<usize>) -> impl IntoView {
+    let range = move || page_range(len.get(), page.get());
+    let several = move || len.get() > HOSTS_PAGE;
+    let go = move |start: usize| page.set(start / HOSTS_PAGE);
+    view! {
+        <Show when=several>
+            <div class="repl-pager">
+                <button type="button" class="small" aria-label="Previous hosts" title="Previous"
+                    disabled=move || range().start == 0
+                    on:click=move |_| go(range().start.saturating_sub(HOSTS_PAGE))>"‹"</button>
+                <span class="muted small">{move || {
+                    let r = range();
+                    format!("{}–{} of {}", r.start + 1, r.end, len.get())
+                }}</span>
+                <button type="button" class="small" aria-label="Next hosts" title="Next"
+                    disabled=move || range().end == len.get()
+                    on:click=move |_| go(range().end)>"›"</button>
+            </div>
+        </Show>
+    }
+}
+
+/// `5`, or `2 of 5 shown` when a filter hides some.
+fn shown_of(shown: usize, total: usize) -> String {
+    if shown == total {
+        total.to_string()
+    } else {
+        format!("{shown} of {total} shown")
+    }
 }
 
 /// How many of `hosts` are in each state.
@@ -665,7 +754,6 @@ pub fn ReplPanel(
     /// Each host's definitions' sources (`host_id` → sources).
     #[prop(into)]
     sources: Signal<BTreeMap<String, Vec<String>>>,
-    on_exit: Callback<()>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let session_id = repl.session_id.get_untracked();
@@ -814,30 +902,10 @@ pub fn ReplPanel(
         }
     });
 
-    let leave = move |_| {
-        let running = repl.running();
-        if running == 0 {
-            on_exit.run(());
-        } else {
-            crate::ux::confirm_then(
-                crate::ux::Ask::plain(
-                    "Leave REPL mode?",
-                    format!(
-                        "{} still running: they go on without you.",
-                        crate::ux::count(running, "command")
-                    ),
-                    "Leave",
-                ),
-                move || on_exit.run(()),
-            );
-        }
-    };
-
     view! {
         <div class="repl-panel">
             <div class="host-head">
                 <h2>"REPL mode"</h2>
-                <button on:click=leave>"Exit"</button>
             </div>
             {move || repl.error.get().map(|e| view! { <p class="error small">{e}</p> })}
 
@@ -1226,7 +1294,7 @@ fn RegentForm(
                     let _ = builder.try_set(true);
                     return;
                 }
-                crate::adhoc::convert(session, crate::adhoc::Input::Yaml(text))
+                crate::builder::convert(session, crate::builder::Input::Yaml(text))
                     .await
                     .and_then(|(_, json, _)| {
                         serde_json::from_str::<Value>(&json).map_err(|e| e.to_string())
@@ -1236,7 +1304,7 @@ fn RegentForm(
                     })
             } else {
                 let json = data.with_untracked(|d| d.to_string());
-                crate::adhoc::convert(session, crate::adhoc::Input::Json(json))
+                crate::builder::convert(session, crate::builder::Input::Json(json))
                     .await
                     .map(|(text, _, _)| {
                         let _ = yaml.try_set(text);
@@ -1258,7 +1326,7 @@ fn RegentForm(
         spawn_local(async move {
             let text = if builder.get_untracked() {
                 let json = data.with_untracked(|d| d.to_string());
-                match crate::adhoc::convert(session, crate::adhoc::Input::Json(json)).await {
+                match crate::builder::convert(session, crate::builder::Input::Json(json)).await {
                     Ok((text, _, None)) => Ok(text),
                     Ok((_, _, Some(problem))) | Err(problem) => Err(problem),
                 }
@@ -1403,6 +1471,11 @@ fn command_line(cmd: &Cmd) -> String {
     }
 }
 
+/// `None`: no command sent to the host yet.
+fn host_class(dot: Option<Dot>) -> &'static str {
+    dot.map_or("not-run", dot_class)
+}
+
 fn dot_class(dot: Dot) -> &'static str {
     match dot {
         Dot::Ok => "ok",
@@ -1468,6 +1541,7 @@ pub fn ReplResults(
     /// Each host's definitions' sources (for its labels).
     #[prop(into)]
     sources: Signal<BTreeMap<String, Vec<String>>>,
+    targets: Memo<Targets>,
 ) -> impl IntoView {
     // the host picked in the list
     let anchor = RwSignal::new(None::<String>);
@@ -1487,19 +1561,6 @@ pub fn ReplResults(
         })
     });
     let commands = Memo::new(move |_| repl.commands.with(|c| sent(c)));
-    // the hosts of this session only: the results' filters suggest their
-    // labels and values, nothing else
-    let session_labels = Signal::derive(move || {
-        let in_session: BTreeSet<String> =
-            commands.with(|c| c.iter().flat_map(|c| c.hosts.iter().cloned()).collect());
-        labelled.with(|labels| {
-            labels
-                .iter()
-                .filter(|(id, _)| in_session.contains(id))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
     // each host's latest outcome, for the bar and the state filter
     let latest = Memo::new(move |_| {
         let session_id = repl.session_id.get();
@@ -1511,31 +1572,52 @@ pub fn ReplResults(
             })
         })
     });
-    // the hosts the selector keeps (the bar counts them)
-    let kept = Memo::new(move |_| {
-        let selector = filter.get();
-        latest.with(|latest| labelled.with(|labels| by_selector(latest, labels, &selector)))
+    let next = Memo::new(move |_| {
+        targets.with(|t| t.selected.iter().cloned().collect::<BTreeSet<String>>())
     });
-    let counts =
-        Memo::new(move |_| kept.with(|kept| latest.with(|latest| bar_counts(kept, latest))));
-    // the hosts listed: those the selector and the bar's part keep, by name
-    let listed = Memo::new(move |_| {
-        let wanted = state.get();
-        kept.with(|kept| {
-            latest.with(|latest| {
-                kept.iter()
-                    .filter(|h| wanted.is_none_or(|d| latest.get(*h) == Some(&d)))
+    // the hosts of the panel: the next command's and the session's
+    let present =
+        Memo::new(move |_| latest.with(|l| next.with(|n| n | &l.keys().cloned().collect())));
+    // the filters suggest their labels and values, nothing else
+    let present_labels = Signal::derive(move || {
+        present.with(|present| {
+            labelled.with(|labels| {
+                labels
+                    .iter()
+                    .filter(|(id, _)| present.contains(id))
                     .cloned()
                     .collect::<Vec<_>>()
             })
         })
     });
+    // those the selector keeps (the bar counts the ones with a result)
+    let kept = Memo::new(move |_| labelled.with(|l| by_selector(present.get(), l, &filter.get())));
+    let counts =
+        Memo::new(move |_| kept.with(|kept| latest.with(|latest| bar_counts(kept, latest))));
+    let listed = Memo::new(move |_| {
+        let wanted = state.get();
+        next.with(|next| {
+            latest.with(|latest| kept.with(|kept| Listed::of(next, latest, kept, wanted)))
+        })
+    });
+    let (next_page, others_page) = (RwSignal::new(0usize), RwSignal::new(0usize));
+    // another filter or other targets: from the first page again
+    Effect::new(move |_| {
+        filter.track();
+        state.track();
+        next.track();
+        next_page.set(0);
+        others_page.set(0);
+    });
+    // the host picked, else the first one with a result
     let shown = Memo::new(move |_| {
-        listed.with(|hosts| {
+        listed.with(|listed| {
             anchor
                 .get()
-                .filter(|host| hosts.contains(host))
-                .or_else(|| hosts.first().cloned())
+                .filter(|host| listed.hosts().any(|h| h == host))
+                .or_else(|| {
+                    latest.with(|latest| listed.hosts().find(|h| latest.contains_key(*h)).cloned())
+                })
         })
     });
     // the map follows the host shown
@@ -1568,6 +1650,11 @@ pub fn ReplResults(
     let dragging = RwSignal::new(None::<Dragged>);
     let shape = Memo::new(move |_| layout.with(|l| l.shape()));
     let host_view = Callback::new(move |host: String| {
+        let id = host.clone();
+        let not_run = move || {
+            (!latest.with(|latest| latest.contains_key(&id)))
+                .then(|| view! { <p class="muted small">"Not run"</p> })
+        };
         let outputs = move || {
             let session_id = repl.session_id.get();
             commands.with(|commands| {
@@ -1588,6 +1675,7 @@ pub fn ReplResults(
         };
         view! {
             <div class="repl-tab-body">
+                {not_run}
                 <div class="term repl-outcomes">{outputs}</div>
             </div>
         }
@@ -1597,9 +1685,8 @@ pub fn ReplResults(
         Some(host) => host_view.run(host),
         None => view! { <p class="muted small">"No output yet."</p> }.into_any(),
     });
-    let host_dot = Callback::new(move |host: String| {
-        latest.with(|latest| latest.get(&host).copied().unwrap_or(Dot::Pending))
-    });
+    let host_dot =
+        Callback::new(move |host: String| latest.with(|latest| latest.get(&host).copied()));
     let boxes = Boxes {
         layout,
         dragging,
@@ -1640,6 +1727,41 @@ pub fn ReplResults(
             </button>
         }
     };
+    let row = move |host: String| {
+        let (id, dot, tip) = (host.clone(), host.clone(), host.clone());
+        let not_run = host.clone();
+        let dragged = host.clone();
+        let href = crate::links::host_url(&host);
+        let pick = {
+            let host = host.clone();
+            move || {
+                anchor.set(Some(host.clone()));
+                layout.update(|l| l.reveal_preview());
+            }
+        };
+        let pick_by_key = pick.clone();
+        view! {
+            <div role="tab" tabindex="0"
+                class=move || format!("repl-tab {}", host_class(host_dot.run(dot.clone())))
+                class:active=move || shown.with(|s| s.as_deref() == Some(id.as_str()))
+                title=move || details.run(tip.clone())
+                draggable="true"
+                on:dragstart=move |ev: web_sys::DragEvent| drag_host(&ev, &dragged)
+                on:dragend=move |_| drag_end()
+                on:click=move |ev: web_sys::MouseEvent| if !on_link(&ev) { pick() }
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if matches!(ev.key().as_str(), "Enter" | " ") && !on_link(&ev) {
+                        ev.prevent_default();
+                        pick_by_key();
+                    }
+                }>
+                <span class="repl-tab-dot"></span>
+                // not dragged as a link: the row is
+                <a href=href draggable="false">{host}</a>
+                {move || host_dot.run(not_run.clone()).is_none().then(|| view! { <span class="repl-tab-note">"not run"</span> })}
+            </div>
+        }
+    };
     view! {
         <div class="repl-results">
             // left: where the action stands, filters, hosts
@@ -1663,47 +1785,32 @@ pub fn ReplResults(
                     <crate::selectorinput::SelectorInput
                         selector=Signal::derive(move || filter.get())
                         set_selector=Callback::new(move |text: String| filter.set(text))
-                        hosts=session_labels />
+                        hosts=present_labels />
                 </div>
                 <div class="repl-matching">
-                    <h4>{move || format!("Matching hosts · {}", listed.with(Vec::len))}</h4>
+                    <h4 title="The hosts your next command goes to">
+                        {move || listed.with(|l| format!("Next command · {}", shown_of(l.next.len(), l.next_total)))}
+                    </h4>
+                    <Show when=move || listed.with(|l| l.next_total == 0)>
+                        <p class="muted small">"No host selected"</p>
+                    </Show>
                     <div class="repl-tabs" role="tablist">
-                        <For each=move || listed.get() key=|host| host.clone() let:host>
-                            {
-                                let (id, dot, tip) = (host.clone(), host.clone(), host.clone());
-                                let dragged = host.clone();
-                                let href = crate::links::host_url(&host);
-                                let pick = {
-                                    let host = host.clone();
-                                    move || {
-                                        anchor.set(Some(host.clone()));
-                                        layout.update(|l| l.reveal_preview());
-                                    }
-                                };
-                                let pick_by_key = pick.clone();
-                                view! {
-                                    <div role="tab" tabindex="0"
-                                        class=move || format!("repl-tab {}", dot_class(host_dot.run(dot.clone())))
-                                        class:active=move || shown.with(|s| s.as_deref() == Some(id.as_str()))
-                                        title=move || details.run(tip.clone())
-                                        draggable="true"
-                                        on:dragstart=move |ev: web_sys::DragEvent| drag_host(&ev, &dragged)
-                                        on:dragend=move |_| drag_end()
-                                        on:click=move |ev: web_sys::MouseEvent| if !on_link(&ev) { pick() }
-                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                            if matches!(ev.key().as_str(), "Enter" | " ") && !on_link(&ev) {
-                                                ev.prevent_default();
-                                                pick_by_key();
-                                            }
-                                        }>
-                                        <span class="repl-tab-dot"></span>
-                                        // not dragged as a link: the row is
-                                        <a href=href draggable="false">{host}</a>
-                                    </div>
-                                }
-                            }
+                        <For each=move || listed.with(|l| l.next[page_range(l.next.len(), next_page.get())].to_vec()) key=|host| host.clone() let:host>
+                            {row(host)}
                         </For>
                     </div>
+                    <Pager len=Signal::derive(move || listed.with(|l| l.next.len())) page=next_page />
+                    <Show when=move || listed.with(|l| l.others_total != 0)>
+                        <h4 title="Hosts of this session the next command does not go to">
+                            {move || listed.with(|l| format!("Not targeted · {}", shown_of(l.others.len(), l.others_total)))}
+                        </h4>
+                        <div class="repl-tabs repl-others" role="tablist">
+                            <For each=move || listed.with(|l| l.others[page_range(l.others.len(), others_page.get())].to_vec()) key=|host| host.clone() let:host>
+                                {row(host)}
+                            </For>
+                        </div>
+                        <Pager len=Signal::derive(move || listed.with(|l| l.others.len())) page=others_page />
+                    </Show>
                 </div>
             </div>
             // right: the outputs, in boxes split and tabbed like an editor's
@@ -1770,7 +1877,7 @@ struct Boxes {
     /// The host the preview tab shows.
     shown: Memo<Option<String>>,
     host: Callback<String, AnyView>,
-    host_dot: Callback<String, Dot>,
+    host_dot: Callback<String, Option<Dot>>,
     /// A host's tooltip.
     details: Callback<String, String>,
 }
@@ -1914,7 +2021,7 @@ fn render_group(group: panes::Group, boxes: Boxes) -> AnyView {
                     let tone = {
                         let pane = pane.clone();
                         move || match &pane {
-                            Pane::Host(host) => dot_class(boxes.host_dot.run(host.clone())),
+                            Pane::Host(host) => host_class(boxes.host_dot.run(host.clone())),
                             Pane::Preview => "",
                         }
                     };
@@ -2145,12 +2252,47 @@ mod tests {
             )
         };
         let labels = [labels("a", "eu"), labels("b", "ap"), labels("c", "ap")];
-        let all = by_selector(&latest, &labels, "");
+        let hosts = || latest.keys().cloned().collect::<BTreeSet<String>>();
+        let all = by_selector(hosts(), &labels, "");
         assert_eq!(all.len(), 3);
-        let ap = by_selector(&latest, &labels, r#"{region="ap"}"#);
+        let ap = by_selector(hosts(), &labels, r#"{region="ap"}"#);
         assert_eq!(ap, ["b".to_string(), "c".to_string()].into());
         let counts = bar_counts(&ap, &latest);
         assert_eq!((counts[&Dot::Ok], counts[&Dot::Failed]), (1, 1));
+    }
+
+    #[test]
+    fn the_list_tells_the_next_commands_hosts_from_the_others() {
+        let set = |hosts: &[&str]| hosts.iter().map(|h| h.to_string()).collect::<BTreeSet<_>>();
+        let latest: BTreeMap<String, Dot> =
+            [("a".into(), Dot::Ok), ("b".into(), Dot::Failed)].into();
+        let targets = set(&["b", "new"]);
+        let all = Listed::of(&targets, &latest, &set(&["a", "b", "new"]), None);
+        assert_eq!(
+            (all.next, all.others),
+            (vec!["b".into(), "new".into()], vec!["a".to_string()])
+        );
+        // filters hide hosts, never change who is targeted
+        let some = Listed::of(&targets, &latest, &set(&["a", "new"]), None);
+        assert_eq!((some.next, some.next_total), (vec!["new".to_string()], 2));
+        let failed = Listed::of(
+            &targets,
+            &latest,
+            &set(&["a", "b", "new"]),
+            Some(Dot::Failed),
+        );
+        assert_eq!(failed.next, ["b"]);
+        assert_eq!((failed.others.len(), failed.others_total), (0, 1));
+        assert_eq!(shown_of(2, 5), "2 of 5 shown");
+        assert_eq!(shown_of(5, 5), "5");
+    }
+
+    #[test]
+    fn a_long_list_is_cut_in_pages() {
+        assert_eq!(page_range(0, 0), 0..0);
+        assert_eq!(page_range(100, 1), 0..100);
+        assert_eq!(page_range(250, 1), 100..200);
+        assert_eq!(page_range(250, 9), 200..250);
     }
 
     #[test]

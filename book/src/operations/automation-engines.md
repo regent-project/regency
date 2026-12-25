@@ -117,9 +117,7 @@ The live view and the run logs show each Ansible task (`role : task`) with
 its status (ok, changed, would change, failed, skipped, not checked) and
 its module, message and diff size.
 
-Ad hoc runs (*Run* on an assignment) take attributes or, on the *Ansible*
-tab, a role, its Git source and vars. They may target hosts of the other
-engine (a warning says so): as every ad hoc run, they are history only.
+To run one Ansible module once, use the [REPL](repl.md) in *Ansible* mode.
 
 ## Runners
 

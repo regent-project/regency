@@ -11,8 +11,8 @@ assignments and schedules stay the way to do that.
 
 On the live view, **REPL mode** (toolbar) freezes the map: every host is
 drawn in one grey whatever its state, and nothing moves or appears until you
-leave. The right panel becomes the console. **Exit REPL** (or the toolbar
-button again) brings the map back to life. Commands still running go on and
+leave. The right panel becomes the console. **Exit REPL** (the same
+button) brings the map back to life. Commands still running go on and
 stay in the history. The address keeps `?repl=1`, so a reload stays in REPL
 mode.
 
@@ -94,8 +94,7 @@ and the session is closed 5 s later if the command is still running.
 
 Results appear in a panel over the bottom of the map (drag its top edge
 to resize it; the map keeps its size and zoom), in two columns. The left
-one holds the live bar, the label filters and the list of **matching
-hosts**, by name. The right column shows the output of the host you pick.
+one holds the live bar, the label filters and the list of hosts. The right column shows the output of the host you pick.
 
 In **Raw** mode the right column works like an editor's split view, to
 compare hosts side by side:
@@ -116,7 +115,17 @@ compare hosts side by side:
 
 The arrangement is kept in the browser for the session.
 
-In the left column:
+In the left column, hosts are listed by name in two groups:
+
+- **Next command**: exactly the hosts your next command goes to. It follows
+  the label selector and your clicks on the map, before anything is run. A
+  hollow dot and *not run* mark a host without a result in this session;
+- **Not targeted**: hosts that got an earlier command of the session but
+  would not get the next one. Their output stays available.
+
+Each group shows 100 hosts per page.
+
+Above them:
 
 - **label filters** (the same field as the targets) keep only some hosts;
 - a **live bar**, like a run's progress bar, counts the hosts those filters
@@ -125,6 +134,9 @@ In the left column:
   session: done / total. Click a part to keep only those hosts, click it
   again to show all: for the failures in one region, filter on
   `region = "ap-southeast-1"` and click the red part.
+
+Both only change what is listed, never who gets the command: a group hiding
+hosts says so (*Next command · 2 of 5 shown*).
 
 Click a host's row to show its commands' outcomes on the right, newest first, as
 a terminal shows them; it is ringed on the map. Hover a host in the list, or
