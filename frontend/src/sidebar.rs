@@ -23,7 +23,6 @@ pub const SECTIONS: &[(&str, &[NavEntry])] = &[
         "Menu",
         &[
             entry("/", "dashboard", "Live view"),
-            entry("/attention", "warning", "Needs attention"),
             entry("/hosts", "server", "Hosts"),
             entry("/states", "clipboard", "Desired states"),
             entry("/assignments", "layers", "Assignments"),
@@ -109,7 +108,6 @@ fn edit(session: Session, f: impl FnOnce(&mut api::SidebarPrefs)) {
 
 fn link(e: &NavEntry) -> AnyView {
     match e.href {
-        "/attention" => view! { <crate::AttentionNav /> }.into_any(),
         "/approvals" => view! { <crate::ApprovalsNav /> }.into_any(),
         _ => view! { <crate::NavItem href=e.href icon=e.icon label=e.label /> }.into_any(),
     }
@@ -274,14 +272,7 @@ mod tests {
         let hrefs: Vec<_> = arranged(menu, &order).iter().map(|e| e.href).collect();
         assert_eq!(
             hrefs,
-            [
-                "/hosts",
-                "/",
-                "/attention",
-                "/states",
-                "/assignments",
-                "/runbooks"
-            ]
+            ["/hosts", "/", "/states", "/assignments", "/runbooks"]
         );
     }
 
@@ -294,14 +285,7 @@ mod tests {
         let menu_order: Vec<_> = arranged(menu, &order).iter().map(|e| e.href).collect();
         assert_eq!(
             menu_order,
-            [
-                "/",
-                "/hosts",
-                "/attention",
-                "/states",
-                "/assignments",
-                "/runbooks"
-            ]
+            ["/", "/hosts", "/states", "/assignments", "/runbooks"]
         );
         assert_eq!(moved(&order, menu, "/", -1), order);
     }

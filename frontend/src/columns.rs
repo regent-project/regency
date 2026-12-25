@@ -307,11 +307,7 @@ pub fn ColumnsMenu(
 }
 
 /// D57 tables personalized from the Profile's Display card.
-pub const TABLES: [(&str, &str); 3] = [
-    ("hosts", "Hosts"),
-    ("jobs", "Jobs"),
-    ("attention", "Needs attention"),
-];
+pub const TABLES: [(&str, &str); 2] = [("hosts", "Hosts"), ("jobs", "Jobs")];
 
 /// Whether the user changed anything of `table`.
 pub fn customized(p: &api::Preferences, table: &str) -> bool {

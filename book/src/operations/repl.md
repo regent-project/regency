@@ -94,22 +94,19 @@ and the session is closed 5 s later if the command is still running.
 
 Results appear in a panel over the bottom of the map (drag its top edge
 to resize it; the map keeps its size and zoom), in two columns. The left
-one holds the live bar, the label filters, the label statistics and the
-**matching hosts**, grouped by identical outcomes to every command of the
-session, like `clush -b`: 500 hosts printing the same thing form one group,
-and a host whose answer differs gets its own. The right column shows the
-output of the group (or host) you look at.
+one holds the live bar, the label filters and the list of **matching
+hosts**, by name. The right column shows the output of the host you pick.
 
 In **Raw** mode the right column works like an editor's split view, to
 compare hosts side by side:
 
 - its first tab (in italics) shows what you pick in the left column, and
   changes with your next pick;
-- **drag a host** (a one-host group, or a host of a group) from the left
-  column onto the right one. Drop it in the middle of a box to add it there
-  as a tab, near an edge to split the box: left or right side by side, top
-  or bottom one above the other. The highlighted area shows where it will
-  go. A box too small to split only takes tabs;
+- **drag a host** from the left column onto the right one. Drop it in the
+  middle of a box to add it there as a tab, near an edge to split the box:
+  left or right side by side, top or bottom one above the other. The
+  highlighted area shows where it will go. A box too small to split only
+  takes tabs;
 - a host's tab shows its outputs to every command of the session, newest
   first, and follows the next commands;
 - drag a **tab** to another box (or an edge of one) to move it; close it
@@ -124,22 +121,19 @@ In the left column:
 - **label filters** (the same field as the targets) keep only some hosts;
 - a **live bar**, like a run's progress bar, counts the hosts those filters
   keep by their latest outcome (succeeded, changed, failed, running,
-  pending; "X of Y done"). Click a part to keep only those hosts, click it
+  pending). The title, *Results (29 / 29)*, always counts every host of the
+  session: done / total. Click a part to keep only those hosts, click it
   again to show all: for the failures in one region, filter on
   `region = "ap-southeast-1"` and click the red part.
 
-Below, **label statistics** show, for each outcome (or only the
-part of the bar clicked), which labels its hosts have: one row per label
-pair with a bar and a count (`region=eu-west-1 ▇▇▇▇▇ 17/17`), most frequent
-first. `host` is left out, and so are pairs every host of the action has
-(they tell nothing apart). When a whole region is cut off, the failed hosts'
-top row is that region. Click a row to filter on it.
-
-Click a group to show its commands' outcomes on the right, newest first, as
-a terminal shows them; its hosts are lit on the map and listed under it.
-Click a host's name to look at it: it is ringed on the map and summed up in
-one line above the output: engine, state, agent, assignments, labels, last
+Click a host's row to show its commands' outcomes on the right, newest first, as
+a terminal shows them; it is ringed on the map. Hover a host in the list, or
+its tab, for its details: engine, state, agent, assignments, labels, last
 report.
+
+The host's name is a link: it opens the host's page above the map, the
+session staying as it is. On a tab, the ⓘ does the same. Click anywhere else
+on the row (or the tab) to see the output.
 
 Hovering a host on the map shows its own outcomes in this session.
 
@@ -213,7 +207,7 @@ REPL panel → api → scheduler (picks a route per host)
   connection. It hands the command to the agent gateway, through the
   broker, and waits for regops' answer. regops runs the command on the
   host itself, under the host lock like any Regent or Ansible command.
-- The result looks the same whichever route a host took: the same groups,
+- The result looks the same whichever route a host took: the same
   dots and history.
 - Hosts that can be reached neither over SSH nor through their agent (no
   connection, `accept_tasks` off, agent not connected) are crossed out (⊘)

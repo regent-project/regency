@@ -98,9 +98,9 @@ pub struct Repl {
     /// The hosts as they were when the map froze.
     pub frozen: RwSignal<Option<BTreeMap<String, api::HostSummary>>>,
     pub error: RwSignal<Option<String>>,
-    /// The hosts of the results tab shown (highlighted on the map).
+    /// The host whose results are shown (highlighted on the map).
     pub shown: RwSignal<Vec<String>>,
-    /// The host looked at in the results (its summary line; marked on the map).
+    /// The host looked at in the results (marked on the map).
     pub focus: RwSignal<Option<String>>,
 }
 
@@ -447,7 +447,7 @@ pub struct ReplFrame {
     pub excluded: BTreeSet<String>,
     /// The latest command's state per host.
     pub dots: BTreeMap<String, Dot>,
-    /// The hosts of the results tab shown, and the one looked at.
+    /// The host whose results are shown, highlighted and ringed.
     pub shown: BTreeSet<String>,
     pub focus: Option<String>,
 }
@@ -486,68 +486,6 @@ pub struct Outcome {
     pub output: Vec<u8>,
 }
 
-/// A tab of the results: hosts with the same outcome for every command of
-/// the session (grouped, like `clush -b`), or one host.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Tab {
-    pub hosts: Vec<String>,
-    /// (index in the session's commands, outcome), for the commands sent to
-    /// these hosts, oldest first.
-    pub outcomes: Vec<(usize, Outcome)>,
-}
-
-impl Tab {
-    /// The latest command's dot (the tab's colour).
-    pub fn dot(&self) -> Dot {
-        self.outcomes.last().map_or(Dot::Pending, |(_, o)| o.dot)
-    }
-
-    pub fn label(&self) -> String {
-        match self.hosts.as_slice() {
-            [one] => one.clone(),
-            [first, ..] => format!("{first} +{}", self.hosts.len() - 1),
-            [] => String::new(),
-        }
-    }
-}
-
-/// The results' tabs: every host a command of the session went to, grouped
-/// by identical outcomes over the whole session (`grouped`), or one tab per
-/// host. Largest groups first, then by first host.
-pub fn tabs(commands: &[Cmd], outcome: impl Fn(&Cmd, &str) -> Outcome, grouped: bool) -> Vec<Tab> {
-    let mut hosts: Vec<String> = Vec::new();
-    for cmd in commands {
-        for host in &cmd.hosts {
-            if !hosts.contains(host) {
-                hosts.push(host.clone());
-            }
-        }
-    }
-    let mut tabs: Vec<Tab> = Vec::new();
-    for host in hosts {
-        let outcomes: Vec<(usize, Outcome)> = commands
-            .iter()
-            .enumerate()
-            .filter(|(_, cmd)| cmd.hosts.contains(&host))
-            .map(|(i, cmd)| (i, outcome(cmd, &host)))
-            .collect();
-        match tabs.iter_mut().find(|t| grouped && t.outcomes == outcomes) {
-            Some(tab) => tab.hosts.push(host),
-            None => tabs.push(Tab {
-                hosts: vec![host],
-                outcomes,
-            }),
-        }
-    }
-    tabs.sort_by(|a, b| {
-        b.hosts
-            .len()
-            .cmp(&a.hosts.len())
-            .then(a.hosts[0].cmp(&b.hosts[0]))
-    });
-    tabs
-}
-
 /// Each host's latest outcome: the dot of the last command sent to it.
 pub fn latest_dots(commands: &[Cmd], dot: impl Fn(&Cmd, &str) -> Dot) -> BTreeMap<String, Dot> {
     let mut latest = BTreeMap::new();
@@ -580,61 +518,6 @@ pub fn by_selector(
         })
         .cloned()
         .collect()
-}
-
-/// A label pair's weight in a set of hosts (the results' label statistics).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LabelStat {
-    pub key: String,
-    pub value: String,
-    /// hosts of the set with the pair
-    pub count: usize,
-    /// hosts of the whole action with the pair
-    pub in_action: usize,
-}
-
-/// The label pairs of `set` (hosts of the action `action`), most frequent
-/// first, at most `top`. Left out: `host` (one host each) and the pairs
-/// every host of the action has (they tell nothing apart).
-pub fn label_stats(
-    set: &BTreeSet<String>,
-    action: &[(String, HostLabels)],
-    top: usize,
-) -> Vec<LabelStat> {
-    let mut stats: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
-    for (id, labels) in action {
-        for (key, values) in labels.iter() {
-            if key == "host" {
-                continue;
-            }
-            for value in values {
-                let entry = stats.entry((key.clone(), value.clone())).or_default();
-                entry.1 += 1;
-                if set.contains(id) {
-                    entry.0 += 1;
-                }
-            }
-        }
-    }
-    let mut stats: Vec<LabelStat> = stats
-        .into_iter()
-        .filter(|(_, (count, in_action))| *count > 0 && *in_action < action.len())
-        .map(|((key, value), (count, in_action))| LabelStat {
-            key,
-            value,
-            count,
-            in_action,
-        })
-        .collect();
-    // most frequent first; on a tie, the pair most specific to the set
-    stats.sort_by(|a, b| {
-        b.count
-            .cmp(&a.count)
-            .then(a.in_action.cmp(&b.in_action))
-            .then_with(|| (&a.key, &a.value).cmp(&(&b.key, &b.value)))
-    });
-    stats.truncate(top);
-    stats
 }
 
 /// How many of `hosts` are in each state.
@@ -1088,10 +971,6 @@ pub fn cd_line(dir: &str) -> String {
     }
 }
 
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
-}
-
 /// The raw mode: a terminal.
 #[component]
 fn Terminal(
@@ -1542,9 +1421,9 @@ fn sent(commands: &[Cmd]) -> Vec<Cmd> {
         .collect()
 }
 
-/// One line about a host: what a sysadmin checks first (its engine, its
-/// state, its labels, how it is managed).
-pub fn host_line(host: &api::HostSummary) -> String {
+/// A host's tooltip: what a sysadmin checks first (its engine, its state,
+/// its labels, how it is managed), one per line.
+fn host_details(host: &api::HostSummary) -> String {
     let mut parts = vec![host.host_id.clone()];
     parts.push(if crate::pages::engine_of(host) == "ansible" {
         "Ansible".into()
@@ -1571,19 +1450,18 @@ pub fn host_line(host: &api::HostSummary) -> String {
         .collect();
     labels.sort();
     if !labels.is_empty() {
-        parts.push(labels.join(" "));
+        parts.extend(labels);
     }
     if host.state_at > 0 {
         parts.push(format!("last report {}", format_ms(host.state_at)));
     }
-    parts.join(" · ")
+    parts.join("\n")
 }
 
-/// The REPL results, below the map and the right panel: one tab per group
-/// of hosts that answered the same to every command of the session (or one
-/// per host), each listing its commands' outcomes, newest first. The tab's
-/// hosts are highlighted on the map; the host looked at has its summary on
-/// top of the tab.
+/// The REPL results, below the map and the right panel: the session's hosts
+/// on the left, filtered by labels and latest outcome; on the right, the
+/// commands' outcomes on the host picked, newest first. That host is
+/// highlighted on the map.
 #[component]
 pub fn ReplResults(
     repl: Repl,
@@ -1591,7 +1469,7 @@ pub fn ReplResults(
     #[prop(into)]
     sources: Signal<BTreeMap<String, Vec<String>>>,
 ) -> impl IntoView {
-    // the tab shown: the one holding this host (stays put as tabs regroup)
+    // the host picked in the list
     let anchor = RwSignal::new(None::<String>);
     // the results' own filters: a label selector and a state (a part of the
     // bar clicked)
@@ -1640,115 +1518,39 @@ pub fn ReplResults(
     });
     let counts =
         Memo::new(move |_| kept.with(|kept| latest.with(|latest| bar_counts(kept, latest))));
-    // label statistics per outcome (the part of the bar chosen, else every
-    // finished outcome): where the action worked or not
-    let stats = Memo::new(move |_| {
+    // the hosts listed: those the selector and the bar's part keep, by name
+    let listed = Memo::new(move |_| {
         let wanted = state.get();
-        let groups: Vec<Dot> = match wanted {
-            Some(dot) => vec![dot],
-            None => vec![Dot::Failed, Dot::Changed, Dot::Ok],
-        };
         kept.with(|kept| {
-            latest.with(|latest| {
-                session_labels.with(|action| {
-                    groups
-                        .into_iter()
-                        .filter_map(|dot| {
-                            let set: BTreeSet<String> = kept
-                                .iter()
-                                .filter(|h| latest.get(*h) == Some(&dot))
-                                .cloned()
-                                .collect();
-                            (!set.is_empty())
-                                .then(|| (dot, set.len(), label_stats(&set, action, 8)))
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-        })
-    });
-    let narrow = move |key: String, value: String| {
-        filter.update(|text| {
-            let mut pairs = LabelSelector::parse(text)
-                .map(|s| crate::labelpicker::drafts_of(&s))
-                .unwrap_or_default();
-            if !pairs
-                .iter()
-                .any(|p| p.key == key && p.op == "=" && p.value == value)
-            {
-                pairs.push(crate::labelpicker::Draft {
-                    key,
-                    op: "=".into(),
-                    value,
-                });
-            }
-            *text = crate::labelpicker::text_of(&pairs);
-        })
-    };
-    let tabs = Memo::new(move |_| {
-        let session_id = repl.session_id.get();
-        let wanted = state.get();
-        let shown: BTreeSet<String> = kept.with(|kept| {
             latest.with(|latest| {
                 kept.iter()
                     .filter(|h| wanted.is_none_or(|d| latest.get(*h) == Some(&d)))
                     .cloned()
-                    .collect()
-            })
-        });
-        let commands: Vec<Cmd> = commands.with(|commands| {
-            commands
-                .iter()
-                .map(|c| Cmd {
-                    hosts: c
-                        .hosts
-                        .iter()
-                        .filter(|h| shown.contains(*h))
-                        .cloned()
-                        .collect(),
-                    ..c.clone()
-                })
-                .collect()
-        });
-        repl.jobs.with(|jobs| {
-            repl.outputs.with(|outputs| {
-                tabs(
-                    &commands,
-                    |cmd, host| outcome_of(cmd, host, &session_id, jobs, outputs),
-                    true,
-                )
+                    .collect::<Vec<_>>()
             })
         })
     });
     let shown = Memo::new(move |_| {
-        tabs.with(|tabs| {
+        listed.with(|hosts| {
             anchor
                 .get()
-                .and_then(|host| tabs.iter().position(|t| t.hosts.contains(&host)))
-                .or((!tabs.is_empty()).then_some(0))
+                .filter(|host| hosts.contains(host))
+                .or_else(|| hosts.first().cloned())
         })
     });
-    // the map follows the tab: its hosts highlighted; a one-host tab is
-    // that host looked at
+    // the map follows the host shown
     Effect::new(move |_| {
-        let hosts = shown
-            .get()
-            .and_then(|i| tabs.with(|t| t.get(i).map(|t| t.hosts.clone())))
-            .unwrap_or_default();
-        if hosts.len() == 1 {
-            repl.focus.set(hosts.first().cloned());
-        } else if repl
-            .focus
-            .with_untracked(|f| f.as_ref().is_some_and(|f| !hosts.contains(f)))
-        {
-            repl.focus.set(None);
-        }
-        repl.shown.set(hosts);
+        let host = shown.get();
+        repl.shown.set(host.iter().cloned().collect());
+        repl.focus.set(host);
     });
-    let summary = Memo::new(move |_| {
-        let host = repl.focus.get()?;
-        repl.frozen
-            .with(|hosts| hosts.as_ref()?.get(&host).map(host_line))
+    let details = Callback::new(move |host: String| {
+        repl.frozen.with(|hosts| {
+            hosts
+                .as_ref()
+                .and_then(|hosts| hosts.get(&host))
+                .map_or_else(|| host.clone(), host_details)
+        })
     });
     // the output boxes (raw: split and tabbed like an editor's)
     let layout = RwSignal::new(load_panes(&repl.session_id.get_untracked()));
@@ -1765,37 +1567,7 @@ pub fn ReplResults(
     });
     let dragging = RwSignal::new(None::<Dragged>);
     let shape = Memo::new(move |_| layout.with(|l| l.shape()));
-    let preview = Callback::new(move |()| {
-        let Some(tab) = shown
-            .get()
-            .and_then(|index| tabs.with(|t| t.get(index).cloned()))
-        else {
-            return view! { <p class="muted small">"No output yet."</p> }.into_any();
-        };
-        let commands = commands.get();
-        view! {
-            <div class="repl-tab-body">
-                {move || summary.get().map(|line| view! { <div class="repl-host-line mono">{line}</div> })}
-                <div class="term repl-outcomes">
-                    {tab.outcomes.into_iter().rev().map(|(i, outcome)| {
-                        let cmd = &commands[i];
-                        view! { <OutcomeView line=command_line(cmd) at=format_ms(cmd.at as i64) outcome cols=cmd.cols /> }
-                    }).collect_view()}
-                </div>
-            </div>
-        }
-        .into_any()
-    });
-    let preview_label = Signal::derive(move || {
-        shown
-            .get()
-            .and_then(|index| tabs.with(|t| t.get(index).map(|t| t.label())))
-            .unwrap_or_else(|| "Preview".to_string())
-    });
     let host_view = Callback::new(move |host: String| {
-        let line = repl
-            .frozen
-            .with_untracked(|hosts| hosts.as_ref().and_then(|h| h.get(&host)).map(host_line));
         let outputs = move || {
             let session_id = repl.session_id.get();
             commands.with(|commands| {
@@ -1816,11 +1588,14 @@ pub fn ReplResults(
         };
         view! {
             <div class="repl-tab-body">
-                {line.map(|line| view! { <div class="repl-host-line mono">{line}</div> })}
                 <div class="term repl-outcomes">{outputs}</div>
             </div>
         }
         .into_any()
+    });
+    let preview = Callback::new(move |()| match shown.get() {
+        Some(host) => host_view.run(host),
+        None => view! { <p class="muted small">"No output yet."</p> }.into_any(),
     });
     let host_dot = Callback::new(move |host: String| {
         latest.with(|latest| latest.get(&host).copied().unwrap_or(Dot::Pending))
@@ -1830,9 +1605,10 @@ pub fn ReplResults(
         dragging,
         hover: RwSignal::new(None),
         preview,
-        preview_label,
+        shown,
         host: host_view,
         host_dot,
+        details,
     };
     let drag_host = move |ev: &web_sys::DragEvent, host: &str| {
         start_drag(ev, host);
@@ -1866,16 +1642,14 @@ pub fn ReplResults(
     };
     view! {
         <div class="repl-results">
-            // left: where the action stands, filters, labels, hosts
+            // left: where the action stands, filters, hosts
             <div class="repl-results-left">
                 <div class="repl-results-head">
-                    <h3>"Results"</h3>
+                    <h3 title="Hosts done / hosts of the session">{move || latest.with(|latest| {
+                        let done = latest.values().filter(|d| !matches!(d, Dot::Pending | Dot::Running)).count();
+                        format!("Results ({done} / {})", latest.len())
+                    })}</h3>
                     <div class="repl-results-bar">
-                        <span class="small">{move || counts.with(|c| {
-                            let total: usize = c.values().sum();
-                            let done = total - c.get(&Dot::Pending).copied().unwrap_or(0) - c.get(&Dot::Running).copied().unwrap_or(0);
-                            format!("{done} of {total} done")
-                        })}</span>
                         <div class="run-bar repl-bar">
                             {segment(Dot::Ok, "ok", "Succeeded / compliant")}
                             {segment(Dot::Changed, "changed", "Changed / non compliant")}
@@ -1891,93 +1665,44 @@ pub fn ReplResults(
                         set_selector=Callback::new(move |text: String| filter.set(text))
                         hosts=session_labels />
                 </div>
-                <div class="repl-stats">
-                    {move || stats.get().into_iter().map(|(dot, total, rows)| {
-                        let (class, name) = match dot {
-                            Dot::Failed => ("bad", "Failed"),
-                            Dot::Changed => ("changed", "Changed / non compliant"),
-                            Dot::Ok => ("ok", "Succeeded / compliant"),
-                            Dot::Running => ("running", "Running"),
-                            Dot::Pending => ("pending", "Pending"),
-                        };
-                        view! {
-                            <div class=format!("repl-stat {class}")>
-                                <div class="repl-stat-head small"><i></i>{format!("{name} · {total} host{}", plural(total))}</div>
-                                {rows.is_empty().then(|| view! { <div class="muted small">"no label sets these hosts apart"</div> })}
-                                {rows.into_iter().map(|row| {
-                                    let share = row.count * 100 / total.max(1);
-                                    let title = format!(
-                                        "{} of these {total} hosts have {}={}; {} of the action's hosts have it (click: filter on it)",
-                                        row.count, row.key, row.value, row.in_action
-                                    );
-                                    let (key, value) = (row.key.clone(), row.value.clone());
-                                    view! {
-                                        <button type="button" class="repl-stat-row" title=title
-                                            on:click=move |_| narrow(key.clone(), value.clone())>
-                                            <span class="mono repl-stat-pair">{format!("{}={}", row.key, row.value)}</span>
-                                            <span class="repl-stat-track"><span style=format!("width:{share}%")></span></span>
-                                            <span class="small repl-stat-n">{format!("{}/{total}", row.count)}</span>
-                                        </button>
-                                    }
-                                }).collect_view()}
-                            </div>
-                        }
-                    }).collect_view()}
-                </div>
                 <div class="repl-matching">
-                    <h4>
-                        {move || {
-                            let n: usize = tabs.with(|t| t.iter().map(|t| t.hosts.len()).sum());
-                            format!("Matching hosts · {n}")
-                        }}
-                    </h4>
+                    <h4>{move || format!("Matching hosts · {}", listed.with(Vec::len))}</h4>
                     <div class="repl-tabs" role="tablist">
-                        {move || tabs.get().into_iter().enumerate().map(|(i, tab)| {
-                            let first = tab.hosts[0].clone();
-                            let title = tab.hosts.join("\n");
-                            let class = format!("repl-tab {}", dot_class(tab.dot()));
-                            let hosts = tab.hosts.clone();
-                            let many = hosts.len() > 1;
-                            let title = if many { title } else { format!("{title}\n(drag it onto the output to keep it open)") };
-                            let only = (!many).then(|| first.clone());
-                            view! {
-                                <button type="button" role="tab" class=class title=title
-                                    class:active=move || shown.get() == Some(i)
-                                    draggable=if many { "false" } else { "true" }
-                                    on:dragstart=move |ev: web_sys::DragEvent| {
-                                        if let Some(host) = &only {
-                                            drag_host(&ev, host);
-                                        }
-                                    }
-                                    on:dragend=move |_| drag_end()
-                                    on:click=move |_| {
-                                        anchor.set(Some(first.clone()));
-                                        repl.focus.set(None);
+                        <For each=move || listed.get() key=|host| host.clone() let:host>
+                            {
+                                let (id, dot, tip) = (host.clone(), host.clone(), host.clone());
+                                let dragged = host.clone();
+                                let href = crate::links::host_url(&host);
+                                let pick = {
+                                    let host = host.clone();
+                                    move || {
+                                        anchor.set(Some(host.clone()));
                                         layout.update(|l| l.reveal_preview());
-                                    }>
-                                    <span class="repl-tab-dot"></span>{tab.label()}
-                                </button>
-                                // the group shown: its hosts, one to look at
-                                <Show when=move || shown.get() == Some(i) && many>
-                                    <div class="chips repl-tab-hosts" title="Drag a host onto the output to keep it open">
-                                        {hosts.iter().map(|h| {
-                                            let (id, id2, id3) = (h.clone(), h.clone(), h.clone());
-                                            view! {
-                                                <button class="chip" class:active=move || repl.focus.with(|f| f.as_deref() == Some(id.as_str()))
-                                                    draggable="true"
-                                                    on:dragstart=move |ev: web_sys::DragEvent| drag_host(&ev, &id3)
-                                                    on:dragend=move |_| drag_end()
-                                                    on:click=move |_| {
-                                                        let again = repl.focus.with_untracked(|f| f.as_deref() == Some(id2.as_str()));
-                                                        repl.focus.set(if again { None } else { Some(id2.clone()) });
-                                                        layout.update(|l| l.reveal_preview());
-                                                    }>{h.clone()}</button>
+                                    }
+                                };
+                                let pick_by_key = pick.clone();
+                                view! {
+                                    <div role="tab" tabindex="0"
+                                        class=move || format!("repl-tab {}", dot_class(host_dot.run(dot.clone())))
+                                        class:active=move || shown.with(|s| s.as_deref() == Some(id.as_str()))
+                                        title=move || details.run(tip.clone())
+                                        draggable="true"
+                                        on:dragstart=move |ev: web_sys::DragEvent| drag_host(&ev, &dragged)
+                                        on:dragend=move |_| drag_end()
+                                        on:click=move |ev: web_sys::MouseEvent| if !on_link(&ev) { pick() }
+                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                            if matches!(ev.key().as_str(), "Enter" | " ") && !on_link(&ev) {
+                                                ev.prevent_default();
+                                                pick_by_key();
                                             }
-                                        }).collect_view()}
+                                        }>
+                                        <span class="repl-tab-dot"></span>
+                                        // not dragged as a link: the row is
+                                        <a href=href draggable="false">{host}</a>
                                     </div>
-                                </Show>
+                                }
                             }
-                        }).collect_view()}
+                        </For>
                     </div>
                 </div>
             </div>
@@ -2028,6 +1753,13 @@ fn start_drag(ev: &web_sys::DragEvent, text: &str) {
     }
 }
 
+/// Whether an event comes from a link, which the app follows itself.
+fn on_link(ev: &web_sys::Event) -> bool {
+    ev.target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .is_some_and(|e| matches!(e.closest("a[href]"), Ok(Some(_))))
+}
+
 /// What the boxes need, passed down the layout tree.
 #[derive(Clone, Copy)]
 struct Boxes {
@@ -2035,9 +1767,12 @@ struct Boxes {
     dragging: RwSignal<Option<Dragged>>,
     hover: RwSignal<Option<(u32, Zone)>>,
     preview: Callback<(), AnyView>,
-    preview_label: Signal<String>,
+    /// The host the preview tab shows.
+    shown: Memo<Option<String>>,
     host: Callback<String, AnyView>,
     host_dot: Callback<String, Dot>,
+    /// A host's tooltip.
+    details: Callback<String, String>,
 }
 
 impl Boxes {
@@ -2183,17 +1918,28 @@ fn render_group(group: panes::Group, boxes: Boxes) -> AnyView {
                             Pane::Preview => "",
                         }
                     };
-                    let title = match &pane {
-                        Pane::Preview => "What is picked in the list on the left (replaced by the next pick); drag a host from the list here to keep it open".to_string(),
-                        Pane::Host(host) => format!("{host}: every output of the session (middle click: close)"),
+                    let shown_host = {
+                        let pane = pane.clone();
+                        move || match &pane {
+                            Pane::Host(host) => Some(host.clone()),
+                            Pane::Preview => boxes.shown.get(),
+                        }
+                    };
+                    let title = {
+                        let shown_host = shown_host.clone();
+                        move || shown_host().map(|host| boxes.details.run(host)).unwrap_or_default()
                     };
                     view! {
                         <div role="tab" class=move || format!("{class} {}", tone())
                             class:active=move || active() == index
                             title=title draggable="true"
-                            on:click=move |_| boxes.layout.update(|l| l.activate(id, index))
+                            on:click=move |ev: web_sys::MouseEvent| {
+                                if !on_link(&ev) {
+                                    boxes.layout.update(|l| l.activate(id, index));
+                                }
+                            }
                             on:auxclick=move |ev: web_sys::MouseEvent| {
-                                if ev.button() == 1 {
+                                if ev.button() == 1 && !on_link(&ev) {
                                     ev.prevent_default();
                                     boxes.layout.update(|l| l.close_tab(id, index));
                                 }
@@ -2209,8 +1955,12 @@ fn render_group(group: panes::Group, boxes: Boxes) -> AnyView {
                             <span class="repl-tab-dot"></span>
                             <span class="pane-tab-name">{match label {
                                 Some(host) => host.into_any(),
-                                None => (move || boxes.preview_label.get()).into_any(),
+                                None => (move || boxes.shown.get().unwrap_or_else(|| "Preview".to_string())).into_any(),
                             }}</span>
+                            {move || shown_host().map(|host| view! {
+                                <a class="pane-tab-x pane-tab-open" href=crate::links::host_url(&host) draggable="false"
+                                    title="Open the host" aria-label=format!("Open {host}")><crate::icons::Icon name="info" /></a>
+                            })}
                             <button type="button" class="pane-tab-x" title="Close"
                                 on:click=move |ev: web_sys::MouseEvent| {
                                     ev.stop_propagation();
@@ -2366,47 +2116,6 @@ mod tests {
     }
 
     #[test]
-    fn label_stats_rank_pairs_and_skip_host_and_common_ones() {
-        let host = |id: &str, region: &str| {
-            let own: BTreeMap<String, String> = [
-                ("region".to_string(), region.to_string()),
-                ("env".to_string(), "prod".to_string()),
-            ]
-            .into();
-            (
-                id.to_string(),
-                HostLabels::new(id, ["git"], "embedded", &own),
-            )
-        };
-        let action = vec![
-            host("a", "eu"),
-            host("b", "eu"),
-            host("c", "us"),
-            host("d", "ap"),
-        ];
-        let failed: BTreeSet<String> = ["a", "b", "c"].map(String::from).into();
-        let stats = label_stats(&failed, &action, 8);
-        // host, env (every host) and source / engine (the same on all) are left out
-        assert_eq!(
-            stats,
-            vec![
-                LabelStat {
-                    key: "region".into(),
-                    value: "eu".into(),
-                    count: 2,
-                    in_action: 2
-                },
-                LabelStat {
-                    key: "region".into(),
-                    value: "us".into(),
-                    count: 1,
-                    in_action: 1
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn the_bar_counts_the_hosts_the_selector_keeps() {
         let cmd = |id: &str, hosts: &[&str]| Cmd {
             command_id: id.into(),
@@ -2442,52 +2151,6 @@ mod tests {
         assert_eq!(ap, ["b".to_string(), "c".to_string()].into());
         let counts = bar_counts(&ap, &latest);
         assert_eq!((counts[&Dot::Ok], counts[&Dot::Failed]), (1, 1));
-    }
-
-    #[test]
-    fn tabs_group_hosts_with_the_same_outcomes_over_the_session() {
-        let cmd = |id: &str, hosts: &[&str]| Cmd {
-            command_id: id.into(),
-            kind: Kind::Raw,
-            input: id.into(),
-            cwd: None,
-            mode: api::Mode::Apply,
-            hosts: hosts.iter().map(|h| h.to_string()).collect(),
-            at: 0.0,
-            cols: 80,
-            note: None,
-            refused: None,
-            cd_to: None,
-        };
-        let commands = [
-            cmd("uname", &["a", "b", "c", "d"]),
-            cmd("status", &["a", "b", "c"]),
-        ];
-        // a, b, d answer the same to `uname`; c differs on `status`
-        let outcome = |c: &Cmd, h: &str| Outcome {
-            dot: Dot::Ok,
-            status: "exit 0".into(),
-            error: String::new(),
-            output: match (c.command_id.as_str(), h) {
-                ("status", "c") => b"inactive".to_vec(),
-                ("status", _) => b"active".to_vec(),
-                _ => b"Linux".to_vec(),
-            },
-        };
-        let grouped = tabs(&commands, outcome, true);
-        let hosts: Vec<Vec<String>> = grouped.iter().map(|t| t.hosts.clone()).collect();
-        assert_eq!(
-            hosts,
-            [
-                vec!["a".to_string(), "b".into()],
-                vec!["c".into()],
-                vec!["d".into()]
-            ]
-        );
-        assert_eq!(grouped[0].outcomes.len(), 2);
-        assert_eq!(grouped[2].outcomes.len(), 1, "d only got the first command");
-        assert_eq!(grouped[0].label(), "a +1");
-        assert_eq!(tabs(&commands, outcome, false).len(), 4);
     }
 
     #[test]

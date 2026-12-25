@@ -900,7 +900,7 @@ external = 1
         request.set_command_id(unique("c"));
         let mut preferences = api::Preferences::new();
         preferences.set_theme(theme);
-        preferences.set_start_page("attention");
+        preferences.set_start_page("hosts");
         request.set_preferences(preferences);
         request
     };
@@ -942,12 +942,12 @@ external = 1
             .preferences()
             .start_page()
             .to_string();
-        if seen == "attention" {
+        if seen == "hosts" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(seen, "attention");
+    assert_eq!(seen, "hosts");
     // sessions_after has a one-second resolution
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let change = |current: &str, new: &str| {

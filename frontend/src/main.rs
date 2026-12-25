@@ -27,7 +27,6 @@ mod waves;
 mod webhooks;
 // D26: the same label selectors as the services (regencylib), for previews
 mod adhoc;
-mod attention;
 mod audit;
 mod evidence;
 #[path = "../../regencylib/src/labels.rs"]
@@ -138,9 +137,8 @@ fn NavItem(href: &'static str, icon: &'static str, label: &'static str) -> impl 
     }
 }
 
-/// The masthead's fleet counts: hosts per state. States needing action link
-/// to the Needs attention page (`/attention?state=…`), the others to the
-/// Hosts page filtered on that state (`/hosts?state=…`); the one shown is
+/// The masthead's fleet counts: hosts per state. Each links to
+/// the Hosts page filtered on that state (`/hosts?state=…`); the one shown is
 /// marked. Each pill keeps its state's name (B4): only the less important
 /// parts of the masthead give way on narrow screens.
 #[component]
@@ -155,7 +153,7 @@ fn FleetStats() -> impl IntoView {
     let location = use_location();
     let query = use_query_map();
     let shown_state = Memo::new(move |_| {
-        matches!(location.pathname.get().as_str(), "/hosts" | "/attention")
+        (location.pathname.get() == "/hosts")
             .then(|| query.with(|q| q.get("state")))
             .flatten()
     });
@@ -171,8 +169,7 @@ fn FleetStats() -> impl IntoView {
         </span>
         // each state: a link to the Hosts page filtered on it
         {move || fleet.get().into_iter().map(|(state, n)| {
-            let page = if attention::needs_attention(&state) { "/attention" } else { "/hosts" };
-            let href = format!("{page}?state={}", js_sys::encode_uri_component(&state));
+            let href = format!("/hosts?state={}", js_sys::encode_uri_component(&state));
             let title = format!("Show the {} hosts", state.replace('_', " "));
             let current = {
                 let state = state.clone();
@@ -232,29 +229,6 @@ fn UserMenu() -> impl IntoView {
                 </div>
             </Show>
         </div>
-    }
-}
-
-/// "Needs attention" in the menu, with its count (A1).
-#[component]
-fn AttentionNav() -> impl IntoView {
-    let feeds = expect_context::<feeds::Feeds>();
-    let count = Memo::new(move |_| {
-        feeds.hosts.with(|hosts| {
-            hosts
-                .values()
-                .filter(|h| !attention::reasons(h).is_empty())
-                .count()
-        })
-    });
-    view! {
-        <A href="/attention" attr:title="Hosts needing action">
-            <span class="nav-icon"><icons::Icon name="warning" /></span>
-            <span class="nav-label">"Needs attention"</span>
-            <Show when=move || { count.get() > 0 }>
-                <span class="nav-count">{move || count.get()}</span>
-            </Show>
-        </A>
     }
 }
 
@@ -362,7 +336,6 @@ fn App() -> impl IntoView {
                 <main>
                     <Routes fallback=|| view! { <p>"Not found."</p> }>
                         <Route path=path!("/") view=map::Map />
-                        <Route path=path!("/attention") view=attention::Attention />
                         <Route path=path!("/profile") view=prefs::ProfilePage />
                         <Route path=path!("/hosts") view=pages::Hosts />
                         <Route path=path!("/hosts/:id") view=pages::HostAddress />
@@ -381,6 +354,7 @@ fn App() -> impl IntoView {
                         <Route path=path!("/config") view=|| view! { <Redirect path="/hosts" /> } />
                         <Route path=path!("/config/hosts") view=|| view! { <Redirect path="/hosts" /> } />
                         // former addresses (bookmarks)
+                        <Route path=path!("/attention") view=|| view! { <Redirect path="/hosts" /> } />
                         <Route path=path!("/config/inventories") view=catalog::AssignmentsConfig />
                         <Route path=path!("/config/desired-states") view=catalog::DesiredStatesConfig />
                         <Route path=path!("/config/assignments") view=catalog::AssignmentsConfig />

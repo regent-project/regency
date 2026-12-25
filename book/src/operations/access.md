@@ -131,9 +131,9 @@ preferences*), whatever their role; no policy is needed for it:
     stay reachable by address), moves them within their section, and
     pins the current page with its filters under *Favorites*. The *Views*
     menu of a page also pins a saved view;
-  - **tables** (Hosts, Jobs, Needs attention): the *Columns* menu above
+  - **tables** (Hosts, Jobs): the *Columns* menu above
     each one shows, hides and orders columns. It also adds a column per
-    label key on Hosts and Needs attention (e.g. `env`), and sets the rows
+    label key on Hosts (e.g. `env`), and sets the rows
     per page and the default sort. Exports keep every column;
   - **default views**: *Make default* on a saved view opens its page with
     it when you open the page without filters;

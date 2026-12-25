@@ -349,12 +349,12 @@ message GetProfileRequest {}
 
 // Empty fields = the default. Allowed values: theme system | light | dark,
 // timestamps relative | absolute, timezone local | utc, start_page map |
-// attention | hosts | jobs.
+// hosts | jobs.
 message Preferences {
   string theme = 1;
   string timestamps = 2;
   string timezone = 3;
-  // map, attention, hosts, jobs, or view:<saved view id> (D57)
+  // map, hosts, jobs, or view:<saved view id> (D57)
   string start_page = 4;
   // D57, display only; empty = default
   string density = 5;

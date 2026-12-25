@@ -533,6 +533,20 @@ pub fn SortTh(key: &'static str, label: &'static str, sort: RwSignal<Sort>) -> i
     }
 }
 
+/// Below a table showing part of a list: "Showing N of M" and a button for
+/// more (UX review A3 / B7: nothing is truncated silently).
+#[component]
+pub fn TableFoot(shown: usize, total: usize, more: Callback<()>) -> impl IntoView {
+    (shown < total).then(|| {
+        view! {
+            <div class="table-foot">
+                <span class="muted">{format!("Showing {shown} of {total}")}</span>
+                <button class="small" on:click=move |_| more.run(())>"Show more"</button>
+            </div>
+        }
+    })
+}
+
 /// Keyboard shortcuts outside the REPL (A11).
 const SHORTCUTS: &[(&str, &str)] = &[
     (
@@ -541,7 +555,6 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ),
     ("?", "Show this list"),
     ("g then h", "Go to Hosts"),
-    ("g then a", "Go to Needs attention"),
     ("g then j", "Go to Jobs"),
     ("g then l", "Go to the Live view"),
     ("Esc", "Close a dialog, drop the map's picks"),
@@ -643,7 +656,6 @@ pub fn UxHost() -> impl IntoView {
             go.set_value(false);
             let to = match ev.key().as_str() {
                 "h" => "/hosts",
-                "a" => "/attention",
                 "j" => "/jobs",
                 "l" => "/",
                 _ => return,

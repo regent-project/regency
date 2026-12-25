@@ -3029,7 +3029,7 @@ pub struct Preferences {
     /// `local`, `utc`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub timezone: String,
-    /// `map`, `attention`, `hosts`, `jobs`, or `view:<saved view id>`
+    /// `map`, `hosts`, `jobs`, or `view:<saved view id>`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub start_page: String,
     /// `comfortable`, `compact`
@@ -3040,7 +3040,7 @@ pub struct Preferences {
     pub date_format: String,
     #[serde(default, skip_serializing_if = "SidebarPrefs::is_empty")]
     pub sidebar: SidebarPrefs,
-    /// Table (`hosts`, `jobs`, `attention`) → its columns in order;
+    /// Table (`hosts`, `jobs`) → its columns in order;
     /// `label:<key>` is a column of that label's values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub columns: BTreeMap<String, Vec<String>>,
@@ -3051,8 +3051,7 @@ pub struct Preferences {
     pub default_views: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "MapPrefs::is_empty")]
     pub map: MapPrefs,
-    /// Masthead counters not shown (`fleet`, `attention`, `approvals`,
-    /// `jobs`).
+    /// Masthead counters not shown (`fleet`, `approvals`, `jobs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub masthead_hidden: Vec<String>,
 }
@@ -3130,7 +3129,7 @@ impl Preferences {
     pub const THEMES: &[&str] = &["system", "light", "dark"];
     pub const TIMESTAMPS: &[&str] = &["relative", "absolute"];
     pub const TIMEZONES: &[&str] = &["local", "utc"];
-    pub const START_PAGES: &[&str] = &["map", "attention", "hosts", "jobs"];
+    pub const START_PAGES: &[&str] = &["map", "hosts", "jobs"];
     pub const DENSITIES: &[&str] = &["comfortable", "compact"];
     pub const DATE_FORMATS: &[&str] = &["iso", "locale"];
     pub const MAP_DISPLAYS: &[&str] = &["assignments", "labels"];
@@ -3423,7 +3422,7 @@ mod tests {
         let mut preferences = Preferences::default();
         assert!(preferences.validate().is_ok());
         preferences.theme = "dark".to_string();
-        preferences.start_page = "attention".to_string();
+        preferences.start_page = "hosts".to_string();
         assert!(preferences.validate().is_ok());
         preferences.timezone = "Europe/Paris".to_string();
         assert!(preferences.validate().unwrap_err().starts_with("timezone"));

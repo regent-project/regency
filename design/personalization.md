@@ -113,6 +113,8 @@ review), with these differences:
 - **Hidden lists instead of shown lists** for the top bar and the map's
   badges (`masthead_hidden`, `map.hidden_badges`): empty keeps meaning
   "as shipped", and hiding every item stays possible.
+- **The Needs attention page was removed** (user, 2026-12-24), with its
+  table and start-page choice.
 - **Top bar counters** are those it has: fleet, jobs in progress, applies
   to approve, runs in progress by the team (there is no Needs attention
   counter in the top bar; that page's count is in the sidebar). The

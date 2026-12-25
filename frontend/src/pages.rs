@@ -1020,7 +1020,7 @@ pub fn Hosts() -> impl IntoView {
         {move || {
             let total = visible.with(Vec::len);
             let shown = total.min(limit.get());
-            view! { <crate::attention::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += crate::columns::page_size("hosts", PAGE))) /> }
+            view! { <crate::ux::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += crate::columns::page_size("hosts", PAGE))) /> }
         }}
         <HostDialog on_closed=Callback::new(move |()| reload_catalog()) />
     }
@@ -1979,7 +1979,7 @@ pub fn Jobs() -> impl IntoView {
         {move || {
             let total = filtered.with(Vec::len);
             let shown = total.min(limit.get());
-            view! { <crate::attention::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += crate::columns::page_size("jobs", JOBS_PAGE))) /> }
+            view! { <crate::ux::TableFoot shown=shown total=total more=Callback::new(move |()| limit.update(|l| *l += crate::columns::page_size("jobs", JOBS_PAGE))) /> }
         }}
     }
 }

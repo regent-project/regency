@@ -168,7 +168,6 @@ fn apply_theme(Theme(current): Theme, theme: &str) {
 /// The page a start-page preference opens.
 fn start_path(start_page: &str) -> Option<&'static str> {
     match start_page {
-        "attention" => Some("/attention"),
         "hosts" => Some("/hosts"),
         "jobs" => Some("/jobs"),
         _ => None,
@@ -312,12 +311,7 @@ const TIMESTAMPS: [(&str, &str); 2] = [
     ("absolute", "Date and time"),
 ];
 const TIMEZONES: [(&str, &str); 2] = [("local", "This browser's time zone"), ("utc", "UTC")];
-const START_PAGES: [(&str, &str); 4] = [
-    ("map", "Live view"),
-    ("attention", "Needs attention"),
-    ("hosts", "Hosts"),
-    ("jobs", "Jobs"),
-];
+const START_PAGES: [(&str, &str); 3] = [("map", "Live view"), ("hosts", "Hosts"), ("jobs", "Jobs")];
 
 /// A select over `options`; the empty value reads as the first option.
 fn choice(
@@ -1003,7 +997,7 @@ mod tests {
     fn start_pages_open_their_route() {
         assert_eq!(start_path(""), None);
         assert_eq!(start_path("map"), None);
-        assert_eq!(start_path("attention"), Some("/attention"));
+        assert_eq!(start_path("attention"), None, "a removed page");
         for (key, _) in START_PAGES.iter().skip(1) {
             assert!(start_path(key).is_some(), "{key}");
         }

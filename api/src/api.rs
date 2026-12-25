@@ -1660,7 +1660,11 @@ fn preferences_of(message: api::PreferencesView<'_>) -> Preferences {
         theme: message.theme().to_string(),
         timestamps: message.timestamps().to_string(),
         timezone: message.timezone().to_string(),
-        start_page: message.start_page().to_string(),
+        start_page: match message.start_page().to_string().as_str() {
+            // removed page: a profile still holding it must stay savable
+            "attention" => String::new(),
+            page => page.to_string(),
+        },
         density: message.density().to_string(),
         date_format: message.date_format().to_string(),
         sidebar: regencylib::model::SidebarPrefs {
@@ -5689,8 +5693,12 @@ mod tests {
         preferences.map.display = "labels".to_string();
         preferences.map.label_keys = vec!["env".to_string()];
         preferences.map.hidden_badges = vec!["engine".to_string()];
-        let message = preferences_message(&preferences);
+        let mut message = preferences_message(&preferences);
         assert_eq!(preferences_of(message.as_view()), preferences);
+        message.set_start_page("attention");
+        let former = preferences_of(message.as_view());
+        assert!(former.start_page.is_empty());
+        assert!(former.validate().is_ok());
     }
 
     fn job(id: &str, state: &str) -> JobDoc {
