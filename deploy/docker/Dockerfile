@@ -99,18 +99,29 @@ ENTRYPOINT ["/usr/bin/regency-runner", "--config", "/etc/regency/runner.toml"]
 # requirements.yml (installed per revision); their Python dependencies, from
 # an image built FROM this one (no pip at run time).
 #
+# The collections come from their Git tags, installed offline: an Ansible
+# Galaxy outage must not fail a release.
+#
 # ansible-core and the collections are GPLv3: their sources are those of
-# the versions installed (PyPI, Ansible Galaxy).
+# the versions installed (PyPI, github.com/ansible-collections).
 FROM runtime AS runner-ansible
 ARG ANSIBLE_CORE_VERSION=2.19.*
+ARG ANSIBLE_POSIX_VERSION=2.2.2
+ARG COMMUNITY_GENERAL_VERSION=14.1.0
+# a dependency of community.general
+ARG INVENTORY_FILTERING_VERSION=1.1.5
 USER root
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv openssh-client sshpass git \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/ansible \
  && /opt/ansible/bin/pip install --no-cache-dir "ansible-core==${ANSIBLE_CORE_VERSION}" \
- && /opt/ansible/bin/ansible-galaxy collection install --collections-path /usr/share/ansible/collections \
-      ansible.posix community.general \
+ && git clone -q --depth 1 -b "${ANSIBLE_POSIX_VERSION}" https://github.com/ansible-collections/ansible.posix /tmp/collections/ansible.posix \
+ && git clone -q --depth 1 -b "${COMMUNITY_GENERAL_VERSION}" https://github.com/ansible-collections/community.general /tmp/collections/community.general \
+ && git clone -q --depth 1 -b "${INVENTORY_FILTERING_VERSION}" https://github.com/ansible-collections/community.library_inventory_filtering /tmp/collections/inventory_filtering \
+ && /opt/ansible/bin/ansible-galaxy collection install --offline --collections-path /usr/share/ansible/collections \
+      /tmp/collections/ansible.posix /tmp/collections/community.general /tmp/collections/inventory_filtering \
+ && rm -rf /tmp/collections \
  && mkdir -p /var/lib/regency/runner/ansible-cache \
  && chown regency:regency /var/lib/regency/runner/ansible-cache
 COPY --from=build /out/regency-runner /usr/bin/
