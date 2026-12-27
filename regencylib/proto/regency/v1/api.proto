@@ -399,9 +399,8 @@ message DefaultView {
 message MapPrefs {
   string display = 1;
   repeated string label_keys = 2;
-  reserved 3;
-  reserved "links";
-  string flow = 4;
+  reserved 3, 4;
+  reserved "links", "flow";
   string names = 5;
   repeated string hidden_badges = 6;
 }

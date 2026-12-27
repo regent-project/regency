@@ -356,9 +356,7 @@ svg.map .group:hover .card { stroke: var(--primary); }
 svg.map .group .band { fill: var(--primary); opacity: .85; }
 svg.map .group .title { fill: var(--fg-strong); font-size: 14px; font-weight: 600; }
 svg.map .group .sub { fill: var(--muted); font-size: 11px; }
-svg.map .group .count-ok { fill: var(--ok); font-size: 11px; }
 svg.map .group .count-bad { fill: var(--bad); font-size: 11px; }
-svg.map .group .count-none { fill: var(--muted); font-size: 11px; }
 svg.map .group .donut { fill: none; stroke-width: 6; }
 svg.map .group .priority rect { fill: var(--panel-2); stroke: var(--line); }
 svg.map .group .priority text { fill: var(--fg); font-size: 10px; font-weight: 500; font-variant-numeric: tabular-nums; }
@@ -366,6 +364,9 @@ svg.map .compliance-bar { clip-path: inset(0 round 3px); }
 svg.map .compliance-bar .ok { fill: var(--ok); }
 svg.map .compliance-bar .bad { fill: var(--bad); }
 svg.map .compliance-bar .rest { fill: var(--unknown); opacity: .45; }
+/* a schedule firing: the bar counts its jobs, the track is what is left */
+svg.map .compliance-bar .other { fill: var(--warn); }
+svg.map .compliance-bar .running { fill: var(--job); }
 svg.map .group .running { fill: var(--job); font-size: 11px; }
 /* D31: clusters (graph): an outline around their hosts, a caption, a badge
    when folded; never a card (only assignments are cards) */
@@ -387,20 +388,10 @@ svg.map .group .badge-count { fill: var(--fg); font-size: 10px; font-weight: 600
 svg.map .group.node.related .card { stroke: var(--primary); stroke-width: 2; }
 svg.map .group.node.chosen .card { stroke: var(--fg); stroke-width: 2; }
 /* a schedule firing now on this assignment: a running outline around the
-   card, a banner under it (what, on how many hosts) */
+   card, whose bar follows the schedule's jobs */
 svg.map .sched-ring { fill: color-mix(in srgb, var(--job) 10%, transparent); stroke: var(--job); stroke-width: 2.5; stroke-dasharray: 10 6; pointer-events: none; animation: sched-run 1s linear infinite; }
 svg.map .sched-ring.apply { stroke: var(--apply); fill: color-mix(in srgb, var(--apply) 10%, transparent); }
 @keyframes sched-run { to { stroke-dashoffset: -16; } }
-/* a schedule firing: the card's own statistics step back, its progress
-   bar below has the focus */
-svg.map .group.scheduled :is(.sub, .compliance-bar, .count-ok, .count-bad, .count-none) { filter: grayscale(1); opacity: .35; transition: opacity .3s; }
-svg.map .sched-bar .done { fill: var(--fg); font-size: 11px; font-variant-numeric: tabular-nums; }
-svg.map .sched-bar .track { fill: var(--panel-2); stroke: var(--line); }
-svg.map .sched-bar .ok { fill: var(--ok); }
-svg.map .sched-bar .bad { fill: var(--bad); }
-svg.map .sched-bar .other { fill: var(--warn); }
-svg.map .sched-bar .running { fill: var(--job); }
-svg.map .sched-bar .pending { fill: var(--unknown); opacity: .6; }
 svg.map .sched-clock .face { fill: var(--job); stroke: var(--panel); stroke-width: 2; }
 svg.map .sched-clock.apply .face { fill: var(--apply); }
 svg.map .sched-clock .dial { fill: none; stroke: #fff; stroke-width: 1.6; }
@@ -467,8 +458,9 @@ button.small { font-size: 12px; padding: .05rem .45rem; }
 .assignment-order { margin: 0; padding-left: 1.6rem; font-size: 12px; font-variant-numeric: tabular-nums; }
 .assignment-order li { padding: .1rem 0; }
 .assignment-order li:hover { background: var(--panel-2); }
-.assignment-order .order-row { display: flex; justify-content: space-between; gap: 1.5rem; }
-.assignment-order .order-priority { font-weight: 600; }
+.assignment-order .order-row { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; }
+/* as on the assignments' cards */
+.assignment-order .order-priority { padding: 0 .45rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); font-size: 10px; line-height: 16px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .groups { list-style: none; padding: 0; margin: 0; font-size: 13px; }
 .groups li { display: flex; gap: .5rem; align-items: baseline; padding: .3rem .4rem; border-radius: 4px; cursor: pointer; }
 .groups li:hover { background: var(--panel-2); }
@@ -931,10 +923,11 @@ button.primary.danger, button.primary.danger:hover { background: var(--bad); bor
 .selector-box input.selector-pair { flex: 1; min-width: 10rem; border: none; outline: none; background: transparent; padding: .15rem .2rem; box-shadow: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 /* map, labels display: nested boxes of hosts by label values */
 svg.map .lbox { pointer-events: none; }
-svg.map .lbox rect { fill: color-mix(in srgb, var(--fg) 3%, transparent); stroke: color-mix(in srgb, var(--fg) 22%, transparent); stroke-width: 1; vector-effect: non-scaling-stroke; }
-svg.map .lbox.depth-0 rect { stroke: color-mix(in srgb, var(--fg) 34%, transparent); stroke-width: 1.5; }
-svg.map .lbox.depth-1 rect { fill: color-mix(in srgb, var(--primary) 4%, transparent); }
-svg.map .lbox.depth-2 rect { fill: color-mix(in srgb, var(--fg) 5%, transparent); stroke-dasharray: 5 3; }
+svg.map .lbox .compliance-bar { pointer-events: auto; }
+svg.map .lbox .frame { fill: color-mix(in srgb, var(--fg) 3%, transparent); stroke: color-mix(in srgb, var(--fg) 22%, transparent); stroke-width: 1; vector-effect: non-scaling-stroke; }
+svg.map .lbox.depth-0 .frame { stroke: color-mix(in srgb, var(--fg) 34%, transparent); stroke-width: 1.5; }
+svg.map .lbox.depth-1 .frame { fill: color-mix(in srgb, var(--primary) 4%, transparent); }
+svg.map .lbox.depth-2 .frame { fill: color-mix(in srgb, var(--fg) 5%, transparent); stroke-dasharray: 5 3; }
 svg.map .lbox-title { font-size: 15px; font-weight: 600; fill: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 svg.map .lbox-count { font-size: 12px; fill: var(--muted); }
 svg.map .lbox-count .count-bad { fill: var(--bad); }

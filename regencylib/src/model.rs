@@ -3104,9 +3104,6 @@ pub struct MapPrefs {
     pub display: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub label_keys: Vec<String>,
-    /// `on`, `off` (off anyway with `prefers-reduced-motion`)
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub flow: String,
     /// `near`, `default`, `far`: host names shown from a closer or farther
     /// zoom than today's.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -3130,7 +3127,6 @@ impl Preferences {
     pub const DENSITIES: &[&str] = &["comfortable", "compact"];
     pub const DATE_FORMATS: &[&str] = &["iso", "locale"];
     pub const MAP_DISPLAYS: &[&str] = &["assignments", "labels"];
-    pub const MAP_FLOW: &[&str] = &["on", "off"];
     pub const MAP_NAMES: &[&str] = &["near", "default", "far"];
     pub const MAX_COLUMNS: usize = 50;
     pub const MAX_PINNED: usize = 100;
@@ -3143,7 +3139,7 @@ impl Preferences {
             Some(_) => "view:",
             None => self.start_page.as_str(),
         };
-        let fields: [(&str, &str, &[&str]); 9] = [
+        let fields: [(&str, &str, &[&str]); 8] = [
             ("theme", &self.theme, Self::THEMES),
             ("timestamps", &self.timestamps, Self::TIMESTAMPS),
             ("timezone", &self.timezone, Self::TIMEZONES),
@@ -3151,7 +3147,6 @@ impl Preferences {
             ("density", &self.density, Self::DENSITIES),
             ("date_format", &self.date_format, Self::DATE_FORMATS),
             ("map.display", &self.map.display, Self::MAP_DISPLAYS),
-            ("map.flow", &self.map.flow, Self::MAP_FLOW),
             ("map.names", &self.map.names, Self::MAP_NAMES),
         ];
         for (name, value, allowed) in fields {

@@ -3,16 +3,14 @@
 //! assignments selecting them (D29); a host's colour is the worst of its
 //! states per assignment (D30; grey: unassigned, outdated or not checked).
 //! Graph: each assignment is a node (a card with its hosts' states for it
-//! and Assess / Apply of that assignment only, D30), placed near the
-//! assignments it shares many hosts with ([`node_anchors`]); each cluster
-//! lies between its assignments' nodes, its hosts on rings inside a soft
-//! outline with a caption shown while the pointer is on it (one line per
+//! and Assess / Apply of that assignment only, D30), around the clusters of
+//! hosts, near those it selects ([`crate::orbit`]); each cluster's hosts on
+//! rings inside a soft outline with a caption shown while the pointer is on it (one line per
 //! assignment, then the counts; a visual helper, never a card; folded, a
 //! small pie badge). Links are grouped: one ribbon per
 //! (cluster, assignment), plain and as wide as its hosts (their dots show
-//! their colours), an arrow from the assignment to the hosts it constrains (faint
-//! chevrons slide along it, on a canvas of their own: [`canvas::draw_flow`];
-//! none with prefers-reduced-motion); hovering or clicking an assignment's card shows its ribbons'
+//! their colours), an arrow from the assignment to the hosts it constrains;
+//! hovering or clicking an assignment's card shows its ribbons'
 //! statistics (hosts per state); a host's own links (in its colour for
 //! each assignment) show on demand: hovering the host, hovering or
 //! clicking a ribbon (Escape closes them). Hosts stay in name order in
@@ -25,7 +23,10 @@
 //! [`Motion`]). Dragging a card, a host or a cluster (anywhere on its surface,
 //! [`Layout::cluster_on`]) moves it (no mode to enter);
 //! Ctrl / Cmd + click or a Shift + drag rectangle picks several, dragged
-//! together; Escape drops the picks. Moves are kept by the browser
+//! together; Escape drops the picks. Ribbons are straight ([`crate::ribbons`]);
+//! dragging one bends it (one more point each time, or the point grabbed; the
+//! points then stay where they are), a double click removes a point, or all
+//! of them. Moves are kept by the browser
 //! ([`Arrangement`]); Auto-arrange goes back to the automatic
 //! layout.
 //!
@@ -59,6 +60,7 @@ use crate::feeds::Feeds;
 use crate::graphedit::{ArrowDialog, ClusterPanel, GraphEdit};
 use crate::live::{HostTip, running_jobs};
 use crate::pages::host_state;
+use crate::ribbons;
 use crate::runs::{ActiveRun, KeptRun, Progress, RunPanel, RunStatus, watch_run_over};
 use crate::{Session, Theme};
 
@@ -70,10 +72,10 @@ const RING_SPACING: f64 = 24.0;
 const BADGE_R: f64 = 22.0;
 /// Height of a line of a cluster's caption (D31).
 const CAPTION_LINE: f64 = 14.0;
-/// Milliseconds between two frames of the ribbons' flow (D31).
-const FLOW_MS: f64 = 33.0;
+/// Pixels around a point of a bent ribbon where the pointer takes it.
+const BEND_REACH: f64 = 9.0;
 const CARD_W: f64 = 208.0;
-const CARD_H: f64 = 116.0;
+const CARD_H: f64 = 100.0;
 /// Free space between two groups.
 const GAP: f64 = 70.0;
 /// Graph display, a group with agent-based and agentless hosts: each half is
@@ -272,11 +274,14 @@ fn load_schedules(session: Session, into: RwSignal<ScheduleAssignments>) {
 pub struct ScheduledRun {
     pub schedule_id: String,
     pub mode: api::Mode,
+    /// When its jobs were created (ms).
+    pub fired_at: i64,
     /// Its jobs, one per host, by where they stand.
     pub progress: Progress,
 }
 
-/// The schedules firing now, by the assignment they run.
+/// The schedules firing now, by the assignment they run, the newest firing
+/// first (the one the assignment's card counts).
 fn scheduled_runs(
     jobs: &BTreeMap<String, api::JobSummary>,
     schedules: &ScheduleAssignments,
@@ -310,7 +315,7 @@ fn scheduled_runs(
         }
     }
     let mut runs: BTreeMap<String, Vec<ScheduledRun>> = BTreeMap::new();
-    for (schedule, (_, mode, progress)) in newest {
+    for (schedule, (fired_at, mode, progress)) in newest {
         let Some(assignment) = schedules.get(schedule) else {
             continue;
         };
@@ -322,11 +327,12 @@ fn scheduled_runs(
             .push(ScheduledRun {
                 schedule_id: schedule.to_string(),
                 mode: api::Mode::try_from(mode).unwrap_or(api::Mode::Assess),
+                fired_at,
                 progress,
             });
     }
     for list in runs.values_mut() {
-        list.sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
+        list.sort_by(|a, b| (b.fired_at, &a.schedule_id).cmp(&(a.fired_at, &b.schedule_id)));
     }
     runs
 }
@@ -439,6 +445,20 @@ pub struct Bundle {
     pub node: usize,
     /// Hosts per colour, indexed by [`Tone::rank`].
     pub tones: [usize; 5],
+    /// The points the user dragged it through, from the cluster to the
+    /// card: fixed on the map, whatever moves.
+    pub bends: Vec<(f64, f64)>,
+    /// From the cluster's outline to the card ([`Layout::route`]).
+    pub path: Vec<(f64, f64)>,
+}
+
+/// A ribbon being bent: which one (cluster, node names), its points
+/// ([`Bundle::bends`]) and the one held.
+#[derive(Clone, PartialEq, Debug)]
+struct Bending {
+    names: (String, String),
+    bends: Vec<(f64, f64)>,
+    point: usize,
 }
 
 impl Layout {
@@ -447,24 +467,60 @@ impl Layout {
         self.groups.get(index).map(|g| (g.x, g.y))
     }
 
-    /// D31: where the ribbon of `bundle` starts (on its cluster's outline)
-    /// and ends (under its assignment's card).
-    pub fn bundle_ends(&self, bundle: &Bundle) -> Option<((f64, f64), (f64, f64))> {
-        let (c, n) = (
-            self.groups.get(bundle.cluster)?,
-            self.groups.get(bundle.node)?,
-        );
-        let (dx, dy) = (n.x - c.x, n.y - c.y);
-        let len = (dx * dx + dy * dy).sqrt().max(1e-9);
-        let start = (c.x + dx / len * c.radius, c.y + dy / len * c.radius);
-        Some((start, canvas::link_end(start.0, start.1, n.x, n.y)))
+    /// The path of every ribbon, from where the groups are now.
+    fn route(&mut self) {
+        for b in &mut self.bundles {
+            let (c, n) = (&self.groups[b.cluster], &self.groups[b.node]);
+            b.path = ribbons::through((c.x, c.y), c.radius, (n.x, n.y), &b.bends);
+        }
+    }
+
+    /// The point of the ribbon (cluster, node names) within `reach` of `at`.
+    fn bend_at(&self, names: &(String, String), at: (f64, f64), reach: f64) -> Option<usize> {
+        let b = self.bundles.get(self.bundle_index(names)?)?;
+        b.bends
+            .iter()
+            .map(|p| (p.0 - at.0).hypot(p.1 - at.1))
+            .enumerate()
+            .filter(|(_, d)| *d <= reach)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// The ribbon (cluster, node names) grabbed at `at`: by one of its
+    /// points within `reach`, else by a new one there.
+    fn grab_ribbon(&self, names: (String, String), at: (f64, f64), reach: f64) -> Option<Bending> {
+        let b = self.bundles.get(self.bundle_index(&names)?)?;
+        let mut bends = b.bends.clone();
+        let point = self.bend_at(&names, at, reach).unwrap_or_else(|| {
+            let along = ribbons::position(&b.path, at);
+            let before = bends
+                .iter()
+                .filter(|p| ribbons::position(&b.path, **p) < along)
+                .count();
+            bends.insert(before, at);
+            before
+        });
+        Some(Bending {
+            names,
+            bends,
+            point,
+        })
+    }
+
+    /// This layout with a ribbon being bent: a frame of its drag.
+    fn bent(&self, bending: &Bending) -> Layout {
+        let mut out = self.clone();
+        if let Some(index) = self.bundle_index(&bending.names) {
+            out.bundles[index].bends.clone_from(&bending.bends);
+            out.route();
+        }
+        out
     }
 
     /// D32: the middle of the ribbon (cluster, node names), if drawn.
     fn bundle_mid(&self, names: &(String, String)) -> Option<(f64, f64)> {
-        let bundle = self.bundles.get(self.bundle_index(names)?)?;
-        let ((x0, y0), (x1, y1)) = self.bundle_ends(bundle)?;
-        Some(((x0 + x1) / 2.0, (y0 + y1) / 2.0))
+        ribbons::middle(&self.bundles.get(self.bundle_index(names)?)?.path)
     }
 
     /// D31: the cluster under (`x`, `y`): inside its outline (or badge),
@@ -510,11 +566,7 @@ impl Layout {
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
-                let ((ax, ay), (bx, by)) = self.bundle_ends(b)?;
-                let (vx, vy) = (bx - ax, by - ay);
-                let len2 = (vx * vx + vy * vy).max(1e-9);
-                let t = (((x - ax) * vx + (y - ay) * vy) / len2).clamp(0.0, 1.0);
-                let d = ((x - ax - t * vx).powi(2) + (y - ay - t * vy).powi(2)).sqrt();
+                let d = ribbons::distance(&b.path, (x, y));
                 let reach = (ribbon_pixels(b.tones.iter().sum()) / 2.0 + 4.0) * k;
                 (d <= reach).then_some((i, d))
             })
@@ -854,6 +906,7 @@ fn layout(
     // each host drawn once, in name order in its cluster (a host changing
     // state stays where it is; D31)
     let mut layout = graph_layout(&groups(hosts, assignments), collapsed);
+    layout.route();
     if layout.groups.is_empty() {
         layout.bounds = (-200.0, -200.0, 200.0, 200.0);
     }
@@ -965,10 +1018,11 @@ impl MapQuery {
     }
 }
 
-/// Labels display: room per host in a box, a box's padding and title bar.
+/// Labels display: room per host in a box, a box's padding and head
+/// (title, counts, bar).
 const CELL: f64 = 26.0;
 const BOX_PAD: f64 = 16.0;
-const BOX_HEAD: f64 = 34.0;
+const BOX_HEAD: f64 = 62.0;
 const BOX_GAP: f64 = 18.0;
 
 /// A box before placement: its hosts (all of them, nested boxes' too), its
@@ -998,9 +1052,12 @@ fn box_title(key: &str, value: &str) -> String {
     }
 }
 
-/// Room for a box's title and counts (map units).
-fn title_width(key: &str, value: &str, hosts: usize) -> f64 {
-    (box_title(key, value).chars().count() + format!("{hosts} hosts").len() + 6) as f64 * 8.0
+/// Room for a box's head (map units): its title, and under it its counts,
+/// whatever they become.
+fn head_width(key: &str, value: &str, hosts: usize) -> f64 {
+    let title = box_title(key, value).chars().count() as f64 * 9.4;
+    let counts = format!("{hosts}/{hosts} running{hosts} not compliant").len() as f64 * 6.6 + 14.0;
+    title.max(counts)
 }
 
 /// Rows of boxes (sizes), no wider than about a square of their area:
@@ -1059,7 +1116,7 @@ fn sized<'a>(
     rest: &[String],
 ) -> LabelBox<'a> {
     let children = label_boxes(&hosts, labels, rest);
-    let title = title_width(&key, &value, hosts.len());
+    let head = head_width(&key, &value, hosts.len());
     let (children, inner) = if children.is_empty() {
         let n = hosts.len().max(1);
         let cols = ((n as f64 * 2.0).sqrt().ceil() as usize).clamp(1, n);
@@ -1076,7 +1133,7 @@ fn sized<'a>(
         hosts,
         children,
         size: (
-            inner.0.max(title) + 2.0 * BOX_PAD,
+            inner.0.max(head) + 2.0 * BOX_PAD,
             BOX_HEAD + inner.1 + BOX_PAD,
         ),
     }
@@ -1215,7 +1272,7 @@ fn place_box(
 
 /// What the user moved on the map, kept by the browser: a moved group's
 /// card center, and a moved host's offset from
-/// its group's card center (so it follows its group). Everything else stays
+/// its group's card center (so it follows its group), and a bent ribbon. Everything else stays
 /// in the automatic layout; "Auto-arrange" forgets it all.
 #[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 struct Arrangement {
@@ -1224,12 +1281,27 @@ struct Arrangement {
     /// group name -> host id -> offset
     #[serde(default)]
     hosts: BTreeMap<String, BTreeMap<String, (f64, f64)>>,
+    /// cluster name -> assignment node name -> points of their ribbon
+    #[serde(default)]
+    bends: BTreeMap<String, BTreeMap<String, Vec<(f64, f64)>>>,
 }
 
 impl Arrangement {
-    /// v2: groups are assignment nodes and clusters (D31); the graph
-    /// display's key (the only display left).
-    const KEY: &str = "regency.map.arrangement.v2.graph";
+    /// The points of the ribbon (cluster, node names); none: its own way.
+    fn bend(&mut self, (cluster, node): (String, String), bends: Vec<(f64, f64)>) {
+        if !bends.is_empty() {
+            self.bends.entry(cluster).or_default().insert(node, bends);
+        } else if let Some(nodes) = self.bends.get_mut(&cluster) {
+            nodes.remove(&node);
+            if nodes.is_empty() {
+                self.bends.remove(&cluster);
+            }
+        }
+    }
+
+    /// v3: hosts in the middle, assignments around them; what was moved in
+    /// the former layout means nothing there.
+    const KEY: &str = "regency.map.arrangement.v3.graph";
 
     fn saved() -> Self {
         crate::client::storage()
@@ -1250,7 +1322,7 @@ impl Arrangement {
     }
 
     fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.hosts.is_empty()
+        self.groups.is_empty() && self.hosts.is_empty() && self.bends.is_empty()
     }
 }
 
@@ -1296,6 +1368,20 @@ fn arrange(layout: &mut Layout, arrangement: &Arrangement) {
         let (x, y) = (layout.hosts[i].x, layout.hosts[i].y);
         layout.grow(x - DOT, y - DOT, x + DOT, y + DOT);
     }
+    for i in 0..layout.bundles.len() {
+        let b = &layout.bundles[i];
+        let bends = arrangement
+            .bends
+            .get(&layout.groups[b.cluster].name)
+            .and_then(|nodes| nodes.get(&layout.groups[b.node].name))
+            .cloned()
+            .unwrap_or_default();
+        for (x, y) in &bends {
+            layout.grow(*x, *y, *x, *y);
+        }
+        layout.bundles[i].bends = bends;
+    }
+    layout.route();
 }
 
 /// Something picked on the map: a group (by name) or a host in
@@ -1363,6 +1449,9 @@ impl Layout {
         for i in hosts {
             out.hosts[i].x += dx;
             out.hosts[i].y += dy;
+        }
+        if !groups.is_empty() {
+            out.route();
         }
         out
     }
@@ -1469,7 +1558,8 @@ impl Motion {
     /// `to` at `t` (0 to 1) of the way from the layout before.
     fn frame(&mut self, to: &Layout, t: f64) -> Layout {
         let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
-        let lerp = |a: f64, b: f64| a + (b - a) * e;
+        // exact at both ends
+        let lerp = |a: f64, b: f64| a * (1.0 - e) + b * e;
         let leaving = self.leaving.get_or_insert_with(|| {
             self.before
                 .iter()
@@ -1515,6 +1605,7 @@ impl Motion {
             (p.gx, p.gy) = (g.x, g.y);
             out.hosts.push(p);
         }
+        out.route();
         out
     }
 }
@@ -1529,124 +1620,69 @@ type GraphCluster<'a> = (
     f64,
 );
 
-/// D31 graph display: a node (card) per assignment, on a circle; each
-/// cluster of hosts starts between its assignments' nodes (beyond its
-/// node for a single assignment, below everything when unassigned), then
-/// everything overlapping is pushed apart. Deterministic: the same fleet
-/// gives the same map.
+/// D31 graph display: the clusters of hosts in the middle, a node (card)
+/// per assignment around them ([`crate::orbit`]); the unassigned hosts below
+/// everything. Folding a cluster moves nothing.
 fn graph_layout(groups: &Groups, collapsed: &BTreeSet<String>) -> Layout {
     let references: Vec<&String> = groups.nodes.keys().collect();
     let node_r = card_radius();
+    let index_of: HashMap<&str, usize> = references
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.as_str(), i))
+        .collect();
+    let mut orbiting = Vec::new();
     // the clusters' hosts around them, unless folded
     let clusters: Vec<GraphCluster> = groups
         .clusters
         .iter()
         .map(|(signature, hosts)| {
             let folded = collapsed.contains(&cluster_key(signature));
-            let (offsets, radius) = if folded {
-                (Vec::new(), BADGE_R)
+            let (offsets, radius) = graph_offsets(hosts);
+            let radius = radius.max(BADGE_R);
+            orbiting.push(crate::orbit::Cluster {
+                radius,
+                nodes: signature
+                    .iter()
+                    .filter_map(|r| index_of.get(r.as_str()).copied())
+                    .collect(),
+            });
+            if folded {
+                (signature, hosts, true, Vec::new(), BADGE_R)
             } else {
-                graph_offsets(hosts)
-            };
-            (signature, hosts, folded, offsets, radius.max(BADGE_R))
+                (signature, hosts, false, offsets, radius)
+            }
         })
         .collect();
-    let area: f64 = references.len() as f64 * (node_r + GAP).powi(2) * std::f64::consts::PI
-        + clusters
-            .iter()
-            .map(|c| (c.4 + GAP).powi(2) * std::f64::consts::PI)
-            .sum::<f64>();
-    let n = references.len().max(1) as f64;
-    let ring = ((area / std::f64::consts::PI).sqrt() * 0.8)
-        .max(n * (2.0 * node_r + GAP) / std::f64::consts::TAU);
-    let anchors = node_anchors(&references, &clusters, node_r, ring);
-    // the nodes' extent (clusters without assignment go below it)
-    let ring = anchors
+    let assigned: Vec<_> = orbiting
         .iter()
-        .map(|(x, y)| (x * x + y * y).sqrt())
+        .filter(|c| !c.nodes.is_empty())
+        .cloned()
+        .collect();
+    let places = crate::orbit::places(references.len(), &assigned, node_r);
+    let bottom = places
+        .nodes
+        .iter()
+        .map(|p| p.1 + node_r)
         .fold(0.0, f64::max);
-    let index_of: HashMap<&str, usize> = references
+    let mut placed = places.clusters.iter();
+    let centers: Vec<(f64, f64)> = orbiting
         .iter()
-        .enumerate()
-        .map(|(i, r)| (r.as_str(), i))
-        .collect();
-    // discs: (x, y, radius, target x, target y, mass); nodes first
-    let mut discs: Vec<[f64; 6]> = anchors
-        .iter()
-        .map(|&(x, y)| [x, y, node_r, x, y, 4.0])
-        .collect();
-    for (k, (signature, _, _, _, radius)) in clusters.iter().enumerate() {
-        let nodes: Vec<(f64, f64)> = signature
-            .iter()
-            .filter_map(|r| index_of.get(r.as_str()).map(|i| anchors[*i]))
-            .collect();
-        let (tx, ty) = match nodes.len() {
-            0 => (0.0, ring + node_r + radius + 2.0 * GAP),
-            // outwards (from the nodes' center), else around the node
-            1 => {
-                let (x, y) = nodes[0];
-                let len = (x * x + y * y).sqrt();
-                let out = node_r + radius + GAP;
-                let (ux, uy) = if len < 1.0 {
-                    let a = k as f64 * 2.399;
-                    (a.cos(), a.sin())
-                } else {
-                    (x / len, y / len)
-                };
-                (x + ux * out, y + uy * out)
+        .map(|c| {
+            if c.nodes.is_empty() {
+                (0.0, bottom + GAP + c.radius)
+            } else {
+                placed.next().copied().unwrap_or_default()
             }
-            m => (
-                nodes.iter().map(|p| p.0).sum::<f64>() / m as f64,
-                nodes.iter().map(|p| p.1).sum::<f64>() / m as f64,
-            ),
-        };
-        // a little apart from clusters with the same target
-        let a = k as f64 * 2.399;
-        discs.push([
-            tx + a.cos(),
-            ty + a.sin(),
-            *radius,
-            tx,
-            ty,
-            1.0 + radius / 200.0,
-        ]);
-    }
-    for iteration in 0..500 {
-        let pull = if iteration < 350 { 0.04 } else { 0.0 };
-        for d in &mut discs {
-            d[0] += (d[3] - d[0]) * pull;
-            d[1] += (d[4] - d[1]) * pull;
-        }
-        for i in 0..discs.len() {
-            for j in i + 1..discs.len() {
-                let (dx, dy) = (discs[j][0] - discs[i][0], discs[j][1] - discs[i][1]);
-                let d = (dx * dx + dy * dy).sqrt();
-                let min = discs[i][2] + discs[j][2] + GAP;
-                if d >= min {
-                    continue;
-                }
-                let (ux, uy) = if d < 1e-6 {
-                    let a = (i * 7 + j * 13) as f64;
-                    (a.cos(), a.sin())
-                } else {
-                    (dx / d, dy / d)
-                };
-                let (mi, mj) = (discs[i][5], discs[j][5]);
-                let push = min - d;
-                discs[i][0] -= ux * push * mj / (mi + mj);
-                discs[i][1] -= uy * push * mj / (mi + mj);
-                discs[j][0] += ux * push * mi / (mi + mj);
-                discs[j][1] += uy * push * mi / (mi + mj);
-            }
-        }
-    }
+        })
+        .collect();
 
     let mut layout = Layout {
         links: true,
         ..Layout::empty()
     };
     for (i, reference) in references.iter().enumerate() {
-        let [x, y, radius, ..] = discs[i];
+        let ((x, y), radius) = (places.nodes[i], node_r);
         let (target, total, ok, bad) = groups.nodes[*reference].clone();
         layout.grow(x - radius, y - radius, x + radius, y + radius);
         layout.groups.push(Group {
@@ -1665,7 +1701,7 @@ fn graph_layout(groups: &Groups, collapsed: &BTreeSet<String>) -> Layout {
         });
     }
     for (k, (signature, hosts, folded, offsets, radius)) in clusters.into_iter().enumerate() {
-        let [cx, cy, ..] = discs[references.len() + k];
+        let (cx, cy) = centers[k];
         layout.grow(cx - radius, cy - radius, cx + radius, cy + radius);
         let index = layout.groups.len();
         let (total, ok, bad) = counts(hosts);
@@ -1681,6 +1717,8 @@ fn graph_layout(groups: &Groups, collapsed: &BTreeSet<String>) -> Layout {
                     cluster: index,
                     node,
                     tones,
+                    bends: Vec::new(),
+                    path: Vec::new(),
                 });
             }
         }
@@ -1717,123 +1755,6 @@ fn graph_layout(groups: &Groups, collapsed: &BTreeSet<String>) -> Layout {
         });
     }
     layout
-}
-
-/// D31: where the assignment nodes go, centered on (0, 0). Assignments
-/// sharing many hosts lie close together (their shared clusters between
-/// them), unrelated ones apart: each pair gets a target distance from its
-/// overlap (shared hosts / hosts of the smaller one: 1 when one holds all
-/// the other's hosts), reached by stress majorization (stochastic
-/// gradient descent, Zheng et al. 2018), from a ring ordered so that each
-/// node follows the one it shares most with. Deterministic.
-fn node_anchors(
-    references: &[&String],
-    clusters: &[GraphCluster],
-    node_r: f64,
-    ring: f64,
-) -> Vec<(f64, f64)> {
-    let n = references.len();
-    if n < 2 {
-        return vec![(0.0, 0.0); n];
-    }
-    let index: HashMap<&str, usize> = references
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.as_str(), i))
-        .collect();
-    let mut size = vec![0usize; n];
-    let mut shared = vec![vec![0usize; n]; n];
-    // largest cluster between two nodes, around one node
-    let mut between = vec![vec![0.0f64; n]; n];
-    let mut own = vec![0.0f64; n];
-    for (signature, hosts, _, _, radius) in clusters {
-        let ids: Vec<usize> = signature
-            .iter()
-            .filter_map(|r| index.get(r.as_str()).copied())
-            .collect();
-        for &i in &ids {
-            size[i] += hosts.len();
-            own[i] = own[i].max(*radius);
-            for &j in &ids {
-                if i != j {
-                    shared[i][j] += hosts.len();
-                    between[i][j] = between[i][j].max(*radius);
-                }
-            }
-        }
-    }
-    let overlap = |i: usize, j: usize| match size[i].min(size[j]) {
-        0 => 0.0,
-        m => shared[i][j] as f64 / m as f64,
-    };
-    // ring order: from the largest node, each next one the unplaced node
-    // sharing most with the last (ties: name order)
-    let mut order = vec![
-        (0..n)
-            .max_by_key(|i| (size[*i], std::cmp::Reverse(*i)))
-            .unwrap_or(0),
-    ];
-    let mut left: Vec<usize> = (0..n).filter(|i| *i != order[0]).collect();
-    while !left.is_empty() {
-        let last = *order.last().unwrap_or(&0);
-        let (k, _) = left
-            .iter()
-            .enumerate()
-            .max_by(|a, b| {
-                overlap(last, *a.1)
-                    .total_cmp(&overlap(last, *b.1))
-                    .then(b.1.cmp(a.1))
-            })
-            .unwrap_or((0, &0));
-        order.push(left.remove(k));
-    }
-    let mut pos = vec![(0.0, 0.0); n];
-    for (k, &i) in order.iter().enumerate() {
-        let a = -std::f64::consts::FRAC_PI_2 + k as f64 / n as f64 * std::f64::consts::TAU;
-        pos[i] = (ring * a.cos(), ring * a.sin());
-    }
-    // target distances: sharing everything = side by side with their
-    // clusters between them; nothing in common = well apart
-    let mut pairs = Vec::new();
-    for i in 0..n {
-        for j in i + 1..n {
-            let close = 2.0 * node_r + GAP + 2.0 * between[i][j];
-            let apart = ((2.0 * node_r + 2.0 * GAP + own[i] + own[j]) * 1.6).max(close);
-            pairs.push((i, j, close + (apart - close) * (1.0 - overlap(i, j))));
-        }
-    }
-    let (l_min, l_max) = pairs
-        .iter()
-        .fold((f64::MAX, 0.0f64), |(a, b), p| (a.min(p.2), b.max(p.2)));
-    let (eta_max, eta_min) = (l_max * l_max, 0.01 * l_min * l_min);
-    const EPOCHS: usize = 60;
-    let decay = (eta_max / eta_min).ln() / (EPOCHS - 1) as f64;
-    for epoch in 0..EPOCHS {
-        let eta = eta_max * (-decay * epoch as f64).exp();
-        let forward = epoch % 2 == 0;
-        for k in 0..pairs.len() {
-            let (i, j, l) = pairs[if forward { k } else { pairs.len() - 1 - k }];
-            let mu = (eta / (l * l)).min(1.0);
-            let (dx, dy) = (pos[i].0 - pos[j].0, pos[i].1 - pos[j].1);
-            let d = (dx * dx + dy * dy).sqrt();
-            let (ux, uy) = if d < 1e-6 {
-                let a = (i * 7 + j * 13) as f64;
-                (a.cos(), a.sin())
-            } else {
-                (dx / d, dy / d)
-            };
-            let r = mu * (d - l) / 2.0;
-            pos[i].0 -= r * ux;
-            pos[i].1 -= r * uy;
-            pos[j].0 += r * ux;
-            pos[j].1 += r * uy;
-        }
-    }
-    let (mx, my) = (
-        pos.iter().map(|p| p.0).sum::<f64>() / n as f64,
-        pos.iter().map(|p| p.1).sum::<f64>() / n as f64,
-    );
-    pos.iter().map(|(x, y)| (x - mx, y - my)).collect()
 }
 
 /// SVG donut arc: a circle stroke covering `[start, start + len)` of the
@@ -2128,6 +2049,9 @@ pub fn Map() -> impl IntoView {
     let picks = RwSignal::new(Picks::new());
     // a card or host pressed: it becomes a drag once the pointer moves
     let pressed = StoredValue::new(None::<Grab>);
+    // the same for a ribbon (cluster, node names), pressed at that point
+    let pressed_ribbon = StoredValue::new(None::<((String, String), (f64, f64))>);
+    let bending = RwSignal::new(None::<Bending>);
     let escape = window_event_listener(leptos::ev::keydown, move |ev| {
         // D32: Delete removes the selected arrow (one opened ribbon; not
         // while typing, nor under a dialog)
@@ -2416,8 +2340,6 @@ pub fn Map() -> impl IntoView {
     // canvas: redrawn on the next animation frame after a change only (job
     // events included: a host with a job only changes colour)
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
-    // D31: the flow along the ribbons, animated on its own canvas
-    let flow_ref = NodeRef::<leptos::html::Canvas>::new();
     let Theme(theme) = expect_context::<Theme>();
     let alive = Arc::new(AtomicBool::new(true));
     let dirty = Arc::new(AtomicBool::new(true));
@@ -2446,6 +2368,7 @@ pub fn Map() -> impl IntoView {
             flashes.track();
             theme.track();
             grab.track();
+            bending.track();
             picks.track();
             repl_frame.track();
             notes.track();
@@ -2456,17 +2379,6 @@ pub fn Map() -> impl IntoView {
         // colours of the current theme, read again when it changes
         let mut palette = Palette::read();
         let mut palette_theme = theme.get_untracked();
-        // the flow: ~30 frames a second, none when the user asks for
-        // reduced motion
-        let mut last_flow = f64::MIN;
-        let mut flow_was_on = true;
-        let still = web_sys::window()
-            .and_then(|w| {
-                w.match_media("(prefers-reduced-motion: reduce)")
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|m| m.matches());
         let context = |canvas: &web_sys::HtmlCanvasElement| {
             canvas
                 .get_context("2d")
@@ -2492,31 +2404,9 @@ pub fn Map() -> impl IntoView {
                 hosts_canvas.set_width(bw);
                 hosts_canvas.set_height(bh);
             }
-            let flow_on = !still && crate::prefs::map_drawing().flow;
-            if !flow_on
-                && flow_was_on
-                && let Some(c) = flow_ref.get_untracked()
-            {
-                c.set_width(c.width());
-            }
-            flow_was_on = flow_on;
-            let flow_canvas = flow_ref.get_untracked().filter(|_| flow_on);
-            let mut flow_resized = false;
-            if let Some(c) = &flow_canvas
-                && (c.width() != bw || c.height() != bh)
-            {
-                c.set_width(bw);
-                c.set_height(bh);
-                flow_resized = true;
-            }
             let redraw = dirty.swap(false, Ordering::Relaxed) || resized;
-            let flow_due =
-                flow_canvas.is_some() && (redraw || flow_resized || now - last_flow >= FLOW_MS);
-            if !redraw && !flow_due {
+            if !redraw {
                 return;
-            }
-            if flow_due {
-                last_flow = now;
             }
             if theme.get_untracked() != palette_theme {
                 palette_theme = theme.get_untracked();
@@ -2528,9 +2418,12 @@ pub fn Map() -> impl IntoView {
             let view = untrack(view);
             // a drag or a fold in progress: this frame's positions
             let grabbed = grab.get_untracked();
-            let moving = map.with_untracked(|base| match grabbed {
-                Some((dx, dy)) => Some(picks.with_untracked(|p| base.shifted(p, dx, dy))),
-                None => motion
+            let bent = bending.get_untracked();
+            let dragged = grabbed.is_some() || bent.is_some();
+            let moving = map.with_untracked(|base| match (grabbed, &bent) {
+                (Some((dx, dy)), _) => Some(picks.with_untracked(|p| base.shifted(p, dx, dy))),
+                (None, Some(bending)) => Some(base.bent(bending)),
+                (None, None) => motion
                     .try_update_value(|m| {
                         let step = m.as_mut()?;
                         let start = *step.start.get_or_insert(now);
@@ -2543,7 +2436,7 @@ pub fn Map() -> impl IntoView {
                     })
                     .flatten(),
             });
-            if moving.is_some() && grabbed.is_none() {
+            if moving.is_some() && !dragged {
                 // the next frame of the glide
                 dirty.store(true, Ordering::Relaxed);
             }
@@ -2637,11 +2530,8 @@ pub fn Map() -> impl IntoView {
                             paused: &paused,
                             needs_runner: &needs_runner,
                         };
-                        if redraw && let Some(ctx) = context(&hosts_canvas) {
+                        if let Some(ctx) = context(&hosts_canvas) {
                             canvas::draw_hosts(&ctx, w, h, dpr, &palette, &frame);
-                        }
-                        if flow_due && let Some(ctx) = flow_canvas.as_ref().and_then(context) {
-                            canvas::draw_flow(&ctx, w, h, dpr, &palette, &frame, now);
                         }
                     })
                 })
@@ -2877,7 +2767,7 @@ pub fn Map() -> impl IntoView {
         if hovered.get().is_some() || hovered_bundle.with(Option::is_some) {
             class.push_str(" over-host");
         }
-        if grab.with(Option::is_some) {
+        if grab.with(Option::is_some) || bending.with(Option::is_some) {
             class.push_str(" grabbing");
         }
         if connecting.with(Option::is_some) {
@@ -2901,6 +2791,15 @@ pub fn Map() -> impl IntoView {
                 // a click on empty space
                 picks.set(Picks::new());
             }
+            return;
+        }
+        pressed_ribbon.set_value(None);
+        if let Some(bent) = bending.get_untracked() {
+            bending.set(None);
+            let mut arranged = arrangement.get_untracked();
+            arranged.bend(bent.names, bent.bends);
+            arranged.save();
+            arrangement.set(arranged);
             return;
         }
         let Some((dx, dy)) = grab.get_untracked() else {
@@ -3250,7 +3149,6 @@ pub fn Map() -> impl IntoView {
                 </Show>
                 <div class="map-view">
                 <canvas node_ref=canvas_ref />
-                <canvas class="flow" node_ref=flow_ref />
                 <svg class=svg_class viewBox=view_box
                     on:wheel=move |ev| {
                         ev.prevent_default();
@@ -3272,6 +3170,7 @@ pub fn Map() -> impl IntoView {
                         moved.set(false);
                         let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
                         pressed.set_value(None);
+                        pressed_ribbon.set_value(None);
                         // middle button: pan, whatever is under the pointer
                         if ev.button() == 1 {
                             ev.prevent_default();
@@ -3330,7 +3229,14 @@ pub fn Map() -> impl IntoView {
                                 .map(|(host, group)| Grab::Host { group, host })
                                 .or_else(|| {
                                     let (mx, my) = map_point(&ev)?;
+                                    // a ribbon's point lying on a cluster
+                                    // is taken first
+                                    let reach = BEND_REACH * units_per_pixel(w, h);
+                                    let ribbon = bundle_under(&ev);
                                     map.with_untracked(|m| {
+                                        if ribbon.is_some_and(|names| m.bend_at(&names, (mx, my), reach).is_some()) {
+                                            return None;
+                                        }
                                         Some(Grab::Group(m.groups[m.cluster_on(mx, my)?].name.clone()))
                                     })
                                 }),
@@ -3352,8 +3258,12 @@ pub fn Map() -> impl IntoView {
                                 marquee_adds.set_value(ctrl);
                                 marquee.set(Some((mx, my, mx, my)));
                             }
-                            // empty space: pan
-                            None => drag.set(Some((x, y))),
+                            // a ribbon: bent once the pointer moves, else a
+                            // click; empty space: pan
+                            None => match bundle_under(&ev).filter(|_| !repl.active.get_untracked()) {
+                                Some(names) => pressed_ribbon.set_value(map_point(&ev).map(|at| (names, at))),
+                                None => drag.set(Some((x, y))),
+                            },
                         }
                     }
                     // the middle button pans, without the browser's autoscroll
@@ -3385,7 +3295,7 @@ pub fn Map() -> impl IntoView {
                         }
                         pressed.set_value(None); drag.set(None); drop_grab();
                     }
-                    on:pointercancel=move |_| { connecting.set(None); pressed.set_value(None); drag.set(None); grab.set(None); marquee.set(None); }
+                    on:pointercancel=move |_| { connecting.set(None); pressed.set_value(None); drag.set(None); grab.set(None); marquee.set(None); pressed_ribbon.set_value(None); bending.set(None); }
                     on:pointerleave=move |_| { connecting.set(None); pressed.set_value(None); drag.set(None); drop_grab(); hovered.set(None); hovered_bundle.set(None); hovered_cluster.set(None); }
                     on:click=move |ev| {
                         if moved.get_untracked() {
@@ -3469,6 +3379,38 @@ pub fn Map() -> impl IntoView {
                             picks.set(Picks::new());
                         }
                     }
+                    // on a point of a bent ribbon: without that point;
+                    // elsewhere on it: its own way again (the two clicks opened
+                    // and closed it)
+                    on:dblclick=move |ev| {
+                        let on_card = ev
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                            .and_then(|e| e.closest("g.group, g.btn").ok().flatten())
+                            .is_some();
+                        if on_card || host_under(&ev).is_some() {
+                            return;
+                        }
+                        let Some(names) = bundle_under(&ev) else { return };
+                        let Some(at) = map_point(&ev) else { return };
+                        let Some((w, h, _, _)) = metrics(ev.current_target()) else { return };
+                        let reach = BEND_REACH * units_per_pixel(w, h);
+                        let bends = map.with_untracked(|m| {
+                            let mut bends = m.bundles.get(m.bundle_index(&names)?)?.bends.clone();
+                            match m.bend_at(&names, at, reach) {
+                                Some(point) => { bends.remove(point); }
+                                None => bends.clear(),
+                            }
+                            Some(bends)
+                        });
+                        let Some(bends) = bends else { return };
+                        let mut arranged = arrangement.get_untracked();
+                        arranged.bend(names, bends);
+                        if arranged != arrangement.get_untracked() {
+                            arranged.save();
+                            arrangement.set(arranged);
+                        }
+                    }
                     on:pointermove=move |ev| {
                         // D32: an arrow being drawn follows the pointer; a
                         // host, else a cluster, under it is its target
@@ -3483,6 +3425,30 @@ pub fn Map() -> impl IntoView {
                             });
                             connecting.update(|c| if let Some(c) = c {
                                 (c.x, c.y, c.target) = (mx, my, target);
+                            });
+                            return;
+                        }
+                        // a pressed ribbon: goes through the pointer once it
+                        // has moved a little
+                        if let Some((names, from)) = pressed_ribbon.get_value() {
+                            let (x0, y0, k) = grab_start.get_value();
+                            let (nx, ny) = (ev.client_x() as f64, ev.client_y() as f64);
+                            if (nx - x0).abs() + (ny - y0).abs() < 4.0 {
+                                return;
+                            }
+                            pressed_ribbon.set_value(None);
+                            hold_view();
+                            moved.set(true);
+                            if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+                                let _ = el.set_pointer_capture(ev.pointer_id());
+                            }
+                            hovered_bundle.set(Some(names.clone()));
+                            bending.set(map.with_untracked(|m| m.grab_ribbon(names, from, BEND_REACH * k)));
+                        }
+                        if bending.with_untracked(Option::is_some) {
+                            let Some(at) = map_point(&ev) else { return };
+                            bending.update(|b| if let Some(b) = b {
+                                b.bends[b.point] = at;
                             });
                             return;
                         }
@@ -3634,7 +3600,6 @@ pub fn Map() -> impl IntoView {
                 // and at the bottom
                     <Show when=move || order.with(|o| !o.is_empty())>
                         <MapLayer title="Assignment order" key=ORDER_KEY place="top">
-                            <p class="muted small">"Lower priority first, then by name"</p>
                             <ol class="assignment-order">
                                 {move || order.get().into_iter().map(|(reference, priority)| {
                                     let node = format!("a:{reference}");
@@ -3643,7 +3608,7 @@ pub fn Map() -> impl IntoView {
                                             on:mouseleave=move |_| hovered_node.set(None)>
                                             <span class="order-row">
                                                 {crate::links::assignment(&reference)}
-                                                <span class="order-priority">{priority}</span>
+                                                <span class="order-priority" title="Lower is applied first">{format!("priority {priority}")}</span>
                                             </span>
                                         </li>
                                     }
@@ -3913,35 +3878,82 @@ fn cluster_chip(
     }
 }
 
+/// A bar of hosts by state: the parts (class, hosts) one after the other out
+/// of `total`, the track showing for the rest.
+fn state_bar(
+    (x, y): (f64, f64),
+    width: f64,
+    total: usize,
+    parts: &[(&'static str, usize)],
+    title: String,
+) -> impl IntoView + use<> {
+    let mut at = x;
+    let parts = parts
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(class, n)| {
+            let w = width * *n as f64 / total.max(1) as f64;
+            let from = at;
+            at += w;
+            view! { <rect class=*class x=from y=y width=w height="7" /> }
+        })
+        .collect_view();
+    view! {
+        <g class="compliance-bar">
+            <title>{title}</title>
+            <rect class="rest" x=x y=y width=width height="7" />
+            {parts}
+        </g>
+    }
+}
+
+/// What a group's bar says on hover.
+fn compliance_title(group: &Group) -> String {
+    format!(
+        "{} compliant, {} not compliant, {} not checked or outdated",
+        group.ok,
+        group.bad,
+        group.total.saturating_sub(group.ok + group.bad)
+    )
+}
+
 /// Labels display: a box of hosts sharing a label value (its title, its
-/// counts); the pointer goes through it to the hosts and the map.
+/// counts and their bar); the pointer goes through it to the hosts and the
+/// map.
 fn label_box(group: Group, running: usize) -> impl IntoView {
     let Kind::Box { depth, .. } = &group.kind else {
         unreachable!("a box")
     };
     let (w, h) = group.card;
-    let count = format!(
-        "{} host{}",
-        group.total,
-        if group.total == 1 { "" } else { "s" }
-    );
-    let bad = (group.bad > 0).then(|| format!(" · {} not compliant", group.bad));
-    let busy = (running > 0).then(|| format!(" · {running} running"));
+    let hosts = if running > 0 {
+        view! { <tspan class="running">{format!("{running}/{} running", group.total)}</tspan> }
+            .into_any()
+    } else {
+        crate::ux::count(group.total, "host").into_any()
+    };
     view! {
         <g class=format!("lbox depth-{}", depth.min(&3)) transform=format!("translate({} {})", group.x - w / 2.0, group.y - h / 2.0)>
-            <rect width=w height=h rx="10" />
-            <text class="lbox-title" x=BOX_PAD y="22">{group.label.clone()}</text>
-            <text class="lbox-count" x=w - BOX_PAD y="22" text-anchor="end">
-                {count}
-                {bad.map(|b| view! { <tspan class="count-bad">{b}</tspan> })}
-                {busy.map(|b| view! { <tspan class="running">{b}</tspan> })}
-            </text>
+            <rect class="frame" width=w height=h rx="10" />
+            <text class="lbox-title" x=BOX_PAD y="21">{group.label.clone()}</text>
+            <text class="lbox-count" x=BOX_PAD y="38">{hosts}</text>
+            {(group.bad > 0).then(|| view! {
+                <text class="lbox-count" x=w - BOX_PAD y="38" text-anchor="end">
+                    <tspan class="count-bad">{format!("{} not compliant", group.bad)}</tspan>
+                </text>
+            })}
+            {state_bar(
+                (BOX_PAD, 45.0),
+                w - 2.0 * BOX_PAD,
+                group.total,
+                &[("ok", group.ok), ("bad", group.bad)],
+                compliance_title(&group),
+            )}
         </g>
     }
 }
 
 /// An assignment's node: name, host count (and jobs running), priority,
-/// compliance (counts and bar), then Assess, Apply and Edit.
+/// compliance bar (counts on hover), then Assess, Apply and Edit.
 fn group_card(
     group: Group,
     running: usize,
@@ -3979,21 +3991,6 @@ fn group_card(
         let reference = group.label.clone();
         Memo::new(move |_| priorities.with(|p| p.get(&reference).copied()))
     };
-    // compliance bar: compliant, not compliant, then the rest (the track)
-    let bar_w = w - 24.0;
-    let share = |n: usize| bar_w * n as f64 / group.total.max(1) as f64;
-    let (ok_w, bad_w) = (share(group.ok), share(group.bad));
-    let unchecked = group.total.saturating_sub(group.ok + group.bad);
-    // short enough for the priority beside it
-    let sub = if running > 0 {
-        view! { <tspan class="running">{format!("{running}/{} running", group.total)}</tspan> }
-            .into_any()
-    } else {
-        crate::ux::count(group.total, "host").into_any()
-    };
-    // both counts on one line, whatever the fleet's size
-    let digits = group.ok.to_string().len() + group.bad.to_string().len();
-    let ok_word = if digits > 5 { "ok" } else { "compliant" };
     let buttons = group.target.clone().map(|target| {
         let (gap, pad) = (6.0, 12.0);
         let bw = (w - 2.0 * pad - 2.0 * gap) / 3.0;
@@ -4053,65 +4050,63 @@ fn group_card(
             }
         }
     };
-    // a schedule firing now: the card's outline runs, and a progress bar
-    // under it per firing schedule (as in a run's panel)
+    // a schedule firing now: the card's outline runs, and its bar starts
+    // again from nothing, filling up as the hosts are checked
     let fired_as = group.label.clone();
     let runs = Memo::new(move |_| firing.with(|f| f.get(&fired_as).cloned().unwrap_or_default()));
     let applying = move || runs.with(|r| r.iter().any(|r| r.mode == api::Mode::Apply));
-    let assignment_name = group.label.clone();
-    let bars = move || {
-        runs.get()
-            .into_iter()
-            .enumerate()
-            .map(|(i, run)| {
+    let settled = compliance_title(&group);
+    let (total, ok, bad) = (group.total, group.ok, group.bad);
+    let sub = move || {
+        if let Some(p) = runs.with(|r| r.first().map(|r| r.progress)) {
+            // short enough for the priority beside it
+            let text = format!("{}/{} done", p.done(), p.jobs);
+            view! { <tspan class="running">{text}</tspan> }.into_any()
+        } else if running > 0 {
+            view! { <tspan class="running">{format!("{running}/{total} running")}</tspan> }
+                .into_any()
+        } else {
+            crate::ux::count(total, "host").into_any()
+        }
+    };
+    let bar = move || {
+        let run = runs.with(|r| r.first().cloned());
+        let at = (left + 12.0, top + 53.0);
+        let bar_w = w - 24.0;
+        match run {
+            Some(run) => {
                 let p = run.progress;
-                let apply = run.mode == api::Mode::Apply;
-                let (verb, ok, bad) = if apply {
-                    ("Apply", "succeeded", "failed")
-                } else {
-                    ("Assess", "compliant", "not compliant")
-                };
-                let y = top + h + 10.0 + i as f64 * 30.0;
-                let total = p.jobs.max(1) as f64;
-                let mut x = left;
-                let segments = [
+                let title = format!(
+                    "Schedule {} is running now: {} on {}\n{} compliant, {} not compliant, {} other, {} running, {} pending",
+                    run.schedule_id,
+                    if run.mode == api::Mode::Apply {
+                        "Apply"
+                    } else {
+                        "Assess"
+                    },
+                    crate::ux::count(p.jobs, "host"),
+                    p.ok,
+                    p.bad,
+                    p.other,
+                    p.running,
+                    p.pending,
+                );
+                let parts = [
                     ("ok", p.ok),
                     ("bad", p.bad),
                     ("other", p.other),
                     ("running", p.running),
-                    ("pending", p.pending),
-                ]
-                .into_iter()
-                .filter(|(_, n)| *n > 0)
-                .map(|(class, n)| {
-                    let sw = w * n as f64 / total;
-                    let at = x;
-                    x += sw;
-                    view! { <rect class=class x=at y=y + 14.0 width=sw height="8" /> }
-                })
-                .collect::<Vec<_>>();
-                let title = format!(
-                    "Schedule {} is running now: {verb} of {} on {} host{}\n{} running, {} pending, {} {ok}, {} {bad}, {} other",
-                    run.schedule_id,
-                    assignment_name,
-                    p.jobs,
-                    if p.jobs == 1 { "" } else { "s" },
-                    p.running,
-                    p.pending,
-                    p.ok,
-                    p.bad,
-                    p.other,
-                );
-                view! {
-                    <g class="sched-bar">
-                        <text class="done" x=left y=y + 9.0>{p.summary()}</text>
-                        <rect class="track" x=left y=y + 14.0 width=w height="8" rx="2" />
-                        {segments}
-                        <title>{title}</title>
-                    </g>
-                }
-            })
-            .collect::<Vec<_>>()
+                ];
+                state_bar(at, bar_w, p.jobs, &parts, title)
+            }
+            None => state_bar(
+                at,
+                bar_w,
+                total,
+                &[("ok", ok), ("bad", bad)],
+                settled.clone(),
+            ),
+        }
     };
     // a clock on the card's corner: fired by a schedule, not by a click
     let (cx, cy) = (-left - 2.0, top + 2.0);
@@ -4135,15 +4130,9 @@ fn group_card(
             }
         })
     };
-    let bad_class = if group.bad > 0 {
-        "count-bad"
-    } else {
-        "count-none"
-    };
     view! {
         <g class="group node" class:picked=move || picks.with(|p| p.contains(&picked_as)) class:related=related
             class:chosen=move || chosen.with(|c| c.contains(&chosen_as))
-            class:scheduled=move || runs.with(|r| !r.is_empty())
             data-group=group.name.clone() transform=transform
             on:mouseenter=move |_| hovered_node.set(Some(enter.clone()))
             on:mouseleave=move |_| if hovered_node.with_untracked(|h| h.as_ref() == Some(&leave)) { hovered_node.set(None) }>
@@ -4165,16 +4154,8 @@ fn group_card(
                     </g>
                 }
             })}
-            <text class="count-ok" x=left + 12.0 y=top + 61.0>{format!("{} {ok_word}", group.ok)}</text>
-            <text class=bad_class x=-left - 12.0 y=top + 61.0 text-anchor="end">{format!("{} not compliant", group.bad)}</text>
-            <g class="compliance-bar">
-                <title>{format!("{} compliant, {} not compliant, {unchecked} not checked or outdated", group.ok, group.bad)}</title>
-                <rect class="rest" x=left + 12.0 y=top + 68.0 width=bar_w height="7" />
-                <rect class="ok" x=left + 12.0 y=top + 68.0 width=ok_w height="7" />
-                <rect class="bad" x=left + 12.0 + ok_w y=top + 68.0 width=bad_w height="7" />
-            </g>
+            {bar}
             {buttons}
-            {bars}
             {clock}
             {tools}
             <title>{format!("Assignment {} — its hosts' states for it; hover or click it for the statistics of its ribbons; drag to move, Ctrl + click to pick; drag its bottom handle to hosts to make it select them", name_for_title)}</title>
@@ -4374,6 +4355,25 @@ mod tests {
     }
 
     #[test]
+    fn a_box_of_one_host_has_room_for_its_head() {
+        let mut lone = host("h0", &["web"], "failed");
+        lone.labels
+            .insert("datacenter".into(), "eu-west-paris-3".into());
+        let labels = HashMap::from([("h0".to_string(), crate::pages::labels_of(&lone, None))]);
+        let hosts = BTreeMap::from([("h0".to_string(), lone)]);
+        for key in ["kind", "datacenter"] {
+            let map = label_layout(&hosts, &labels, &[key.to_string()], None);
+            let group = boxes(&map)[0].0;
+            let room = group.card.0 - 2.0 * BOX_PAD;
+            // 15 px monospace title; 12 px counts, on their own line
+            assert!(room >= group.label.len() as f64 * 9.0, "{room}");
+            assert!(room >= "1/1 running 1 not compliant".len() as f64 * 6.5);
+            // the host under the head
+            assert!(map.hosts[0].y - DOT >= group.y - group.card.1 / 2.0 + BOX_HEAD);
+        }
+    }
+
+    #[test]
     fn boxes_with_assignments_link_on_demand() {
         let (hosts, labels) = labelled_fleet();
         let map = label_layout(&hosts, &labels, &["env".to_string()], Some(&selectors()));
@@ -4551,34 +4551,13 @@ mod tests {
     }
 
     #[test]
-    fn assignments_sharing_hosts_lie_close() {
-        // cache only ever with web; db alone
-        let mut hosts = BTreeMap::new();
-        for i in 0..30 {
-            for (id, kinds) in [
-                (format!("wc{i}"), &["web", "cache"][..]),
-                (format!("d{i}"), &["db"][..]),
-            ] {
-                hosts.insert(id.clone(), host(&id, kinds, "compliant"));
-            }
+    fn folding_moves_nothing() {
+        let hosts = fleet();
+        let open = layout(&hosts, &BTreeSet::new(), &selectors());
+        let folded = layout(&hosts, &[WEB.to_string()].into(), &selectors());
+        for (a, b) in open.groups.iter().zip(&folded.groups) {
+            assert_eq!((a.x, a.y), (b.x, b.y), "{}", a.name);
         }
-        for i in 0..5 {
-            let id = format!("w{i}");
-            hosts.insert(id.clone(), host(&id, &["web"], "compliant"));
-        }
-        let map = layout(&hosts, &BTreeSet::new(), &selectors());
-        let at = |r: &str| {
-            map.center(map.group_index(&format!("a:git/{r}")).unwrap())
-                .unwrap()
-        };
-        let dist = |a: &str, b: &str| {
-            let ((x0, y0), (x1, y1)) = (at(a), at(b));
-            ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt()
-        };
-        assert!(dist("web", "cache") < dist("web", "db"));
-        assert!(dist("web", "cache") < dist("cache", "db"));
-        // the one everywhere is nearer to each than they are to each other
-        assert!(dist("base", "db") < dist("web", "db"));
     }
 
     #[test]
@@ -5060,6 +5039,7 @@ mod tests {
             [ScheduledRun {
                 schedule_id: "web-assess".into(),
                 mode: assess,
+                fired_at: 21,
                 progress: Progress {
                     jobs: 3,
                     pending: 1,
@@ -5078,15 +5058,57 @@ mod tests {
         let map = layout(&fleet(), &BTreeSet::new(), &selectors());
         for b in &map.bundles {
             let c = &map.groups[b.cluster];
-            let ((sx, sy), (ex, ey)) = map.bundle_ends(b).unwrap();
+            let (sx, sy) = b.path[0];
             let d = ((sx - c.x).powi(2) + (sy - c.y).powi(2)).sqrt();
             assert!((d - c.radius).abs() < 1e-6, "{d} vs {}", c.radius);
             // a ribbon is found at its middle (that one, or one as near)
-            let (mx, my) = ((sx + ex) / 2.0, (sy + ey) / 2.0);
+            let (mx, my) = ribbons::middle(&b.path).unwrap();
             let found = map.bundle_at(mx, my, 1.0).unwrap();
             let names = map.bundle_names(found).unwrap();
             assert_eq!(map.bundle_index(&names), Some(found));
             // nothing drawn, nothing found
         }
+    }
+
+    #[test]
+    fn a_bent_ribbon_is_kept_and_its_points_stay_where_put() {
+        let auto = layout(&fleet(), &BTreeSet::new(), &selectors());
+        let names = auto.bundle_names(0).unwrap();
+        let grabbed = auto.bundle_mid(&names).unwrap();
+        let near = |map: &Layout, at: (f64, f64)| ribbons::distance(&map.bundles[0].path, at) < 5.0;
+        let mut arranged = Arrangement::default();
+        // bent at its middle
+        let first = (grabbed.0 + 150.0, grabbed.1 + 150.0);
+        let mut bending = auto.grab_ribbon(names.clone(), grabbed, 5.0).unwrap();
+        bending.bends[bending.point] = first;
+        assert!(near(&auto.bent(&bending), first));
+        arranged.bend(names.clone(), bending.bends);
+        let mut map = auto.clone();
+        arrange(&mut map, &arranged);
+        assert!(near(&map, first));
+        // grabbed nearer to the card: a second point, after the first
+        let path = &map.bundles[0].path;
+        let later = ribbons::after(path, ribbons::length(path) * 0.8)[0];
+        let mut bending = map.grab_ribbon(names.clone(), later, 5.0).unwrap();
+        assert_eq!((bending.point, bending.bends.len()), (1, 2));
+        let second = (later.0 + 20.0, later.1 - 40.0);
+        bending.bends[bending.point] = second;
+        arranged.bend(names.clone(), bending.bends);
+        arrange(&mut map, &arranged);
+        assert!(near(&map, first) && near(&map, second));
+        // grabbed at a point: that one moves
+        let held = map.grab_ribbon(names.clone(), first, 5.0).unwrap();
+        assert_eq!((held.point, held.bends.len()), (0, 2));
+        // its card moved, then both ends: the points stay
+        for ends in [vec![&names.1], vec![&names.0, &names.1]] {
+            let picks: Picks = ends.into_iter().map(|n| Grab::Group(n.clone())).collect();
+            let dragged = map.shifted(&picks, 170.0, -230.0);
+            assert_eq!(dragged.bundles[0].bends, [first, second]);
+            assert!(near(&dragged, first) && near(&dragged, second));
+            assert!(dragged.bundles[0].path != map.bundles[0].path);
+        }
+        // its points gone: nothing kept
+        arranged.bend(names, Vec::new());
+        assert!(arranged.is_empty());
     }
 }

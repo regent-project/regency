@@ -122,13 +122,17 @@ picked up by the next firing.
   when unassigned, never checked, or checked against an older version of
   an assignment. The map is a graph: each assignment a card (its hosts, its
   priority, and a bar of its compliant, not compliant and not checked
-  hosts), close to the
-  assignments it shares many hosts with; each
-  group of hosts inside a light outline between its assignments' cards
+  hosts), with the
+  hosts in the middle and the assignments around them, each near the hosts it
+  selects; each
+  group of hosts inside a light outline
   (point at it to see its assignments, one per line, and its counts), a small pie when folded. Links are
   *grouped*: one plain ribbon per group and assignment, as wide as its
-  hosts, its arrow pointing from the assignment to the hosts it constrains (faint
-  chevrons slowly flow along it). Hover or click an assignment's card to see, on each
+  hosts, its arrow pointing from the assignment to the hosts it constrains. A ribbon
+  is straight; **drag** it to bend it
+  through a point (which then stays there, whatever you move), drag it elsewhere to add another one, or drag a point (the
+  small circles shown on hover) to move it. **Double-click** a point to remove
+  it, or the ribbon elsewhere to make it straight again. Hover or click an assignment's card to see, on each
   of its ribbons, how many hosts are in each state for it (Ctrl / Cmd +
   click selects several; Escape or a click on empty space drops them).
   Hover a ribbon to see the same statistics for that ribbon only. Hover a
@@ -161,14 +165,12 @@ picked up by the next firing.
   pans to fit the whole map in view without moving anything. A host with
   a job in progress (pending, running or cancellation requested) turns light blue
   until it finishes; so do the links (ribbons and per-host links) from the
-  assignment that job runs (Assess / Apply) to that host, with a faster
-  flow. When a schedule fires, its assignment's card gets a clock badge
+  assignment that job runs (Assess / Apply) to that host. When a schedule fires, its assignment's card gets a clock badge
   on its corner (fired by a schedule, not by a click), a running
-  outline (blue for Assess, orange for Apply) and, under it, the
-  schedule's progress bar, as in a run's panel ("336 of 2291 jobs
-  done"; the schedule and the counts on hover), while the card's own
-  statistics are greyed out; all this goes away once every job of that
-  firing has ended. Zoom with the wheel, pan by dragging;
+  outline (blue for Assess, orange for Apply), and its own bar
+  starts again from zero and fills up as the hosts are checked
+  ("336/2291 done"; the schedule and the counts on hover). Once every job
+  of that firing has ended, the card shows its hosts' states as usual. Zoom with the wheel, pan by dragging;
   hovering a host shows a tip next to the cursor; clicking it opens the
   host above the map, which stays as it is. The right panel (a run, a
   group's labels, the REPL) floats over the map; drag its left edge to
@@ -182,8 +184,9 @@ picked up by the next firing.
   *By assignment* (the graph above) to *By labels*. Pick label keys with
   **+ label**: hosts are drawn in boxes, one per value of the first key
   (`env=prod`, `env=dev`, …, then *env not set*), each split into boxes
-  by the next key, and so on; hosts sit in the innermost boxes. A box's
-  title bar gives its host count and how many are not compliant. Drag a
+  by the next key, and so on; hosts sit in the innermost boxes. Under
+  its title, a box gives its host count, how many are not compliant, and
+  the same compliance bar as an assignment's card. Drag a
   key's chip to change the nesting order, × removes it. Tick
   **Assignments** to show the assignments' cards above the boxes; their
   links are drawn only for the cards you click: a click shows a card's

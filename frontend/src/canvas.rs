@@ -8,6 +8,7 @@
 //! Group cards (tens of them, with buttons) and cluster outlines stay SVG,
 //! on top, sharing the same view box.
 
+use crate::ribbons;
 use std::cell::RefCell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
@@ -187,93 +188,6 @@ fn ribbon_drawn(f: &Frame, bundle: &crate::map::Bundle, fanned: &[(usize, usize)
     f.layout.folded(bundle.cluster) || !fanned.contains(&(bundle.cluster, bundle.node))
 }
 
-/// Pixels between two chevrons of the flow, and their speed (pixels per
-/// second): light and slow.
-const FLOW_SPACING: f64 = 56.0;
-const FLOW_SPEED: f64 = 16.0;
-
-/// D31: the flow along the ribbons, on its own canvas over the hosts' one
-/// (redrawn ~30 times a second, the hosts' canvas only when something
-/// changes): faint chevrons sliding from each assignment towards the hosts
-/// it constrains ("the assignment spreads the truth to its hosts"), `now`
-/// in milliseconds. Nothing when zoomed far out.
-pub fn draw_flow(
-    ctx: &Ctx,
-    width: f64,
-    height: f64,
-    dpr: f64,
-    palette: &Palette,
-    f: &Frame,
-    now: f64,
-) {
-    let vp = Viewport::setup(ctx, width, height, dpr, f.view);
-    let tiny = DOT * vp.k < 3.0;
-    // D34: nothing flows while the map is frozen
-    if !f.layout.links || tiny || f.repl.is_some() {
-        return;
-    }
-    let fanned = fanned(f);
-    let focus = !f.focus.is_empty() || f.hovered_bundle.is_some();
-    let phase = (now / 1000.0 * FLOW_SPEED) % FLOW_SPACING;
-    // a job in progress along a ribbon (a run, a schedule firing): faster
-    let busy_phase = (now / 1000.0 * FLOW_SPEED * 2.5) % FLOW_SPACING;
-    ctx.set_line_cap("round");
-    ctx.set_line_join("round");
-    ctx.set_line_width(1.4 / vp.k);
-    for (i, bundle) in f.layout.bundles.iter().enumerate() {
-        if !ribbon_drawn(f, bundle, &fanned) {
-            continue;
-        }
-        let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
-            continue;
-        };
-        if !vp.segment_seen(cx, cy, ex, ey) {
-            continue;
-        }
-        let total: usize = bundle.tones.iter().sum();
-        if total == 0 {
-            continue;
-        }
-        let strong =
-            f.focus.contains(&bundle.node) || f.hovered_bundle == Some(i) || f.opened.contains(&i);
-        let busy = f.busy_ribbons.contains(&i);
-        let alpha = match (strong || busy, focus) {
-            (true, _) => 0.45,
-            (false, false) => 0.22,
-            (false, true) => 0.07,
-        };
-        ctx.set_stroke_style_str(if busy { &palette.job } else { &palette.fg });
-        let pixels = crate::map::ribbon_pixels(total);
-        // from the card to the arrowhead's base, in pixels along the ribbon
-        let (ux, uy, len) = unit(ex, ey, cx, cy);
-        let head = (pixels * 1.1 + 7.0) / vp.k;
-        let length = (len - head) * vp.k;
-        if length < FLOW_SPACING {
-            continue;
-        }
-        let (half, depth) = ((pixels * 0.45 + 2.5) / vp.k, (pixels * 0.35 + 3.0) / vp.k);
-        let mut at = if busy { busy_phase } else { phase };
-        while at < length {
-            // fade in after the card, out before the arrowhead
-            let edge = at.min(length - at);
-            let a = alpha * (edge / 18.0).clamp(0.0, 1.0);
-            if a > 0.005 {
-                let (px, py) = (ex + ux * at / vp.k, ey + uy * at / vp.k);
-                ctx.set_global_alpha(a);
-                ctx.begin_path();
-                ctx.move_to(px - ux * depth - uy * half, py - uy * depth + ux * half);
-                ctx.line_to(px, py);
-                ctx.line_to(px - ux * depth + uy * half, py - uy * depth - ux * half);
-                ctx.stroke();
-            }
-            at += FLOW_SPACING;
-        }
-    }
-    ctx.set_global_alpha(1.0);
-    ctx.set_line_join("miter");
-    ctx.set_line_cap("butt");
-}
-
 /// The unit vector from (`x0`, `y0`) to (`x1`, `y1`), and the length.
 fn unit(x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64, f64) {
     let (dx, dy) = (x1 - x0, y1 - y0);
@@ -282,6 +196,16 @@ fn unit(x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64, f64) {
         (0.0, 0.0, 0.0)
     } else {
         (dx / len, dy / len, len)
+    }
+}
+
+fn trace(ctx: &Ctx, path: &[ribbons::Point]) {
+    for (i, (x, y)) in path.iter().enumerate() {
+        if i == 0 {
+            ctx.move_to(*x, *y);
+        } else {
+            ctx.line_to(*x, *y);
+        }
     }
 }
 
@@ -358,6 +282,11 @@ impl Viewport {
             && ay.min(by) <= self.y1
     }
 
+    fn path_seen(&self, path: &[ribbons::Point]) -> bool {
+        path.windows(2)
+            .any(|s| self.segment_seen(s[0].0, s[0].1, s[1].0, s[1].1))
+    }
+
     /// A line width in map units, never thinner than one pixel (sub-pixel
     /// lines cost twice as much to draw).
     fn line(&self, w: f64) -> f64 {
@@ -421,10 +350,7 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             if !ribbon_drawn(f, bundle, &fanned) {
                 continue;
             }
-            let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
-                continue;
-            };
-            if !vp.segment_seen(cx, cy, ex, ey) {
+            if !vp.path_seen(&bundle.path) {
                 continue;
             }
             let total: usize = bundle.tones.iter().sum();
@@ -453,22 +379,18 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             ctx.set_stroke_style_str(colour);
             // oriented: from the assignment, an arrow into its hosts'
             // outline (the assignment constrains these hosts)
-            let (ux, uy, len) = unit(ex, ey, cx, cy);
             let head = (pixels * 1.1 + 7.0) / vp.k;
-            let arrow = !tiny && len > 2.0 * head;
-            let (bx, by) = if arrow {
-                (cx - ux * head, cy - uy * head)
-            } else {
-                (cx, cy)
-            };
+            let arrow = !tiny && ribbons::length(&bundle.path) > 2.0 * head;
+            let body = ribbons::after(&bundle.path, if arrow { head } else { 0.0 });
             ctx.begin_path();
-            ctx.move_to(ex, ey);
-            ctx.line_to(bx, by);
+            trace(ctx, &body);
             ctx.stroke();
             if arrow {
                 ctx.set_fill_style_str(colour);
                 ctx.begin_path();
-                arrow_head(ctx, (cx, cy), (ux, uy), head, (pixels * 0.9 + 4.0) / vp.k);
+                let (tip, neck) = (bundle.path[0], body[0]);
+                let (ux, uy, _) = unit(neck.0, neck.1, tip.0, tip.1);
+                arrow_head(ctx, tip, (ux, uy), head, (pixels * 0.9 + 4.0) / vp.k);
                 ctx.fill();
             }
         }
@@ -702,14 +624,28 @@ pub fn draw_hosts(ctx: &Ctx, width: f64, height: f64, dpr: f64, palette: &Palett
             .enumerate()
             .filter(|(i, b)| f.focus.contains(&b.node) || f.hovered_bundle == Some(*i))
         {
-            let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
+            let Some((mx, my)) = ribbons::middle(&bundle.path) else {
                 continue;
             };
-            let (mx, my) = ((cx + ex) / 2.0, (cy + ey) / 2.0);
             if vp.seen(mx, my) {
                 ribbon_label(ctx, palette, vp.k, mx, my, &bundle.tones);
             }
         }
+    }
+
+    // the points a hovered (or dragged) ribbon is bent through
+    if let Some(bundle) = f.hovered_bundle.and_then(|i| f.layout.bundles.get(i))
+        && f.layout.links
+    {
+        ctx.set_fill_style_str(&palette.canvas);
+        ctx.set_stroke_style_str(&palette.fg);
+        ctx.set_line_width(2.0 / vp.k);
+        ctx.begin_path();
+        for &(x, y) in &bundle.bends {
+            circle(ctx, x, y, 5.0 / vp.k);
+        }
+        ctx.fill();
+        ctx.stroke();
     }
 
     // names, in map units like the dots (they grow and shrink with them),
@@ -827,17 +763,13 @@ fn draw_frozen(
         ctx.set_stroke_style_str(&palette.muted);
         ctx.set_line_cap("butt");
         for bundle in &f.layout.bundles {
-            let Some(((cx, cy), (ex, ey))) = f.layout.bundle_ends(bundle) else {
-                continue;
-            };
-            if !vp.segment_seen(cx, cy, ex, ey) {
+            if !vp.path_seen(&bundle.path) {
                 continue;
             }
             let total: usize = bundle.tones.iter().sum();
             ctx.set_line_width(crate::map::ribbon_pixels(total) / vp.k);
             ctx.begin_path();
-            ctx.move_to(ex, ey);
-            ctx.line_to(cx, cy);
+            trace(ctx, &bundle.path);
             ctx.stroke();
         }
         ctx.set_global_alpha(1.0);

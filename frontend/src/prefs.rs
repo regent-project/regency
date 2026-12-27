@@ -85,7 +85,6 @@ pub struct MapDrawing {
     pub engine_badges: bool,
     pub comment_badges: bool,
     pub pause_badges: bool,
-    pub flow: bool,
 }
 
 pub fn map_drawing() -> MapDrawing {
@@ -102,7 +101,6 @@ pub fn map_drawing() -> MapDrawing {
         engine_badges: shown("engine"),
         comment_badges: shown("comments"),
         pause_badges: shown("pause"),
-        flow: map.flow != "off",
     }
 }
 
@@ -431,13 +429,6 @@ const MAP_NAMES: [(&str, &str); 3] = [
     ("near", "Only zoomed in closer"),
     ("far", "Already from farther"),
 ];
-const MAP_FLOW: [(&str, &str); 2] = [
-    (
-        "on",
-        "On (off anyway when the system asks for reduced motion)",
-    ),
-    ("off", "Off"),
-];
 const BADGES: [(&str, &str); 3] = [
     ("engine", "Engine (R, A)"),
     ("comments", "Comments (i)"),
@@ -503,8 +494,6 @@ fn DisplayCard() -> impl IntoView {
                         m.label_keys.clear();
                     })>"Reset"</button>
                 </p>
-                {live_choice("Moving links (flow)", &MAP_FLOW, move || map_of(&current()).flow,
-                    move |v| edit_map(session, move |m| m.flow = if v == "on" { String::new() } else { v }))}
                 {live_choice("Host names", &MAP_NAMES, move || map_of(&current()).names,
                     move |v| edit_map(session, move |m| m.names = if v == "default" { String::new() } else { v }))}
                 <div class="inline-checks">

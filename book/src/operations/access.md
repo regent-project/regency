@@ -139,7 +139,7 @@ preferences*), whatever their role; no policy is needed for it:
     it when you open the page without filters;
   - the **Live view**: *Make default* in its toolbar keeps the display
     (by assignment or by labels, with its keys). The
-    Display card also turns the moving flow off, chooses from which zoom
+    Display card also chooses from which zoom
     host names appear, and which badges are drawn.
 - **Password** (local accounts): give the current one and a new one of at
   least 12 characters. Every other session of the account is signed out;
