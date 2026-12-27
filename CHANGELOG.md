@@ -8,9 +8,9 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.26.0
+# Release v0.26.1
 
-A smoother first start, after trying the quick start as a newcomer.
+The container images of 0.26.0 were only partly published: use this release.
 
 ## scheduler
 
@@ -18,7 +18,10 @@ No change.
 
 ## runner
 
-No change.
+- The Ansible runner image takes its collections from their Git
+  repositories, at pinned versions (`ansible.posix` 2.2.2,
+  `community.general` 14.1.0): an Ansible Galaxy outage stopped the images
+  of 0.26.0.
 
 ## recorder
 
@@ -26,13 +29,11 @@ No change.
 
 ## api
 
-- The map preference `flow` is gone; stored values are ignored.
+No change.
 
 ## agent-gateway
 
-- The `REGENCY_AGENT_GATEWAY_*` variables work: they were silently ignored.
-  The image sets `REGENCY_AGENT_GATEWAY_LISTEN=0.0.0.0:8443`, which now wins
-  over `listen` in a mounted file: set the variable to use another port.
+No change.
 
 ## sourcesync
 
@@ -44,40 +45,13 @@ No change.
 
 ## regencyctl
 
-- `init` ignores the `REGENCY_*` variables of other services instead of
-  refusing to start (*unknown field `api`*).
+No change.
 
 ## frontend
 
-- REPL results: **Gather identical output** (off by default) shows them as
-  `clush -b` does: hosts with the same output and exit status once, under
-  their folded names (`web-[01-26] (26)`).
-- **Add host** preselects the runners' key again: the dialog switched to
-  *Credential* when it opened before the key was read, and stayed there.
-- A host just added shows up in the Hosts list without reloading the page.
-- The Live view of an instance without hosts or assignments says how to start,
-  with an **Add host** button.
-- Live view: when a schedule fires, its assignment's own bar starts again
-  from zero and fills up as the hosts are checked, instead of being
-  greyed out above a second progress bar.
-- Live view: assignment cards show their compliance bar without the *X
-  compliant*, *Y not compliant* line (the counts are on hover); the
-  **Assignment order** panel shows priorities as the cards do (*priority 10*).
-- Live view: the small arrows moving along the links are gone, with their
-  *Moving links* choice in the Profile: a link's own arrowhead gives its
-  direction, and blue shows a job in progress.
-- Live view: a new default organization, hosts in the middle and assignments
-  around them, each near the hosts it selects. What was moved by hand in the
-  former one is forgotten.
-- Live view: drag a link to bend it, as many times as needed: its points stay
-  where they are put, whatever is moved, and are kept by the browser, like
-  moved cards. Double-click a point to remove it, or the link to make it
-  straight again.
-- Live view by labels: a box's title no longer overlaps its host count in
-  small boxes; its statistics are now under the title, with the same bar as an
-  assignment's card.
+- Times are relative to the server's clock: on a computer whose clock was
+  wrong, a report just received read *in 6 min*.
 
 ## all-in-one
 
-- A service's variable (e.g. `REGENCY_API_SESSION_TTL_SEC`) no longer keeps
-  the all-in-one from starting.
+No change.
