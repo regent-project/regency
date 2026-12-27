@@ -1,6 +1,8 @@
 # Every push and pull request: format, lints, unit and integration tests
 # (RabbitMQ and CouchDB containers through testcontainers), the web client
-# (WASM) and the Windows build (D22).
+# (WASM) and the Windows build (D22). Each job runs only when files it checks
+# changed (`changes`); files are excluded, not listed, so a new crate or
+# folder is checked by default.
 name: ci
 
 on:
@@ -8,12 +10,36 @@ on:
     branches: [main]
   pull_request:
 
+# On main, one group per push: a docs push must not cancel the checks of the
+# code push before it.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      rust: ${{ steps.filter.outputs.rust }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            code: ['**', '!book/**', '!design/**', '!**/*.md']
+            rust: ['**', '!book/**', '!design/**', '!**/*.md', '!frontend/**']
+            frontend: ['{frontend/**,regency-client/**,regencylib/**,.github/**,Cargo.toml,Cargo.lock}']
+
   lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +48,8 @@ jobs:
       - run: cargo clippy --workspace --exclude frontend --all-targets --locked -- -D warnings
 
   test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +58,8 @@ jobs:
         run: cargo test --workspace --exclude frontend --locked -- --include-ignored
 
   frontend:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +75,8 @@ jobs:
         working-directory: frontend
 
   windows:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +87,8 @@ jobs:
         run: cargo test --locked -p regencylib --lib
 
   docker:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
