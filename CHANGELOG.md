@@ -8,7 +8,7 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Unreleased
+# Release v0.26.0
 
 A smoother first start, after trying the quick start as a newcomer.
 
