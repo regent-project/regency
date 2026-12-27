@@ -914,7 +914,7 @@ pub fn ReplPanel(
         },
         mode,
         hosts: targets.with_untracked(|t| t.selected.clone()),
-        at: js_sys::Date::now(),
+        at: crate::clock::now(),
         cols: 100,
         note: None,
         refused: None,

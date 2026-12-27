@@ -528,7 +528,7 @@ pub fn UsersConfig() -> impl IntoView {
                         let (to_edit, to_toggle) = (user.clone(), user.clone());
                         let (token_for, delete_name, mfa_name) = (name.clone(), name.clone(), name.clone());
                         let mfa = user.mfa_enabled;
-                        let now = (js_sys::Date::now() / 1000.0) as i64;
+                        let now = (crate::clock::now() / 1000.0) as i64;
                         let tokens = user.tokens.iter().map(|token| {
                             let (account, token_id) = (name.clone(), token.token_id.clone());
                             let label = if token.name.is_empty() { token_id.clone() } else { token.name.clone() };

@@ -2584,11 +2584,11 @@ pub fn Map() -> impl IntoView {
     let page_owner = StoredValue::new(Owner::current().expect("the Live view has an owner"));
     // runs not over yet, kept by the browser: their panel comes back after a
     // reload or another page, until every job of theirs has ended
-    let kept = RwSignal::new(KeptRun::load(js_sys::Date::now() as i64));
+    let kept = RwSignal::new(KeptRun::load(crate::clock::now() as i64));
     let forget = move |id: &str| {
         // from storage itself too: the page may be gone (a refusal arriving
         // after the user left)
-        let mut runs = KeptRun::load(js_sys::Date::now() as i64);
+        let mut runs = KeptRun::load(crate::clock::now() as i64);
         runs.retain(|r| r.command_id != id);
         KeptRun::save(&runs);
         let _ = kept.try_update(|k| k.retain(|r| r.command_id != id));
@@ -2628,7 +2628,7 @@ pub fn Map() -> impl IntoView {
             mode: run.job,
             target: run.target.describe(),
             expected: run.hosts,
-            started_at: js_sys::Date::now() as i64,
+            started_at: crate::clock::now() as i64,
             status,
         };
         kept.update(|k| k.push(KeptRun::of(&active)));

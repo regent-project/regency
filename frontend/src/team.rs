@@ -251,7 +251,7 @@ pub fn TeamRunner() -> impl IntoView {
                                 map.insert(entry.id.clone(), entry);
                             }
                             // the last day only
-                            let horizon = js_sys::Date::now() as i64 - 24 * 3_600_000;
+                            let horizon = crate::clock::now() as i64 - 24 * 3_600_000;
                             map.retain(|_, e| e.at >= horizon);
                         });
                     }

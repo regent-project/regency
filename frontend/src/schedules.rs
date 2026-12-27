@@ -510,10 +510,10 @@ pub fn Schedules() -> impl IntoView {
     };
     let recent = Memo::new(move |_| feeds.jobs.with(recent_of));
     // "now" for the next fire times, refreshed every 10 s
-    let now = RwSignal::new(js_sys::Date::now());
+    let now = RwSignal::new(crate::clock::now());
     if let Ok(handle) = set_interval_with_handle(
         move || {
-            let _ = now.try_set(js_sys::Date::now());
+            let _ = now.try_set(crate::clock::now());
         },
         Duration::from_secs(10),
     ) {

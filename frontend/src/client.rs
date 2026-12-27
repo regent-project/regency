@@ -3,9 +3,11 @@
 use tonic::Request;
 use tonic_web_wasm_client::Client;
 
+use crate::clock::ClockedClient;
+
 pub use regency_client::api;
 
-pub type Regency = api::regency_client::RegencyClient<Client>;
+pub type Regency = api::regency_client::RegencyClient<ClockedClient>;
 
 const TOKEN_KEY: &str = "regency.token";
 
@@ -45,7 +47,7 @@ pub fn api_url() -> String {
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn client() -> Regency {
-    api::regency_client::RegencyClient::new(Client::new(api_url()))
+    api::regency_client::RegencyClient::new(ClockedClient(Client::new(api_url())))
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
 }
 

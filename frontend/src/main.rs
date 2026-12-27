@@ -6,6 +6,7 @@ mod builder;
 mod canvas;
 mod catalog;
 mod client;
+mod clock;
 mod code;
 mod columns;
 mod config;

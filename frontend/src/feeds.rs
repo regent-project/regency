@@ -79,7 +79,7 @@ pub fn FeedsRunner() -> impl IntoView {
     // forget finished jobs once they are out of the chart's range
     if let Ok(handle) = set_interval_with_handle(
         move || {
-            let horizon = js_sys::Date::now() as i64 - JOBS_HOURS as i64 * 3_600_000;
+            let horizon = crate::clock::now() as i64 - JOBS_HOURS as i64 * 3_600_000;
             let _ = feeds.jobs.try_update(|jobs| {
                 jobs.retain(|_, j| crate::live::is_running(&j.state) || j.updated_at >= horizon)
             });

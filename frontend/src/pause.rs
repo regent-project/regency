@@ -83,7 +83,7 @@ pub fn HostPause(
             let until = if span == 0 {
                 0
             } else {
-                js_sys::Date::now() as i64 + span
+                crate::clock::now() as i64 + span
             };
             let request = api::PauseHostRequest {
                 command_id: command_id("pause"),
@@ -102,7 +102,7 @@ pub fn HostPause(
                         let _ = listed.try_set(Some(api::HostPauseInfo {
                             reason: text,
                             by: "you".to_string(),
-                            since: js_sys::Date::now() as i64,
+                            since: crate::clock::now() as i64,
                             until,
                             host_id,
                         }));

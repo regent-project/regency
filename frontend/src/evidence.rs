@@ -12,7 +12,7 @@ use crate::ux;
 
 /// `YYYY-MM-DD` of today minus `days` (UTC).
 fn day_before(days: i64) -> String {
-    let now = js_sys::Date::now() - days as f64 * 86_400_000.0;
+    let now = crate::clock::now() - days as f64 * 86_400_000.0;
     let date = js_sys::Date::new(&now.into());
     date.to_iso_string()
         .as_string()

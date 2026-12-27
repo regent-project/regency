@@ -379,7 +379,7 @@ pub fn relative(ms: i64, now: f64) -> String {
 pub fn when(ms: i64) -> impl IntoView + use<> {
     let now = NOW.get();
     let absolute = format_ms(ms);
-    let ago = move || relative(ms, now.map_or_else(js_sys::Date::now, |n| n.get()));
+    let ago = move || relative(ms, now.map_or_else(crate::clock::now, |n| n.get()));
     let shown = {
         let absolute = absolute.clone();
         move || {
@@ -460,7 +460,7 @@ pub fn csv_line<S: AsRef<str>>(fields: &[S]) -> String {
 
 /// `2026-12-07` for export file names.
 pub fn today() -> String {
-    format_ms(js_sys::Date::now() as i64)
+    format_ms(crate::clock::now() as i64)
         .get(..10)
         .unwrap_or_default()
         .to_string()
@@ -599,8 +599,15 @@ fn focus_search() -> bool {
 pub fn init() {
     TOASTS.set(Some(RwSignal::new(Vec::new())));
     ASKING.set(Some(RwSignal::new(None)));
-    NOW.set(Some(RwSignal::new(js_sys::Date::now())));
+    NOW.set(Some(RwSignal::new(crate::clock::now())));
     LAYER_COUNT.set(Some(RwSignal::new(0)));
+}
+
+/// Redraws relative times.
+pub fn refresh_now() {
+    if let Some(now) = NOW.get() {
+        let _ = now.try_set(crate::clock::now());
+    }
 }
 
 /// Toasts, the confirmation dialog, the shortcuts list and the global key
@@ -613,7 +620,7 @@ pub fn UxHost() -> impl IntoView {
     };
     if let Ok(handle) = set_interval_with_handle(
         move || {
-            let _ = now.try_set(js_sys::Date::now());
+            let _ = now.try_set(crate::clock::now());
         },
         Duration::from_millis(TICK_MS),
     ) {

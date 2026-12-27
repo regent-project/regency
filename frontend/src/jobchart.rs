@@ -282,9 +282,9 @@ pub fn JobChart(
     compact: bool,
 ) -> impl IntoView {
     let window = RwSignal::new(saved_window());
-    let now = RwSignal::new(js_sys::Date::now() as i64);
+    let now = RwSignal::new(crate::clock::now() as i64);
     if let Ok(handle) = set_interval_with_handle(
-        move || now.set(js_sys::Date::now() as i64),
+        move || now.set(crate::clock::now() as i64),
         Duration::from_secs(1),
     ) {
         on_cleanup(move || handle.clear());
