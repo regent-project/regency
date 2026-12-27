@@ -20,7 +20,7 @@ What regency brings to a cluster, and its limits: [HPC clusters](../paths/hpc.md
 
 ## Add a source
 
-*Administration → Sources → Add*, then pick the kind:
+*Administration → Sources → New source*, then pick the kind:
 
 | Kind | How regency reads it | Credentials |
 |---|---|---|

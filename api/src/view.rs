@@ -583,6 +583,31 @@ impl View {
         (catalog.hostdefs.clone(), catalog.assignment_defs.clone())
     }
 
+    /// The labels and sources of the host definitions that have more than
+    /// their own (Ansible groups, D48; workload managers, D58), by doc id:
+    /// `{"labels": {…}, "sources": […]}`, for clients matching selectors.
+    pub fn computed_labels(&self) -> HashMap<String, serde_json::Value> {
+        self.catalog
+            .read()
+            .expect("catalog")
+            .hostdefs
+            .iter()
+            .filter(|def| {
+                !def.collected_sources.is_empty()
+                    || def.labels.contains_key(regencylib::labels::GROUP)
+            })
+            .map(|def| {
+                (
+                    format!("hostdef:{}:{}", def.source_id, def.host_id),
+                    serde_json::json!({
+                        "labels": def.labels,
+                        "sources": def.collected_sources,
+                    }),
+                )
+            })
+            .collect()
+    }
+
     /// D51: agent-based hosts (their host docs' agent part and channel).
     pub fn agents(&self) -> std::collections::BTreeMap<String, regencylib::selector::AgentHost> {
         self.hosts

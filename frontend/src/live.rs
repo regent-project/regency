@@ -160,6 +160,45 @@ fn limit_text(json: &str) -> String {
     }
 }
 
+/// regent-sdk runs a check's probes in one script of its own, whose output
+/// is a line `regent-probe <index> <exit code> <ms or -> <detail>` per probe.
+const PROBE_MARK: &str = "regent-probe";
+
+/// `exit 1 in 7 ms: 61` from a probe's output line.
+fn probe_output(line: &str) -> Option<String> {
+    let mut parts = line.strip_prefix(PROBE_MARK)?.trim_start().splitn(4, ' ');
+    let _index: u32 = parts.next()?.parse().ok()?;
+    let code: i32 = parts.next()?.parse().ok()?;
+    let elapsed = match parts.next()? {
+        "-" => String::new(),
+        ms => format!(" in {ms} ms"),
+    };
+    let detail = parts.next().unwrap_or_default().trim();
+    Some(if detail.is_empty() {
+        format!("exit {code}{elapsed}")
+    } else {
+        format!("exit {code}{elapsed}: {detail}")
+    })
+}
+
+/// Why an attribute that cannot be fixed, or whose check failed, is wrong:
+/// what its check found (`exit 1: 61`), without the command shown elsewhere.
+pub fn failure_reason(entries: &[api::LiveEntry]) -> Option<String> {
+    let text = &entries
+        .iter()
+        .find(|e| {
+            e.kind == "attribute_assessed"
+                && matches!(e.verdict.as_str(), "non_compliant_fatal" | "failed")
+        })?
+        .text;
+    let found = text
+        .rsplit_once(" failed in ")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .map_or(text.as_str(), |(_, found)| found)
+        .trim();
+    (!found.is_empty()).then(|| found.to_string())
+}
+
 /// How one entry reads in a log: its CSS class and text.
 pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
     match entry.kind.as_str() {
@@ -179,7 +218,7 @@ pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
             ),
             "non_compliant_fatal" => (
                 "step bad",
-                format!("  ✗ not compliant, cannot be fixed: {}", entry.text),
+                format!("  ✗ not compliant, no fix: {}", entry.text),
             ),
             "failed" => ("step bad", format!("  ✗ assessment failed: {}", entry.text)),
             other => ("step", format!("  ? {other}")),
@@ -197,7 +236,12 @@ pub fn describe(entry: &api::LiveEntry) -> (&'static str, String) {
             format!("  ⚙ failed: {}", short_json(&entry.text)),
         ),
         "remediation_finished" => ("step", format!("  ⚙ done: {}", short_json(&entry.text))),
+        "command_started" if entry.text.contains(PROBE_MARK) => ("cmd", "  $ checks".to_string()),
         "command_started" => ("cmd", format!("  $ {}", entry.text)),
+        "output" if probe_output(&entry.text).is_some() => (
+            "out",
+            format!("    {}", probe_output(&entry.text).unwrap_or_default()),
+        ),
         "output" if entry.stream == "stderr" => ("out err", format!("    {}", entry.text)),
         "output" => ("out", format!("    {}", entry.text)),
         "command_finished" => match entry.return_code {
@@ -622,7 +666,7 @@ pub fn report_label(report: &str) -> &'static str {
         "fixed" => "Fixed",
         "non_compliant" => "Not compliant",
         "fix_failed" => "Fix failed",
-        "cannot_fix" => "Cannot be fixed",
+        "cannot_fix" => "Not compliant, no fix",
         "failed" => "Check failed",
         "cancelled" => "Cancelled",
         "not_checked" => "Not checked",
@@ -810,6 +854,34 @@ mod tests {
                 "  ✗ would change: apt · diff of 2 lines".to_string()
             )
         );
+    }
+
+    #[test]
+    fn a_failed_check_says_what_it_found() {
+        assert_eq!(
+            probe_output("regent-probe 0 1 7 61").as_deref(),
+            Some("exit 1 in 7 ms: 61")
+        );
+        assert_eq!(
+            probe_output("regent-probe 0 0 - ").as_deref(),
+            Some("exit 0")
+        );
+        assert_eq!(probe_output("regent-probe: no temporary directory"), None);
+
+        let mut entry = at("attribute_assessed", 0, "swappiness");
+        entry.verdict = "non_compliant_fatal".into();
+        entry.text = "command test 1 = 2 failed in 7 ms: exit 1: 61".into();
+        assert_eq!(
+            failure_reason(std::slice::from_ref(&entry)).as_deref(),
+            Some("exit 1: 61")
+        );
+        entry.text = "no such unit".into();
+        assert_eq!(
+            failure_reason(std::slice::from_ref(&entry)).as_deref(),
+            Some("no such unit")
+        );
+        entry.verdict = "compliant".into();
+        assert_eq!(failure_reason(&[entry]), None);
     }
 
     #[test]

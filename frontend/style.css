@@ -758,6 +758,7 @@ table.run-jobs td:last-child { text-align: right; }
 .map-side .attributes summary { flex-wrap: wrap; row-gap: .15rem; }
 .attributes summary .attr-type, .attributes summary .run-pill, .attributes summary .attr-origin { flex: none; }
 .attributes summary .attr-name { flex: 1 1 6rem; min-width: 0; }
+.attributes summary .attr-reason { flex: 0 1 auto; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* a run in progress on the Live view's toolbar: brings its panel back */
 .toolbar button.run-chip { display: inline-flex; align-items: center; gap: .4rem; }
 .toolbar button.run-chip .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--live); }

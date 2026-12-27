@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::Session;
 use crate::client::api;
 use crate::client::{authed, client, command_id, format_ms};
-use crate::live::{LastRun, finished_mark, report_label, static_lines};
+use crate::live::{LastRun, failure_reason, finished_mark, report_label, static_lines};
 use crate::pages::spawn_scoped;
 
 /// A desired state to display: a final state (D27) with the blame of
@@ -346,6 +346,18 @@ pub fn yamlish(value: &Value) -> String {
 
 /// Assess or Apply a host now, against every assignment selecting it.
 pub fn run_host(session: Session, host_id: String, mode: api::Mode) {
+    if mode != api::Mode::Apply {
+        return send_run(session, host_id, mode);
+    }
+    let ask = crate::ux::Ask::danger(
+        format!("Apply {host_id}?"),
+        "Apply changes this host to match its assignments.",
+        "Apply",
+    );
+    crate::ux::confirm_then(ask, move || send_run(session, host_id, mode));
+}
+
+fn send_run(session: Session, host_id: String, mode: api::Mode) {
     spawn_local(async move {
         let label = job_label(mode as i32);
         let request = api::RunNowRequest {
@@ -706,6 +718,10 @@ pub fn DesiredStateView(
                     let pill = ran.as_ref().map(|(report, _)| view! {
                         <span class=format!("run-pill run-{report}") title="Report in the last job">{report_label(report)}</span>
                     });
+                    let reason = ran.as_ref().and_then(|(_, lines)| failure_reason(lines)).map(|reason| {
+                        let title = reason.clone();
+                        view! { <code class="attr-reason" title=title>{reason}</code> }
+                    });
                     let last = ran.map(|(report, lines)| view! {
                         <div class="attr-last-run">
                             <span class="muted">"Last job: "</span>
@@ -721,6 +737,7 @@ pub fn DesiredStateView(
                                     {runbook.map(|name| view! { <span class="step-kind" title="Remediated by this runbook">"runbook " {crate::links::runbook(&name)}</span> })}
                                     <span class="attr-type">{kind}</span>
                                     <span class="attr-name">{name.unwrap_or_default()}</span>
+                                    {reason}
                                     {pill}
                                     {(!warned.is_empty()).then(|| view! { <span class="attr-warning" title=warned.join("\n")>"⚠"</span> })}
                                     {origin.map(|o| {

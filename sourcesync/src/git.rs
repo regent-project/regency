@@ -53,6 +53,9 @@ pub struct Fetched {
     pub links: Vec<Read>,
 }
 
+/// In a clone's folder: the repository address it was made from.
+const CLONED_FROM: &str = "regency-cloned-from";
+
 /// Fetch `branch` of `url` into `dir` (bare), returning the commit sha and
 /// the files of [`FOLDERS`] below `subpath`, plus the Ansible inventory
 /// (D48: a file, or a folder read recursively without its `group_vars` /
@@ -68,6 +71,11 @@ pub fn fetch(
     links: &[ScriptAction],
     max_bytes: u64,
 ) -> Result<Fetched, String> {
+    // a clone keeps the address it was made from
+    let cloned_from = dir.join(CLONED_FROM);
+    if dir.exists() && std::fs::read_to_string(&cloned_from).ok().as_deref() != Some(url) {
+        std::fs::remove_dir_all(dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+    }
     if !dir.join("HEAD").exists() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let mut prepare =
@@ -81,6 +89,8 @@ pub fn fetch(
         prepare
             .fetch_only(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)
             .map_err(|e| format!("clone {url}: {e}"))?;
+        std::fs::write(&cloned_from, url)
+            .map_err(|e| format!("write {}: {e}", cloned_from.display()))?;
     }
     let repo = {
         let repo = gix::open(dir).map_err(|e| format!("open {}: {e}", dir.display()))?;

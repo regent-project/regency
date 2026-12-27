@@ -3566,6 +3566,11 @@ impl Regency for Api {
             let authorizer = self.view.authorizer();
             let mut items = self.view.catalog_items();
             items.sort_by(|a, b| a.0.cmp(&b.0));
+            let computed = if kind.is_empty() || kind == "hostdef" {
+                self.view.computed_labels()
+            } else {
+                Default::default()
+            };
             let mut response = api::ListCatalogResponse::new();
             for (doc_id, item) in items {
                 if (!source.is_empty() && item.source_id() != source)
@@ -3584,9 +3589,13 @@ impl Regency for Api {
                 {
                     continue;
                 }
+                let mut json = serde_json::to_value(&item).map_err(internal)?;
+                if let Some(computed) = computed.get(&doc_id) {
+                    json["computed"] = computed.clone();
+                }
                 let mut entry = api::CatalogEntry::new();
                 entry.set_doc_id(doc_id);
-                entry.set_item_json(serde_json::to_string(&item).map_err(internal)?);
+                entry.set_item_json(json.to_string());
                 response.items_mut().push(entry);
             }
             Ok(Response::new(response))

@@ -149,6 +149,8 @@ async fn write_collected_labels(
     }
     match source_kind(couch, source_id).await? {
         Some(kind) if kind.collects() => {}
+        // a Git source has a status too, never labels
+        Some(SourceKind::Git) if changed.is_empty() && removed.is_empty() => {}
         Some(_) => return refuse(format!("source {source_id} does not collect labels")),
         None => return refuse(format!("unknown source {source_id}")),
     }

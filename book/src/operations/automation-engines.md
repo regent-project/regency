@@ -133,6 +133,21 @@ regency host lock for the whole run.
   recommended package) and set `pool = "ansible"` on those runners. The
   all-in-one starts an Ansible runner by itself when `ansible-playbook` is
   installed.
+- **Quick start with Docker:** its image has no Ansible; add it, then start
+  the quick start again with your image:
+
+  ```bash
+  docker build -t regency-aio:ansible - <<'EOF'
+  FROM ghcr.io/regent-project/regency-aio:latest
+  USER root
+  RUN apt-get update \
+   && apt-get install -y --no-install-recommends ansible-core openssh-client \
+   && rm -rf /var/lib/apt/lists/*
+  USER regency
+  EOF
+  REGENCY_AIO_IMAGE=regency-aio:ansible \
+    docker compose -f deploy/compose/quickstart.yaml up -d
+  ```
 - **Helm:** `services.runnerAnsible.enabled: true`.
 
 Hosts bound to Ansible go to the pool `ansible` unless their definition

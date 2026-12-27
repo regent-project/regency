@@ -56,9 +56,10 @@ Two things to leave out: the munge **key** (a secret, never in Git), and
   nodes you select by label, and can gather identical output like `clush -b`.
 - **Slurm and PBS:** node state, partitions and queues become labels, so you
   can select `{slurm_partition="gpu"}` or only drained nodes
-  ([how to set it up](../operations/hpc.md)). This was written from their
-  documentation and **has not been confirmed on a real cluster yet**: tell us
-  what you see.
+  ([how to set it up](../operations/hpc.md)). Tried with a Slurm 24.11
+  controller read over SSH, on a small test setup; slurmrestd and PBS are
+  written from their documentation and **not confirmed yet**: tell us what
+  you see.
 
 ## Running jobs
 

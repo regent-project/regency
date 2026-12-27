@@ -56,7 +56,7 @@ impl Sources {
         self.0
             .get()
             .into_iter()
-            .filter(|s| str_of(&s.item, "kind") != "git")
+            .filter(|s| holds_edited_items(&s.item))
             .map(|s| str_of(&s.item, "source_id"))
             .collect()
     }
@@ -68,11 +68,16 @@ impl Sources {
     /// Whether regency may edit the items of `source_id` (known, not Git).
     pub(crate) fn is_editable(&self, source_id: &str) -> bool {
         self.0.with(|list| {
-            list.iter().any(|s| {
-                str_of(&s.item, "source_id") == source_id && str_of(&s.item, "kind") != "git"
-            })
+            list.iter()
+                .any(|s| str_of(&s.item, "source_id") == source_id && holds_edited_items(&s.item))
         })
     }
+}
+
+/// Whether items are edited in this source: not in a Git one (D11), nor in
+/// a workload manager's, which only labels hosts (D58).
+pub(crate) fn holds_edited_items(source: &Value) -> bool {
+    matches!(source["kind"].as_str(), Some("api" | "frontend"))
 }
 
 /// The catalog items assignments are edited with (here and on the map, D32).
@@ -235,6 +240,28 @@ pub(crate) fn engine_label(hostdef: &Value) -> &'static str {
     }
 }
 
+/// A host definition's labels, with those api computes: its Ansible groups
+/// (D48) and what workload managers say of it (D58).
+pub(crate) fn labels_with_computed(hostdef: &Value) -> BTreeMap<String, String> {
+    [&hostdef["labels"], &hostdef["computed"]["labels"]]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+        .collect()
+}
+
+/// The workload-manager sources labelling a defined host.
+pub(crate) fn collected_sources(hostdef: &Value) -> Vec<String> {
+    hostdef["computed"]["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 /// One host of the catalog, its definitions merged.
 struct MergedHost {
     sources: BTreeSet<String>,
@@ -256,12 +283,8 @@ pub(crate) fn catalog_hosts(hostdefs: &[Entry]) -> Vec<(String, HostLabels)> {
                 engine: engine_label(&entry.item),
             });
         host.sources.insert(str_of(&entry.item, "source_id"));
-        if let Some(own) = entry.item["labels"].as_object() {
-            for (k, v) in own {
-                host.labels
-                    .insert(k.clone(), v.as_str().unwrap_or_default().to_string());
-            }
-        }
+        host.sources.extend(collected_sources(&entry.item));
+        host.labels.extend(labels_with_computed(&entry.item));
     }
     by_host
         .into_iter()
@@ -1613,6 +1636,42 @@ mod tests {
         );
         assert_eq!(selected_hosts(&sel(r#"{role!="db"}"#), &hosts), ["web-01"]);
         assert_eq!(describe_hosts(&[]), "no host");
+    }
+
+    #[test]
+    fn items_are_edited_in_api_and_frontend_sources_only() {
+        for (kind, edited) in [
+            ("frontend", true),
+            ("api", true),
+            ("git", false),
+            ("slurm", false),
+        ] {
+            assert_eq!(
+                holds_edited_items(&json!({ "kind": kind })),
+                edited,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn selectors_match_ansible_groups_and_slurm_states() {
+        let defs = [Entry {
+            doc_id: "hostdef:git:cn002".into(),
+            item: json!({"source_id": "git", "host_id": "cn002", "labels": {"role": "compute"},
+                "computed": {"labels": {"role": "compute", "group": "gpu,compute",
+                    "slurm_state": "idle,drain,drained"}, "sources": ["slurm-a"]}}),
+        }];
+        let hosts = catalog_hosts(&defs);
+        for selector in [
+            r#"{role="compute"}"#,
+            r#"{group="compute"}"#,
+            r#"{slurm_state="drained"}"#,
+            r#"{source="slurm-a"}"#,
+        ] {
+            let selector = LabelSelector::parse(selector).unwrap();
+            assert_eq!(selected_hosts(&selector, &hosts), ["cn002"]);
+        }
     }
 
     #[test]

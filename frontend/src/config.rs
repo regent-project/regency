@@ -219,6 +219,9 @@ pub(crate) async fn upsert_item(
     session: Session,
     mut item: Value,
 ) -> Result<String, tonic::Status> {
+    if let Some(item) = item.as_object_mut() {
+        item.remove("computed");
+    }
     item["revision"] = Value::Null;
     let revision = content_revision(&item);
     item["revision"] = json!(revision);
@@ -282,7 +285,7 @@ pub(crate) async fn editable_source(
 ) -> Result<String, tonic::Status> {
     let editable = sources.with_untracked(|s| {
         s.iter()
-            .find(|e| str_of(&e.item, "kind") != "git")
+            .find(|e| crate::catalog::holds_edited_items(&e.item))
             .map(|e| str_of(&e.item, "source_id"))
     });
     if let Some(source_id) = editable {
@@ -350,10 +353,14 @@ impl SourceForm {
             branch: str_of(item, "branch"),
             path: str_of(item, "path"),
             ansible_inventory: str_of(item, "ansible_inventory"),
-            poll: item["poll_interval_sec"]
-                .as_u64()
-                .map(|p| p.to_string())
-                .unwrap_or_default(),
+            poll: if collects(&str_of(item, "kind")) {
+                &item["collector"]["poll_interval_sec"]
+            } else {
+                &item["poll_interval_sec"]
+            }
+            .as_u64()
+            .map(|p| p.to_string())
+            .unwrap_or_default(),
             secret: str_of(&item["credentials"], "SecRef"),
             provider: str_of(&item["credentials"], "Provider"),
             schedules: item["sync"]["schedules"].as_bool().unwrap_or(false),
@@ -403,9 +410,8 @@ impl SourceForm {
             }
         }
         if !self.ssh_host.trim().is_empty() {
-            let host: Value =
-                yaml_serde::from_str(&self.ssh_host).map_err(|e| format!("SSH host: {e}"))?;
-            collector["ssh_host"] = host;
+            collector["ssh_host"] =
+                crate::code::tagged_yaml(&self.ssh_host).map_err(|e| format!("SSH host: {e}"))?;
         }
         let mut copy = serde_json::Map::new();
         for line in self
@@ -591,7 +597,7 @@ pub fn SourcesConfig() -> impl IntoView {
     };
     view! {
         <crate::ux::PageHead title="Sources">
-            <button class="primary" on:click=move |_| form.set(Some(SourceForm { kind: "git".into(), branch: "main".into(), poll: "300".into(), ..Default::default() }))>"New source"</button>
+            <button class="primary" on:click=move |_| form.set(Some(SourceForm { kind: "git".into(), branch: "main".into(), ..Default::default() }))>"New source"</button>
         </crate::ux::PageHead>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
@@ -640,7 +646,7 @@ pub fn SourcesConfig() -> impl IntoView {
                     {input("Token (secret)", |f| f.secret.clone(), |f, v| f.secret = v, "slurm_jwt")}
                     {input("Secret provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
                     <Show when=move || form.get().is_some_and(|f| f.kind != "kubernetes")>
-                        <crate::code::CodeEditor label="SSH host" rows=5 language="yaml" placeholder="id: login01\nconnection: !Ssh2 ..."
+                        <crate::code::CodeEditor label="SSH host" rows=5 language="yaml" placeholder="Id: login01\nEndpoint: login01.example.org\nConnection: !Ssh2 ..."
                             title="Runs scontrol show nodes --json, or pbsnodes -a -F json"
 
                             value=Signal::derive(move || form.get().map(|f| f.ssh_host).unwrap_or_default())
@@ -734,7 +740,7 @@ pub fn SourcesConfig() -> impl IntoView {
                                 <td class="muted">{if collecting {
                                     view! { <CollectorStatusCell status=Signal::derive(status) /> }.into_any()
                                 } else {
-                                    view! { {git.then(|| view! { <code>{str_of(&item, "revision").chars().take(12).collect::<String>()}</code> })} }.into_any()
+                                    view! { {git.then(|| view! { <GitStatusCell status=Signal::derive(status) /> })} }.into_any()
                                 }}</td>
                                 <td>
                                     {(git || collecting).then(|| view! { <button on:click=move |_| refresh(id_refresh.clone())>{if collecting { "Read now" } else { "Sync now" }}</button> })}
@@ -756,6 +762,24 @@ pub fn SourcesConfig() -> impl IntoView {
                 </For>
             </tbody>
         </table>
+    }
+}
+
+/// A Git source's last synchronization, and what went wrong with it.
+#[component]
+fn GitStatusCell(status: Signal<Option<Value>>) -> impl IntoView {
+    move || match status.get() {
+        None => view! { <span>"not synced yet"</span> }.into_any(),
+        Some(s) => {
+            let read_at = s["read_at"].as_i64().unwrap_or(0);
+            let error = str_of(&s, "error");
+            view! {
+                <span>
+                    {if read_at > 0 { crate::ux::when(read_at * 1000).into_any() } else { "never synced".into_any() }}
+                    {(!error.is_empty()).then(|| view! { <div class="error small">{error}</div> })}
+                </span>
+            }.into_any()
+        }
     }
 }
 

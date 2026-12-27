@@ -10,6 +10,46 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen_futures::JsFuture;
 
+/// YAML holding regent-sdk types, as JSON: a tag (`!Ssh2 {…}`) reads as
+/// serde's externally tagged form (`{"Ssh2": {…}}`, `"None"` for `!None`).
+pub fn tagged_yaml(text: &str) -> Result<serde_json::Value, String> {
+    let value: yaml_serde::Value = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
+    to_json(value)
+}
+
+fn to_json(value: yaml_serde::Value) -> Result<serde_json::Value, String> {
+    use serde_json::{Map, Value};
+    use yaml_serde::Value as Yaml;
+    Ok(match value {
+        Yaml::Tagged(tagged) => {
+            let tag = tagged.tag.to_string().trim_start_matches('!').to_string();
+            match to_json(tagged.value)? {
+                Value::Null => Value::String(tag),
+                content => Value::Object(Map::from_iter([(tag, content)])),
+            }
+        }
+        Yaml::Mapping(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    let key = match key {
+                        Yaml::String(key) => key,
+                        key => yaml_serde::to_string(&key)
+                            .map_err(|e| e.to_string())?
+                            .trim()
+                            .to_string(),
+                    };
+                    Ok((key, to_json(value)?))
+                })
+                .collect::<Result<Map<_, _>, String>>()?,
+        ),
+        Yaml::Sequence(items) => {
+            Value::Array(items.into_iter().map(to_json).collect::<Result<_, _>>()?)
+        }
+        scalar => serde_json::to_value(scalar).map_err(|e| e.to_string())?,
+    })
+}
+
 const BUNDLE: &str = "/codemirror.min.js";
 const BUNDLE_VERSION: &str = include_str!("../vendor/codemirror/codemirror.version");
 const GLOBAL: &str = "RegencyCodeEditor";
@@ -216,4 +256,38 @@ pub async fn picked_text(input: &JsValue) -> Option<String> {
     let text = get(&file, "text")?.dyn_into::<Function>().ok()?;
     let promise = text.call0(&file).ok()?.dyn_into::<Promise>().ok()?;
     JsFuture::from(promise).await.ok()?.as_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::tagged_yaml;
+
+    #[test]
+    fn tags_read_as_their_externally_tagged_form() {
+        let host = tagged_yaml(
+            "Id: login01\nEndpoint: login01.hpc.example.org\nConnection: !Ssh2\n  AuthMethod: !Key\n    Username: regency\n    Key:\n      SecRef: login01_key\n      Provider: files\n  HostKey: !Fingerprints\n    - SHA256:abc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            host,
+            json!({
+                "Id": "login01",
+                "Endpoint": "login01.hpc.example.org",
+                "Connection": { "Ssh2": {
+                    "AuthMethod": { "Key": {
+                        "Username": "regency",
+                        "Key": { "SecRef": "login01_key", "Provider": "files" }
+                    } },
+                    "HostKey": { "Fingerprints": ["SHA256:abc"] }
+                } }
+            })
+        );
+        assert_eq!(
+            tagged_yaml("Become: !None\nPort: 22\nQuick: true").unwrap(),
+            json!({ "Become": "None", "Port": 22, "Quick": true })
+        );
+        assert!(tagged_yaml("a: [").is_err());
+    }
 }

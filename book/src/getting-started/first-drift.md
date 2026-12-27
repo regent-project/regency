@@ -93,7 +93,7 @@ sysctl -w vm.swappiness=61
 ```
 
 Leave regency alone. At the next check that server turns red; click it: the
-rule `swappiness` failed, with `61`. Put it back (`sysctl -w vm.swappiness=60`)
+rule `swappiness` failed, with what it found, `exit 1: 61`. Put it back (`sysctl -w vm.swappiness=60`)
 and it is green again after the following check.
 
 Regency sees a change at the next check, not when it happens, and only for
@@ -122,7 +122,8 @@ mkdir -p hosts
 
 Commit, push, then **Administration → Sources → New source** with the
 repository's address. Desired states, assignments and schedules can live
-there too: see [Sources](../operations/sources.md).
+there too: see [Sources](../operations/sources.md). The *Last sync* column
+says when it was read, or why it could not be.
 
 ## Next
 

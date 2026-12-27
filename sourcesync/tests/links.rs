@@ -10,8 +10,9 @@ use regencylib::amqp::{Handled, consume};
 use regencylib::couch::Couch;
 use regencylib::messages::{Command, CommandBody};
 use regencylib::model::{
-    CatalogBody, CatalogItem, DB_CATALOG, DB_SETTINGS, LinkedScript, RUNBOOK_FILES_MAX_BYTES_KEY,
-    RunbookDef, SETTINGS_DOC_ID, SettingsDoc, Stored, runbook_files_doc_id,
+    CatalogBody, CatalogItem, CollectorStatus, DB_CATALOG, DB_SETTINGS, LinkedScript,
+    RUNBOOK_FILES_MAX_BYTES_KEY, RunbookDef, SETTINGS_DOC_ID, SettingsDoc, Stored,
+    collector_status_doc_id, runbook_files_doc_id,
 };
 use regencylib::runbooks::Runbooks;
 use regencylib::testing::{infra, unique};
@@ -62,6 +63,27 @@ async fn script_when(
     panic!("timed out waiting for {what}: {last:?}");
 }
 
+async fn status_when(
+    couch: &Couch,
+    source_id: &str,
+    done: impl Fn(&CollectorStatus) -> bool,
+) -> CollectorStatus {
+    let id = collector_status_doc_id(source_id);
+    let mut last = None;
+    for _ in 0..100 {
+        if let Some(stored) = couch.get::<CatalogItem>(DB_CATALOG, &id).await.unwrap()
+            && let CatalogBody::CollectorStatus(status) = stored.doc.body
+        {
+            if done(&status) {
+                return status;
+            }
+            last = Some(status);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("timed out waiting for the source's status: {last:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker"]
 async fn linked_scripts_follow_their_source() {
@@ -103,6 +125,13 @@ async fn linked_scripts_follow_their_source() {
                     async move {
                         match Command::from_bytes(&delivery.data).unwrap().body {
                             CommandBody::CatalogUpsert(item) => {
+                                put(&couch, DB_CATALOG, &item.doc_id(), &item).await;
+                            }
+                            CommandBody::CatalogLabels(labels) => {
+                                let item = CatalogItem {
+                                    revision: labels.status.read_at.to_string(),
+                                    body: CatalogBody::CollectorStatus(labels.status),
+                                };
                                 put(&couch, DB_CATALOG, &item.doc_id(), &item).await;
                             }
                             CommandBody::CatalogDelete { doc_id, .. } => {
@@ -272,6 +301,20 @@ lock_retry_sec = 1
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(gone, "the files of a removed link are deleted");
+
+    // an edited source is read at once; its failure shows, with the last success
+    let good = status_when(&couch, &tools, |s| s.read_at > 0).await;
+    assert_eq!(good.error, None);
+    let mut wrong = source.clone();
+    if let CatalogBody::Source(def) = &mut wrong.body {
+        def.repo = Some(dir.join("missing").display().to_string());
+        def.poll_interval_sec = 3600;
+    }
+    put(&couch, DB_CATALOG, &wrong.doc_id(), &wrong).await;
+    let failed = status_when(&couch, &tools, |s| s.error.is_some()).await;
+    assert!(failed.read_at >= good.read_at);
+    put(&couch, DB_CATALOG, &source.doc_id(), &source).await;
+    status_when(&couch, &tools, |s| s.error.is_none()).await;
 
     child.kill().await.unwrap();
     stop.cancel();

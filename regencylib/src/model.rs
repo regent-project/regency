@@ -2422,6 +2422,7 @@ pub struct CollectedLabels {
 }
 
 /// D58: `collector:{source_id}`, written by recorder from `catalog.labels`.
+/// Also a Git source's last synchronization (`read_at` and `error` only).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectorStatus {
     pub source_id: String,

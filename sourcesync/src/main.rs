@@ -27,9 +27,9 @@ use regencylib::amqp::{Handled, Publisher, connect_retrying, consume};
 use regencylib::config::resolve_secret;
 use regencylib::couch::{Couch, Since, follow};
 use regencylib::hashing::bucket;
-use regencylib::messages::{Command, CommandBody};
+use regencylib::messages::{CatalogLabels, Command, CommandBody};
 use regencylib::model::{
-    CatalogBody, CatalogItem, DB_CATALOG, DB_ORDERS, DB_POLICIES, DB_SETTINGS,
+    CatalogBody, CatalogItem, CollectorStatus, DB_CATALOG, DB_ORDERS, DB_POLICIES, DB_SETTINGS,
     DEFAULT_RUNBOOK_FILES_MAX_BYTES, PolicyDoc, SETTINGS_DOC_ID, Schedule, ScriptLink, SettingsDoc,
     SourceDef, SourceHeadDoc, SourceKind, files_bytes, runbook_files_doc_id,
 };
@@ -447,7 +447,39 @@ impl Syncer {
         }
     }
 
-    async fn sync(&self, publisher: &Publisher, source: &SourceDef) -> Result<(), String> {
+    /// The outcome of a synchronization, shown on the Sources page.
+    async fn publish_status(
+        &self,
+        publisher: &Publisher,
+        source_id: &str,
+        outcome: &Result<Vec<String>, String>,
+    ) {
+        let now = Utc::now().timestamp();
+        let status = CollectorStatus {
+            source_id: source_id.to_string(),
+            read_at: match outcome {
+                Ok(_) => now,
+                Err(_) => self.catalog.hosts_and_read_at(source_id).1,
+            },
+            error: match outcome {
+                Ok(problems) => problems_text(problems),
+                Err(e) => Some(e.clone()),
+            },
+            ..CollectorStatus::default()
+        };
+        let command = CommandBody::CatalogLabels(CatalogLabels {
+            status,
+            changed: Vec::new(),
+            removed: Vec::new(),
+        });
+        let id = format!("status:{source_id}:{now}");
+        if let Err(e) = self.send(publisher, id, command).await {
+            warn!(source_id = %source_id, error = %e, "synchronization status not published");
+        }
+    }
+
+    /// The files' problems; an error when nothing could be read.
+    async fn sync(&self, publisher: &Publisher, source: &SourceDef) -> Result<Vec<String>, String> {
         let repo = source.repo.clone().ok_or("git source without repo")?;
         regencylib::security::check_git_url(self.git_level, &repo)?;
         let branch = source
@@ -679,8 +711,21 @@ impl Syncer {
             duration_ms = started.elapsed().as_millis() as u64,
             "source synchronized"
         );
-        Ok(())
+        Ok(errors)
     }
+}
+
+/// The first problems of a synchronization, the others counted.
+fn problems_text(problems: &[String]) -> Option<String> {
+    const SHOWN: usize = 3;
+    if problems.is_empty() {
+        return None;
+    }
+    let mut text = problems[..problems.len().min(SHOWN)].join("; ");
+    if problems.len() > SHOWN {
+        text.push_str(&format!("; and {} more", problems.len() - SHOWN));
+    }
+    Some(text)
 }
 
 async fn run(
@@ -867,7 +912,12 @@ async fn run(
                         continue;
                     }
                     let forced = refresh.lock().expect("refresh").remove(&source.source_id);
-                    let mark = catalog.links_mark(&source.source_id);
+                    // an edited source is read at once
+                    let mark = format!(
+                        "{}{}",
+                        catalog.links_mark(&source.source_id),
+                        serde_json::to_string(&source).unwrap_or_default()
+                    );
                     let relinked = linked.get(&source.source_id) != Some(&mark);
                     if !forced
                         && !relinked
@@ -879,7 +929,11 @@ async fn run(
                     }
                     linked.insert(source.source_id.clone(), mark);
                     let span = info_span!("sync", source_id = %source.source_id, repo = source.repo.as_deref().unwrap_or(""));
-                    if let Err(e) = syncer.sync(&publisher, &source).instrument(span).await {
+                    let outcome = syncer.sync(&publisher, &source).instrument(span).await;
+                    syncer
+                        .publish_status(&publisher, &source.source_id, &outcome)
+                        .await;
+                    if let Err(e) = outcome {
                         warn!(source_id = %source.source_id, error = %e, "synchronization failed");
                         syncer.syncs.with_label_values(&["failed"]).inc();
                         syncer.links_unread(&publisher, &source.source_id).await;

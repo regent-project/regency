@@ -36,6 +36,7 @@ fn content(item: &Value) -> Value {
     if let Some(map) = item.as_object_mut() {
         map.remove("source_id");
         map.remove("revision");
+        map.remove("computed");
     }
     item
 }
@@ -82,11 +83,8 @@ pub fn never_run_hosts(
             let mut sources = BTreeSet::new();
             for def in &defs {
                 sources.insert(str_of(&def.item, "source_id"));
-                if let Some(own) = def.item["labels"].as_object() {
-                    for (k, v) in own {
-                        labels.insert(k.clone(), v.as_str().unwrap_or_default().to_string());
-                    }
-                }
+                sources.extend(crate::catalog::collected_sources(&def.item));
+                labels.extend(crate::catalog::labels_with_computed(&def.item));
             }
             let engine = crate::catalog::engine_label(&defs[0].item);
             let host = HostLabels::new(
@@ -185,7 +183,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 .collect();
             sources.with(|s| {
                 s.iter()
-                    .filter(|s| str_of(&s.item, "kind") != "git")
+                    .filter(|s| crate::catalog::holds_edited_items(&s.item))
                     .map(|s| str_of(&s.item, "source_id"))
                     .filter(|id| !taken.contains(id))
                     .collect::<Vec<_>>()

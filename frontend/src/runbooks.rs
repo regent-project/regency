@@ -361,7 +361,7 @@ pub fn item_of(form: &RunbookForm) -> Result<Value, String> {
                 json!({ action.kind.clone(): { "Name": action.target.trim(), "Do": action.act } })
             }
             _ => {
-                let detail: Value = yaml_serde::from_str(&action.other)
+                let detail = crate::code::tagged_yaml(&action.other)
                     .map_err(|e| format!("action {number}: {e}"))?;
                 if !detail.as_object().is_some_and(|o| o.len() == 1) {
                     return Err(format!(
