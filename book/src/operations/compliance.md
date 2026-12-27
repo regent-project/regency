@@ -2,17 +2,20 @@
 
 ## Baseline packs
 
-Regency ships desired states you assign like any other, in the
-repository's `packs/` folder (see its README):
+The [Regent catalog](https://github.com/regent-project/catalog) holds
+desired states you assign like any other (its README lists what they cover
+and their limits):
 
-- **OPS baseline** (`packs/ops`): SSH server hardening, network and kernel
+- **OPS baseline** (`operations/linux-base`): SSH server hardening, network and kernel
   sysctls, persistent journal, time synchronisation, auditd, automatic
   security updates.
-- **ANSSI-BP-028** (`packs/anssi`): levels minimal, intermediary and
+- **ANSSI-BP-028** (`security/anssi-bp-028`): levels minimal, intermediary and
   enhanced, one state per level, stacked.
 
-Add a Git source on the regency repository with path `packs/ops` (or
-`packs/anssi`), then create assignments that stack the parts you want:
+Add a Git source per pack on `https://github.com/regent-project/catalog.git`,
+with the pack's folder as its path (no credentials needed), then create
+assignments that stack the parts you want. Here the sources are named `ops`
+and `anssi`:
 
 ```yaml
 # assignments/hardening.yaml in your own source

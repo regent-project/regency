@@ -549,44 +549,6 @@ pub fn parse_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// D49: every shipped baseline pack (`packs/<pack>/desired_states`)
-    /// reads as a Regent desired state with the pinned SDK, every attribute
-    /// named, each name once per pack.
-    #[test]
-    fn baseline_packs_parse() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packs");
-        let mut files = 0;
-        for pack in std::fs::read_dir(&root).unwrap() {
-            let pack = pack.unwrap().path();
-            if !pack.is_dir() {
-                continue;
-            }
-            let dir = pack.join("desired_states");
-            let mut names = std::collections::HashMap::new();
-            for file in std::fs::read_dir(&dir).unwrap() {
-                let path = file.unwrap().path();
-                let text = std::fs::read_to_string(&path).unwrap();
-                let state = parse_state(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-                let state = state.as_embedded().expect("Regent engine");
-                assert!(state.attributes().next().is_some(), "{path:?}");
-                for attribute in state.attributes() {
-                    let name = attribute.name.clone().expect("named");
-                    let stem = path.file_stem().unwrap().to_string_lossy().to_string();
-                    if let Some(other) = names.insert(name.clone(), stem.clone()) {
-                        // a rule shared by two family variants of one section
-                        let (a, b) = (other.rsplit_once('-'), stem.rsplit_once('-'));
-                        assert!(
-                            other != stem && a.zip(b).is_some_and(|(a, b)| a.0 == b.0),
-                            "{name} in {other} and {stem}"
-                        );
-                    }
-                }
-                files += 1;
-            }
-        }
-        assert!(files >= 15, "{files} pack files");
-    }
     use std::collections::BTreeSet;
 
     fn file(path: &str, content: &str) -> File {
