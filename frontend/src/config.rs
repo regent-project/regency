@@ -129,6 +129,18 @@ pub(crate) fn load_catalog_with(
     into: RwSignal<Vec<Entry>>,
     error: RwSignal<Option<String>>,
 ) {
+    load_catalog_then(session, kind, into, error, || {});
+}
+
+/// `load_catalog_with`, then `loaded` once the items are in `into`, even
+/// when there are none.
+pub(crate) fn load_catalog_then(
+    session: Session,
+    kind: &'static str,
+    into: RwSignal<Vec<Entry>>,
+    error: RwSignal<Option<String>>,
+    loaded: impl FnOnce() + 'static,
+) {
     spawn_local(async move {
         let request = api::ListCatalogRequest {
             source_id: String::new(),
@@ -153,6 +165,7 @@ pub(crate) fn load_catalog_with(
                 entries.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
                 crate::ux::set_if_changed(into, entries);
                 let _ = error.try_set(None);
+                loaded();
             }
             Err(status) => {
                 session.check(&status);

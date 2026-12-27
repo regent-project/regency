@@ -1036,6 +1036,7 @@ tr.picked > td { background: color-mix(in srgb, var(--primary) 6%, var(--panel))
 a.assignment-link { font-weight: 400; }
 .card.empty-state { text-align: center; padding: 2rem; }
 .card.empty-state p { margin: .3rem 0; }
+.map-empty { position: absolute; left: 50%; top: 40%; transform: translate(-50%, -50%); z-index: 3; }
 /* sidebar foot: help and version (A8) */
 .sidebar-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .75rem 1.75rem 1rem; border-top: 1px solid var(--nav-line); }
 .sidebar-foot a { display: flex; align-items: center; gap: .75rem; color: var(--nav-fg); font-weight: 500; }

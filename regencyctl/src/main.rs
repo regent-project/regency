@@ -73,13 +73,14 @@ async fn main() {
         }
         command => command,
     };
-    let config: config::Config = match regencylib::config::load(&args.config) {
-        Ok(config) => config,
-        Err(e) => {
-            eprintln!("regencyctl: {e}");
-            std::process::exit(2);
-        }
-    };
+    let config: config::Config =
+        match regencylib::config::load_own(&args.config, &config::TOP_LEVEL) {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("regencyctl: {e}");
+                std::process::exit(2);
+            }
+        };
     regencylib::logging::init(&config.log, "regencyctl", env!("CARGO_PKG_VERSION"), "cli");
     regencylib::security::enforce_at_startup(&config.security, [init::check(&config)]);
     let result = match command {

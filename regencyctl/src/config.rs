@@ -8,6 +8,21 @@ use regencylib::topology::TopologyConfig;
 use regent_sdk::secrets::SecretReference;
 use serde::Deserialize;
 
+/// The keys of [`Config`]: the `REGENCY_*` variables setting anything else are
+/// not regencyctl's (`regencylib::config::load_own`).
+pub const TOP_LEVEL: [&str; 10] = [
+    "rabbitmq",
+    "rabbitmq_management_url",
+    "couchdb",
+    "secrets",
+    "log",
+    "topology",
+    "pools",
+    "accounts",
+    "bootstrap",
+    "security",
+];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -92,6 +107,22 @@ fn default_admin() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_level_lists_every_key() {
+        let refusal = regencylib::config::load_from_str::<Config>("nope = 1", "test", [])
+            .unwrap_err()
+            .to_string();
+        let expected: Vec<&str> = refusal
+            .split_once("expected one of ")
+            .unwrap()
+            .1
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert_eq!(expected, TOP_LEVEL);
+    }
 
     #[test]
     fn shipped_configs_name_known_accounts() {

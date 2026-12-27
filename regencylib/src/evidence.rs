@@ -177,7 +177,7 @@ pub struct PairSummary {
 impl PairSummary {
     /// Share of known days that ended compliant, 0..=1.
     pub fn share(&self) -> Option<f64> {
-        (self.days_known > 0).then(|| self.days_compliant as f64 / self.days_known as f64)
+        (self.days_known > 0).then_some(self.days_compliant as f64 / self.days_known as f64)
     }
 
     /// Mean time from failing to matching again, of the closed episodes.

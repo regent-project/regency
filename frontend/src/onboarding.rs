@@ -19,7 +19,7 @@ use crate::Session;
 use crate::client::{api, authed, client, format_ms};
 use crate::config::{
     Entry, InstanceView, editable_source, load_catalog_with, load_instances, message_view, report,
-    split_list, str_of, upsert_item,
+    split_list, str_of, upsert_item, wait_for_item,
 };
 use crate::credentials::{Credential, CredentialEditor, CredentialForm, credentials_of};
 use crate::pages::{sleep_ms, spawn_scoped};
@@ -232,6 +232,17 @@ pub struct SshHostForm {
     /// Editing: a stored host key other than fingerprints (kept unless
     /// fingerprints are given).
     pub host_key: Option<Value>,
+}
+
+/// The method to switch to when what is known of the pool's key changes:
+/// credentials when no runner publishes one, the runners' key again once one
+/// does, unless the user picked the method (`fell_back` false).
+fn method_change(auth: Auth, fell_back: bool, instances_read: bool, has_key: bool) -> Option<Auth> {
+    match auth {
+        Auth::RunnerKey if instances_read && !has_key => Some(Auth::Credential),
+        Auth::Credential if fell_back && has_key => Some(Auth::RunnerKey),
+        Auth::RunnerKey | Auth::Credential | Auth::Stored => None,
+    }
 }
 
 /// How the runners log in to the host.
@@ -722,10 +733,17 @@ pub fn AddHostDialog(
             form.update(|f| f.auth = Auth::RunnerKey);
         }
     });
+    // regency itself always has instances: an empty list is not read yet
+    let instances_read = Memo::new(move |_| !instances.with(Vec::is_empty));
+    let fell_back = StoredValue::new(false);
     Effect::new(move |_| {
         let has_key = !pool_keys.with(Vec::is_empty);
-        if !has_key && form.with_untracked(|f| f.auth == Auth::RunnerKey) {
-            form.update(|f| f.auth = Auth::Credential);
+        let auth = form.with_untracked(|f| f.auth);
+        if let Some(auth) =
+            method_change(auth, fell_back.get_value(), instances_read.get(), has_key)
+        {
+            fell_back.set_value(auth == Auth::Credential);
+            form.update(|f| f.auth = auth);
         }
     });
 
@@ -768,6 +786,13 @@ pub fn AddHostDialog(
                         return on_close.run(());
                     }
                     if result.is_ok() {
+                        if let Some(saved) = on_saved {
+                            let doc_id = format!("hostdef:{source_id}:{}", host.host_id.trim());
+                            spawn_local(async move {
+                                wait_for_item(session, "hostdef", &source_id, &doc_id).await;
+                                saved.try_run(());
+                            });
+                        }
                         let _ = created.try_set(Some(host.host_id.trim().to_string()));
                         let _ = form.try_update(|f| {
                             f.host_id.clear();
@@ -996,6 +1021,7 @@ pub fn AddHostDialog(
                                 "stored" => Auth::Stored,
                                 _ => Auth::RunnerKey,
                             };
+                            fell_back.set_value(false);
                             form.update(|f| f.auth = auth);
                         }>
                             <Show when=move || form.with(|f| f.stored_auth.is_some())>
@@ -1003,7 +1029,7 @@ pub fn AddHostDialog(
                             </Show>
                             <option value="runner_key" disabled=move || pool_keys.with(Vec::is_empty)
                                 selected=move || form.with(|f| f.auth == Auth::RunnerKey)>
-                                {move || if pool_keys.with(Vec::is_empty) { "Runners' key (none published)" } else { "Runners' key" }}
+                                {move || if instances_read.get() && pool_keys.with(Vec::is_empty) { "Runners' key (none published)" } else { "Runners' key" }}
                             </option>
                             <option value="credential" selected=move || form.with(|f| f.auth == Auth::Credential)>"Credential"</option>
                         </select>
@@ -1015,6 +1041,7 @@ pub fn AddHostDialog(
                         <label>"Credential"
                             <select on:change=move |ev| {
                                 let v = event_target_value(&ev);
+                                fell_back.set_value(false);
                                 if v == "+new" {
                                     creating.set(true);
                                 } else {
@@ -1044,6 +1071,9 @@ pub fn AddHostDialog(
                 {move || match form.with(|f| f.auth) {
                     Auth::Stored => view! {
                         <p class="muted small">{form.with(|f| f.stored_auth.as_ref().map(auth_summary).unwrap_or_default())}</p>
+                    }.into_any(),
+                    Auth::RunnerKey if pool_keys.with(Vec::is_empty) => view! {
+                        <p class="muted small">"Loading the runners' key…"</p>
                     }.into_any(),
                     Auth::RunnerKey => {
                         let keys = pool_keys.get();
@@ -1222,6 +1252,25 @@ mod tests {
         assert!(commands.contains("echo 'tok' | sudo tee /etc/regops/regency-enrollment.token"));
         assert!(valid_host_id("web-01.example.com"));
         assert!(!valid_host_id("web_01") && !valid_host_id("-a") && !valid_host_id(""));
+    }
+
+    #[test]
+    fn login_method_follows_the_runners_key() {
+        let change = method_change;
+        // instances not read yet: no conclusion
+        assert_eq!(change(Auth::RunnerKey, false, false, false), None);
+        assert_eq!(change(Auth::RunnerKey, false, true, true), None);
+        assert_eq!(
+            change(Auth::RunnerKey, false, true, false),
+            Some(Auth::Credential)
+        );
+        assert_eq!(
+            change(Auth::Credential, true, true, true),
+            Some(Auth::RunnerKey)
+        );
+        // picked by the user, or stored with the definition
+        assert_eq!(change(Auth::Credential, false, true, true), None);
+        assert_eq!(change(Auth::Stored, false, true, false), None);
     }
 
     #[test]

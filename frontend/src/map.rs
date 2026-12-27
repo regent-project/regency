@@ -1905,6 +1905,15 @@ pub fn Map() -> impl IntoView {
             })
         })
     });
+    // a fresh install: nothing to draw, so the way to start is shown
+    let nothing_yet = Memo::new(move |_| {
+        ready.get()
+            && catalog.hosts_read.get()
+            && hosts.with(BTreeMap::is_empty)
+            && catalog.assignments.with(Vec::is_empty)
+    });
+    let adding_host = RwSignal::new(false);
+    let host_added = Callback::new(move |()| catalog.load(session));
     let error = catalog.error;
     // D34: REPL mode (the map frozen, the REPL in the right panel)
     let repl = crate::repl::Repl::new();
@@ -3616,6 +3625,17 @@ pub fn Map() -> impl IntoView {
                             </ol>
                         </MapLayer>
                     </Show>
+                    <Show when=move || nothing_yet.get() && !repl.active.get()>
+                        <div class="card empty-state map-empty">
+                            <h2>"No hosts yet"</h2>
+                            <p class="muted">"Add a host, give it a desired state, then Assess it."</p>
+                            <p>
+                                <button class="primary" on:click=move |_| adding_host.set(true)>"Add host"</button>
+                                " "
+                                <a href="https://regent-project.github.io/regency/getting-started/first-steps.html" target="_blank">"First steps"</a>
+                            </p>
+                        </div>
+                    </Show>
                     <MapLayer title="Legend" key=LEGEND_KEY place="bottom">
                             <ul class="legend">
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--ok)" /></svg> " Compliant"</li>
@@ -3687,6 +3707,9 @@ pub fn Map() -> impl IntoView {
                     </div>
                 }
             })}
+        </Show>
+        <Show when=move || adding_host.get()>
+            <crate::onboarding::AddHostDialog on_saved=host_added on_close=Callback::new(move |()| adding_host.set(false)) />
         </Show>
         {move || arrow.get().map(|(assignment, targets, adding)| view! {
             <ArrowDialog edit assignment targets adding on_close=move |()| arrow.set(None) />

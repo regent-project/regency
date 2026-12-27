@@ -16,7 +16,8 @@ use crate::Session;
 use crate::builder::{Input, convert};
 use crate::client::{api, authed, client, command_id};
 use crate::config::{
-    Entry, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
+    Entry, delete_item, load_catalog_then, load_catalog_with, message_view, report, str_of,
+    upsert_item,
 };
 use crate::desired::job_label;
 use crate::labels::{HostLabels, LabelSelector};
@@ -82,6 +83,8 @@ pub(crate) struct CatalogData {
     pub(crate) hostdefs: RwSignal<Vec<Entry>>,
     pub(crate) sources: Sources,
     pub(crate) error: RwSignal<Option<String>>,
+    /// The host definitions have been read once: an empty list means none.
+    pub(crate) hosts_read: RwSignal<bool>,
 }
 
 impl CatalogData {
@@ -92,13 +95,17 @@ impl CatalogData {
             hostdefs: RwSignal::new(Vec::new()),
             sources: Sources(RwSignal::new(Vec::new())),
             error: RwSignal::new(None),
+            hosts_read: RwSignal::new(false),
         }
     }
 
     pub(crate) fn load(&self, session: Session) {
         load_catalog_with(session, "assignment", self.assignments, self.error);
         load_catalog_with(session, "desired_state", self.states, self.error);
-        load_catalog_with(session, "hostdef", self.hostdefs, self.error);
+        let hosts_read = self.hosts_read;
+        load_catalog_then(session, "hostdef", self.hostdefs, self.error, move || {
+            crate::ux::set_if_changed(hosts_read, true);
+        });
         load_catalog_with(session, "source", self.sources.0, self.error);
     }
 
@@ -1343,6 +1350,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
         hostdefs,
         sources,
         error,
+        hosts_read: _,
     } = catalog;
     let message = RwSignal::new(None::<(bool, String)>);
     let reload = move || catalog.load(session);

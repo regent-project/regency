@@ -129,7 +129,7 @@ impl AuthLimits {
         }
         let (count, since) = self.logins.get(&name.to_lowercase())?;
         let left = since + window_ms - now_ms;
-        (left > 0 && *count >= failures).then(|| (left + 59_999) / 60_000)
+        (left > 0 && *count >= failures).then_some((left + 59_999) / 60_000)
     }
 
     pub fn mfa_locked(&self, name: &str, now_ms: i64) -> bool {

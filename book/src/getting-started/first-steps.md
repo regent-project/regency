@@ -85,13 +85,18 @@ example behind a proxy or a DNS name).
 
    ```yaml
    - Name: motd
-     Become: !None
+     Become: !Sudo
      Detail: !LineInFile
        FilePath: /etc/motd
        State: !Present
          Create: true
        Line: !Raw "Managed by regency"
    ```
+
+   `/etc/motd` belongs to root, hence `Become: !Sudo`: the user the runner
+   logs in as needs `sudo` without a password. For a user without `sudo`,
+   `Become: !None` still lets you Assess (the file is readable by everyone),
+   but Apply fails.
 
 2. **Assignments → New assignment**: a name (`base`), the hosts as a label
    selector (`{role="web"}`, or `{}` for every host; the form shows the

@@ -10,6 +10,8 @@ the GitHub releases (and this file's git history). See RELEASING.md.
 
 # Unreleased
 
+A smoother first start, after trying the quick start as a newcomer.
+
 ## scheduler
 
 No change.
@@ -28,7 +30,9 @@ No change.
 
 ## agent-gateway
 
-No change.
+- The `REGENCY_AGENT_GATEWAY_*` variables work: they were silently ignored.
+  The image sets `REGENCY_AGENT_GATEWAY_LISTEN=0.0.0.0:8443`, which now wins
+  over `listen` in a mounted file: set the variable to use another port.
 
 ## sourcesync
 
@@ -40,10 +44,16 @@ No change.
 
 ## regencyctl
 
-No change.
+- `init` ignores the `REGENCY_*` variables of other services instead of
+  refusing to start (*unknown field `api`*).
 
 ## frontend
 
+- **Add host** preselects the runners' key again: the dialog switched to
+  *Credential* when it opened before the key was read, and stayed there.
+- A host just added shows up in the Hosts list without reloading the page.
+- The Live view of an instance without hosts or assignments says how to start,
+  with an **Add host** button.
 - Live view: when a schedule fires, its assignment's own bar starts again
   from zero and fills up as the hosts are checked, instead of being
   greyed out above a second progress bar.
@@ -66,4 +76,5 @@ No change.
 
 ## all-in-one
 
-No change.
+- A service's variable (e.g. `REGENCY_API_SESSION_TTL_SEC`) no longer keeps
+  the all-in-one from starting.

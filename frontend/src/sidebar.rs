@@ -280,12 +280,12 @@ mod tests {
     fn moving_keeps_other_sections_order() {
         let (_, menu) = SECTIONS[0];
         let order = vec!["/jobs".to_string()];
-        let order = moved(&order, menu, "/hosts", -1);
+        let order = moved(&order, menu, "/states", -1);
         assert_eq!(order[0], "/jobs");
         let menu_order: Vec<_> = arranged(menu, &order).iter().map(|e| e.href).collect();
         assert_eq!(
             menu_order,
-            ["/", "/hosts", "/states", "/assignments", "/runbooks"]
+            ["/", "/states", "/hosts", "/assignments", "/runbooks"]
         );
         assert_eq!(moved(&order, menu, "/", -1), order);
     }

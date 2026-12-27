@@ -133,6 +133,8 @@ cargo generate-rpm -p regency-aio -o dist/
 
 ## Requirements of the release workflow
 
+- Rust 1.101.0, pinned in `.github/actions/setup`. To move to a newer one, run
+  CI's clippy commands with it first, then change the version there.
 - `protoc` 36.1 exactly (installed by `.github/actions/setup`; D6).
 - Repository settings: Actions may write contents (releases); no other
   secret is needed (`GITHUB_TOKEN`).

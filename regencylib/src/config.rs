@@ -3,10 +3,10 @@
 //! - TOML file, by default `/etc/regency/<service>.toml`;
 //! - every key overridable by an environment variable
 //!   `REGENCY_<SECTION>_<KEY>` (top-level keys: `REGENCY_<KEY>`), e.g.
-//!   `REGENCY_RABBITMQ_URL` sets `[rabbitmq] url`. Section names never contain
-//!   `_`, so the first `_` after the section separates it from the key. Values
-//!   are read as TOML scalars when they parse as such (`42`, `true`), else as
-//!   strings;
+//!   `REGENCY_RABBITMQ_URL` sets `[rabbitmq] url`. The first `_` separates the
+//!   section from the key, except in the sections whose name holds one
+//!   (`agent_gateway`). Values are read as TOML scalars when they parse as
+//!   such (`42`, `true`), else as strings;
 //! - secrets only as [`SecretReference`]s, resolved through a
 //!   [`SecretProvidersPool`] built from the `[secrets]` section.
 
@@ -58,6 +58,32 @@ pub fn load<T: DeserializeOwned>(path: &str) -> Result<T, ConfigError> {
     load_from_str(&raw, path, vars)
 }
 
+/// [`load`] for a type refusing unknown sections: only the variables setting
+/// one of its `top_level` keys apply. The others belong to another process of
+/// the same environment (the all-in-one gives every process the variables of
+/// all of them).
+pub fn load_own<T: DeserializeOwned>(path: &str, top_level: &[&str]) -> Result<T, ConfigError> {
+    let raw = read_file(path)?;
+    load_from_str(&raw, path, own_vars(std::env::vars(), top_level))
+}
+
+fn own_vars(
+    vars: impl IntoIterator<Item = (String, String)>,
+    top_level: &[&str],
+) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter(|(name, _)| {
+            name.strip_prefix("REGENCY_").is_some_and(|rest| {
+                let rest = rest.to_ascii_lowercase();
+                let section = split_section(&rest).map(|(section, _)| section);
+                top_level
+                    .iter()
+                    .any(|key| *key == rest || Some(*key) == section)
+            })
+        })
+        .collect()
+}
+
 /// Read a configuration file; a missing file counts as empty.
 pub fn read_file(path: &str) -> Result<String, ConfigError> {
     match std::fs::read_to_string(path) {
@@ -93,6 +119,20 @@ pub fn load_from_str<T: DeserializeOwned>(
         })
 }
 
+/// Sections whose name holds a `_`.
+const TWO_WORD_SECTIONS: [&str; 1] = ["agent_gateway"];
+
+/// `<section>_<key>` as (section, key).
+fn split_section(rest: &str) -> Option<(&str, &str)> {
+    TWO_WORD_SECTIONS
+        .iter()
+        .find_map(|section| {
+            let key = rest.strip_prefix(section)?.strip_prefix('_')?;
+            Some((*section, key))
+        })
+        .or_else(|| rest.split_once('_'))
+}
+
 pub(crate) fn apply_env_overrides(
     table: &mut toml::Table,
     vars: impl IntoIterator<Item = (String, String)>,
@@ -106,7 +146,7 @@ pub(crate) fn apply_env_overrides(
             continue;
         }
         let value = parse_scalar(&value);
-        match rest.split_once('_') {
+        match split_section(&rest) {
             // `REGENCY_RABBITMQ_URL` -> [rabbitmq] url, when `rabbitmq` is a
             // section (present in the file, or the key is unknown at top
             // level); a top-level key present in the file wins
@@ -451,74 +491,6 @@ impl CommonConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Debug, Deserialize)]
-    struct Sample {
-        #[serde(default)]
-        rabbitmq: RabbitMqConfig,
-        #[serde(default)]
-        shards: Option<i64>,
-        #[serde(default)]
-        scheduler: Option<toml::Table>,
-    }
-
-    #[test]
-    fn env_overrides_sections_and_top_level() {
-        let raw = "shards = 4\n[rabbitmq]\nurl = \"amqp://a\"\n";
-        let vars = [
-            ("REGENCY_RABBITMQ_URL".to_string(), "amqp://b".to_string()),
-            (
-                "REGENCY_RABBITMQ_HEARTBEAT_SEC".to_string(),
-                "5".to_string(),
-            ),
-            ("REGENCY_SHARDS".to_string(), "8".to_string()),
-            (
-                "REGENCY_SCHEDULER_LOCK_RETRY_SEC".to_string(),
-                "3".to_string(),
-            ),
-            ("OTHER".to_string(), "x".to_string()),
-        ];
-        let sample: Sample = load_from_str(raw, "test", vars).unwrap();
-        assert_eq!(sample.rabbitmq.url, "amqp://b");
-        assert_eq!(sample.rabbitmq.heartbeat_sec, 5);
-        assert_eq!(sample.shards, Some(8));
-        assert_eq!(
-            sample
-                .scheduler
-                .unwrap()
-                .get("lock_retry_sec")
-                .and_then(|v| v.as_integer()),
-            Some(3)
-        );
-    }
-
-    #[test]
-    fn an_existing_top_level_key_wins_over_a_section() {
-        #[derive(Debug, Deserialize)]
-        struct Ctl {
-            rabbitmq_management_url: String,
-            #[serde(default)]
-            rabbitmq: RabbitMqConfig,
-        }
-        let raw = "rabbitmq_management_url = \"http://a\"\n[rabbitmq]\nurl = \"amqp://a\"\n";
-        let vars = [(
-            "REGENCY_RABBITMQ_MANAGEMENT_URL".to_string(),
-            "http://b".to_string(),
-        )];
-        let ctl: Ctl = load_from_str(raw, "test", vars).unwrap();
-        assert_eq!(ctl.rabbitmq_management_url, "http://b");
-        assert_eq!(ctl.rabbitmq.url, "amqp://a");
-    }
-
-    #[test]
-    fn default_secrets_pool_builds() {
-        SecretsConfig::default().pool().unwrap();
-    }
-}
-
 /// TLS material of one infrastructure link (`ca_file`, `cert_file`, `key`),
 /// read at connection time.
 #[derive(Clone, Default)]
@@ -640,5 +612,115 @@ impl CommonConfig {
             uses_couchdb.then_some(&self.couchdb),
         )
         .into_result("internal", level)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Deserialize)]
+    struct Sample {
+        #[serde(default)]
+        rabbitmq: RabbitMqConfig,
+        #[serde(default)]
+        shards: Option<i64>,
+        #[serde(default)]
+        scheduler: Option<toml::Table>,
+    }
+
+    #[test]
+    fn env_overrides_sections_and_top_level() {
+        let raw = "shards = 4\n[rabbitmq]\nurl = \"amqp://a\"\n";
+        let vars = [
+            ("REGENCY_RABBITMQ_URL".to_string(), "amqp://b".to_string()),
+            (
+                "REGENCY_RABBITMQ_HEARTBEAT_SEC".to_string(),
+                "5".to_string(),
+            ),
+            ("REGENCY_SHARDS".to_string(), "8".to_string()),
+            (
+                "REGENCY_SCHEDULER_LOCK_RETRY_SEC".to_string(),
+                "3".to_string(),
+            ),
+            ("OTHER".to_string(), "x".to_string()),
+        ];
+        let sample: Sample = load_from_str(raw, "test", vars).unwrap();
+        assert_eq!(sample.rabbitmq.url, "amqp://b");
+        assert_eq!(sample.rabbitmq.heartbeat_sec, 5);
+        assert_eq!(sample.shards, Some(8));
+        assert_eq!(
+            sample
+                .scheduler
+                .unwrap()
+                .get("lock_retry_sec")
+                .and_then(|v| v.as_integer()),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_section_name_may_hold_an_underscore() {
+        let mut table = toml::Table::new();
+        let vars = [
+            ("REGENCY_AGENT_GATEWAY_LISTEN", "0.0.0.0:9443"),
+            ("REGENCY_AGENT_GATEWAY_PUBLISH_WAIT_SEC", "7"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        apply_env_overrides(&mut table, vars);
+        let expected: toml::Table =
+            "[agent_gateway]\nlisten = \"0.0.0.0:9443\"\npublish_wait_sec = 7\n"
+                .parse()
+                .unwrap();
+        assert_eq!(table, expected);
+    }
+
+    #[test]
+    fn variables_of_other_processes_are_left_out() {
+        let vars = [
+            "REGENCY_API_LISTEN",
+            "REGENCY_AGENT_GATEWAY_LISTEN",
+            "REGENCY_SERVER",
+            "PATH",
+            "REGENCY_RABBITMQ_URL",
+            "REGENCY_RABBITMQ_MANAGEMENT_URL",
+            "REGENCY_POOLS",
+        ]
+        .map(|name| (name.to_string(), "x".to_string()));
+        let kept: Vec<String> = own_vars(vars, &["rabbitmq", "rabbitmq_management_url", "pools"])
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "REGENCY_RABBITMQ_URL",
+                "REGENCY_RABBITMQ_MANAGEMENT_URL",
+                "REGENCY_POOLS"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_existing_top_level_key_wins_over_a_section() {
+        #[derive(Debug, Deserialize)]
+        struct Ctl {
+            rabbitmq_management_url: String,
+            #[serde(default)]
+            rabbitmq: RabbitMqConfig,
+        }
+        let raw = "rabbitmq_management_url = \"http://a\"\n[rabbitmq]\nurl = \"amqp://a\"\n";
+        let vars = [(
+            "REGENCY_RABBITMQ_MANAGEMENT_URL".to_string(),
+            "http://b".to_string(),
+        )];
+        let ctl: Ctl = load_from_str(raw, "test", vars).unwrap();
+        assert_eq!(ctl.rabbitmq_management_url, "http://b");
+        assert_eq!(ctl.rabbitmq.url, "amqp://a");
+    }
+
+    #[test]
+    fn default_secrets_pool_builds() {
+        SecretsConfig::default().pool().unwrap();
     }
 }

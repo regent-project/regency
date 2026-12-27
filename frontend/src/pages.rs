@@ -521,7 +521,7 @@ pub(crate) async fn next_batch<T>(
         Some(Err(status)) => return (batch, Some(Err(status))),
         None => return (batch, Some(Ok(()))),
     }
-    let mut timer = Box::pin(sleep_ms(BATCH_MS));
+    let mut timer = std::pin::pin!(sleep_ms(BATCH_MS));
     loop {
         // `Streaming` keeps its state in itself: dropping `next()` loses nothing
         match select(stream.next(), timer.as_mut()).await {
@@ -648,6 +648,8 @@ pub fn Hosts() -> impl IntoView {
         Memo::new(move |_| hostdefs.with(|d| crate::hostdefs::definitions_by_host(d)));
     // D25: the "Add a host" dialog
     let adding = RwSignal::new(false);
+    // outside the dialog, which may be closed before the host is written
+    let added = Callback::new(move |()| reload_catalog());
 
     // filters, combined (AND), kept in the URL so a filtered view can be
     // shared (B8: `?labels=`, `?state=`):
@@ -866,7 +868,7 @@ pub fn Hosts() -> impl IntoView {
             <button class="primary" on:click=move |_| adding.set(true)>"Add host"</button>
         </crate::ux::PageHead>
         <Show when=move || adding.get()>
-            <crate::onboarding::AddHostDialog on_close=Callback::new(move |()| adding.set(false)) />
+            <crate::onboarding::AddHostDialog on_saved=added on_close=Callback::new(move |()| adding.set(false)) />
         </Show>
         <div class="host-filters">
             {label_body}
