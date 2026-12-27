@@ -14,6 +14,7 @@
   - [Sysadmin guide](paths/sysadmin.md)
   - [DevOps guide](paths/devops.md)
   - [SRE guide](paths/sre.md)
+  - [HPC clusters](paths/hpc.md)
   - [AI agents and safety](paths/ai-agents.md)
 
 # Architecture
@@ -27,6 +28,7 @@
 # Getting started
 
 - [Quick start](getting-started/quick-start.md)
+- [Your first drift, read-only](getting-started/first-drift.md)
 - [First steps in the web UI](getting-started/first-steps.md)
 
 # Deployment

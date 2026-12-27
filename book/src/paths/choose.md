@@ -11,6 +11,7 @@ regency, and how you keep it in check.
 | a **system administrator** | keep servers in a known state, see what drifted, fix it, without learning a new stack | [Sysadmin guide](sysadmin.md) |
 | a **DevOps engineer** | keep the fleet's state in Git, review it like code, let commits reach hosts on their own | [DevOps guide](devops.md) |
 | an **SRE** | run regency itself reliably, roll changes out safely, alert and recover | [SRE guide](sre.md) |
+| an **HPC administrator** | find the node that differs before a job fails on it | [HPC clusters](hpc.md) |
 | coming from **Ansible, Puppet, Salt or Chef** | reuse what you have and compare side by side | [Migrating to regency](../operations/migration.md) |
 
 Whatever the path, the words are the same everywhere:

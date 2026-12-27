@@ -16,6 +16,8 @@ the web client or agents). It never adds, changes or removes a host, and
 regency never writes to the workload manager (no `scontrol update`, no
 cordon).
 
+What regency brings to a cluster, and its limits: [HPC clusters](../paths/hpc.md).
+
 ## Add a source
 
 *Administration → Sources → Add*, then pick the kind:

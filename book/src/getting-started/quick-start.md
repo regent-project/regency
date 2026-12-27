@@ -268,7 +268,8 @@ shows your fleet, empty for now. Regency is already able to manage hosts
 both ways: **Hosts → Add host** gives the runner's public key to
 authorize on hosts reached over SSH, and everything a regops agent needs
 (enrollment token, CA certificate, its `[Regency]` configuration). Continue
-with [First steps](first-steps.md).
+with [First steps](first-steps.md), or try it on servers you already run,
+without changing them: [Your first drift, read-only](first-drift.md).
 
 ## Upgrade
 

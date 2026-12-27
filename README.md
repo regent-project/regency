@@ -7,13 +7,28 @@
   [![CI](https://github.com/regent-project/regency/actions/workflows/ci.yml/badge.svg)](https://github.com/regent-project/regency/actions/workflows/ci.yml)
   [![Discord](https://img.shields.io/badge/Discord-Join%20our%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/2gxAW7uzsx)
 
-  <img src="book/src/images/demo.gif" alt="regency dark mode, live view navigation" width="900" />
+  <img src="book/src/images/drift.gif" alt="1000 servers, all as declared; someone allows root login over SSH on one of them; Assess finds it and its page shows the rule that failed; Apply removes the line" width="900" />
 </div>
 
-regency is the fleet-scale control plane of
-[regent-sdk](https://github.com/regent-project/regent-sdk): describe the desired state of your hosts, and regency checks them (**Assess**), fixes them
-(**Apply**), records every report and shows the whole fleet live. Regency accepts agent-based and agentless hosts. Built for sysadmins, DevOps and
-SRE teams managing hundreds to thousands of machines.
+**See which servers have drifted, why, and fix them when you decide.**
+
+You describe what your servers should look like, in Git or in the web UI.
+Regency checks them on a schedule (**Assess**), shows on a live map those that
+no longer match and the rule that failed, and fixes them when you say so
+(**Apply**). Every check and change is recorded.
+
+- **Nothing to install on your servers**: it works over SSH. An
+  [agent](https://github.com/regent-project/regops) exists for those it cannot
+  reach.
+- **It runs the Ansible roles and playbooks you have**, or its own engine
+  ([regent-sdk](https://github.com/regent-project/regent-sdk)).
+- **Start read-only**: an account without sudo is enough to
+  [see your first drift](https://regent-project.github.io/regency/getting-started/first-drift.html).
+- **Running a Slurm or PBS cluster?** See
+  [HPC clusters](https://regent-project.github.io/regency/paths/hpc.html).
+
+> **Before 1.0.** Regency is young, and a minor release may ask you to change
+> something. Run it next to the tools you have, and check before you Apply.
 
 ## Inventory management through labels
 
