@@ -817,10 +817,16 @@ fn draw_frozen(
         }
         ctx.stroke();
     }
-    // the results tab shown: its hosts lit; the host looked at, marked
+    // the results tab shown: its hosts lit (an output's hosts in another colour
+    // than the targets' ring); the host looked at, marked
     if !repl.shown.is_empty() {
-        ctx.set_fill_style_str(&palette.accent);
-        ctx.set_global_alpha(0.35);
+        let (colour, alpha) = if repl.shown.len() > 1 {
+            (&palette.warn, 0.7)
+        } else {
+            (&palette.accent, 0.35)
+        };
+        ctx.set_fill_style_str(colour);
+        ctx.set_global_alpha(alpha);
         ctx.begin_path();
         for p in hosts.iter().filter(|p| repl.shown.contains(&p.host_id)) {
             circle(ctx, p.x, p.y, (DOT + 7.0).max(9.0 / vp.k));

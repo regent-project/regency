@@ -2,8 +2,9 @@
 //! moves), the right panel holds the targets (a label selector and hosts
 //! clicked on the map), the mode (Regent, Ansible, Raw) and the details (the
 //! attribute editors, a module call, or a terminal). Commands run in the
-//! background of regular jobs; their results fold the hosts that answered
-//! the same, like `clush -b`, and mark each host on the map with a dot.
+//! background of regular jobs; their results are shown per host or, on
+//! demand, gathered like `clush -b`, and mark each host on the map with a
+//! dot.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ const MAX_LIVE_BYTES: usize = 512 * 1024;
 /// Commands typed in the terminal, kept per browser.
 const HISTORY_KEY: &str = "regency.repl.history";
 const MAX_HISTORY: usize = 200;
+/// Whether the results are gathered by identical output, per browser.
+const GATHERED_KEY: &str = "regency.repl.gathered";
 const BUILTINS: [&str; 6] = ["cd", "timeout", "clear", "hosts", "history", "help"];
 
 /// The REPL's modes.
@@ -668,6 +671,127 @@ fn status_of(job: Option<&api::JobSummary>) -> (Dot, String, String) {
         status
     };
     (dot, status, job.error.clone())
+}
+
+/// One command's results gathered like `clush -b`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Gathered {
+    done: usize,
+    total: usize,
+    /// Hosts with the same output and the same result, once all are done.
+    answers: Vec<(Vec<String>, Vec<u8>)>,
+    /// Results worth a line of their own (`exit status 2`), with their hosts.
+    notes: Vec<(String, Vec<String>)>,
+}
+
+/// `exit status 2`: 2 (`clush` orders the outputs by return code).
+fn exit_status(result: &str) -> u32 {
+    result
+        .strip_prefix("exit status ")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(u32::MAX)
+}
+
+/// The results of `cmd` on those of its hosts in `kept`, ordered as `clush -b`
+/// does: by exit status, then the most hosts first, then by host name.
+fn gather(
+    cmd: &Cmd,
+    kept: &BTreeSet<String>,
+    session_id: &str,
+    jobs: &BTreeMap<String, api::JobSummary>,
+    outputs: &HashMap<String, Vec<u8>>,
+) -> Gathered {
+    let hosts: BTreeSet<&String> = cmd.hosts.iter().filter(|h| kept.contains(*h)).collect();
+    let total = hosts.len();
+    if let Some(why) = &cmd.refused {
+        return Gathered {
+            done: total,
+            total,
+            answers: Vec::new(),
+            notes: vec![(
+                format!("not sent: {why}"),
+                hosts.into_iter().cloned().collect(),
+            )],
+        };
+    }
+    let results: Vec<(&String, String, Dot, String)> = hosts
+        .into_iter()
+        .map(|host| {
+            let id = job_id(session_id, &cmd.command_id, host);
+            let (dot, status, error) = status_of(jobs.get(&id));
+            let result = if error.is_empty() { status } else { error };
+            (host, id, dot, result)
+        })
+        .collect();
+    let done = results
+        .iter()
+        .filter(|(_, _, dot, _)| !matches!(dot, Dot::Pending | Dot::Running))
+        .count();
+    if done < total {
+        return Gathered {
+            done,
+            total,
+            ..Default::default()
+        };
+    }
+    type Key<'k> = (bool, u32, &'k str, &'k [u8]);
+    let mut answers: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+    let mut notes: BTreeMap<(bool, u32, &str), Vec<String>> = BTreeMap::new();
+    for (host, id, dot, result) in &results {
+        let failed = *dot != Dot::Ok;
+        let status = exit_status(result);
+        if let Some(output) = outputs.get(id).filter(|o| !o.is_empty()) {
+            answers
+                .entry((failed, status, result, output))
+                .or_default()
+                .push(host.to_string());
+        }
+        // a shell command that worked speaks through its output only
+        if failed || cmd.kind != Kind::Raw {
+            notes
+                .entry((failed, status, result))
+                .or_default()
+                .push(host.to_string());
+        }
+    }
+    let mut answers: Vec<(Key, Vec<String>)> = answers.into_iter().collect();
+    answers.sort_by(|((af, a_status, ar, _), a), ((bf, b_status, br, _), b)| {
+        (af, a_status, ar, b.len(), a).cmp(&(bf, b_status, br, a.len(), b))
+    });
+    Gathered {
+        done,
+        total,
+        answers: answers
+            .into_iter()
+            .map(|((_, _, _, output), hosts)| (hosts, output.to_vec()))
+            .collect(),
+        notes: notes
+            .into_iter()
+            .map(|((_, _, result), hosts)| (result.to_string(), hosts))
+            .collect(),
+    }
+}
+
+/// `web-[01-26] (26)`, as `clush` names the hosts of an output.
+fn node_set(hosts: &[String]) -> String {
+    let folded = crate::nodeset::fold(hosts);
+    if hosts.len() > 1 {
+        format!("{folded} ({})", hosts.len())
+    } else {
+        folded
+    }
+}
+
+fn load_gathered() -> bool {
+    crate::client::storage()
+        .and_then(|s| s.get_item(GATHERED_KEY).ok().flatten())
+        .is_some_and(|v| v == "true")
+}
+
+fn save_gathered(gathered: bool) {
+    if let Some(storage) = crate::client::storage() {
+        let _ = storage.set_item(GATHERED_KEY, &gathered.to_string());
+    }
 }
 
 // ------------------------------------------------------------------ feeds
@@ -1620,10 +1744,18 @@ pub fn ReplResults(
                 })
         })
     });
-    // the map follows the host shown
+    let gathered = RwSignal::new(load_gathered());
+    // the hosts of the output picked in the gathered results
+    let picked = RwSignal::new(Vec::<String>::new());
+    // the map follows the host shown, or the output picked
     Effect::new(move |_| {
         let host = shown.get();
-        repl.shown.set(host.iter().cloned().collect());
+        let with_same_output = picked.with(|hosts| {
+            (gathered.get() && host.as_ref().is_some_and(|h| hosts.contains(h)))
+                .then(|| hosts.clone())
+        });
+        repl.shown
+            .set(with_same_output.unwrap_or_else(|| host.iter().cloned().collect()));
         repl.focus.set(host);
     });
     let details = Callback::new(move |host: String| {
@@ -1681,10 +1813,52 @@ pub fn ReplResults(
         }
         .into_any()
     });
-    let preview = Callback::new(move |()| match shown.get() {
-        Some(host) => host_view.run(host),
-        None => view! { <p class="muted small">"No output yet."</p> }.into_any(),
+    let kept_hosts =
+        Memo::new(move |_| listed.with(|l| l.hosts().cloned().collect::<BTreeSet<String>>()));
+    // picked again: no longer highlighted
+    let pick_output = Callback::new(move |hosts: Vec<String>| {
+        if picked.with_untracked(|p| *p == hosts) {
+            picked.set(Vec::new());
+        } else {
+            anchor.set(hosts.first().cloned());
+            picked.set(hosts);
+        }
     });
+    let gathered_view = move || {
+        let outcomes = NodeRef::<leptos::html::Div>::new();
+        // the newest command is on top
+        Effect::new(move |_| {
+            commands.with(|c| c.len());
+            if let Some(div) = outcomes.get() {
+                div.set_scroll_top(0);
+            }
+        });
+        view! {
+            <div class="repl-tab-body">
+                <Show when=move || commands.with(|c| c.is_empty())>
+                    <p class="muted small">"No output yet."</p>
+                </Show>
+                <div class="term repl-outcomes" node_ref=outcomes
+                    class:hidden=move || commands.with(|c| c.is_empty())>
+                    <For each=move || commands.with(|c| c.iter().rev().cloned().collect::<Vec<_>>())
+                        key=|cmd| (cmd.command_id.clone(), cmd.refused.clone()) let:cmd>
+                        <GatheredView repl cmd kept=kept_hosts shown pick=pick_output />
+                    </For>
+                </div>
+            </div>
+        }
+        .into_any()
+    };
+    let preview = Callback::new(move |()| {
+        if gathered.get() {
+            return gathered_view();
+        }
+        match shown.get() {
+            Some(host) => host_view.run(host),
+            None => view! { <p class="muted small">"No output yet."</p> }.into_any(),
+        }
+    });
+    let preview_host = Memo::new(move |_| if gathered.get() { None } else { shown.get() });
     let host_dot =
         Callback::new(move |host: String| latest.with(|latest| latest.get(&host).copied()));
     let boxes = Boxes {
@@ -1692,7 +1866,8 @@ pub fn ReplResults(
         dragging,
         hover: RwSignal::new(None),
         preview,
-        shown,
+        shown: preview_host,
+        gathered,
         host: host_view,
         host_dot,
         details,
@@ -1787,6 +1962,17 @@ pub fn ReplResults(
                         set_selector=Callback::new(move |text: String| filter.set(text))
                         hosts=present_labels />
                 </div>
+                <label class="repl-gathered small"
+                    title="Hosts with the same output shown once, when all are done (like clush -b)">
+                    <input type="checkbox" prop:checked=move || gathered.get()
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            save_gathered(on);
+                            gathered.set(on);
+                            layout.update(|l| l.reveal_preview());
+                        } />
+                    " Gather identical output"
+                </label>
                 <div class="repl-matching">
                     <h4 title="The hosts your next command goes to">
                         {move || listed.with(|l| format!("Next command · {}", shown_of(l.next.len(), l.next_total)))}
@@ -1874,8 +2060,9 @@ struct Boxes {
     dragging: RwSignal<Option<Dragged>>,
     hover: RwSignal<Option<(u32, Zone)>>,
     preview: Callback<(), AnyView>,
-    /// The host the preview tab shows.
+    /// The host the preview tab shows (none when the results are gathered).
     shown: Memo<Option<String>>,
+    gathered: RwSignal<bool>,
     host: Callback<String, AnyView>,
     host_dot: Callback<String, Option<Dot>>,
     /// A host's tooltip.
@@ -2062,7 +2249,10 @@ fn render_group(group: panes::Group, boxes: Boxes) -> AnyView {
                             <span class="repl-tab-dot"></span>
                             <span class="pane-tab-name">{match label {
                                 Some(host) => host.into_any(),
-                                None => (move || boxes.shown.get().unwrap_or_else(|| "Preview".to_string())).into_any(),
+                                None => (move || {
+                                    let otherwise = if boxes.gathered.get() { "Gathered" } else { "Preview" };
+                                    boxes.shown.get().unwrap_or_else(|| otherwise.to_string())
+                                }).into_any(),
                             }}</span>
                             {move || shown_host().map(|host| view! {
                                 <a class="pane-tab-x pane-tab-open" href=crate::links::host_url(&host) draggable="false"
@@ -2096,6 +2286,70 @@ fn render_group(group: panes::Group, boxes: Boxes) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+/// A command's gathered results, laid out as `clush -b` prints them.
+#[component]
+fn GatheredView(
+    repl: Repl,
+    cmd: Cmd,
+    kept: Memo<BTreeSet<String>>,
+    shown: Memo<Option<String>>,
+    pick: Callback<Vec<String>>,
+) -> impl IntoView {
+    let line = command_line(&cmd);
+    let at = format_ms(cmd.at as i64);
+    let cols = cmd.cols;
+    let results = Memo::new(move |_| {
+        let session_id = repl.session_id.get();
+        kept.with(|kept| {
+            repl.jobs.with(|jobs| {
+                repl.outputs
+                    .with(|outputs| gather(&cmd, kept, &session_id, jobs, outputs))
+            })
+        })
+    });
+    let header = move |hosts: Vec<String>, note: String| {
+        let names = node_set(&hosts);
+        let hosts = StoredValue::new(hosts);
+        view! {
+            <button type="button" class="repl-nodes" title="Show these hosts on the map"
+                class:active=move || shown.with(|s| {
+                    s.as_ref().is_some_and(|s| hosts.with_value(|h| h.contains(s)))
+                })
+                on:click=move |_| pick.run(hosts.get_value())>{names}{note}</button>
+        }
+    };
+    view! {
+        <Show when=move || results.with(|r| r.total != 0)>
+            <div class="repl-outcome">
+                <div class="repl-cmd-head">
+                    <span class="mono">{line.clone()}</span>
+                    {move || results.with(|r| (r.done < r.total).then(|| view! {
+                        <span class="repl-status running">{format!("{} / {}", r.done, r.total)}</span>
+                    }))}
+                    <span class="muted small">{at.clone()}</span>
+                </div>
+                {move || {
+                    let results = results.get();
+                    let answers = results.answers.into_iter().map(|(hosts, output)| {
+                        let cut = output.len() >= MAX_LIVE_BYTES;
+                        view! {
+                            <div class="repl-answer">
+                                {header(hosts, String::new())}
+                                <Screen bytes=Signal::stored(output) cols />
+                                {cut.then(|| view! { <p class="muted small">"Cut at 512 KiB"</p> })}
+                            </div>
+                        }
+                    }).collect_view();
+                    let notes = results.notes.into_iter()
+                        .map(|(result, hosts)| header(hosts, format!(": {result}")))
+                        .collect_view();
+                    view! { {answers}<div class="repl-notes">{notes}</div> }
+                }}
+            </div>
+        </Show>
+    }
 }
 
 #[component]
@@ -2285,6 +2539,79 @@ mod tests {
         assert_eq!((failed.others.len(), failed.others_total), (0, 1));
         assert_eq!(shown_of(2, 5), "2 of 5 shown");
         assert_eq!(shown_of(5, 5), "5");
+    }
+
+    #[test]
+    fn identical_answers_are_gathered_like_clush() {
+        let hosts = ["n1", "n2", "n3", "n4", "n5", "n6", "n7"].map(String::from);
+        let mut cmd = Cmd {
+            command_id: "one".into(),
+            kind: Kind::Raw,
+            input: "uname -r".into(),
+            cwd: None,
+            mode: api::Mode::Apply,
+            hosts: hosts.to_vec(),
+            at: 0.0,
+            cols: 80,
+            note: None,
+            refused: None,
+            cd_to: None,
+        };
+        let mut jobs = BTreeMap::new();
+        let mut outputs = HashMap::new();
+        for (host, compliance, error, output) in [
+            ("n1", "succeeded", "", "5.10"),
+            ("n2", "succeeded", "", "5.14"),
+            ("n3", "succeeded", "", "5.14"),
+            // the same output with another exit status stays apart, after
+            ("n4", "failed", "exit status 10", "5.14"),
+            ("n5", "failed", "exit status 2", "5.14"),
+            // no output: no block, only its status
+            ("n6", "succeeded", "", ""),
+            ("n7", "failed", "exit status 2", ""),
+        ] {
+            let id = job_id("s", "one", host);
+            jobs.insert(
+                id.clone(),
+                api::JobSummary {
+                    state: "COMPLETED".into(),
+                    compliance: compliance.into(),
+                    error: error.into(),
+                    ..Default::default()
+                },
+            );
+            outputs.insert(id, output.as_bytes().to_vec());
+        }
+        let all: BTreeSet<String> = hosts.iter().cloned().collect();
+        let names = |g: &Gathered| {
+            let answers: Vec<String> = g
+                .answers
+                .iter()
+                .map(|(hosts, output)| format!("{} {}", node_set(hosts), output.len()))
+                .collect();
+            let notes: Vec<String> = g
+                .notes
+                .iter()
+                .map(|(result, hosts)| format!("{}: {result}", node_set(hosts)))
+                .collect();
+            (answers, notes)
+        };
+        let (answers, notes) = names(&gather(&cmd, &all, "s", &jobs, &outputs));
+        assert_eq!(answers, ["n[2-3] (2) 4", "n1 4", "n5 4", "n4 4"]);
+        assert_eq!(notes, ["n[5,7] (2): exit status 2", "n4: exit status 10"]);
+
+        let some = gather(&cmd, &["n1".to_string()].into(), "s", &jobs, &outputs);
+        assert_eq!((some.done, some.total, some.answers.len()), (1, 1, 1));
+
+        // nothing before every host is done
+        jobs.get_mut(&job_id("s", "one", "n1")).unwrap().state = "RUNNING".into();
+        let running = gather(&cmd, &all, "s", &jobs, &outputs);
+        assert_eq!((running.done, running.total), (6, 7));
+        assert!(running.answers.is_empty() && running.notes.is_empty());
+
+        cmd.refused = Some("no rights".into());
+        let refused = gather(&cmd, &all, "s", &jobs, &outputs);
+        assert_eq!(names(&refused).1, ["n[1-7] (7): not sent: no rights"]);
     }
 
     #[test]

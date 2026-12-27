@@ -147,6 +147,31 @@ The host's name is a link: it opens the host's page above the map, the
 session staying as it is. On a tab, the ⓘ does the same. Click anywhere else
 on the row (or the tab) to see the output.
 
+### Gathering identical output
+
+Tick **Gather identical output** to read the results as `clush -b` prints
+them. Off by default, remembered by the browser. The first tab on the right
+then shows, for each command, newest first:
+
+```text
+web-[01-24] (24)
+5.14.0-503.el9.x86_64
+web-[25-26] (2)
+5.14.0-427.el9.x86_64
+db-01: exit status 127
+```
+
+- Nothing but the count of finished hosts appears until every host is done.
+- Hosts are gathered when both their output **and** their exit status are the
+  same. Successes come first, then by exit status; the largest group first.
+- Host names are folded like ClusterShell's node sets, with their number.
+- A host that printed nothing has no block. Non-zero exit statuses, time limits
+  and errors are listed at the end.
+- The label filters and the live bar apply: only the hosts kept are gathered.
+
+Click a line of host names to highlight these hosts on the map, again to stop.
+The other tabs still follow one host each.
+
 Hovering a host on the map shows its own outcomes in this session.
 
 Each host of the latest command also gets a small dot on the map:

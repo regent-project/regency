@@ -49,6 +49,9 @@ No change.
 
 ## frontend
 
+- REPL results: **Gather identical output** (off by default) shows them as
+  `clush -b` does: hosts with the same output and exit status once, under
+  their folded names (`web-[01-26] (26)`).
 - **Add host** preselects the runners' key again: the dialog switched to
   *Credential* when it opened before the key was read, and stayed there.
 - A host just added shows up in the Hosts list without reloading the page.

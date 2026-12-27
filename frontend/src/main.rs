@@ -35,6 +35,7 @@ mod links;
 mod live;
 mod map;
 mod mfa;
+mod nodeset;
 mod onboarding;
 mod orbit;
 mod pages;

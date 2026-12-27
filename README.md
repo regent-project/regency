@@ -40,8 +40,9 @@ overrides.
 Open **REPL mode** from the fleet map, select hosts and directly interact with them. It is meant for hot fixes and quick debugging. It does not interfere with regular jobs. These actions are still recorded so the question "why is it working now, who did what ?" still gets answered.
 
 Several modes available :
-- **Raw** mode: type shell commands, output streams back grouped by
-  identical results (like `clush -b`), rendered in a real terminal emulator.
+- **Raw** mode: type shell commands, output streams back live, rendered in
+  a real terminal emulator. Identical output can be gathered, like
+  `clush -b`.
 - **Ansible** mode: run one-off module calls (`apt name=htop state=present`)
   with check/run and `become`.
 - **Regent** mode: assess or apply a one-off attribute.
