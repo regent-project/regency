@@ -21,7 +21,7 @@
 //! here, `dev/run_locally`) or, with `--ssh`, over SSH at ADDR:PORT as USER
 //! with the private key at PATH **on the runners' side** (a file secret
 //! reference resolved by the runner, D9), its host key checked against the
-//! `--host-key` fingerprints (regency runs elsewhere, `dev/run_homelab`).
+//! `--host-key` fingerprints (regency runs elsewhere).
 //! `--single-pool` puts every host in the `default` runner pool (a single
 //! runner, e.g. the all-in-one). `--password-file`: the bootstrap admin's
 //! password (default `dev/secrets/bootstrap-admin`).
@@ -31,7 +31,7 @@
 //! (D5, built-in CA enrollment, D13): their files, an enrollment token
 //! (issued here, only while the agent has no certificate), the desired state
 //! of each one in the Git repository `/tmp/regency-dev/agents-repo/states/`
-//! (committed by `dev/run_homelab`) and its regops configuration
+//! (committed by whoever runs this) and its regops configuration
 //! `/tmp/regency-dev/agents/<host>/config.toml`, the agent gateway's CA at PATH.
 //! They are not in the catalog: until regops can take its state from regency
 //! (D23), they show as unassigned hosts, with their reports and live logs. Each run rewrites those files with a fixed mix of
@@ -452,7 +452,7 @@ fn doc_id(body: &CatalogBody) -> String {
     }
 }
 
-/// D64: what `dev/failure_drill` runs on hosts: a line per run in
+/// D64: what a failure drill runs on hosts: a line per run in
 /// `<dir>/drill/<tag>` (counted by the drill), then a pause; a second tag
 /// written by a second action (cancellation stops between actions).
 const DRILL_RUNBOOK: &str = r#"---
@@ -733,7 +733,7 @@ async fn main() -> anyhow::Result<()> {
         }));
     }
     for (yaml, description) in [
-        (DRILL_RUNBOOK, "dev/failure_drill: marks a run on the host"),
+        (DRILL_RUNBOOK, "Failure drill: marks a run on the host"),
         (
             RESTART_CACHE,
             "Restarts a hung cache: remediation of the desired state cache",
@@ -852,7 +852,7 @@ async fn prepare_agents(
             .map(|name| format!("server_name = {name:?}\n"))
             .unwrap_or_default();
         let config = format!(
-            r#"# regops agent of the dev dataset (api/examples/dataset.rs, dev/run_homelab)
+            r#"# regops agent of the dev dataset (api/examples/dataset.rs)
 Reporting = "Regency"
 
 [Git]
@@ -905,7 +905,7 @@ spool_dir = "{dir}/spool"
         ids.insert(id);
     }
     // agents of a larger previous run: their state files go (the agents
-    // themselves are only started by dev/run_homelab, from the configs)
+    // themselves are started separately, from the configs)
     for entry in std::fs::read_dir(repo.join("states"))? {
         let path = entry?.path();
         let stem = path

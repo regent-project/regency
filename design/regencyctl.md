@@ -38,7 +38,7 @@ contexts:
     ca_file: ~/.config/regency/prod-ca.pem    # optional: system roots otherwise
     server_name: regency.internal             # optional: TLS name if it differs
   - name: lab
-    server: http://10.23.6.40:8080
+    server: http://lab.example.com:8080
     plaintext: true                           # required for http:// (warned)
 ```
 

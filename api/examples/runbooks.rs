@@ -1,13 +1,12 @@
-//! D63–D65 end to end against a running regency with the lab's dataset
-//! (`dev/run_managed`): runbooks as remediations (`From: Host` and `From:
-//! Runner`) on agentless hosts and on regops agents taking tasks (split
+//! D63–D65 end to end against a running regency with the
+//! `dataset` example's hosts: runbooks as remediations (`From: Host` and
+//! `From: Runner`) on agentless hosts and on regops agents taking tasks (split
 //! execution), remediation limits and their reset, runbook runs on their
 //! own, pause, change freeze and approval, rights, schedules, webhooks,
 //! cancellation, a Git-sourced runbook and the catalog guards.
 //!
 //!   cargo run -p api --example runbooks -- <api url> <admin password file> <managed ssh>
-//!   e.g. https://10.23.6.40:8080 dev/secrets/homelab-admin managed@10.23.6.50
-//!   (with REGENCY_CA_FILE=dev/secrets/homelab-ca.pem)
+//!   (REGENCY_CA_FILE: the CA of the api's certificate)
 //!
 //! Hosts' files are read back on the managed machine over SSH
 //! (`/tmp/regency-dev/hosts/<host>/rbcheck/`).
@@ -460,13 +459,10 @@ fn failures(host: &api::HostSummary, assignment: &str, attribute: &str) -> u32 {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let url = args
-        .next()
-        .unwrap_or_else(|| "https://10.23.6.40:8080".into());
-    let password_file = args
-        .next()
-        .unwrap_or_else(|| "dev/secrets/homelab-admin".into());
-    let managed = args.next().unwrap_or_else(|| "managed@10.23.6.50".into());
+    let (Some(url), Some(password_file), Some(managed)) = (args.next(), args.next(), args.next())
+    else {
+        anyhow::bail!("usage: runbooks <api url> <admin password file> <managed ssh>");
+    };
     let password = std::fs::read_to_string(&password_file)?;
     let mut client = client::connect(&url).await?;
     let mut login = api::LoginRequest::new();

@@ -284,7 +284,7 @@ recorder to the doc (a command like the others, D10; routed by a new
 5. notifier events; frontend (dialogs, rollout panel, map marks); book
    page `operations/waves.md`; CHANGELOG.
 6. Integration tests (scheduler + recorder + api) and a lab rollout on
-   `dev/run_managed`.
+   the lab.
 
 **Upgrading:** recorder must be upgraded before the scheduler. An older
 recorder dead-letters `rollout` lifecycle messages (it binds `#` on

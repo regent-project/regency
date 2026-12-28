@@ -5,5 +5,11 @@
 /dev/secrets
 # Local `[patch]` against an unpublished regent-sdk: never committed
 .cargo/config.toml
-/dev/rec/node_modules/
-/dev/rec/package-lock.json
+# The homelab: its scripts, drills and recordings stay local
+/dev/homelab.sh
+/dev/homelab/
+/dev/lab/
+/dev/dr_drill
+/dev/failure_drill
+/dev/rec/
+/api/examples/lab.rs

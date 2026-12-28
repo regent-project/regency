@@ -8,9 +8,17 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Release v0.26.2
+# Unreleased
 
-Fixes found by following the first drift, HPC and Ansible guides as a newcomer.
+Documentation: the ready-made desired states (Linux base, ANSSI-BP-028 and
+others) are in the [catalog](https://github.com/regent-project/catalog)
+repository, no longer in regency's `packs/` folder. A Git source reading
+`packs/ops` or `packs/anssi` must be changed to
+`https://github.com/regent-project/catalog.git`, path `operations/linux-base`
+or `security/anssi-bp-028`. Assignments must follow the new state names:
+`sshd` is now `sshd-hardening`, `sshd-no-root-login` and `sshd-keys-only`;
+`sysctl` is now `sysctl-network` and `sysctl-kernel`. A few rules were renamed
+too: a waiver matching no rule any more is flagged on the host's page.
 
 ## scheduler
 
@@ -22,12 +30,11 @@ No change.
 
 ## recorder
 
-- Keeps the outcome of each Git source's last synchronization.
+No change.
 
 ## api
 
-- `ListCatalog`: a host definition also carries the labels regency computes
-  for it (Ansible groups, Slurm, PBS and Kubernetes labels), in `computed`.
+No change.
 
 ## agent-gateway
 
@@ -35,11 +42,7 @@ No change.
 
 ## sourcesync
 
-- A source whose repository address was changed kept reading the former
-  repository; it now reads the new one.
-- An edited source is read at once, no longer at its next poll.
-- The outcome of each synchronization of a Git source is published: when it
-  was read, or why it could not be, and the files with errors.
+No change.
 
 ## notifier
 
@@ -51,17 +54,7 @@ No change.
 
 ## frontend
 
-- Assignments, schedules, runbooks and webhooks count the hosts selected by
-  Ansible group (`{group="web"}`) or workload-manager label
-  (`{slurm_state="drained"}`): they showed no host, and Assess and Apply
-  were disabled.
-- Sources: a Slurm or PBS source read over SSH can be saved with the host
-  written as documented (`!Ssh2`, `!Key`…); a runbook action takes such YAML
-  too. *Last sync* shows when a Git source was read, or its error.
-- A failed check shows what it found on its line (`exit 1: 61`), and the log
-  no longer prints the script regency wraps checks in.
-- **Apply** on a host's page asks first, as everywhere else.
-- New items are no longer saved into a Slurm, PBS or Kubernetes source.
+No change.
 
 ## all-in-one
 

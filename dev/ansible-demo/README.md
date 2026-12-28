@@ -1,10 +1,10 @@
 # Ansible demo source (development only)
 
-`dev/run_managed` copies this folder to inference as the Git source
-`ansible-demo` (`/var/lib/regency/dev-ansible`, committed there). Its roles
-act on the dataset's simulated hosts: each host's files live under
-`/tmp/regency-dev/hosts/<host>/` on "managed" (host var `host`), so the
-roles never need `become`.
+A Git source for the `dataset` example (`--ansible-source ansible-demo
+--ansible-repo <a repository holding this folder>`). Its roles act on the
+dataset's simulated hosts: each host's files live under
+`/tmp/regency-dev/hosts/<host>/` (host var `host`), so the roles never need
+`become`.
 
 - `roles/hardening`: login banner, no root login over SSH, swappiness.
 - `roles/webapp`: the application's configuration, and a health check

@@ -251,7 +251,7 @@ mod tests {
                 },
                 Context {
                     name: "lab".into(),
-                    server: "http://10.23.6.40:8080".into(),
+                    server: "http://lab.example.com:8080".into(),
                     plaintext: true,
                     ..Context::default()
                 },
@@ -285,7 +285,7 @@ mod tests {
             _ => None,
         };
         let resolved = resolve(&Overrides::default(), &env, &config(), &credentials()).unwrap();
-        assert_eq!(resolved.context.server, "http://10.23.6.40:8080");
+        assert_eq!(resolved.context.server, "http://lab.example.com:8080");
         assert_eq!(resolved.token.as_deref(), Some("from-env"));
 
         let flags = Overrides {

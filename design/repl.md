@@ -354,7 +354,7 @@ alice@[12 hosts]:/etc $ systemctl status nginx --no-pager | head -3
 6. Tests: unit (quoting, built-ins, folding, ANSI rendering, keys),
    integration (raw bytes end to end including invalid UTF-8 and ANSI, no
    lock taken during an Apply, REPL queue separate, Cedar, expiry), then
-   `dev/run_managed`.
+   the lab.
 
 ## Implementation notes (2026-12-05, where the code differs)
 
@@ -390,7 +390,7 @@ alice@[12 hosts]:/etc $ systemctl status nginx --no-pager | head -3
   the request) and makes `Transport::run_raw` return a `RawEnd`. Regency's
   side (the flag on the report and in the transcript) waits for that
   release. The lab bench's runner key no longer has `no-pty`
-  (`dev/run_managed`).
+  (the lab).
 - **Results layout** (user's decision, 2026-12-05, replacing the folded
   transcript): the right panel holds 1. Targets, 2. Mode, 3. Action (the
   builder of the chosen mode; built-in answers under the terminal's prompt).
@@ -432,3 +432,10 @@ alice@[12 hosts]:/etc $ systemctl status nginx --no-pager | head -3
   every host of the action left out; a click adds the pair to the results'
   filter. Purpose: see at once where an action worked or not (a region cut
   off = its failed hosts share `region`).
+- **Gathering identical output is an option** (user, 2026-12-27), matching
+  `clush -b`: v0.25.0 shows the results per host only; *Gather identical
+  output* (off by default, kept per browser) turns the preview tab into a
+  digest per command (`repl::gather`): shown once every host is done, grouped
+  by output and exit status, by exit status then largest group first, host
+  names folded (`nodeset.rs`), hosts without output left out, non-zero
+  statuses listed at the end.

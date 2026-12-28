@@ -229,5 +229,5 @@ user before implementation.
    tests.
 2. scheduler, runner, recorder, api, with their integration tests.
 3. frontend.
-4. Dockerfile / packaging; `dev/run_managed` with an Ansible pool.
+4. Dockerfile / packaging; the lab with an Ansible pool.
 5. regops `[Engine]`.

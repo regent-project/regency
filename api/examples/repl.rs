@@ -1,11 +1,10 @@
-//! D34 end to end against a running regency with agentless hosts (the lab's
-//! `dev/run_managed` dataset): REPL commands of every mode through the api,
-//! as the web client sends them, with their results, live output, history
+//! D34 end to end against a running regency with agentless hosts (loaded
+//! by the `dataset` example): REPL commands of every mode through the api, as
+//! the web client sends them, with their results, live output, history
 //! and the separation from regular jobs checked.
 //!
 //!   cargo run -p api --example repl -- <api url> <admin password file> [agent host]
-//!   e.g. https://10.23.6.40:8080 dev/secrets/homelab-admin regops-as1-0014
-//!   (with REGENCY_CA_FILE=dev/secrets/homelab-ca.pem)
+//!   (REGENCY_CA_FILE: the CA of the api's certificate)
 //!
 //! With an agent host (D51: its agent takes tasks), a Regent command goes
 //! through its channel and a raw one is refused (host unreachable).
@@ -153,12 +152,9 @@ fn check(ok: bool, what: &str) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let url = args
-        .next()
-        .unwrap_or_else(|| "https://10.23.6.40:8080".into());
-    let password_file = args
-        .next()
-        .unwrap_or_else(|| "dev/secrets/homelab-admin".into());
+    let (Some(url), Some(password_file)) = (args.next(), args.next()) else {
+        anyhow::bail!("usage: repl <api url> <admin password file> [agent host]");
+    };
     let agent_host = args.next();
     let password = std::fs::read_to_string(&password_file)?;
     let mut client = client::connect(&url).await?;
