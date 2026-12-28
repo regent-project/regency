@@ -2,33 +2,40 @@
 
 ## Baseline packs
 
-The [Regent catalog](https://github.com/regent-project/catalog) holds
-desired states you assign like any other (its README lists what they cover
-and their limits):
+The [Regent catalog](https://github.com/regent-project/catalog) holds packs
+of desired states you assign like any other, among them:
 
-- **OPS baseline** (`operations/linux-base`): SSH server hardening, network and kernel
-  sysctls, persistent journal, time synchronisation, auditd, automatic
-  security updates.
-- **ANSSI-BP-028** (`security/anssi-bp-028`): levels minimal, intermediary and
-  enhanced, one state per level, stacked.
+- **Linux base** (`operations/linux-base`): SSH, kernel, journal, time,
+  audit, automatic updates.
+- **ANSSI-BP-028** (`security/anssi-bp-028`): levels minimal, intermediary
+  and enhanced.
+
+Its README lists the other packs, what each state does, which states to stack
+for common kinds of servers, and the limits. The packs have not been tested
+on every distribution yet: start with Assess, and try Apply on a test
+machine first.
 
 Add a Git source per pack on `https://github.com/regent-project/catalog.git`,
-with the pack's folder as its path (no credentials needed), then create
-assignments that stack the parts you want. Here the sources are named `ops`
-and `anssi`:
+branch `main`, with the pack's folder as its path (no credentials needed).
+The runbooks its states need come with it. Then create assignments that stack
+the states you want. Here the sources are named after the packs:
 
 ```yaml
 # assignments/hardening.yaml in your own source
 Selector: '{os_family="debian"}'
 Priority: 10
 DesiredStates:
-  - ops/sshd
-  - ops/sysctl
-  - ops/time-debian
-  - anssi/minimal
-  - anssi/minimal-debian
-  - anssi/intermediary
+  - linux-base/sshd-hardening
+  - linux-base/sshd-keys-only
+  - linux-base/sysctl-network
+  - linux-base/time-debian
+  - anssi-bp-028/minimal-debian
+  - anssi-bp-028/minimal
 ```
+
+`os_family` is a label you set on your hosts, not a built-in one. The rules
+use `sudo`: the account regency logs in with needs it without a password, for
+Assess too.
 
 To change a rule's value, add a state of yours after the pack's in the
 stack, with an attribute of the same `Name`: it replaces the pack's (the
