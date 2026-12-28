@@ -22,6 +22,9 @@ no longer match and the rule that failed, and fixes them when you say so
   reach.
 - **It runs the Ansible roles and playbooks you have**, or its own engine
   ([regent-sdk](https://github.com/regent-project/regent-sdk)).
+- **Ready-made desired states** to start from: Linux base, ANSSI-BP-028,
+  container hosts, observability agents, in the
+  [catalog](https://github.com/regent-project/catalog).
 - **Start read-only**: an account without sudo is enough to
   [see your first drift](https://regent-project.github.io/regency/getting-started/first-drift.html).
 - **Running a Slurm or PBS cluster?** See
@@ -64,7 +67,7 @@ Several modes available :
 
 ## The AutomationEngine abstraction
 
-Regency is built on the [AutomationEngine](https://docs.rs/regent-sdk/0.36.0/regent_sdk/engine/trait.AutomationEngine.html) abstraction. This means we can use both regent-sdk and ansible automations from the same application. One part of the fleet can be handled with ansible and the rest with the embedded engine.
+Regency is built on the [AutomationEngine](https://docs.rs/regent-sdk/latest/regent_sdk/engine/trait.AutomationEngine.html) abstraction. This means we can use both regent-sdk and ansible automations from the same application. One part of the fleet can be handled with ansible and the rest with the embedded engine.
 
 ## Built for teams, not just individuals
 
