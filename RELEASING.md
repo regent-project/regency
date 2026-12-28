@@ -16,7 +16,7 @@ and these assets (amd64):
 
 | Package (`.deb` and `.rpm`) | Contents |
 |---|---|
-| `regency-scheduler`, `regency-runner`, `regency-recorder`, `regency-api`, `regency-agent-gateway`, `regency-sourcesync` | the service's binary, systemd unit, configuration template |
+| `regency-scheduler`, `regency-runner`, `regency-recorder`, `regency-api`, `regency-agent-gateway`, `regency-sourcesync`, `regency-notifier` | the service's binary, systemd unit, configuration template |
 | `regencyctl` | the admin CLI and its configuration template |
 | `regency-frontend` | the web client's files (`/usr/share/regency/web`) |
 | `regency-all-in-one` | all of the above on one host, under one systemd unit; conflicts with the packages above |
@@ -74,6 +74,7 @@ Summary of the release (optional).
 ## api
 ## agent-gateway
 ## sourcesync
+## notifier
 ## regencyctl
 ## frontend
 ## all-in-one
