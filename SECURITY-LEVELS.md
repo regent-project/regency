@@ -1,7 +1,7 @@
 # Security levels
 
 Regency lets you start fully open, to try it and look inside, then raise
-security link by link until production (decision D19). There are four levels,
+security link by link until production. There are four levels,
 with the same meaning everywhere:
 
 | Level | Name | Meaning |
@@ -31,7 +31,7 @@ refusing to start:
   configuration too weak for internal security level 2 (encrypted): rabbitmq.url must be amqps:// (TLS; the stream port then uses TLS too); rabbitmq.ca_file is required (explicit trust anchor; …)
 ```
 
-Secrets are always secret references, at every level (D9): inventories and
+Secrets are always secret references, at every level: inventories and
 tasks never carry plaintext passwords.
 
 ## Internal level (every service, and `regencyctl`)
@@ -77,9 +77,9 @@ itself: the broker enforces TLS 1.3.)
 | Level | Behaviour / requires |
 |---|---|
 | 0 | callers without credentials act as the bootstrap admin; plain HTTP/2 |
-| 1 | authentication required (login sessions, API tokens, OIDC); Cedar authorization |
-| 2 | + TLS: `[api] tls_cert` + `tls_key`, or `tls_offloaded = true` behind a TLS-terminating proxy; OIDC issuers `https://` |
-| 3 | + TLS 1.3 only (when api terminates TLS); password login only for the bootstrap admin (break-glass), everyone else uses OIDC or API tokens; `session_ttl_sec <= 3600` |
+| 1 | authentication required (login sessions, API tokens, OIDC, LDAP); Cedar authorization |
+| 2 | + TLS: `[api] tls_cert` + `tls_key`, or `tls_offloaded = true` behind a TLS-terminating proxy; OIDC issuers `https://`; LDAP over `ldaps://` or `starttls` |
+| 3 | + TLS 1.3 only (when api terminates TLS); password login only for the bootstrap admin (break-glass), everyone else uses OIDC or API tokens (no LDAP); `session_ttl_sec <= 3600` |
 
 ### agent-gateway (agent-based hosts running regops)
 
@@ -88,8 +88,8 @@ TLS is always on (regops requires it).
 | Level | Behaviour / requires |
 |---|---|
 | 0 | any client certificate, unverified, no pinning (identity = certificate name) |
-| 1 | a trust mode: external CA bundle, built-in CA, or pinned self-signed certificates; trust on first use allowed |
-| 2 | + `pinning.trust_on_first_use = false`: an admin approves each self-signed fingerprint |
+| 1 | a trust mode: external CA bundle, built-in CA, or pinned self-signed certificates; trust on first use and the autosign setting allowed |
+| 2 | + `pinning.trust_on_first_use = false`: an admin approves each self-signed fingerprint (autosign ignored) |
 | 3 | CA-issued certificates only (external CA or built-in CA with `cert_lifetime_days <= 30`), self-signed pinning disabled; TLS 1.3 only |
 
 ### runner (agentless hosts, checked for every task)
@@ -100,8 +100,9 @@ TLS is always on (regops requires it).
 | 2 | only verified host identities: SSH with a `HostKey` (known_hosts file or SHA-256 fingerprints), SSHOQ without `Insecure` TLS |
 | 3 | + no password authentication: SSH keys, SSHOQ keys or bearer tokens |
 
-SSH host key verification, in a host's connection (in Git, a hosts
-file's `DefaultConnection` applies it to every host of the file):
+SSH host key verification, in a host's connection (in Git, a
+hosts file's `DefaultConnection` applies it to every host of the
+file):
 
 ```yaml
 DefaultConnection: !Ssh2
@@ -127,7 +128,10 @@ scheduler and recorder have no external surface.
 
 ## Typical setups
 
-- **Trying regency** (all-in-one image, laptop): `internal = 0`, `external = 0`.
+- **Trying regency** (all-in-one image or package, as shipped): `internal =
+  1`, `external = 1`, with HTTPS on the web UI and agent gateway anyway
+  (certificate of the built-in CA, generated at first start; plain HTTP
+  only with `PLAIN_HTTP=true`).
 - **All-in-one exposed to a network:** `internal = 0` (everything inside one
   container), `external = 3` for api and agent gateway.
 - **Lab cluster:** `internal = 1`, `external = 1` (the `dev/` configurations).
@@ -139,3 +143,12 @@ scheduler and recorder have no external surface.
   on a private network.
 - Multi-factor authentication is delegated to the OIDC provider.
 - Git commit signature verification is not implemented.
+
+## Changing levels from the web UI
+
+**Administration → Security** shows the internal and external level of every
+running instance, what the external level means for each service, and
+warnings (open services exposed, encrypted outside but clear inside…). The
+external level can be changed there (central configuration) unless an
+instance sets it in its file or environment. The internal level is always
+a local startup parameter.
