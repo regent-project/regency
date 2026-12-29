@@ -350,8 +350,7 @@ pub fn TwoFactorCard(
                     let token = enrollment.enrollment.clone();
                     let qr = qr_svg(&enrollment.otpauth_uri).unwrap_or_default();
                     view! {
-                        <ol class="mfa-steps">
-                            <li>"Scan with your authenticator app"
+                        <ux::Step n=1 title="Scan with your authenticator app">
                                 <div class="mfa-enroll">
                                     <div class="qr" inner_html=qr></div>
                                     <div>
@@ -359,14 +358,14 @@ pub fn TwoFactorCard(
                                         <code class="mfa-secret">{grouped(&enrollment.secret)}</code>
                                     </div>
                                 </div>
-                            </li>
-                            <li>"Enter its 6-digit code"</li>
-                        </ol>
-                        <label>"Code"
+                        </ux::Step>
+                        <ux::Step n=2 title="Confirm">
+                        <label>"6-digit code"
                             <input autocomplete="one-time-code" inputmode="numeric" placeholder="123456"
                                 prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev)) />
                         </label>
                         {password_field()}
+                        </ux::Step>
                         <div class="toolbar">
                             <button class="primary"
                                 disabled=move || busy.get() || code.get().trim().is_empty() || password.get().is_empty()

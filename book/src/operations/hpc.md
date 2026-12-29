@@ -45,7 +45,7 @@ Connection: !Ssh2
     - SHA256:…
 ```
 
-Each source is read every *poll* seconds (default 30, at least 10) by the
+Each source is read at its interval (default `30s`, at least `10s`) by the
 sourcesync replica that owns it; *Read now* reads it at once. Only what
 changed is written.
 

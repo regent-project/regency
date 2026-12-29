@@ -133,7 +133,7 @@ The usual way to keep a trial: create a VM, run the one-line install, then
 add a DNS entry for it in your DNS server, e.g. `regency-srv.example.com`
 pointing at the VM's address. Nothing else is needed for users to reach
 regency at <https://regency-srv.example.com:8080>: regency answers on any
-name, and *Hosts → Add host* gives regops agents a configuration for the
+name, and *Hosts → New host* gives regops agents a configuration for the
 name in the browser's address bar.
 
 The browser then warns for two reasons, both behind the same "proceed
@@ -183,7 +183,7 @@ With a certificate from your company's CA, or a public one (Let's
 Encrypt…), browsers show no warning at all. It is used for the **web UI
 and API** (port 8080). The agent gateway (port 8443) keeps the generated
 certificate: browsers never see it, and regops agents are configured to
-trust regency's CA (*Hosts → Add host* gives it to them).
+trust regency's CA (*Hosts → New host* gives it to them).
 
 What you need, on the regency machine:
 
@@ -265,7 +265,7 @@ clear text.
 Open <https://localhost:8080> (or your machine's name) and log in as
 `admin`. The **Live view**
 shows your fleet, empty for now. Regency is already able to manage hosts
-both ways: **Hosts → Add host** gives the runner's public key to
+both ways: **Hosts → New host** gives the runner's public key to
 authorize on hosts reached over SSH, and everything a regops agent needs
 (enrollment token, CA certificate, its `[Regency]` configuration). Continue
 with [First steps](first-steps.md), or try it on servers you already run,

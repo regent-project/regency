@@ -87,7 +87,7 @@ docker run -d --name runner-dmz --restart always \
   `stream_host = "rabbitmq"` and `http://couchdb:5984`.
 - `--restart always` is required: services exit to apply a new central
   configuration.
-- Its SSH public key is in the web UI (*Hosts → Add host*) once it runs;
+- Its SSH public key is in the web UI (*Hosts → New host*) once it runs;
   add it to the hosts' `authorized_keys`.
 - `regency-runner-ansible` works the same way and runs Ansible tasks
   (pool `ansible` unless set).

@@ -12,6 +12,7 @@ use crate::Session;
 use crate::client::api;
 use crate::client::{authed, client, command_id, format_ms};
 use crate::pages::spawn_scoped;
+use crate::schedules::{format_duration, parse_duration};
 use crate::ux::Ask;
 
 /// Reload after a command: recorder applies it within a moment.
@@ -359,7 +360,7 @@ impl SourceForm {
                 &item["poll_interval_sec"]
             }
             .as_u64()
-            .map(|p| p.to_string())
+            .map(format_duration)
             .unwrap_or_default(),
             secret: str_of(&item["credentials"], "SecRef"),
             provider: str_of(&item["credentials"], "Provider"),
@@ -388,7 +389,7 @@ impl SourceForm {
             cluster_name: str_of(&item["collector"], "cluster_name"),
             stale_after: item["collector"]["stale_after_sec"]
                 .as_u64()
-                .map(|s| s.to_string())
+                .map(format_duration)
                 .unwrap_or_default(),
         }
     }
@@ -433,12 +434,7 @@ impl SourceForm {
             ("stale_after_sec", &self.stale_after),
         ] {
             if !value.trim().is_empty() {
-                collector[key] = json!(
-                    value
-                        .trim()
-                        .parse::<u64>()
-                        .map_err(|_| format!("{key}: seconds"))?
-                );
+                collector[key] = json!(parse_duration(value)?);
             }
         }
         if self.kind != "kubernetes"
@@ -476,12 +472,7 @@ impl SourceForm {
                 }
             }
             if !self.poll.trim().is_empty() {
-                item["poll_interval_sec"] = json!(
-                    self.poll
-                        .trim()
-                        .parse::<u64>()
-                        .map_err(|_| "poll interval: seconds".to_string())?
-                );
+                item["poll_interval_sec"] = json!(parse_duration(&self.poll)?);
             }
             if !self.secret.trim().is_empty() {
                 let mut reference = json!({ "SecRef": self.secret.trim() });
@@ -516,6 +507,42 @@ const ITEMS: [(&str, &str, &str); 4] = [
     ("runbook", "runbook", "/runbooks"),
 ];
 
+/// What a source's folded options hold.
+fn folded_settings(form: &SourceForm) -> Vec<String> {
+    let mut set = Vec::new();
+    let mut add = |name: &str, value: &str| {
+        if !value.trim().is_empty() {
+            set.push(format!("{name} {}", value.trim()));
+        }
+    };
+    if form.kind == "git" {
+        add("Ansible inventory", &form.ansible_inventory);
+        add("polled every", &form.poll);
+        if form.schedules {
+            set.push("schedules run as you".to_string());
+        }
+        return set;
+    }
+    if form.kind != "pbs" {
+        add("CA", &form.ca_file);
+    }
+    if form.kind == "slurm" {
+        add("API", &form.api_version);
+    }
+    if form.kind == "kubernetes" {
+        add(
+            "labels",
+            &form.copy_labels.lines().collect::<Vec<_>>().join(", "),
+        );
+    } else if form.states == "flags" {
+        add("only", "flags, down and error");
+    }
+    add("cluster", &form.cluster_name);
+    add("read every", &form.poll);
+    add("stale after", &form.stale_after);
+    set
+}
+
 #[component]
 pub fn SourcesConfig() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -547,6 +574,19 @@ pub fn SourcesConfig() -> impl IntoView {
         move || form.with(Option::is_some),
         move || form.set(None),
     );
+    let filter = RwSignal::new(String::new());
+    crate::links::filter_from_url(filter);
+    let visible = move || {
+        let needle = filter.get();
+        sources
+            .get()
+            .into_iter()
+            .filter(|e| {
+                let text = ["kind", "repo", "branch", "path"].map(|key| str_of(&e.item, key));
+                crate::links::kept(&needle, &str_of(&e.item, "source_id"), &text.join(" "))
+            })
+            .collect::<Vec<_>>()
+    };
     let items = ITEMS.map(|(kind, _, _)| (kind, RwSignal::new(Vec::<Entry>::new())));
     for (kind, list) in items {
         load_catalog_with(session, kind, list, error);
@@ -595,8 +635,10 @@ pub fn SourcesConfig() -> impl IntoView {
             </label>
         }
     };
+    let more_set = move || form.with(|f| f.as_ref().map(folded_settings).unwrap_or_default());
     view! {
         <crate::ux::PageHead title="Sources">
+            <crate::ux::ListFilter filter what="source" shown=Signal::derive(move || visible().len()) total=Signal::derive(move || sources.with(Vec::len)) />
             <button class="primary" on:click=move |_| form.set(Some(SourceForm { kind: "git".into(), branch: "main".into(), ..Default::default() }))>"New source"</button>
         </crate::ux::PageHead>
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
@@ -608,43 +650,60 @@ pub fn SourcesConfig() -> impl IntoView {
                     _ => "New source".to_string(),
                 })>
             <div class="form">
-                {input("Source id", |f| f.source_id.clone(), |f, v| f.source_id = v, "infra")}
+                <crate::ux::Step n=1 title="Source">
+                <div class="step-fields">
+                <label>"Source id"
+                    <input placeholder="infra" prop:disabled=move || form.with(|f| f.as_ref().is_some_and(|f| f.existing))
+                        prop:value=move || form.get().map(|f| f.source_id).unwrap_or_default()
+                        on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.source_id = v }); } />
+                </label>
                 <label>"Kind"
                     <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.kind = v }); }>
                         {["git", "api", "frontend", "slurm", "pbs", "kubernetes"].map(|k| view! { <option value=k selected=move || form.get().is_some_and(|f| f.kind == k)>{k}</option> })}
                     </select>
                 </label>
+                </div>
+                </crate::ux::Step>
                 <Show when=move || form.get().is_some_and(|f| f.kind == "git")>
+                    <crate::ux::Step n=2 title="Repository">
+                    <div class="step-fields">
                     {input("Repository", |f| f.repo.clone(), |f, v| f.repo = v, "https://git.example.com/ops/infra.git")}
                     {input("Branch", |f| f.branch.clone(), |f, v| f.branch = v, "main")}
                     {input("Path", |f| f.path.clone(), |f, v| f.path = v, "regency/")}
-                    {input("Ansible inventory", |f| f.ansible_inventory.clone(), |f, v| f.ansible_inventory = v, "inventory/")}
-                    {input("Poll interval (s)", |f| f.poll.clone(), |f, v| f.poll = v, "300")}
-                    {input("Credentials (secret)", |f| f.secret.clone(), |f, v| f.secret = v, "git_token")}
-                    {input("Secret provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
-                    <label title="They run as you: your rights are checked at each run">
-                        <input type="checkbox" prop:checked=move || form.get().is_some_and(|f| f.schedules)
-                            on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.schedules = on }); } />
-                        " Schedules in schedules/ (run as you)"
-                    </label>
+                    </div>
                     <label title="Whoever can commit there grants rights">
                         <input type="checkbox" prop:checked=move || form.get().is_some_and(|f| f.policies)
                             on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.policies = on }); } />
                         " Policies in policies/"
                     </label>
+                    </crate::ux::Step>
+                    <crate::ux::Step n=3 title="Access">
+                    <div class="step-fields">
+                    {input("Credentials (secret)", |f| f.secret.clone(), |f, v| f.secret = v, "git_token")}
+                    {input("Secret provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
+                    </div>
+                    </crate::ux::Step>
+                    <crate::ux::Folded set=Signal::derive(more_set)>
+                    {input("Ansible inventory", |f| f.ansible_inventory.clone(), |f, v| f.ansible_inventory = v, "inventory/")}
+                    {input("Poll interval", |f| f.poll.clone(), |f, v| f.poll = v, "5m")}
+                    <label title="They run as you: your rights are checked at each run">
+                        <input type="checkbox" prop:checked=move || form.get().is_some_and(|f| f.schedules)
+                            on:change=move |ev| { let on = event_target_checked(&ev); form.update(|f| if let Some(f) = f { f.schedules = on }); } />
+                        " Schedules in schedules/ (run as you)"
+                    </label>
+                    </crate::ux::Folded>
                 </Show>
                 // D58: workload managers label hosts defined elsewhere
                 <Show when=move || form.get().is_some_and(|f| collects(&f.kind))>
+                    <crate::ux::Step n=2 title="Cluster">
+                    <div class="step-fields">
                     <Show when=move || form.get().is_some_and(|f| f.kind != "pbs")>
                         {input("Endpoint", |f| f.endpoint.clone(), |f, v| f.endpoint = v, "https://slurm.example.org:6820")}
-                        {input("CA file", |f| f.ca_file.clone(), |f, v| f.ca_file = v, "/etc/regency/slurm-ca.pem")}
                     </Show>
                     <Show when=move || form.get().is_some_and(|f| f.kind == "slurm")>
-                        {input("API version", |f| f.api_version.clone(), |f, v| f.api_version = v, "v0.0.41")}
                         {input("User", |f| f.user.clone(), |f, v| f.user = v, "regency")}
                     </Show>
-                    {input("Token (secret)", |f| f.secret.clone(), |f, v| f.secret = v, "slurm_jwt")}
-                    {input("Secret provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
+                    </div>
                     <Show when=move || form.get().is_some_and(|f| f.kind != "kubernetes")>
                         <crate::code::CodeEditor label="SSH host" rows=5 language="yaml" placeholder="Id: login01\nEndpoint: login01.example.org\nConnection: !Ssh2 ..."
                             title="Runs scontrol show nodes --json, or pbsnodes -a -F json"
@@ -652,12 +711,28 @@ pub fn SourcesConfig() -> impl IntoView {
                             value=Signal::derive(move || form.get().map(|f| f.ssh_host).unwrap_or_default())
                             on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.ssh_host = v })) />
                     </Show>
+                    </crate::ux::Step>
+                    <crate::ux::Step n=3 title="Access">
+                    <div class="step-fields">
+                    {input("Token (secret)", |f| f.secret.clone(), |f, v| f.secret = v, "slurm_jwt")}
+                    {input("Secret provider", |f| f.provider.clone(), |f, v| f.provider = v, "files")}
+                    </div>
+                    </crate::ux::Step>
+                    <crate::ux::Step n=4 title="Hosts">
                     <label>"Node names"
                         <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name_match = v }); }>
                             <option value="exact" selected=move || form.get().is_some_and(|f| f.name_match != "short")>"Equal to the host id"</option>
                             <option value="short" selected=move || form.get().is_some_and(|f| f.name_match == "short")>"Up to the first dot"</option>
                         </select>
                     </label>
+                    </crate::ux::Step>
+                    <crate::ux::Folded set=Signal::derive(more_set)>
+                    <Show when=move || form.get().is_some_and(|f| f.kind != "pbs")>
+                        {input("CA file", |f| f.ca_file.clone(), |f, v| f.ca_file = v, "/etc/regency/slurm-ca.pem")}
+                    </Show>
+                    <Show when=move || form.get().is_some_and(|f| f.kind == "slurm")>
+                        {input("API version", |f| f.api_version.clone(), |f, v| f.api_version = v, "v0.0.41")}
+                    </Show>
                     <Show when=move || form.get().is_some_and(|f| f.kind != "kubernetes")>
                         <label>"States"
                             <select on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.states = v }); }>
@@ -674,8 +749,9 @@ pub fn SourcesConfig() -> impl IntoView {
                         </label>
                     </Show>
                     {input("Cluster name", |f| f.cluster_name.clone(), |f, v| f.cluster_name = v, "hpc1")}
-                    {input("Read every (s)", |f| f.poll.clone(), |f, v| f.poll = v, "30")}
-                    {input("Stale after (s)", |f| f.stale_after.clone(), |f, v| f.stale_after = v, "150")}
+                    {input("Read every", |f| f.poll.clone(), |f, v| f.poll = v, "30s")}
+                    {input("Stale after", |f| f.stale_after.clone(), |f, v| f.stale_after = v, "2m30s")}
+                    </crate::ux::Folded>
                 </Show>
                 <div class="toolbar">
                     <button class="primary" on:click=move |_| save()>"Save"</button>
@@ -687,7 +763,7 @@ pub fn SourcesConfig() -> impl IntoView {
         <table>
             <thead><tr><th>"Source"</th><th>"Kind"</th><th>"Items"</th><th>"Repository"</th><th>"Branch / path"</th><th>"Poll"</th><th>"Last sync"</th><th></th></tr></thead>
             <tbody>
-                <For each=move || sources.get() key=|e| (e.doc_id.clone(), str_of(&e.item, "revision")) let:entry>
+                <For each=visible key=|e| (e.doc_id.clone(), str_of(&e.item, "revision")) let:entry>
                     {
                         let item = entry.item.clone();
                         let source_id = str_of(&item, "source_id");
@@ -729,12 +805,12 @@ pub fn SourcesConfig() -> impl IntoView {
                                     format!("{} {}", str_of(&item, "branch"), str_of(&item, "path"))
                                 }}</td>
                                 <td>{if collecting {
-                                    item["collector"]["poll_interval_sec"].as_u64().unwrap_or(30).to_string() + " s"
+                                    format_duration(item["collector"]["poll_interval_sec"].as_u64().unwrap_or(30))
                                 } else {
                                     item["poll_interval_sec"]
                                         .as_u64()
                                         .filter(|_| str_of(&item, "kind") == "git")
-                                        .map(|p| format!("{p} s"))
+                                        .map(format_duration)
                                         .unwrap_or_default()
                                 }}</td>
                                 <td class="muted">{if collecting {
@@ -742,7 +818,7 @@ pub fn SourcesConfig() -> impl IntoView {
                                 } else {
                                     view! { {git.then(|| view! { <GitStatusCell status=Signal::derive(status) /> })} }.into_any()
                                 }}</td>
-                                <td>
+                                <td class="actions"><div class="row-buttons">
                                     {(git || collecting).then(|| view! { <button on:click=move |_| refresh(id_refresh.clone())>{if collecting { "Read now" } else { "Sync now" }}</button> })}
                                     <button on:click=move |_| form.set(Some(SourceForm::from_item(&edit)))>"Edit"</button>
                                     <button class="danger" on:click=move |_| {
@@ -755,13 +831,14 @@ pub fn SourcesConfig() -> impl IntoView {
                                             }),
                                         );
                                     }>"Delete"</button>
-                                </td>
+                                </div></td>
                             </tr>
                         }
                     }
                 </For>
             </tbody>
         </table>
+        <crate::ux::EmptyList what="source" shown=Signal::derive(move || visible().len()) total=Signal::derive(move || sources.with(Vec::len)) error />
     }
 }
 
@@ -1074,8 +1151,8 @@ pub fn ServicesConfig() -> impl IntoView {
                 {SERVICES.map(|s| view! { <option value=s selected=move || service.get() == s>{s}</option> })}
             </select>
             <Show when=move || service.get() == "runner">
-                <input placeholder="every pool" prop:value=move || pool.get()
-                    on:change=move |ev| { pool.set(event_target_value(&ev)); load_doc(); } />
+                <crate::picker::PoolSelect every="every pool" value=pool
+                    set=move |name: String| { pool.set(name); load_doc(); } />
             </Show>
             <span class="muted">{move || meta.get()}</span>
         </div>
@@ -1502,7 +1579,7 @@ fn lines_value(text: &str) -> Value {
 fn IdentitySettings() -> impl IntoView {
     let session = expect_context::<Session>();
     let lockout_failures = RwSignal::new("10".to_string());
-    let lockout_minutes = RwSignal::new("15".to_string());
+    let lockout = RwSignal::new("15m".to_string());
     let max_age = RwSignal::new("0".to_string());
     let history = RwSignal::new("0".to_string());
     let mfa_required = RwSignal::new(false);
@@ -1525,7 +1602,9 @@ fn IdentitySettings() -> impl IntoView {
                 }
             };
             number("login_lockout_failures", lockout_failures);
-            number("login_lockout_minutes", lockout_minutes);
+            if let Some(minutes) = values["login_lockout_minutes"].as_u64() {
+                let _ = lockout.try_set(format_duration(minutes * 60));
+            }
             number("password_max_age_days", max_age);
             number("password_history", history);
             let _ = mfa_required.try_set(values["mfa_required"].as_bool().unwrap_or(false));
@@ -1585,7 +1664,6 @@ fn IdentitySettings() -> impl IntoView {
                 lockout_failures,
                 "failed sign-ins before lockout",
             ),
-            ("login_lockout_minutes", lockout_minutes, "lockout duration"),
             ("password_max_age_days", max_age, "password maximum age"),
             ("password_history", history, "password history"),
         ] {
@@ -1595,6 +1673,15 @@ fn IdentitySettings() -> impl IntoView {
                     message.set(Some((false, format!("{what}: a whole number"))));
                     return;
                 }
+            }
+        }
+        match parse_duration(&lockout.get_untracked()) {
+            Ok(seconds) => {
+                values.push(("login_lockout_minutes", Value::from(seconds.div_ceil(60))));
+            }
+            Err(e) => {
+                message.set(Some((false, e)));
+                return;
             }
         }
         match parse_group_mappings(&mappings.get_untracked()) {
@@ -1626,8 +1713,8 @@ fn IdentitySettings() -> impl IntoView {
             <label>"Failed sign-ins before lockout (0 = never)"
                 <input type="number" min="0" prop:value=move || lockout_failures.get() on:input=move |ev| lockout_failures.set(event_target_value(&ev)) />
             </label>
-            <label>"Lockout (minutes)"
-                <input type="number" min="1" prop:value=move || lockout_minutes.get() on:input=move |ev| lockout_minutes.set(event_target_value(&ev)) />
+            <label>"Lockout"
+                <input placeholder="15m" prop:value=move || lockout.get() on:input=move |ev| lockout.set(event_target_value(&ev)) />
             </label>
             <label>"Password expires after (days, 0 = never)"
                 <input type="number" min="0" prop:value=move || max_age.get() on:input=move |ev| max_age.set(event_target_value(&ev)) />
@@ -1680,5 +1767,23 @@ mod tests {
         );
         assert!(parse_group_mappings("sre =").is_err());
         assert!(parse_group_mappings("just a group").is_err());
+    }
+
+    #[test]
+    fn a_folded_source_says_what_is_set() {
+        let mut form = SourceForm {
+            kind: "git".into(),
+            schedules: true,
+            policies: true,
+            ..Default::default()
+        };
+        assert_eq!(folded_settings(&form), ["schedules run as you"]);
+        form.kind = "slurm".into();
+        form.states = "flags".into();
+        form.cluster_name = "hpc1".into();
+        assert_eq!(
+            folded_settings(&form),
+            ["only flags, down and error", "cluster hpc1"]
+        );
     }
 }

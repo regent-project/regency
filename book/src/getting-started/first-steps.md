@@ -7,7 +7,7 @@ needed).
 
 ## 1. Add a host
 
-On the **Hosts** page, **Add host** opens a dialog in steps. Its top row
+On the **Hosts** page, **New host** opens a dialog in steps. Its top row
 holds what every host has: the **engine** (Regent or Ansible), the
 **runner pool** and the **labels** (`role="web"`: they decide which
 assignments the host gets; the field suggests the keys and values other

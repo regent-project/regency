@@ -317,7 +317,6 @@ pub fn RunPanel(
             <p class="error">{move || error.get()}</p>
         </Show>
         <Show when=move || progress.with(|p| p.jobs > 0)>
-            <h3>"Hosts"</h3>
             <table class="run-jobs">
                 <tbody>
                     {move || jobs.with(ordered).into_iter().take(LISTED).map(|job| {

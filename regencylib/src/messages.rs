@@ -866,6 +866,8 @@ pub enum CommandBody {
         at: DateTime<Utc>,
         accepted: u64,
         ignored: u64,
+        #[serde(default, skip_serializing_if = "crate::hooks::IgnoredBy::is_empty")]
+        ignored_by: crate::hooks::IgnoredBy,
     },
     #[serde(rename = "catalog.upsert")]
     CatalogUpsert(CatalogItem),
@@ -1015,6 +1017,7 @@ impl CommandBody {
                 at: _,
                 accepted: _,
                 ignored: _,
+                ignored_by: _,
             } => "hook.called",
             CommandBody::CatalogUpsert(_) => "catalog.upsert",
             CommandBody::CatalogDelete { .. } => "catalog.delete",
@@ -1133,6 +1136,7 @@ impl CommandBody {
                 at: _,
                 accepted: _,
                 ignored: _,
+                ignored_by: _,
             } => crate::hooks::hook_doc_id(hook_id),
             CommandBody::CatalogUpsert(item) => item.doc_id(),
             CommandBody::CatalogDelete {

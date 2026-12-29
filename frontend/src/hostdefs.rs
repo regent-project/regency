@@ -9,7 +9,7 @@ use leptos::task::spawn_local;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::client::api;
+use crate::client::{api, authed, client, command_id};
 use crate::config::{
     Entry, delete_item, load_catalog_with, message_view, report, str_of, upsert_item,
 };
@@ -138,14 +138,102 @@ pub fn definitions_by_host(hostdefs: &[Entry]) -> BTreeMap<String, (Vec<String>,
     map
 }
 
+/// What a host's row on the Hosts page can change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Editable {
+    /// Its definitions kept in regency.
+    pub own: Vec<Entry>,
+    /// Also defined in Git, or by a source not read yet: it cannot be
+    /// deleted here.
+    pub elsewhere: bool,
+}
+
+pub fn editable_by_host(hostdefs: &[Entry], sources: &[Entry]) -> BTreeMap<String, Editable> {
+    let mut map = BTreeMap::<String, Editable>::new();
+    for def in hostdefs {
+        let editable = map.entry(str_of(&def.item, "host_id")).or_default();
+        let source_id = str_of(&def.item, "source_id");
+        if sources.iter().any(|s| {
+            str_of(&s.item, "source_id") == source_id && crate::catalog::holds_edited_items(&s.item)
+        }) {
+            editable.own.push(def.clone());
+        } else {
+            editable.elsewhere = true;
+        }
+    }
+    map
+}
+
+/// D8: the host document, its jobs and its reports.
+pub async fn delete_host_data(session: Session, host_id: String) -> Result<(), tonic::Status> {
+    let request = api::DeleteHostRequest {
+        command_id: command_id("delete-host"),
+        host_id,
+    };
+    client()
+        .delete_host(authed(request, &session.token()))
+        .await
+        .map(|_| ())
+}
+
+/// Asks, then deletes a host: its definitions and all it ran.
+pub fn delete_host(
+    session: Session,
+    host: &api::HostSummary,
+    definitions: Vec<Entry>,
+    reload: impl Fn() + Copy + Send + Sync + 'static,
+) {
+    let host_id = host.host_id.clone();
+    let never_run = host.compliance == "never_run";
+    let mut text = match (definitions.is_empty(), never_run) {
+        (false, true) => format!("The definition of {host_id} is deleted."),
+        (false, false) => {
+            format!("The definition of {host_id}, its jobs and its reports are deleted for good.")
+        }
+        (true, _) => format!("The jobs and reports of {host_id} are deleted for good."),
+    };
+    if !host.agent.is_empty() {
+        text.push_str(" Its agent still runs: the host comes back at its next report.");
+    }
+    crate::ux::confirm_then(
+        Ask::danger("Delete this host?", text, "Delete"),
+        move || {
+            let (host_id, definitions) = (host_id.clone(), definitions.clone());
+            spawn_local(async move {
+                for def in definitions {
+                    let source_id = str_of(&def.item, "source_id");
+                    if let Err(status) = delete_item(session, def.doc_id, source_id).await {
+                        session.check(&status);
+                        crate::ux::toast_error(format!("Not deleted: {}", status.message()));
+                        return;
+                    }
+                }
+                if !never_run && let Err(status) = delete_host_data(session, host_id).await {
+                    session.check(&status);
+                    crate::ux::toast_error(format!(
+                        "Jobs and reports not deleted: {}",
+                        status.message()
+                    ));
+                } else {
+                    crate::ux::toast("Host deleted");
+                }
+                set_timeout(reload, std::time::Duration::from_millis(1500));
+            });
+        },
+    );
+}
+
 /// A host's definitions on its page: one card per source (read-only for
-/// Git sources), Edit / Delete for the others, and "Add a definition" in an
-/// API/frontend source that does not define it yet.
+/// Git sources), Edit / Remove for the others, and "New definition" in an
+/// API/frontend source that does not define it yet. They are read into
+/// `hostdefs` and `sources`.
 #[component]
-pub fn HostDefinitions(host_id: String) -> impl IntoView {
+pub fn HostDefinitions(
+    host_id: String,
+    hostdefs: RwSignal<Vec<Entry>>,
+    sources: RwSignal<Vec<Entry>>,
+) -> impl IntoView {
     let session = expect_context::<Session>();
-    let hostdefs = RwSignal::new(Vec::<Entry>::new());
-    let sources = RwSignal::new(Vec::<Entry>::new());
     let error = RwSignal::new(None::<String>);
     let message = RwSignal::new(None::<(bool, String)>);
     let reload = move || {
@@ -273,13 +361,13 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                                 <button class="danger" on:click=move |_| {
                                     let (doc_id, source_id) = (doc_id.clone(), delete_source.clone());
                                     crate::ux::confirm_then(
-                                        Ask::danger("Delete this host definition?", format!("Delete the definition of this host in source {source_id}? Its history stays."), "Delete"),
+                                        Ask::danger("Remove this definition?", format!("The definition of this host in source {source_id} is removed. Its jobs and reports stay."), "Remove"),
                                         move || spawn_local(async move {
                                             report(message, session, delete_item(session, doc_id, source_id).await);
                                             set_timeout(reload, std::time::Duration::from_millis(1500));
                                         }),
                                     );
-                                }>"Delete"</button>
+                                }>"Remove definition"</button>
                             </div>
                         })}
                     </div>
@@ -292,7 +380,7 @@ pub fn HostDefinitions(host_id: String) -> impl IntoView {
                 move || {
                     let new_definition = new_definition.clone();
                     (!free_sources().is_empty()).then(|| view! {
-                        <button on:click=move |_| new_definition()>"Add a definition"</button>
+                        <button on:click=move |_| new_definition()>"New definition"</button>
                     })
                 }
             }
@@ -371,6 +459,28 @@ mod tests {
                 vec!["git".to_string(), "ui".to_string()],
                 vec!["10.0.0.1:22".to_string(), "10.0.0.9:22".to_string()]
             )
+        );
+    }
+
+    #[test]
+    fn a_host_also_defined_in_git_is_not_deleted_here() {
+        let source = |id: &str, kind: &str| Entry {
+            doc_id: format!("source:{id}"),
+            item: json!({ "source_id": id, "kind": kind }),
+        };
+        let defs = [
+            def("git", "web-01", json!({}), "10.0.0.1:22"),
+            def("ui", "web-01", json!({}), "10.0.0.1:22"),
+            def("ui", "db-01", json!({}), "10.0.0.2:22"),
+        ];
+        let sources = [source("git", "git"), source("ui", "frontend")];
+        let by_host = editable_by_host(&defs, &sources);
+        assert_eq!(by_host["web-01"].own.len(), 1);
+        assert!(by_host["web-01"].elsewhere);
+        assert!(!by_host["db-01"].elsewhere);
+        assert!(
+            editable_by_host(&defs, &[])["db-01"].elsewhere,
+            "not read yet"
         );
     }
 

@@ -7,7 +7,7 @@ appears in regency like any other, with its history.
 
 ## On the regops host
 
-**Hosts → Add host**, connection type *Regops agent*, issues an enrollment
+**Hosts → New host**, connection type *Regops agent*, issues an enrollment
 token for a host id and gives the commands writing the agent gateway's CA
 certificate and the token, and the configuration below, filled in (with
 `server_name` when the agent gateway's address is not in its certificate).
@@ -116,10 +116,10 @@ the channel is used only for hosts without one.
 | **Built-in CA** | an admin issues an **enrollment token** for the host id; regops enrolls once, then renews its short-lived certificate itself | 1–3 |
 | **Self-signed** | regops generates it and logs its fingerprint; an admin **approves** it on the host page (pending until then) | 1–2 |
 
-Enrollment tokens come from **Hosts → Add host** or the API
+Enrollment tokens come from **Hosts → New host** or the API
 (`IssueEnrollmentToken`, bound to one host id, short expiry). With the
 all-in-one image and the Helm chart, the built-in CA is generated for you;
-the agent gateway publishes its certificate (shown by **Add host**), to give
+the agent gateway publishes its certificate (shown by **New host**), to give
 regops as `ca_cert_path`. The all-in-one's agent gateway certificate names
 `localhost`, `regency` and the machine's hostname, FQDN and IP addresses;
 the agents' agent gateway URL is the web UI's host unless **Settings → Agent gateway

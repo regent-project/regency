@@ -200,8 +200,8 @@ pub fn ProvidersCard() -> impl IntoView {
     let instances = RwSignal::new(Vec::<InstanceView>::new());
     let error = RwSignal::new(None::<String>);
     let message = RwSignal::new(None::<(bool, String)>);
-    // (index edited, None = new; the draft; pools as typed)
-    let editor = RwSignal::new(None::<(Option<usize>, Declared, String)>);
+    // (index edited, None = new; the draft)
+    let editor = RwSignal::new(None::<(Option<usize>, Declared)>);
     let load = move || {
         load_declared(session, declared);
         load_instances(session, instances, error);
@@ -228,18 +228,12 @@ pub fn ProvidersCard() -> impl IntoView {
         });
     };
     let save = move || {
-        let Some((index, mut draft, pools_text)) = editor.get_untracked() else {
+        let Some((index, mut draft)) = editor.get_untracked() else {
             return;
         };
         draft.name = draft.name.trim().to_string();
         draft.region = draft.region.trim().to_string();
         draft.description = draft.description.trim().to_string();
-        draft.pools = pools_text
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect();
         if draft.kind != "aws" {
             draft.region.clear();
         }
@@ -280,9 +274,9 @@ pub fn ProvidersCard() -> impl IntoView {
                      hint: &'static str| {
         view! {
             <label>{label}
-                <input prop:value=move || editor.with(|e| e.as_ref().map(|(_, d, _)| get(d)).unwrap_or_default())
+                <input prop:value=move || editor.with(|e| e.as_ref().map(|(_, d)| get(d)).unwrap_or_default())
                     placeholder=hint
-                    on:input=move |ev| { let v = event_target_value(&ev); editor.update(|e| if let Some((_, d, _)) = e { set(d, v) }); } />
+                    on:input=move |ev| { let v = event_target_value(&ev); editor.update(|e| if let Some((_, d)) = e { set(d, v) }); } />
             </label>
         }
     };
@@ -293,7 +287,7 @@ pub fn ProvidersCard() -> impl IntoView {
             let found = declared.with(|list| {
                 list.iter()
                     .position(|d| d.name == name)
-                    .map(|i| (Some(i), list[i].clone(), list[i].pools.join(", ")))
+                    .map(|i| (Some(i), list[i].clone()))
             });
             let ok = found.is_some();
             if ok {
@@ -308,13 +302,13 @@ pub fn ProvidersCard() -> impl IntoView {
         <div class="section">
             <div class="section-head">
                 <h2>"Providers"</h2>
-                <button class="primary" on:click=move |_| editor.set(Some((None, Declared { kind: "aws".into(), ..Default::default() }, String::new())))>"New provider"</button>
+                <button class="primary" on:click=move |_| editor.set(Some((None, Declared { kind: "aws".into(), ..Default::default() }))) >"New provider"</button>
             </div>
             {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
             {message_view(message)}
             <Show when=move || editor.with(Option::is_some)>
                 <crate::ux::Modal message on_close=move |()| editor.set(None)
-                    title=Signal::derive(move || match editor.with(|e| e.as_ref().map(|(index, d, _)| (index.is_some(), d.name.clone()))) {
+                    title=Signal::derive(move || match editor.with(|e| e.as_ref().map(|(index, d)| (index.is_some(), d.name.clone()))) {
                         Some((true, name)) => format!("Provider {name}"),
                         _ => "New provider".to_string(),
                     })>
@@ -322,23 +316,22 @@ pub fn ProvidersCard() -> impl IntoView {
                     <div class="step-fields">
                         {text("Name", |d| d.name.clone(), |d, v| d.name = v, "aws-prod")}
                         <label>"Kind"
-                            <select on:change=move |ev| { let v = event_target_value(&ev); editor.update(|e| if let Some((_, d, _)) = e { d.kind = v }); }>
+                            <select on:change=move |ev| { let v = event_target_value(&ev); editor.update(|e| if let Some((_, d)) = e { d.kind = v }); }>
                                 {KINDS.iter().map(|(id, title)| view! {
-                                    <option value=*id selected=move || editor.with(|e| e.as_ref().is_some_and(|(_, d, _)| d.kind == *id))>{*title}</option>
+                                    <option value=*id selected=move || editor.with(|e| e.as_ref().is_some_and(|(_, d)| d.kind == *id))>{*title}</option>
                                 }).collect_view()}
                             </select>
                         </label>
-                        <Show when=move || editor.with(|e| e.as_ref().is_some_and(|(_, d, _)| d.kind == "aws"))>
+                        <Show when=move || editor.with(|e| e.as_ref().is_some_and(|(_, d)| d.kind == "aws"))>
                             {text("Region", |d| d.region.clone(), |d, v| d.region = v, "eu-west-3")}
                         </Show>
-                        <label>"Runner pools"
-                            <input list="provider-pools" placeholder="every pool"
-                                prop:value=move || editor.with(|e| e.as_ref().map(|(_, _, p)| p.clone()).unwrap_or_default())
-                                on:input=move |ev| { let v = event_target_value(&ev); editor.update(|e| if let Some((_, _, p)) = e { *p = v }); } />
-                            <datalist id="provider-pools">
-                                {move || pools.get().into_keys().map(|p| view! { <option value=p></option> }).collect_view()}
-                            </datalist>
-                        </label>
+                        <div class="field">
+                            <span class="field-label">"Runner pools " {crate::ux::docs_link("operations/hosts.html#runner-pools")}</span>
+                            <crate::picker::MultiPicker free=true every="every pool" label="Add a pool" none="No other pool"
+                                known=Signal::derive(move || pools.get().into_keys().map(|p| (p, String::new())).collect::<Vec<_>>())
+                                values=Signal::derive(move || editor.with(|e| e.as_ref().map(|(_, d)| d.pools.clone()).unwrap_or_default()))
+                                set=Callback::new(move |list| editor.update(|e| if let Some((_, d)) = e { d.pools = list })) />
+                        </div>
                         {text("Description", |d| d.description.clone(), |d, v| d.description = v, "")}
                     </div>
                     <div class="toolbar">
@@ -367,7 +360,7 @@ pub fn ProvidersCard() -> impl IntoView {
                                         })}</td>
                                     <td class="small">{if d.region.is_empty() { "—".to_string() } else { format!("region {}", d.region) }}</td>
                                     <td class="actions">
-                                        <button on:click=move |_| editor.set(Some((Some(i), edited.clone(), edited.pools.join(", "))))>"Edit"</button>
+                                        <button on:click=move |_| editor.set(Some((Some(i), edited.clone())))>"Edit"</button>
                                         <button class="danger" on:click=move |_| remove(i)>"Delete"</button>
                                     </td>
                                 </tr>

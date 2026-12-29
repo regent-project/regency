@@ -42,7 +42,7 @@ desired state only):
 | schedule | every 900 seconds, or cron `0 3 * * *` in `Europe/Paris` |
 | assignment | `infra/web` |
 | mode | Assess or Apply |
-| pool | optional override of the hosts' runner pool |
+| pool | optional override of the hosts' runner pool (under **More options**) |
 
 Schedules are managed on the **Schedules** page (Activity), or through the API
 (`UpsertSchedule`, `DeleteSchedule`, `ListSchedules`).
@@ -145,6 +145,10 @@ with `{accepted, pending_approval, deduplicated, ignored}`, `401` (wrong
 token), `404` (unknown or disabled webhook), `429` (more than 60 calls a
 minute on one api replica).
 
+**Why?**, next to a webhook's *Ignored* count, says why alerts ran nothing,
+with the latest hosts: payload not understood, no host in the alert, unknown
+host, not an allowed host, run refused (with the error), already resolved. Calls with a wrong token are only in api's log.
+
 ## Reading reports
 
 A job's report tells you:
@@ -167,6 +171,7 @@ page, under **History → Details**.
 fleet it holds only the newest ones and says so (*newest jobs only*). Its
 search box filters what is listed, and also reads every job of the hosts
 whose id holds the first word you type, however old within the 24 hours:
-type a host id (or part of it) to see all of that host's jobs.
+type a host id (or part of it) to see all of that host's jobs. The state
+*Went wrong* keeps the jobs that failed or found their host not compliant.
 `regencyctl get jobs` warns likewise, and lists all the jobs of the hosts
 selected with `-l '{host="…"}'`.

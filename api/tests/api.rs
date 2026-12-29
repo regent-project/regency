@@ -242,6 +242,7 @@ async fn backend_authenticates_authorizes_and_streams() {
                 "policy.*",
                 "config.*",
                 "approval.*",
+                "hook.called",
             ][..],
         ),
         (&audit_queue, &["audit.*"][..]),
@@ -719,6 +720,63 @@ external = 1
         (2, 3),
         "the UI warns about a cropped log"
     );
+
+    // D49: a day's failures, each with the check to blame
+    let trended = unique("ui/trended");
+    let history = regencylib::evidence::compliance_db(&month);
+    regencylib::databases::ensure(&couch, &history)
+        .await
+        .unwrap();
+    for (failing_job, host_id, compliance) in [
+        ("j-bad", host.as_str(), "non_compliant"),
+        ("j-good", "another-host", "compliant"),
+    ] {
+        let day = regencylib::evidence::ComplianceDay::new(
+            host_id,
+            &trended,
+            None,
+            regencylib::evidence::Check {
+                job_id: failing_job.into(),
+                at: now,
+                mode: regent_sdk::task::Mode::Assess,
+                compliance: compliance.into(),
+                items: 1,
+            },
+        );
+        couch
+            .put(&history, &Stored::new(day.doc_id(), day))
+            .await
+            .unwrap();
+    }
+    let trend = |failing_on: &str| {
+        let mut request = api::GetComplianceHistoryRequest::new();
+        request.set_assignment(trended.as_str());
+        request.set_failing_on(failing_on);
+        request
+    };
+    let today = regencylib::evidence::day_of(now);
+    let answer = client
+        .get_compliance_history(authed(trend(&today), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(answer.failing_total(), 1);
+    let failure = answer.failing().get(0).unwrap();
+    assert_eq!(
+        (failure.job_id().to_string(), failure.host_id().to_string()),
+        ("j-bad".to_string(), host.clone())
+    );
+    let answer = client
+        .get_compliance_history(authed(trend(""), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(answer.failing().is_empty(), "only when asked");
+    let refused = client
+        .get_compliance_history(authed(trend("2001-01-01"), &token))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
 
     // commands: operators may assess, not apply, nor change settings
     let run = |job: api::Mode| {
@@ -1895,7 +1953,7 @@ external = 1
     }
     assert_eq!(answer["accepted"], 1, "{answer}");
     assert_eq!(answer["ignored"], 2, "an unknown host and a resolved alert");
-    let mut ran = None;
+    let (mut ran, mut called) = (None, None);
     while let Ok(Some(Ok(delivery))) =
         tokio::time::timeout(Duration::from_secs(10), commands.next()).await
     {
@@ -1903,9 +1961,32 @@ external = 1
         let command = Command::from_bytes(&delivery.data).unwrap();
         if command.command_id.starts_with(&format!("hook.{hook_id}.")) {
             ran = Some(command);
+        } else if let CommandBody::HookCalled {
+            hook_id: id,
+            at: _,
+            accepted: 1,
+            ignored,
+            ignored_by,
+        } = command.body
+            && id == hook_id
+        {
+            called = Some((ignored, ignored_by));
+        }
+        if ran.is_some() && called.is_some() {
             break;
         }
     }
+    let (ignored, ignored_by) = called.expect("the call's counts");
+    assert_eq!(ignored, 2);
+    let unknown = &ignored_by.0[&regencylib::hooks::IgnoreReason::UnknownHost];
+    assert_eq!(
+        (unknown.count, unknown.hosts.as_slice()),
+        (1, ["elsewhere".to_string()].as_slice())
+    );
+    assert_eq!(
+        ignored_by.0[&regencylib::hooks::IgnoreReason::Resolved].count,
+        1
+    );
     let ran = ran.expect("the hook's run");
     assert_eq!(
         ran.ticket.as_deref(),

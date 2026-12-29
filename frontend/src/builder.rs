@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::client::{api, authed, client};
+use crate::ordered::AddRow;
 
 /// A step into a JSON value.
 #[derive(Clone, Debug, PartialEq)]
@@ -497,7 +498,7 @@ pub fn AttributeBuilder(schema: Arc<Schema>, data: RwSignal<Value>) -> impl Into
     };
     let add = {
         let schema = schema.clone();
-        move |_| push(schema.blank_for(schema.root()))
+        move || push(schema.blank_for(schema.root()))
     };
     view! {
         <div class="builder">
@@ -506,7 +507,7 @@ pub fn AttributeBuilder(schema: Arc<Schema>, data: RwSignal<Value>) -> impl Into
                     .map(|i| attribute_card(ctx.clone(), i, count.get()))
                     .collect::<Vec<_>>()
             }}
-            <button type="button" class="b-add" on:click=add>"+ Add attribute"</button>
+            <AddRow label="Attribute" on_add=move |()| add() />
         </div>
     }
 }
@@ -911,7 +912,7 @@ fn key_values(ctx: Ctx, values: Value, path: Path) -> AnyView {
     };
     let add = {
         let (schema, path) = (ctx.schema.clone(), path.clone());
-        move |_| {
+        move || {
             let fresh = schema.blank_for(&values);
             data.update(|d| {
                 let count = get_at(d, &path)
@@ -926,7 +927,7 @@ fn key_values(ctx: Ctx, values: Value, path: Path) -> AnyView {
         }
     };
     view! {
-        <div class="b-map">{rows}<button type="button" class="b-chip" on:click=add>"+ entry"</button></div>
+        <div class="b-map">{rows}<AddRow label="Entry" on_add=move |()| add() /></div>
     }
     .into_any()
 }
@@ -970,7 +971,7 @@ fn list(
     };
     let add = {
         let (schema, path) = (ctx.schema.clone(), path.clone());
-        move |_| {
+        move || {
             let fresh = schema.blank_for(&items);
             data.update(|d| {
                 let length = get_at(d, &path)
@@ -983,7 +984,7 @@ fn list(
     view! {
         <div class="b-group">
             {head(&label, required, help.as_deref())}
-            <div class="b-list">{rows}<button type="button" class="b-chip" on:click=add>"+ item"</button></div>
+            <div class="b-list">{rows}<AddRow label="Item" on_add=move |()| add() /></div>
         </div>
     }
     .into_any()

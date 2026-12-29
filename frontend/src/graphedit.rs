@@ -528,6 +528,12 @@ pub fn ArrowDialog(
             .map(|c| target_hosts.with_value(|t| plan_relabel(&t.iter().collect::<Vec<_>>(), &c)))
     });
     let parsed = Memo::new(move |_| LabelSelector::parse(&text.get()));
+    let labelled = StoredValue::new(
+        edit.snapshot()
+            .iter()
+            .map(|h| (h.id.clone(), h.labels()))
+            .collect::<Vec<_>>(),
+    );
     let reference = StoredValue::new(assignment.clone());
     let moves = Memo::new(move |_| match way.get() {
         Way::Labels => plan.with(|p| {
@@ -625,12 +631,10 @@ pub fn ArrowDialog(
         }
     });
     let current_text = current.to_string();
-    crate::ux::dialog_layer(on_close);
     view! {
-        <div class="overlay" on:click=move |_| on_close.run(())>
-            <form class="dialog graph-edit" on:click=|ev| { ev.stop_propagation(); }
+        <crate::ux::Modal title on_close>
+            <form class="graph-edit"
                 on:submit=move |ev| { ev.prevent_default(); if can_apply() { apply(); } }>
-                <h2>{title}</h2>
                 <p class="muted">"Selects " <code>{current_text}</code></p>
                 <div class="modes" role="tablist">
                     <button type="button" role="tab" class:active=move || way.get() == Way::Labels
@@ -654,25 +658,22 @@ pub fn ArrowDialog(
                         }
                     },
                     Way::Selector => view! {
-                        <label>"Selector"
-                            <input class="mono" spellcheck="false" prop:value=move || text.get()
-                                on:input=move |ev| text.set(event_target_value(&ev)) />
-                        </label>
+                        <crate::selectorinput::SelectorInput selector=Signal::derive(move || text.get()) hosts=Signal::derive(move || labelled.get_value()) empty="{}"
+                            set_selector=Callback::new(move |selector: String| text.set(selector)) />
                         {move || parsed.get().err().map(|e| view! { <p class="error">{e}</p> })}
                     }.into_any(),
                 }}
                 {keys_view.map(|v| view! { <Show when=move || way.get() == Way::Labels>{v.clone()}</Show> })}
-                <h3>"Preview"</h3>
                 {move || moves.get().map(preview_view)}
                 {move || failed.get().map(|e| view! { <p class="error">{e}</p> })}
-                <div class="actions">
-                    <button type="button" on:click=move |_| on_close.run(())>"Cancel"</button>
+                <div class="toolbar">
                     <button class="primary" type="submit" disabled=move || !can_apply()>
-                        {move || if busy.get() { format!("Saving… {}", progress.get()) } else { "Apply".to_string() }}
+                        {move || if busy.get() { format!("Saving… {}", progress.get()) } else { "Save".to_string() }}
                     </button>
+                    <button type="button" on:click=move |_| on_close.run(())>"Cancel"</button>
                 </div>
             </form>
-        </div>
+        </crate::ux::Modal>
     }
 }
 
@@ -809,13 +810,12 @@ pub fn ClusterPanel(
                             on:click=move |_| rows.update(|r| { if i < r.len() { r.remove(i); } })>"×"</button>
                     </div>
                 </For>
-                <button type="button" class="small" on:click=move |_| rows.update(|r| r.push((String::new(), String::new())))>"+ Label"</button>
+                <crate::ordered::AddRow label="Label" on_add=move |()| rows.update(|r| r.push((String::new(), String::new()))) />
             </div>
             {move || match plan.get() {
                 Err(e) => view! { <p class="error">{e}</p> }.into_any(),
                 Ok(p) => view! {
                     {refused_view(&p.refused)}
-                    <h3>"Preview"</h3>
                     {moves.get().map(preview_view)}
                 }.into_any(),
             }}

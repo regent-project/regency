@@ -39,9 +39,11 @@ mod mfa;
 mod nodeset;
 mod onboarding;
 mod orbit;
+mod ordered;
 mod pages;
 mod panes;
 mod pause;
+mod picker;
 mod prefs;
 mod providers;
 mod repl;
@@ -367,7 +369,8 @@ fn App() -> impl IntoView {
                         <Route path=path!("/config/policies") view=admin::PoliciesConfig />
                         <Route path=path!("/config/notifications") view=team::Notifications />
                         <Route path=path!("/config/audit") view=audit::AuditLog />
-                        <Route path=path!("/config/evidence") view=evidence::EvidenceExport />
+                        <Route path=path!("/config/compliance") view=evidence::EvidenceExport />
+                        <Route path=path!("/config/evidence") view=|| view! { <Redirect path="/config/compliance" /> } />
                         <Route path=path!("/config/secrets") view=secrets::SecretsPage />
                         <Route path=path!("/config/security") view=config::SecurityConfig />
                         <Route path=path!("/config/settings") view=config::SettingsConfig />

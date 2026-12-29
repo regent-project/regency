@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::client::{api, authed, client, format_ms};
 use crate::config::{
-    Entry, InstanceView, editable_source, load_catalog_with, load_instances, message_view, report,
-    split_list, str_of, upsert_item, wait_for_item,
+    Entry, InstanceView, editable_source, load_catalog_with, load_instances, report, split_list,
+    str_of, upsert_item, wait_for_item,
 };
 use crate::credentials::{Credential, CredentialEditor, CredentialForm, credentials_of};
 use crate::pages::{sleep_ms, spawn_scoped};
@@ -615,7 +615,7 @@ pub fn AddHostDialog(
             host_id,
             item: None,
         }) => format!("Define {host_id} in source {source_id}"),
-        None => "Add host".to_string(),
+        None => "New host".to_string(),
     };
     let kept_connection = (initial_way == Way::Kept).then(|| {
         let connection = initial
@@ -749,6 +749,7 @@ pub fn AddHostDialog(
 
     // ---- SSH / SSHOQ hosts
     let created = RwSignal::new(None::<String>);
+    let saved = Trigger::new();
     let add_ssh = move || {
         let mut host = form.get_untracked();
         host.sshoq = way.get_untracked() == Way::Sshoq;
@@ -786,6 +787,7 @@ pub fn AddHostDialog(
                         return on_close.run(());
                     }
                     if result.is_ok() {
+                        saved.notify();
                         if let Some(saved) = on_saved {
                             let doc_id = format!("hostdef:{source_id}:{}", host.host_id.trim());
                             spawn_local(async move {
@@ -844,6 +846,7 @@ pub fn AddHostDialog(
                         response.expires_at * 1000,
                         own,
                     )));
+                    saved.notify();
                     let _ = message.try_set(None);
                 }
                 Err(status) => report(message, session, Err(status)),
@@ -866,35 +869,24 @@ pub fn AddHostDialog(
     let regops = move || way.get() == Way::Regops;
     let ansible = move || form.with(|f| f.ansible);
 
-    crate::ux::dialog_layer(on_close);
     view! {
-        <div class="overlay" on:click=move |_| on_close.run(())>
-        <div class="dialog wide add-host" on:click=|ev| ev.stop_propagation()>
-        <div class="dialog-head">
-            <h2>{title}</h2>
-        </div>
+        <crate::ux::Modal size="large" title message saved on_close>
+        <div class="add-host">
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
-        {message_view(message)}
         {move || created.get().map(|host| view! {
-            <p class="notice">"Added: " {crate::links::host(&host)}</p>
+            <p class="notice">"Saved: " {crate::links::host(&host)}</p>
         })}
 
         <div class="add-host-common">
-            <label>"Engine"
-                <select disabled=regops
-                    title=move || if regops() { "Set by its repository" } else { "" }
-                    on:change=move |ev| {
-                        let ansible = event_target_value(&ev) == "ansible";
-                        form.update(|f| f.ansible = ansible);
-                        // Ansible connects with its own SSH
-                        if ansible && way.get_untracked() == Way::Sshoq {
-                            way.set(Way::Ssh);
-                        }
-                    }>
-                    <option value="embedded" selected=move || !ansible()>"Regent"</option>
-                    <option value="ansible" selected=ansible>"Ansible"</option>
-                </select>
-            </label>
+            <crate::catalog::EngineSelect ansible=Signal::derive(ansible) disabled=Signal::derive(regops)
+                title=Signal::derive(move || if regops() { "Set by its repository" } else { "" })
+                set=move |ansible: bool| {
+                    form.update(|f| f.ansible = ansible);
+                    // Ansible connects with its own SSH
+                    if ansible && way.get_untracked() == Way::Sshoq {
+                        way.set(Way::Ssh);
+                    }
+                } />
             <label>"Runner pool"
                 <select disabled=move || regops() || (!editing && pool_names.with(Vec::is_empty))
                     on:change=move |ev| { let v = event_target_value(&ev); form.update(|f| f.pool = v); }>
@@ -1149,8 +1141,7 @@ pub fn AddHostDialog(
                 }}
             </section>
         </Show>
-        <div class="actions">
-            <button on:click=move |_| on_close.run(())>"Close"</button>
+        <div class="toolbar">
             {move || if regops() {
                 view! {
                     <button class="primary" disabled=move || endpoint.with(Option::is_none)
@@ -1158,12 +1149,13 @@ pub fn AddHostDialog(
                 }.into_any()
             } else {
                 view! {
-                    <button class="primary" on:click=move |_| add_ssh()>{if editing { "Save" } else { "Add" }}</button>
+                    <button class="primary" on:click=move |_| add_ssh()>"Save"</button>
                 }.into_any()
             }}
+            <button on:click=move |_| on_close.run(())>{if editing { "Cancel" } else { "Close" }}</button>
         </div>
         </div>
-        </div>
+        </crate::ux::Modal>
     }
 }
 

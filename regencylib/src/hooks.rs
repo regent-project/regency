@@ -44,6 +44,112 @@ pub enum HookValue {
     Field(String),
 }
 
+/// Why an alert ran nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoreReason {
+    /// The call was not a payload of the hook's format.
+    NotUnderstood,
+    /// The hook's principal is gone, disabled or unreadable.
+    PrincipalRefused,
+    /// Nothing at `host_from`.
+    NoHost,
+    UnknownHost,
+    /// A known host the hook's selector does not select.
+    OutsideHosts,
+    /// The run itself was refused (rights, change freeze, invalid host…).
+    RunRefused,
+    /// No longer firing.
+    Resolved,
+}
+
+impl IgnoreReason {
+    /// As serialized.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IgnoreReason::NotUnderstood => "not_understood",
+            IgnoreReason::PrincipalRefused => "principal_refused",
+            IgnoreReason::NoHost => "no_host",
+            IgnoreReason::UnknownHost => "unknown_host",
+            IgnoreReason::OutsideHosts => "outside_hosts",
+            IgnoreReason::RunRefused => "run_refused",
+            IgnoreReason::Resolved => "resolved",
+        }
+    }
+}
+
+/// Hosts kept per reason, the latest first.
+const IGNORED_HOSTS: usize = 5;
+/// Characters kept of a host or detail coming from outside.
+const IGNORED_TEXT: usize = 300;
+
+/// The alerts ignored for one reason.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ignored {
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// The latest error.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+impl Ignored {
+    fn seen(&mut self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        let host: String = host.chars().take(IGNORED_TEXT).collect();
+        self.hosts.retain(|known| *known != host);
+        self.hosts.insert(0, host);
+        self.hosts.truncate(IGNORED_HOSTS);
+    }
+
+    fn add(&mut self, newer: &Ignored) {
+        self.count += newer.count;
+        self.last = self.last.max(newer.last);
+        for host in newer.hosts.iter().rev() {
+            self.seen(host);
+        }
+        if !newer.detail.is_empty() {
+            self.detail = newer.detail.clone();
+        }
+    }
+}
+
+/// The alerts of a call, or of every call, that ran nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IgnoredBy(pub BTreeMap<IgnoreReason, Ignored>);
+
+impl IgnoredBy {
+    pub fn push(&mut self, reason: IgnoreReason, at: DateTime<Utc>, host: &str, detail: &str) {
+        let entry = self.0.entry(reason).or_default();
+        entry.count += 1;
+        entry.last = Some(at);
+        entry.seen(host);
+        if !detail.is_empty() {
+            entry.detail = detail.chars().take(IGNORED_TEXT).collect();
+        }
+    }
+
+    pub fn add(&mut self, newer: &IgnoredBy) {
+        for (reason, ignored) in &newer.0 {
+            self.0.entry(*reason).or_default().add(ignored);
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.0.values().map(|ignored| ignored.count).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// What calls did, kept on the hook (best effort, for the UI).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HookStats {
@@ -53,6 +159,9 @@ pub struct HookStats {
     pub accepted: u64,
     #[serde(default)]
     pub ignored: u64,
+    /// Those counted since reasons are kept.
+    #[serde(default, skip_serializing_if = "IgnoredBy::is_empty")]
+    pub ignored_by: IgnoredBy,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,5 +495,47 @@ mod tests {
         bad.inputs
             .insert("X".into(), HookValue::Field("status".into()));
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn ignored_alerts_add_up_per_reason() {
+        let at = |seconds| DateTime::from_timestamp(seconds, 0).unwrap();
+        let mut total = IgnoredBy::default();
+        for n in 0..7 {
+            let mut call = IgnoredBy::default();
+            call.push(
+                IgnoreReason::UnknownHost,
+                at(n),
+                &format!("web-{}", n % 6),
+                "",
+            );
+            call.push(IgnoreReason::Resolved, at(n), "", "");
+            total.add(&call);
+        }
+        assert_eq!(total.count(), 14);
+        let unknown = &total.0[&IgnoreReason::UnknownHost];
+        assert_eq!((unknown.count, unknown.last), (7, Some(at(6))));
+        assert_eq!(
+            unknown.hosts,
+            ["web-0", "web-5", "web-4", "web-3", "web-2"],
+            "the latest first, each once"
+        );
+        let mut refused = IgnoredBy::default();
+        refused.push(IgnoreReason::RunRefused, at(9), "web-1", "change freeze");
+        total.add(&refused);
+        assert_eq!(total.0[&IgnoreReason::RunRefused].detail, "change freeze");
+        let json = serde_json::to_value(&total).unwrap();
+        for reason in total.0.keys() {
+            assert!(json.get(reason.as_str()).is_some(), "{json}");
+        }
+        assert_eq!(serde_json::from_value::<IgnoredBy>(json).unwrap(), total);
+    }
+
+    #[test]
+    fn stats_written_before_reasons_are_read() {
+        let stats: HookStats =
+            serde_json::from_value(json!({ "accepted": 1, "ignored": 4 })).unwrap();
+        assert_eq!(stats.ignored, 4);
+        assert!(stats.ignored_by.is_empty());
     }
 }

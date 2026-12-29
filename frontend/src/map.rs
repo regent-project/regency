@@ -59,7 +59,9 @@ use crate::desired::{AssignmentEntry, GroupTarget, describe_selector, job_label}
 use crate::feeds::Feeds;
 use crate::graphedit::{ArrowDialog, ClusterPanel, GraphEdit};
 use crate::live::{HostTip, running_jobs};
+use crate::ordered::{SortList, SortRow, move_item};
 use crate::pages::host_state;
+use crate::picker::ItemPicker;
 use crate::ribbons;
 use crate::runs::{ActiveRun, KeptRun, Progress, RunPanel, RunStatus, watch_run_over};
 use crate::{Session, Theme};
@@ -1778,21 +1780,22 @@ pub fn truncate(text: &str, max: usize) -> String {
 }
 
 /// The layers folded or not (`open` / `folded`), remembered by the browser.
-const LEGEND_KEY: &str = "regency.map.legend";
+const LEGEND_KEY: &str = "regency.map.legend.v2";
 const ORDER_KEY: &str = "regency.map.order";
 
-/// A layer in a corner of the map (`place`: its class): open on a first visit, then as the user
-/// left it (B6; `key`: where the browser keeps it).
+/// A layer in a corner of the map (`place`: its class): open or `folded` on a first visit, then as
+/// the user left it (B6; `key`: where the browser keeps it).
 #[component]
 fn MapLayer(
     title: &'static str,
     key: &'static str,
     place: &'static str,
+    #[prop(optional)] folded: bool,
     children: Children,
 ) -> impl IntoView {
     let open = crate::client::storage()
         .and_then(|s| s.get_item(key).ok().flatten())
-        .is_none_or(|v| v != "folded");
+        .map_or(!folded, |v| v != "folded");
     view! {
         <details class=format!("map-layer {place}") prop:open=open
             on:toggle=move |ev| {
@@ -2838,7 +2841,6 @@ pub fn Map() -> impl IntoView {
             })
         })
     });
-    let dragged_key = StoredValue::new(None::<usize>);
     // a display change: the whole map in view again
     let set_display = move |change: Box<dyn FnOnce(&mut Display)>| {
         display.update(|d| {
@@ -3014,64 +3016,34 @@ pub fn Map() -> impl IntoView {
                         <option value="labels" selected=move || display.with(|d| d.by_labels)>"By labels"</option>
                     </select>
                     <Show when=move || display.with(|d| d.by_labels)>
-                        <span class="box-keys" title="Drag to reorder">
-                            {move || display.with(|d| d.keys.clone()).into_iter().enumerate().map(|(i, key)| {
-                                view! {
-                                    <span class="chip box-key" draggable="true"
-                                        on:dragstart=move |ev: web_sys::DragEvent| {
-                                            dragged_key.set_value(Some(i));
-                                            if let Some(dt) = ev.data_transfer() {
-                                                dt.set_effect_allowed("move");
-                                                let _ = dt.set_data("text/plain", &i.to_string());
-                                            }
-                                        }
-                                        on:dragover=move |ev: web_sys::DragEvent| ev.prevent_default()
-                                        on:drop=move |ev: web_sys::DragEvent| {
-                                            ev.prevent_default();
-                                            if let Some(from) = dragged_key.get_value() {
-                                                dragged_key.set_value(None);
-                                                set_display(Box::new(move |d: &mut Display| {
-                                                    if from < d.keys.len() && i < d.keys.len() {
-                                                        let key = d.keys.remove(from);
-                                                        d.keys.insert(i, key);
-                                                    }
-                                                }));
-                                            }
-                                        }>
-                                        <span class="box-key-grip">"⠿"</span>{key.clone()}
-                                        <button type="button" class="chip-x" title="Remove this label"
-                                            on:click=move |_| {
-                                                let key = key.clone();
-                                                set_display(Box::new(move |d: &mut Display| d.keys.retain(|k| *k != key)));
-                                            }>"×"</button>
-                                    </span>
-                                }
-                            }).collect_view()}
-                            // rebuilt at each change: back to "+ label"
-                            {move || {
-                                let chosen_keys = display.with(|d| d.keys.clone());
-                                let options = label_keys.get().into_iter()
-                                    .filter(|k| !chosen_keys.contains(k))
-                                    .map(|k| view! { <option value=k.clone()>{k.clone()}</option> })
-                                    .collect_view();
-                                view! {
-                                    <select class="box-add" aria-label="Add a label"
-                                        on:change=move |ev| {
-                                            let key = event_target_value(&ev);
-                                            // the element is kept: back to "+ label"
-                                            if let Some(select) = ev.target() {
-                                                let _ = js_sys::Reflect::set(&select, &"value".into(), &"".into());
-                                            }
-                                            if !key.is_empty() {
-                                                set_display(Box::new(move |d: &mut Display| if !d.keys.contains(&key) { d.keys.push(key) }));
-                                            }
-                                        }>
-                                        <option value="" selected=true>"+ label"</option>
-                                        {options}
-                                    </select>
-                                }
-                            }}
-                        </span>
+                        {move || {
+                            let keys = display.with(|d| d.keys.clone());
+                            view! {
+                                <SortList class="box-keys" on_move=move |(from, to)| {
+                                    set_display(Box::new(move |d: &mut Display| move_item(&mut d.keys, from, to)));
+                                }>
+                                    {keys.into_iter().enumerate().map(|(at, key)| view! {
+                                        <SortRow at=Signal::stored(at) name=key.clone() class="chip box-key">
+                                            {key.clone()}
+                                            <button type="button" class="chip-x" title="Remove this label"
+                                                on:click=move |_| {
+                                                    let key = key.clone();
+                                                    set_display(Box::new(move |d: &mut Display| d.keys.retain(|k| *k != key)));
+                                                }>"×"</button>
+                                        </SortRow>
+                                    }).collect_view()}
+                                </SortList>
+                            }
+                        }}
+                        <div class="selector-input state-picker box-add"><div class="selector-box">
+                            <ItemPicker label="Add a label" none="No other label"
+                                known=Signal::derive(move || label_keys.get().into_iter().map(|k| (k, String::new())).collect::<Vec<_>>())
+                                used=Signal::derive(move || display.with(|d| d.keys.clone()))
+                                placeholder=Signal::stored("label".to_string())
+                                add=move |key: String| {
+                                    set_display(Box::new(move |d: &mut Display| if !d.keys.contains(&key) { d.keys.push(key) }));
+                                } />
+                        </div></div>
                         <label class="box-assignments">
                             <input type="checkbox" prop:checked=move || display.with(|d| d.assignments)
                                 on:change=move |ev| {
@@ -3630,13 +3602,13 @@ pub fn Map() -> impl IntoView {
                             <h2>"No hosts yet"</h2>
                             <p class="muted">"Add a host, give it a desired state, then Assess it."</p>
                             <p>
-                                <button class="primary" on:click=move |_| adding_host.set(true)>"Add host"</button>
+                                <button class="primary" on:click=move |_| adding_host.set(true)>"New host"</button>
                                 " "
                                 <a href="https://regent-project.github.io/regency/getting-started/first-steps.html" target="_blank">"First steps"</a>
                             </p>
                         </div>
                     </Show>
-                    <MapLayer title="Legend" key=LEGEND_KEY place="bottom">
+                    <MapLayer title="Legend" key=LEGEND_KEY place="bottom" folded=true>
                             <ul class="legend">
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--ok)" /></svg> " Compliant"</li>
                                 <li><svg width="16" height="16"><circle cx="8" cy="8" r="6" fill="var(--bad)" /></svg> " Not compliant, failed"</li>
@@ -3687,24 +3659,25 @@ pub fn Map() -> impl IntoView {
         <Show when=move || pending.get().is_some()>
             {move || pending.get().map(|run| {
                 let reach = run.job == api::Mode::Apply;
-                crate::ux::dialog_layer(Callback::new(move |()| pending.set(None)));
+                let title = format!("{} {}", job_label(run.job as i32), run.target.describe());
                 view! {
-                    <div class="overlay" on:click=move |_| pending.set(None)>
-                        <form class="dialog" on:click=|ev| { ev.stop_propagation(); }
-                            on:submit=move |ev| { ev.prevent_default(); confirm(); }>
-                            <h2>{format!("{} {}", job_label(run.job as i32), run.target.describe())}</h2>
+                    <crate::ux::Modal title on_close=move |()| pending.set(None)>
+                        <form class="graph-edit" on:submit=move |ev| { ev.prevent_default(); confirm(); }>
                             <p class="muted">{crate::ux::count(run.hosts, "host")}</p>
                             {match &run.target {
                                 GroupTarget::Assignment(_, selector) => view! { <p class="muted">{describe_selector(selector)}</p> },
                             }}
                             {reach.then(|| view! { <p class="apply-warning">"Apply changes these hosts."</p> })}
-                            {reach.then(|| view! { <crate::waves::WavesFields form=waves /> })}
-                            <div class="actions">
-                                <button type="button" on:click=move |_| pending.set(None)>"Cancel"</button>
+                            {reach.then(|| view! { <crate::waves::WavesFields form=waves
+                                hosts=Signal::derive(move || hosts.with(|hosts| host_sources.with(|sources| hosts.values()
+                                    .map(|h| (h.host_id.clone(), crate::pages::labels_of(h, sources.get(&h.host_id))))
+                                    .collect::<Vec<_>>()))) /> })}
+                            <div class="toolbar">
                                 <button class="primary" class:apply=reach type="submit">{job_label(run.job as i32)}</button>
+                                <button type="button" on:click=move |_| pending.set(None)>"Cancel"</button>
                             </div>
                         </form>
-                    </div>
+                    </crate::ux::Modal>
                 }
             })}
         </Show>

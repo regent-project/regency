@@ -136,8 +136,11 @@ pub fn SecretsPage() -> impl IntoView {
         });
     };
     crate::ux::keep_fresh(load);
+    let all = Memo::new(move |_| {
+        catalog.with(|c| instances.with(|i| inventory(c, i).into_iter().collect::<Vec<_>>()))
+    });
     let rows = Memo::new(move |_| {
-        let all = catalog.with(|c| instances.with(|i| inventory(c, i)));
+        let all = all.get();
         let words = filter.get().to_lowercase();
         all.into_iter()
             .filter(|(reference, uses)| {
@@ -154,9 +157,8 @@ pub fn SecretsPage() -> impl IntoView {
         <crate::credentials::CredentialsCard />
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         <div class="section-head">
-            <h2>{move || format!("In use ({})", rows.with(Vec::len))}</h2>
-            <input type="search" placeholder="Filter"
-                prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+            <h2>"In use"</h2>
+            <crate::ux::ListFilter filter what="secret" shown=Signal::derive(move || rows.with(Vec::len)) total=Signal::derive(move || all.with(Vec::len)) />
         </div>
         <table class="table">
             <thead><tr><th>"Reference"</th><th>"Provider"</th><th>"Used by"</th></tr></thead>
@@ -187,6 +189,7 @@ pub fn SecretsPage() -> impl IntoView {
                 }).collect_view()}
             </tbody>
         </table>
+        <crate::ux::EmptyList what="secret" shown=Signal::derive(move || rows.with(Vec::len)) total=Signal::derive(move || all.with(Vec::len)) error />
     }
 }
 

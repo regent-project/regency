@@ -5,6 +5,8 @@
 use leptos::prelude::*;
 
 use crate::client::api;
+use crate::ordered::{SortList, SortRow, move_item};
+use crate::picker::ItemPicker;
 use crate::ux::Sort;
 use crate::{Session, icons, prefs};
 
@@ -169,7 +171,6 @@ pub fn ColumnsMenu(
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let open = RwSignal::new(false);
-    let new_key = RwSignal::new(String::new());
     let ids = Memo::new(move |_| shown(table, all));
     let save = move |list: Vec<String>| {
         prefs::change(session, |p| set_columns(p, table, Some(list)));
@@ -185,27 +186,33 @@ pub fn ColumnsMenu(
         }
         save(list);
     };
-    let shift = move |id: String, by: isize| {
-        let mut list = ids.get_untracked();
-        let fixed = all.iter().filter(|c| c.fixed).count();
-        if let Some(at) = list.iter().position(|c| c == &id) {
-            let to = at as isize + by;
-            if to >= fixed as isize && (to as usize) < list.len() {
-                list.swap(at, to as usize);
-                save(list);
-            }
-        }
-    };
-    let add_label = move |_| {
-        let key = new_key.get_untracked().trim().to_string();
-        if !crate::labels::valid_key(&key) {
+    // the first columns stay where they are
+    let fixed = all.iter().filter(|c| c.fixed).count();
+    let add_label = move |key: String| {
+        if crate::labels::valid_key(&key) {
+            toggle(format!("{LABEL_PREFIX}{key}"), true);
+        } else {
             crate::ux::toast_error("Not a label key");
-            return;
         }
-        new_key.set(String::new());
-        toggle(format!("{LABEL_PREFIX}{key}"), true);
     };
-    let rows = move || page_size(table, default_page);
+    let used_keys = Memo::new(move |_| {
+        ids.with(|ids| {
+            ids.iter()
+                .filter_map(|id| label_key(id).map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+    });
+    let shown_column = move |id: String, locked: bool| {
+        let off = id.clone();
+        view! {
+            <label class="inline">
+                <input type="checkbox" checked=true disabled=locked
+                    on:change=move |_| toggle(off.clone(), false) />
+                {header(all, &id)}
+                {label_key(&id).map(|_| view! { <span class="muted small">" (label)"</span> })}
+            </label>
+        }
+    };
     view! {
         <span class="columns-menu">
             <button class="small" title="Columns, rows per page and default sort (kept in your profile)"
@@ -214,33 +221,13 @@ pub fn ColumnsMenu(
             </button>
             <Show when=move || open.get()>
                 <div class="popover columns-popover">
-                    <ul class="column-list">
+                    <div class="column-list">
                         {move || {
                             let list = ids.get();
-                            let fixed = all.iter().filter(|c| c.fixed).count();
-                            let shown_items = list.clone().into_iter().enumerate().map(|(at, id)| {
-                                let movable = at >= fixed;
-                                let (up, down, off) = (id.clone(), id.clone(), id.clone());
-                                let last = at + 1 == list.len();
-                                view! {
-                                    <li>
-                                        <label class="inline">
-                                            <input type="checkbox" checked=true disabled=!movable
-                                                on:change=move |_| toggle(off.clone(), false) />
-                                            {header(all, &id)}
-                                            {label_key(&id).map(|_| view! { <span class="muted small">" (label)"</span> })}
-                                        </label>
-                                        <span class="spacer"></span>
-                                        {movable.then(|| view! {
-                                            <button class="link small" title="Move up" disabled=at == fixed
-                                                on:click=move |_| shift(up.clone(), -1)>"↑"</button>
-                                            <button class="link small" title="Move down" disabled=last
-                                                on:click=move |_| shift(down.clone(), 1)>"↓"</button>
-                                        })}
-                                    </li>
-                                }
-                            }).collect_view();
-                            let hidden_items = all.iter()
+                            let first = list.iter().take(fixed).cloned()
+                                .map(|id| view! { <li>{shown_column(id, true)}</li> }).collect_view();
+                            let movable: Vec<String> = list.iter().skip(fixed).cloned().collect();
+                            let hidden = all.iter()
                                 .filter(|c| !list.iter().any(|id| id == c.id))
                                 .map(|c| {
                                     let id = c.id.to_string();
@@ -254,17 +241,29 @@ pub fn ColumnsMenu(
                                         </li>
                                     }
                                 }).collect_view();
-                            view! { {shown_items} {hidden_items} }
+                            view! {
+                                <ul>{first}</ul>
+                                <SortList on_move=move |(from, to)| {
+                                    let mut list = ids.get_untracked();
+                                    move_item(&mut list, from + fixed, to + fixed);
+                                    save(list);
+                                }>
+                                    {movable.into_iter().enumerate().map(|(at, id)| view! {
+                                        <SortRow at=Signal::stored(at) name=header(all, &id)>{shown_column(id, false)}</SortRow>
+                                    }).collect_view()}
+                                </SortList>
+                                <ul>{hidden}</ul>
+                            }
                         }}
-                    </ul>
+                    </div>
                     <Show when=move || label_keys.with(|k| !k.is_empty())>
-                        <div class="toolbar">
-                            <input type="text" list=format!("label-keys-{table}") placeholder="label key, e.g. env"
-                                prop:value=move || new_key.get() on:input=move |ev| new_key.set(event_target_value(&ev)) />
-                            <datalist id=format!("label-keys-{table}")>
-                                {move || label_keys.get().into_iter().map(|k| view! { <option value=k /> }).collect_view()}
-                            </datalist>
-                            <button class="small" on:click=add_label>"Add label column"</button>
+                        <div class="selector-input state-picker">
+                            <div class="selector-box">
+                                <ItemPicker free=true used=used_keys label="Add a label column" none="No other label"
+                                    placeholder=Signal::stored("label column".to_string())
+                                    known=Signal::derive(move || label_keys.get().into_iter().map(|k| (k, String::new())).collect::<Vec<_>>())
+                                    add=move |key: String| add_label(key) />
+                            </div>
                         </div>
                     </Show>
                     <hr />
@@ -284,7 +283,6 @@ pub fn ColumnsMenu(
                             }).collect_view()}
                         </select>
                     </label>
-                    <p class="small muted">{move || format!("{} rows shown at a time.", rows())}</p>
                     <div class="toolbar">
                         {sort.map(|sort| view! {
                             <button class="small" title="Open this table sorted as it is now"

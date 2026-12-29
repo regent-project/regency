@@ -14,10 +14,10 @@ A host definition gives regency everything it needs to reach a host:
 | host vars | variables for templates |
 
 Definitions come from [sources](sources.md): Git repositories (read-only in
-regency), the API, or the web UI: **Hosts → Add host** (connection type
+regency), the API, or the web UI: **Hosts → New host** (connection type
 *SSH*, *SSHOQ* or *Regops agent*) for a host reached with the runners' key (SSHOQ
 authenticates with the same key) or running the regops agent; a host's page (**Hosts →** the host) shows its
-definitions; **Edit** and **Add a definition** open the same dialog,
+definitions; **Edit** and **New definition** open the same dialog,
 prefilled (a localhost connection, a stored authentication or host key,
 host vars and host lock are kept unless changed), and **Delete** removes
 one.
@@ -33,7 +33,7 @@ host's history.
 
 A runner with `[runner] ssh_key` set (the all-in-one and the packages set
 it) generates an ed25519 key there at its first start and publishes its
-public key; **Hosts → Add host** shows the chosen runner pool's keys, with the command
+public key; **Hosts → New host** shows the chosen runner pool's keys, with the command
 authorizing it on a host. Runners of one pool on several machines each
 have their own key at the same path: authorize every key of the pool. The
 host definition refers to the key by its path (a `files` secret reference),
@@ -47,7 +47,7 @@ its effective desired state, with Assess and Apply.
 
 Instead of the runners' key, a host definition may name a **credential**
 (`credential:{source}:{name}` in the catalog, managed on *Administration
-→ Secrets* or created from *Add host*): a secret reference with its kind
+→ Secrets* or created from *New host*): a secret reference with its kind
 (SSH key + user, password, SSHOQ bearer token). The definition stores a
 copy of the authentication, but the scheduler takes the credential's
 current one whenever it builds a task: rotating a key means editing one
@@ -87,9 +87,11 @@ labels, or an assignment's selector, and the hosts follow at once
 (effective states, runs, the map, access policies). connection,
 variables and runner pool belong to each host.
 
-Deleting a definition never deletes the host's history. To remove a host
-and all its jobs and reports, use **Delete host data** on the host's page;
-a host that reports again (regops still running) comes back as a new host.
+**Remove definition** (one per source on the host's page) never deletes the
+host's history. To remove a host with its definitions, jobs and reports, use
+**Delete**, on its row or on its page. A host defined in Git is removed there
+first. A host that reports again (regops still running) comes back as a new
+host.
 
 ## Conflicting definitions
 
@@ -182,7 +184,7 @@ picked up by the next firing.
   click it to open it. It folds, like the legend; the browser remembers it.
 - **Map by labels**: the toolbar's first choice switches the map from
   *By assignment* (the graph above) to *By labels*. Pick label keys with
-  **+ label**: hosts are drawn in boxes, one per value of the first key
+  **+**: hosts are drawn in boxes, one per value of the first key
   (`env=prod`, `env=dev`, …, then *env not set*), each split into boxes
   by the next key, and so on; hosts sit in the innermost boxes. Under
   its title, a box gives its host count, how many are not compliant, and

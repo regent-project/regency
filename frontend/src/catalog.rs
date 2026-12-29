@@ -21,6 +21,8 @@ use crate::config::{
 };
 use crate::desired::job_label;
 use crate::labels::{HostLabels, LabelSelector};
+use crate::ordered::{Place, SortList, SortRow, move_item};
+use crate::picker::ItemPicker;
 use crate::ux::Ask;
 
 /// How long recorder usually needs to apply a catalog command.
@@ -35,6 +37,8 @@ const STATE_PLACEHOLDER: &str = r#"- Name: motd present
       Create: true
     Line: !Raw "Managed by regency"
 "#;
+
+const PRIORITY_DOCS: &str = "operations/assignments.html#several-assignments-on-a-host-they-add-up";
 
 type Message = RwSignal<Option<(bool, String)>>;
 
@@ -173,7 +177,7 @@ fn remove_item(
 }
 
 /// The source picker of a form (editable sources only).
-fn source_select(
+pub(crate) fn source_select(
     sources: Sources,
     get: impl Fn() -> String + Copy + Send + Sync + 'static,
     set: impl Fn(String) + Copy + Send + Sync + 'static,
@@ -300,6 +304,124 @@ pub(crate) fn catalog_hosts(hostdefs: &[Entry]) -> Vec<(String, HostLabels)> {
         .collect()
 }
 
+/// Every host of the fleet with its labels: the catalog's, and those known by
+/// their agent only (D28). Empty while not `needed`: the live feed changes all
+/// the time.
+pub(crate) fn fleet_hosts(
+    hostdefs: RwSignal<Vec<Entry>>,
+    needed: Signal<bool>,
+) -> Memo<Vec<(String, HostLabels)>> {
+    let live = expect_context::<crate::feeds::Feeds>().hosts;
+    Memo::new(move |_| {
+        if !needed.get() {
+            return Vec::new();
+        }
+        let mut hosts: BTreeMap<String, HostLabels> = hostdefs
+            .with(|defs| catalog_hosts(defs))
+            .into_iter()
+            .collect();
+        live.with(|live| {
+            for (id, host) in live {
+                let sources: Option<Vec<String>> = hosts.get(id).map(|labels| {
+                    labels
+                        .iter()
+                        .filter(|(key, _)| key.as_str() == "source")
+                        .flat_map(|(_, values)| values.iter().cloned())
+                        .collect()
+                });
+                hosts.insert(id.clone(), crate::pages::labels_of(host, sources.as_ref()));
+            }
+        });
+        hosts.into_iter().collect()
+    })
+}
+
+/// The engine of an assignment: its base state's (D33).
+pub(crate) fn engine_of_stack(states: &[Entry], stack: &[String]) -> Option<String> {
+    let base = stack.first()?;
+    states
+        .iter()
+        .find(|e| reference_of(e) == *base)
+        .map(|e| state_engine(&e.item).to_string())
+}
+
+/// The hosts at least one of `assignments` selects.
+pub(crate) fn hosts_of_assignments(
+    assignments: &[&Entry],
+    hosts: &[(String, HostLabels)],
+) -> Vec<(String, HostLabels)> {
+    let selectors: Vec<LabelSelector> = assignments
+        .iter()
+        .filter_map(|a| LabelSelector::parse(&str_of(&a.item, "selector")).ok())
+        .collect();
+    hosts
+        .iter()
+        .filter(|(_, labels)| selectors.iter().any(|s| s.matches(labels)))
+        .cloned()
+        .collect()
+}
+
+/// D33: the engine choice, the same wherever one is made.
+#[component]
+pub(crate) fn EngineSelect(
+    #[prop(into)] ansible: Signal<bool>,
+    #[prop(into)] set: Callback<bool>,
+    #[prop(into)] disabled: Signal<bool>,
+    #[prop(optional, into)] title: Signal<&'static str>,
+) -> impl IntoView {
+    view! {
+        <label>"Engine"
+            <select disabled=move || disabled.get() title=move || title.get()
+                on:change=move |ev| set.run(event_target_value(&ev) == "ansible")>
+                <option value="embedded" selected=move || !ansible.get()>"Regent"</option>
+                <option value="ansible" selected=move || ansible.get()>"Ansible"</option>
+            </select>
+        </label>
+    }
+}
+
+/// What a change of a desired state reaches: the assignments using it, and
+/// their hosts.
+#[component]
+fn StateReach(
+    /// `{source}/{name}` of the state.
+    #[prop(into)]
+    reference: Signal<String>,
+    #[prop(into)] engine: Signal<String>,
+    assignments: RwSignal<Vec<Entry>>,
+    hosts: Memo<Vec<(String, HostLabels)>>,
+) -> impl IntoView {
+    let using = Memo::new(move |_| {
+        let reference = reference.get();
+        assignments.with(|list| {
+            list.iter()
+                .filter(|a| crate::desired::stack_of(&a.item).contains(&reference))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let reached = Memo::new(move |_| {
+        using.with(|using| {
+            let using: Vec<&Entry> = using.iter().collect();
+            hosts.with(|hosts| hosts_of_assignments(&using, hosts))
+        })
+    });
+    view! {
+        <Show when=move || !using.with(Vec::is_empty)
+            fallback=|| view! { <p class="muted">"No assignment uses it yet"</p> }>
+            <h3>"Used by"</h3>
+            <ul class="used-by">
+                {move || using.with(|using| hosts.with(|hosts| using.iter().map(|a| {
+                    let n = hosts_of_assignments(&[a], hosts).len();
+                    view! { <li>{crate::links::assignment(&reference_of(a))} " " <span class="muted">{crate::ux::count(n, "host")}</span></li> }
+                }).collect_view()))}
+            </ul>
+            <crate::labelpicker::MatchingHosts selector="{}" hosts=reached engine=engine
+                total=Signal::derive(move || Some(hosts.with(Vec::len))) />
+        </Show>
+    }
+}
+
 /// The hosts `selector` selects.
 fn selected_hosts(selector: &LabelSelector, hosts: &[(String, HostLabels)]) -> Vec<String> {
     hosts
@@ -408,9 +530,11 @@ pub fn DesiredStatesConfig() -> impl IntoView {
     let states = RwSignal::new(Vec::<Entry>::new());
     let assignments = RwSignal::new(Vec::<Entry>::new());
     let sources = Sources(RwSignal::new(Vec::new()));
+    let hostdefs = RwSignal::new(Vec::<Entry>::new());
     let error = RwSignal::new(None::<String>);
     let message = RwSignal::new(None::<(bool, String)>);
     let reload = move || {
+        load_catalog_with(session, "hostdef", hostdefs, error);
         load_catalog_with(session, "desired_state", states, error);
         load_catalog_with(session, "assignment", assignments, error);
         load_catalog_with(session, "source", sources.0, error);
@@ -638,6 +762,8 @@ pub fn DesiredStatesConfig() -> impl IntoView {
     };
     let read_only = move || form.get().is_some_and(|f| f.read_only);
     let is_ansible = move || form.get().is_some_and(|f| f.ansible);
+    let existing = Memo::new(move |_| form.with(|f| f.as_ref().is_some_and(|f| f.existing)));
+    let hosts = fleet_hosts(hostdefs, existing.into());
     let is_git_state = move || {
         form.get()
             .is_some_and(|f| sources.kind_of(&f.source_id) == "git")
@@ -654,7 +780,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
 
     view! {
         <crate::ux::PageHead title="Desired states">
-            <input type="search" placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+            <crate::ux::ListFilter filter what="desired state" shown=Signal::derive(move || visible().len()) total=Signal::derive(move || states.with(Vec::len)) />
             {no_source_hint(session, sources, message, reload)}
             <button class="primary" disabled=move || sources.editable().is_empty()
                 on:click=move |_| form.set(Some(StateForm { source_id: sources.first_editable(), ..Default::default() }))>"New desired state"</button>
@@ -662,14 +788,16 @@ pub fn DesiredStatesConfig() -> impl IntoView {
         <Show when=move || error.get().is_some()><p class="error">{move || error.get()}</p></Show>
         {message_view(message)}
         <Show when=move || form.get().is_some()>
-            <crate::ux::Modal size="large" message on_close=move |()| form.set(None)
+            <crate::ux::Modal size="full" message on_close=move |()| form.set(None)
                 title=Signal::derive(move || match form.with(|f| f.as_ref().map(|f| (f.existing, f.read_only, f.name.clone()))) {
                     Some((true, true, name)) => format!("Desired state {name} (read-only)"),
                     Some((true, false, name)) => format!("Desired state {name}"),
                     _ => "New desired state".to_string(),
                 })>
             <div class="form">
-                <Show when=move || !form.get().is_some_and(|f| f.existing)>
+                <crate::ux::Step n=1 title=Signal::derive(move || if existing.get() { "" } else { "Name and engine" })>
+                <div class="step-fields">
+                <Show when=move || !existing.get()>
                     {source_select(sources,
                         move || form.get().map(|f| f.source_id).unwrap_or_default(),
                         move |v| form.update(|f| if let Some(f) = f { f.source_id = v }))}
@@ -678,40 +806,36 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name = v }); } />
                     </label>
                 </Show>
-                // D33: the engine of the state
-                <div class="engine-switch" role="radiogroup" aria-label="Engine">
-                    <label>
-                        <input type="radio" name="state-engine" prop:checked=move || !is_ansible() prop:disabled=read_only
-                            on:change=move |_| form.update(|f| if let Some(f) = f { f.ansible = false }) />
-                        {crate::pages::engine_badge("embedded")} " Regent"
-                    </label>
-                    <label>
-                        <input type="radio" name="state-engine" prop:checked=is_ansible prop:disabled=read_only
-                            on:change=move |_| form.update(|f| if let Some(f) = f {
-                                f.ansible = true;
-                                if f.content.is_empty() {
-                                    f.content = git_sources().into_iter().next().unwrap_or_default();
-                                }
-                            }) />
-                        {crate::pages::engine_badge("ansible")} " Ansible"
-                    </label>
+                <EngineSelect ansible=Signal::derive(is_ansible) disabled=Signal::derive(read_only)
+                    set=move |ansible: bool| form.update(|f| if let Some(f) = f {
+                        f.ansible = ansible;
+                        if ansible && f.content.is_empty() {
+                            f.content = git_sources().into_iter().next().unwrap_or_default();
+                        }
+                    }) />
                 </div>
+                </crate::ux::Step>
+                <div class="editor-grid wide-left" class:single=move || !existing.get()>
+                <div class="column">
                 <Show when=is_ansible fallback=move || view! {
-                    <crate::code::CodeEditor label="Attributes" rows=16 language="yaml" placeholder=STATE_PLACEHOLDER
+                    <crate::ux::Step n=Signal::derive(move || if existing.get() { 0 } else { 2 }) title="Attributes">
+                    <crate::code::CodeEditor rows=16 language="yaml" placeholder=STATE_PLACEHOLDER
                             read_only=Signal::derive(read_only)
                             value=Signal::derive(move || form.get().map(|f| f.yaml).unwrap_or_default())
                             on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.yaml = v })) />
                     // A5: what saving would change
                     {move || form.with(|f| f.as_ref().filter(|f| f.existing && f.yaml != f.original)
                         .map(|f| crate::ux::diff_view(&f.original, &f.yaml)))}
+                    </crate::ux::Step>
                 }>
-                    <div class="form-row">
+                    <crate::ux::Step n=Signal::derive(move || if existing.get() { 0 } else { 2 }) title="Role or playbook">
+                    <div class="step-fields">
                         <label>"Role"
                             <input placeholder="nginx" prop:readonly=read_only
                                 prop:value=move || form.get().map(|f| f.role).unwrap_or_default()
                                 on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.role = v }); } />
                         </label>
-                        <label>"or Playbook"
+                        <label>"or playbook"
                             <input placeholder="site.yml" prop:readonly=read_only
                                 prop:value=move || form.get().map(|f| f.playbook).unwrap_or_default()
                                 on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.playbook = v }); } />
@@ -733,10 +857,13 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                             </select>
                         </label>
                     </div>
-                    <crate::code::CodeEditor label="Vars" rows=10 language="yaml" placeholder="nginx_port: 8080"
+                    </crate::ux::Step>
+                    <crate::ux::Step n=Signal::derive(move || if existing.get() { 0 } else { 3 }) title="Vars">
+                    <crate::code::CodeEditor rows=10 language="yaml" placeholder="nginx_port: 8080"
                             read_only=Signal::derive(read_only)
                             value=Signal::derive(move || form.get().map(|f| f.vars).unwrap_or_default())
                             on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.vars = v })) />
+                    </crate::ux::Step>
                 </Show>
                 <Show when=move || !read_only() && is_ansible()>
                     <p class="b-check">{move || match form.get().map(|f| ansible_state(&f)) {
@@ -753,6 +880,15 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                         Some(Err(problem)) => view! { <span class="error">{problem}</span> }.into_any(),
                     }}</p>
                 </Show>
+                </div>
+                <Show when=move || existing.get()>
+                    <div class="column">
+                        <StateReach assignments hosts
+                            reference=Signal::derive(move || form.with(|f| f.as_ref().map(|f| format!("{}/{}", f.source_id, f.name)).unwrap_or_default()))
+                            engine=Signal::derive(move || if is_ansible() { "ansible" } else { "embedded" }.to_string()) />
+                    </div>
+                </Show>
+                </div>
                 <div class="toolbar">
                     <Show when=move || !read_only()>
                         <button class="primary"
@@ -790,7 +926,7 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                                 {source_cell(&item, &kind)}
                                 <td>{count}</td>
                                 <td>{move || crate::links::joined(&used_by(&usage_ref), ", ", crate::links::assignment)}</td>
-                                <td>
+                                <td class="actions"><div class="row-buttons">
                                     {editable.then(|| view! {
                                         <button on:click=move |_| open(edit_item.clone(), false)>"Edit"</button>
                                         <button class="danger" on:click=move |_| {
@@ -807,13 +943,14 @@ pub fn DesiredStatesConfig() -> impl IntoView {
                                             );
                                         }>"Delete"</button>
                                     })}
-                                </td>
+                                </div></td>
                             </tr>
                         }
                     }
                 </For>
             </tbody>
         </table>
+        <crate::ux::EmptyList what="desired state" shown=Signal::derive(move || visible().len()) total=Signal::derive(move || states.with(Vec::len)) error />
     }
 }
 
@@ -832,6 +969,11 @@ pub(crate) struct AssignmentForm {
     /// D49: `<attribute Name>: <reason>`, one per line.
     exclude: String,
     existing: bool,
+}
+
+/// How many exceptions the form's lines hold.
+fn exceptions(text: &str) -> usize {
+    text.lines().filter(|line| !line.trim().is_empty()).count()
 }
 
 /// D49: an assignment's `exclude` list as the form's lines.
@@ -973,6 +1115,51 @@ impl AssignmentForm {
     }
 }
 
+/// The catalog's hosts with their labels, for a label filters field.
+pub(crate) fn hosts_to_filter(session: Session) -> Memo<Vec<(String, HostLabels)>> {
+    let hostdefs = RwSignal::new(Vec::new());
+    load_catalog_with(session, "hostdef", hostdefs, RwSignal::new(None));
+    fleet_hosts(hostdefs, Signal::stored(true))
+}
+
+/// The catalog's assignments and their selectors, to pick from.
+pub(crate) fn assignments_to_pick(session: Session) -> Signal<Vec<(String, String)>> {
+    let assignments = RwSignal::new(Vec::<Entry>::new());
+    load_catalog_with(session, "assignment", assignments, RwSignal::new(None));
+    Signal::derive(move || {
+        assignments.with(|list| {
+            list.iter()
+                .map(|e| (reference_of(e), str_of(&e.item, "selector")))
+                .collect()
+        })
+    })
+}
+
+/// The names of the desired states' attributes and the states holding them, to
+/// pick from.
+pub(crate) fn attributes_to_pick(session: Session) -> Signal<Vec<(String, String)>> {
+    let states = RwSignal::new(Vec::<Entry>::new());
+    load_catalog_with(session, "desired_state", states, RwSignal::new(None));
+    Signal::derive(move || states.with(|list| attribute_names(list)))
+}
+
+fn attribute_names(states: &[Entry]) -> Vec<(String, String)> {
+    let mut names = BTreeMap::<String, Vec<String>>::new();
+    for state in states {
+        let attributes = state.item["state"]["Attributes"].as_array();
+        for attribute in attributes.into_iter().flatten() {
+            let name = str_of(attribute, "Name");
+            if !name.is_empty() {
+                names.entry(name).or_default().push(reference_of(state));
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|(name, holders)| (name, holders.join(", ")))
+        .collect()
+}
+
 /// `{source}/{name}` of a catalog entry.
 pub(crate) fn reference_of(entry: &Entry) -> String {
     format!(
@@ -1067,8 +1254,7 @@ fn FinalState(
         composed.with(|c| c.as_ref().and_then(|r| r.as_ref().ok()).cloned())
     });
     view! {
-        <div class="final-state">
-            <h3>"Final desired state"</h3>
+        <div class="final-state" role="group" aria-label="Final desired state">
             {selects}
             {move || match composed.get() {
                 None => view! { <p class="muted">"No desired state yet."</p> }.into_any(),
@@ -1084,20 +1270,27 @@ fn FinalState(
 
 type StackChange = Box<dyn FnOnce(&mut Vec<String>)>;
 
-/// The ordered desired states of an assignment, base first, as chips on
-/// one wrapping line, each with buttons to move it earlier / later or
-/// remove it, and a list to add one (from the catalog only).
-fn stack_editor(
+/// The ordered desired states of an assignment, base first; the last row adds
+/// one of the catalog's others.
+#[component]
+fn StackEditor(
     form: RwSignal<Option<AssignmentForm>>,
-    state_refs: Memo<Vec<String>>,
+    states: RwSignal<Vec<Entry>>,
 ) -> impl IntoView {
-    let stack = move || {
+    let stack = Memo::new(move |_| {
         form.with(|f| {
             f.as_ref()
                 .map(|f| f.desired_states.clone())
                 .unwrap_or_default()
         })
-    };
+    });
+    let known = Memo::new(move |_| {
+        states.with(|s| {
+            s.iter()
+                .map(|e| (reference_of(e), state_summary(&e.item)))
+                .collect::<Vec<_>>()
+        })
+    });
     let edit = move |change: StackChange| {
         form.update(|f| {
             if let Some(f) = f {
@@ -1105,70 +1298,73 @@ fn stack_editor(
             }
         })
     };
-    let chips = move || {
-        let list = stack();
-        let last = list.len().saturating_sub(1);
-        list.into_iter()
-            .enumerate()
-            .map(|(i, reference)| {
-                let missing = !state_refs.with(|known| known.contains(&reference));
-                let title = match (i, missing) {
-                    (_, true) => "No such desired state in the catalog",
-                    (0, _) => "The base",
-                    _ => "Overrides the states before it",
-                };
-                view! {
-                    <span class="chip" class:missing=missing title=title>
-                        <span class="chip-index">{i + 1}</span>
-                        <span class="chip-text">{crate::links::state(&reference)}</span>
-                        <button type="button" class="chip-x" title="Earlier (overridden by more states)" disabled=i == 0
-                            on:click=move |_| edit(Box::new(move |s| s.swap(i - 1, i)))>"◀"</button>
-                        <button type="button" class="chip-x" title="Later (overrides more states)" disabled=i == last
-                            on:click=move |_| edit(Box::new(move |s| s.swap(i, i + 1)))>"▶"</button>
-                        <button type="button" class="chip-x" title="Remove from the stack"
-                            on:click=move |_| edit(Box::new(move |s| { s.remove(i); }))>"×"</button>
-                    </span>
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-    let addable = move || {
-        let used = stack();
-        state_refs
-            .get()
-            .into_iter()
-            .filter(|r| !used.contains(r))
-            .collect::<Vec<_>>()
+    // a state listed twice stays two rows
+    let rows = Memo::new(move |_| {
+        stack.with(|stack| {
+            stack
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.clone(), stack[..i].iter().filter(|s| *s == r).count()))
+                .collect::<Vec<_>>()
+        })
+    });
+    let row = move |key: (String, usize)| {
+        let reference = key.0.clone();
+        let at = Memo::new(move |_| {
+            rows.with(|rows| rows.iter().position(|r| *r == key))
+                .unwrap_or_default()
+        });
+        view! {
+            <SortRow at name=reference.clone() class="chip">
+                <StackRow reference known on_remove=move |()| {
+                    let i = at.get_untracked();
+                    edit(Box::new(move |s| { s.remove(i); }));
+                } />
+            </SortRow>
+        }
     };
     view! {
-        <div class="chip-line">
-            {chips}
-            <select class="chip-add" prop:value="" disabled=move || addable().is_empty()
-                on:change=move |ev| {
-                    let v = event_target_value(&ev);
-                    if !v.is_empty() {
-                        edit(Box::new(move |s| s.push(v)));
-                    }
-                }>
-                <option value="">{move || if addable().is_empty() { "No other desired state" } else { "+ Desired state…" }}</option>
-                <For each=addable key=|r| r.clone() let:reference>
-                    <option value=reference.clone()>{reference.clone()}</option>
-                </For>
-            </select>
+        <div class="selector-input state-picker">
+            <div class="selector-box">
+                <SortList class="state-rows"
+                    on_move=move |(from, to)| edit(Box::new(move |s| move_item(s, from, to)))>
+                    <For each=move || rows.get() key=|key| key.clone() let:key>{row(key)}</For>
+                    <li class="next">
+                        <ItemPicker known used=stack label="Add a desired state" none="No other desired state"
+                            add=move |reference: String| edit(Box::new(move |s| s.push(reference))) />
+                    </li>
+                </SortList>
+            </div>
         </div>
     }
 }
 
-/// The head of the hosts field: its title.
-fn selector_head() -> impl IntoView {
+/// A desired state of the stack: its place, its link, its removal.
+#[component]
+fn StackRow(
+    reference: String,
+    known: Memo<Vec<(String, String)>>,
+    #[prop(into)] on_remove: Callback<()>,
+) -> impl IntoView {
+    let Place(shown) = expect_context::<Place>();
+    let missing = {
+        let reference = reference.clone();
+        Memo::new(move |_| !known.with(|known| known.iter().any(|(r, _)| *r == reference)))
+    };
     view! {
-        <div class="field-head">
-            <span class="field-label" title="All must hold; no filter: every host">"Label filters"</span>
-        </div>
+        <span class="chip-index">{move || shown.get() + 1}</span>
+        <span class="chip-text" class:missing=move || missing.get()
+            title=move || match (shown.get(), missing.get()) {
+                (_, true) => "No such desired state in the catalog",
+                (0, _) => "The base",
+                _ => "Overrides the states above it",
+            }>{crate::links::state(&reference)}</span>
+        <button type="button" class="chip-x" title="Remove from the stack" aria-label=format!("Remove {reference}")
+            on:click=move |ev| { ev.stop_propagation(); on_remove.run(()); }>"×"</button>
     }
 }
 
-/// The hosts field itself: the selector as text with autocompletion, like
+/// The hosts field: the selector as text with autocompletion, like
 /// Grafana's Loki label filter.
 fn selector_body(
     form: RwSignal<Option<AssignmentForm>>,
@@ -1183,9 +1379,10 @@ fn selector_body(
     }
 }
 
-/// The form of an assignment (shown while `form` holds one): source, name,
-/// priority, hosts (label filters or Code, matching hosts) and the stack
-/// of desired states with its final state. `on_saved` runs once api accepted it.
+/// The form of an assignment (shown while `form` holds one), in two sections:
+/// its properties (source, name, priority, compliance, comments) and its
+/// content (hosts, and the stack of desired states with its final state).
+/// `on_saved` runs once api accepted it.
 #[component]
 pub(crate) fn AssignmentEditor(
     form: RwSignal<Option<AssignmentForm>>,
@@ -1201,8 +1398,6 @@ pub(crate) fn AssignmentEditor(
         sources,
         ..
     } = catalog;
-    let state_refs =
-        Memo::new(move |_| states.with(|s| s.iter().map(reference_of).collect::<Vec<_>>()));
     let state_version = Memo::new(move |_| {
         states.with(|s| {
             s.iter()
@@ -1211,7 +1406,7 @@ pub(crate) fn AssignmentEditor(
                 .join(",")
         })
     });
-    let hosts = Memo::new(move |_| hostdefs.with(|h| catalog_hosts(h)));
+    let hosts = fleet_hosts(hostdefs, Signal::stored(true));
     let rows = Memo::new(move |_| {
         assignments.with(|list| list.iter().map(AssignmentRow::of).collect::<Vec<_>>())
     });
@@ -1250,8 +1445,19 @@ pub(crate) fn AssignmentEditor(
                 .unwrap_or_default()
         })
     };
+    // creating one is a path; an existing one is mostly read
+    let step = move |n: usize| {
+        move || {
+            form.with(|f| f.as_ref().is_some_and(|f| !f.existing))
+                .then(|| view! { <span class="step-n">{n}</span> })
+        }
+    };
     let common = move || {
         view! {
+            <div class="naming">
+            <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| !f.existing))>
+                <h4>{step(1)}"Name and priority"</h4>
+            </Show>
             <div class="form form-row">
                 <Show when=move || !form.get().is_some_and(|f| f.existing)>
                     {source_select(sources,
@@ -1262,28 +1468,15 @@ pub(crate) fn AssignmentEditor(
                             on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.name = v }); } />
                     </label>
                 </Show>
-                <label title="Lower first">"Priority"
+                <label class="priority" title="Lower first"><span>"Priority " {crate::ux::docs_link(PRIORITY_DOCS)}</span>
                     <input type="number" step="1" prop:value=move || form.get().map(|f| f.priority).unwrap_or_default()
                         on:input=move |ev| { let v = event_target_value(&ev); form.update(|f| if let Some(f) = f { f.priority = v }); } />
                 </label>
             </div>
+            </div>
         }
     };
-    // D33: the engine of its stack's base state
-    let engine_of = move || {
-        let base = stack_of().into_iter().next()?;
-        states.with(|list| {
-            list.iter()
-                .find(|e| {
-                    format!(
-                        "{}/{}",
-                        str_of(&e.item, "source_id"),
-                        str_of(&e.item, "name")
-                    ) == base
-                })
-                .map(|e| state_engine(&e.item).to_string())
-        })
-    };
+    let engine_of = move || states.with(|list| engine_of_stack(list, &stack_of()));
     let matching = move || {
         view! {
             <crate::labelpicker::MatchingHosts
@@ -1301,19 +1494,19 @@ pub(crate) fn AssignmentEditor(
                 version=state_version />
         }
     };
-    let stack_head = || {
-        view! {
-            <div class="field-head"><span class="field-label">"In order, the last wins"</span></div>
-        }
-    };
-    // D49: waivers
+    // D49: the rules left out (waivers)
     let exclude = move || {
         view! {
-            <crate::code::CodeEditor label="Waivers" rows=3 language="yaml" placeholder="sshd-permit-root: legacy backup host, CAB-1234"
+            <crate::ux::Folded title="Exceptions" docs="operations/compliance.html#exceptions" set=Signal::derive(move || {
+                let n = form.with(|f| f.as_ref().map(|f| exceptions(&f.exclude)).unwrap_or_default());
+                (n > 0).then(|| n.to_string()).into_iter().collect::<Vec<_>>()
+            })>
+            <crate::code::CodeEditor rows=3 language="yaml" placeholder="sshd-permit-root: legacy backup host, CAB-1234"
                             title="Attributes neither assessed nor applied, each with its reason"
 
                             value=Signal::derive(move || form.get().map(|f| f.exclude).unwrap_or_default())
                             on_change=Callback::new(move |v: String| form.update(|f| if let Some(f) = f { f.exclude = v })) />
+            </crate::ux::Folded>
         }
     };
     let buttons = move || {
@@ -1324,39 +1517,52 @@ pub(crate) fn AssignmentEditor(
             </div>
         }
     };
+    let trend_day = RwSignal::new(None::<String>);
+    // a memo: typing in the form must not rebuild the comments being written
+    let existing = Memo::new(move |_| {
+        form.with(|f| {
+            f.as_ref()
+                .filter(|f| f.existing)
+                .map(|f| format!("{}/{}", f.source_id, f.name))
+        })
+    });
     view! {
         <Show when=move || form.with(Option::is_some)>
             <div class="assignment-editor">
-                {common}
-                // a sheet: each row lines up across the two columns
-                        <div class="assignment-grid">
-                            <h3 class="cell">"Hosts"</h3>
-                            <h3 class="cell right">"Desired states"</h3>
-                            <div class="cell">{selector_head()}</div>
-                            <div class="cell right">{stack_head}</div>
-                            <div class="cell">{selector_body(form, hosts)}</div>
-                            <div class="cell right">{stack_editor(form, state_refs)}</div>
-                            <div class="cell">{matching}</div>
-                            <div class="cell right">{final_state}</div>
-                            <div class="cell"></div>
-                            <div class="cell right">{exclude}</div>
+                <section>
+                    <div class="editor-top">
+                        {common}
+                        {move || existing.get().map(|assignment| view! {
+                            <div class="property">
+                                <div class="field-label">"Compliance, last 30 days"</div>
+                                <crate::evidence::ComplianceTrend assignment=assignment.clone() day=trend_day />
+                            </div>
+                            // D38: the team's notes on this assignment
+                            <div class="property comments-property">
+                                <div class="field-label">"Comments"</div>
+                                <crate::team::Comments target=format!("assignment:{assignment}") />
+                            </div>
+                        })}
+                    </div>
+                    {move || existing.get().map(|assignment| view! {
+                        <crate::evidence::ComplianceFailures assignment day=trend_day />
+                    })}
+                </section>
+                <section>
+                    <div class="editor-grid">
+                        <div class="column">
+                            <h4 title="All label filters must hold; none: every host">{step(2)}"Hosts"</h4>
+                            {selector_body(form, hosts)}
+                            {matching}
                         </div>
-                // D38: the team's notes on this assignment
-                {move || {
-                    let target = form.with(|f| {
-                        f.as_ref()
-                            .filter(|f| f.existing)
-                            .map(|f| format!("assignment:{}/{}", f.source_id, f.name))
-                    });
-                    target.map(|target| {
-                        let assignment = target.trim_start_matches("assignment:").to_string();
-                        view! {
-                            <h3>"Compliance, last 30 days"</h3>
-                            <crate::evidence::ComplianceTrend assignment />
-                            <crate::team::Comments target=target />
-                        }
-                    })
-                }}
+                        <div class="column">
+                            <h4 title="In order, the last wins">{step(3)}"Desired states"</h4>
+                            <StackEditor form states />
+                            {final_state}
+                            {exclude}
+                        </div>
+                    </div>
+                </section>
                 {buttons}
             </div>
         </Show>
@@ -1381,6 +1587,10 @@ pub fn AssignmentsConfig() -> impl IntoView {
     let form = RwSignal::new(None::<AssignmentForm>);
     // the assignment whose details are shown
     let details = RwSignal::new(None::<String>);
+    // where each assignment stands now, and the one whose failures are shown
+    let feeds = expect_context::<crate::feeds::Feeds>();
+    let standing = Memo::new(move |_| feeds.hosts.with(crate::evidence::standings));
+    let failing = RwSignal::new(None::<String>);
     let filter = RwSignal::new(String::new());
 
     let state_refs =
@@ -1423,7 +1633,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
             details.set(None);
         },
     );
-    let visible = move || {
+    let visible = Memo::new(move |_| {
         let needle = filter.get();
         let mut rows: Vec<_> = assignments
             .get()
@@ -1433,7 +1643,17 @@ pub fn AssignmentsConfig() -> impl IntoView {
                 let kind = sources.kind_of(&str_of(&e.item, "source_id"));
                 let selected = LabelSelector::parse(&str_of(&e.item, "selector"))
                     .ok()
-                    .map(|s| hosts.with(|h| selected_hosts(&s, h)));
+                    .map(|s| {
+                        let mut ids: BTreeSet<String> =
+                            hosts.with(|h| selected_hosts(&s, h)).into_iter().collect();
+                        // those only their agent makes known (D28)
+                        standing.with(|all| {
+                            if let Some(now) = all.get(&reference_of(&e)) {
+                                ids.extend(now.hosts.iter().cloned());
+                            }
+                        });
+                        ids.into_iter().collect::<Vec<_>>()
+                    });
                 (e, kind, selected)
             })
             .collect();
@@ -1446,17 +1666,26 @@ pub fn AssignmentsConfig() -> impl IntoView {
             )
         });
         rows
-    };
+    });
     let shown = Memo::new(move |_| {
         let reference = details.get()?;
         assignments.with(|list| list.iter().find(|e| reference_of(e) == reference).cloned())
     });
     view! {
+        {move || failing.get().map(|reference| {
+            let hosts = standing.with_untracked(|s| s.get(&reference).map(|now| now.failing.clone()).unwrap_or_default());
+            view! {
+                <crate::ux::Modal size="large" title=format!("{reference}: {} not compliant", crate::ux::count(hosts.len(), "host"))
+                    on_close=move |()| failing.set(None)>
+                    <crate::evidence::FailingNow hosts />
+                </crate::ux::Modal>
+            }
+        })}
         <crate::ux::PageHead title="Assignments">
-            <input type="search" placeholder="Filter" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+            <crate::ux::ListFilter filter what="assignment" shown=Signal::derive(move || visible.with(Vec::len)) total=Signal::derive(move || assignments.with(Vec::len)) />
             {no_source_hint(session, sources, message, reload)}
             <Show when=move || state_refs.with(Vec::is_empty)>
-                <a class="button" href="/states">"Create a desired state"</a>
+                <a class="button" href="/states">"New desired state"</a>
             </Show>
             <button class="primary" disabled=move || sources.editable().is_empty() || state_refs.with(Vec::is_empty)
                 on:click=move |_| open_form(AssignmentForm::new(sources.first_editable(), "{}".into()))>"New assignment"</button>
@@ -1477,38 +1706,61 @@ pub fn AssignmentsConfig() -> impl IntoView {
             let stack = crate::desired::stack_of(&entry.item);
             let selector = str_of(&entry.item, "selector");
             let priority = priority_of(&entry.item);
-            let waivers = exclude_text(&entry.item);
+            let exceptions = exclude_text(&entry.item);
+            let trend_day = RwSignal::new(None::<String>);
             let rows_view = stack.iter().enumerate().map(|(i, s)| view! {
                 <li><span class="index">{i + 1}</span> <span class="stack-ref">{crate::links::state(s)}</span></li>
             }).collect::<Vec<_>>();
             view! {
-                <crate::ux::Modal size="full" title=format!("Assignment {reference}") on_close=move |()| details.set(None)>
-                <div class="split-editor">
-                    <div class="form">
-                        <p>"Hosts " {crate::links::selector(&selector)} " · priority " <b>{priority}</b></p>
-                        <div class="field-label">"Desired states, the last wins"</div>
-                        <ol class="stack-list">{rows_view}</ol>
-                        {(!waivers.is_empty()).then(|| view! {
-                            <div class="field-label">"Waivers"</div>
-                            <crate::code::CodeView text=waivers.clone() language="yaml" />
-                        })}
-                        <div class="field-label">"Compliance, last 30 days"</div>
-                        <crate::evidence::ComplianceTrend assignment=reference.clone() />
-                        <div class="toolbar"><button on:click=move |_| details.set(None)>"Close"</button></div>
-                    </div>
-                    <FinalState
-                        stack=Signal::derive(move || stack.clone())
-                        selector=Signal::derive(move || selector.clone())
-                        hosts=Signal::derive(move || hosts.get())
-                        version=state_version />
+                <crate::ux::Modal size="full" title=format!("Assignment {reference} (read-only)") on_close=move |()| details.set(None)>
+                <div class="assignment-editor">
+                    <section>
+                        <div class="editor-top">
+                            <div class="property">
+                                <div class="field-label" title="Lower first">"Priority " {crate::ux::docs_link(PRIORITY_DOCS)}</div>
+                                <b>{priority}</b>
+                            </div>
+                            <div class="property">
+                                <div class="field-label">"Compliance, last 30 days"</div>
+                                <crate::evidence::ComplianceTrend assignment=reference.clone() day=trend_day />
+                            </div>
+                        </div>
+                        <crate::evidence::ComplianceFailures assignment=reference.clone() day=trend_day />
+                    </section>
+                    <section>
+                        <div class="split-editor">
+                            <div class="form">
+                                <div class="field">
+                                    <div class="field-label">"Hosts"</div>
+                                    <div>{crate::links::selector(&selector)}</div>
+                                </div>
+                                <div class="field">
+                                    <div class="field-label" title="In order, the last wins">"Desired states"</div>
+                                    <ol class="stack-list">{rows_view}</ol>
+                                </div>
+                                {(!exceptions.is_empty()).then(|| view! {
+                                    <div class="field">
+                                        <div class="field-label">"Exceptions " {crate::ux::docs_link("operations/compliance.html#exceptions")}</div>
+                                        <crate::code::CodeView text=exceptions.clone() language="yaml" />
+                                    </div>
+                                })}
+                            </div>
+                            <FinalState
+                                stack=Signal::derive(move || stack.clone())
+                                selector=Signal::derive(move || selector.clone())
+                                hosts=Signal::derive(move || hosts.get())
+                                version=state_version />
+                        </div>
+                    </section>
+                    <div class="toolbar"><button on:click=move |_| details.set(None)>"Close"</button></div>
                 </div>
                 </crate::ux::Modal>
             }
         })}
         <table>
-            <thead><tr><th>"Priority"</th><th>"Assignment"</th><th>"Source"</th><th>"Labels"</th><th>"Hosts"</th><th>"Desired states"</th><th></th></tr></thead>
+            <thead><tr><th>"Priority"</th><th>"Assignment"</th><th>"Source"</th><th>"Hosts"</th><th>"Compliance"</th><th>"Desired states"</th><th></th></tr></thead>
             <tbody>
-                <For each=visible key=|(e, kind, selected)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone(), selected.as_ref().map(Vec::len)) let:row>
+                <For each=move || visible.get() key=|(e, kind, selected)| (e.doc_id.clone(), str_of(&e.item, "revision"), kind.clone(), selected.as_ref().map(Vec::len)) let:row>
                     {
                         let (entry, kind, selected) = row;
                         let item = entry.item.clone();
@@ -1544,6 +1796,7 @@ pub fn AssignmentsConfig() -> impl IntoView {
                         let run_apply = run.clone();
                         let (edit_item, doc_id, delete_ref) = (item.clone(), entry.doc_id.clone(), reference.clone());
                         let hosts_href = crate::links::hosts_url(&selector);
+                        let standing_ref = reference.clone();
                         view! {
                             <tr>
                                 <td>{priority_of(&item)}</td>
@@ -1551,10 +1804,21 @@ pub fn AssignmentsConfig() -> impl IntoView {
                                 {source_cell(&item, &kind)}
                                 <td>{crate::links::selector(&selector)}
                                     {selected.is_none().then(|| view! { " " <span class="error small" title="Unreadable label selector">"(invalid)"</span> })}
+                                    " " <a class="nowrap small" href=hosts_href title=hosts_title>{crate::ux::count(count, "host")}</a>
                                 </td>
-                                <td title=hosts_title><a href=hosts_href>{count}</a></td>
+                                <td class="nowrap">{move || standing.with(|s| s.get(&standing_ref).cloned()).map(|now| {
+                                    let bad = now.failing.len();
+                                    let opened = standing_ref.clone();
+                                    view! {
+                                        {(now.good > 0).then(|| view! { <span class="badge compliant" title="Hosts compliant">{now.good}</span> " " })}
+                                        {(bad > 0).then(|| view! {
+                                            <span class="badge non_compliant" title="Hosts not compliant">{bad}</span> " "
+                                            <button class="small" on:click=move |_| failing.set(Some(opened.clone()))>"Why?"</button>
+                                        })}
+                                    }
+                                })}</td>
                                 <td>{stack_view}</td>
-                                <td>
+                                <td class="actions"><div class="row-buttons">
                                     <button disabled=count == 0 on:click=move |_| run(api::Mode::Assess)>"Assess"</button>
                                     <button class="primary apply" disabled=count == 0 on:click=move |_| run_apply(api::Mode::Apply)>{move || session.apply_label()}</button>
                                 {editable.then(|| view! {
@@ -1567,13 +1831,14 @@ pub fn AssignmentsConfig() -> impl IntoView {
                                         );
                                     }>"Delete"</button>
                                 })}
-                                </td>
+                                </div></td>
                             </tr>
                         }
                     }
                 </For>
             </tbody>
         </table>
+        <crate::ux::EmptyList what="assignment" shown=Signal::derive(move || visible.with(Vec::len)) total=Signal::derive(move || assignments.with(Vec::len)) error />
     }
 }
 
@@ -1604,11 +1869,65 @@ fn run_now(session: Session, message: Message, selector: api::HostSelector, job:
 mod tests {
     use super::*;
 
+    #[test]
+    fn attributes_are_named_once() {
+        let state = |name: &str, attributes: Value| Entry {
+            doc_id: format!("desired_state:ui:{name}"),
+            item: json!({ "source_id": "ui", "name": name, "state": { "Attributes": attributes } }),
+        };
+        let states = [
+            state("web", json!([{ "Name": "nginx" }, { "Detail": {} }])),
+            state("proxy", json!([{ "Name": "nginx" }])),
+        ];
+        assert_eq!(
+            attribute_names(&states),
+            [("nginx".to_string(), "ui/web, ui/proxy".to_string())]
+        );
+    }
+
     fn hostdef(source: &str, id: &str, labels: Value) -> Entry {
         Entry {
             doc_id: format!("hostdef:{source}:{id}"),
             item: json!({ "type": "hostdef", "source_id": source, "host_id": id, "labels": labels }),
         }
+    }
+
+    #[test]
+    fn a_state_reaches_the_hosts_of_the_assignments_using_it() {
+        let entry = |item: Value| Entry {
+            doc_id: str_of(&item, "name"),
+            item,
+        };
+        let hosts: Vec<(String, HostLabels)> = [("web-01", "web"), ("db-01", "db"), ("ci", "ci")]
+            .map(|(id, role)| {
+                let labels = BTreeMap::from([("role".to_string(), role.to_string())]);
+                (
+                    id.to_string(),
+                    HostLabels::new(id, ["ui"], "embedded", &labels),
+                )
+            })
+            .into();
+        let web = entry(json!({ "source_id": "ui", "name": "web", "selector": r#"{role="web"}"# }));
+        let servers = entry(
+            json!({ "source_id": "ui", "name": "servers", "selector": r#"{role=~"web|db"}"# }),
+        );
+        let ids = |assignments: &[&Entry]| {
+            hosts_of_assignments(assignments, &hosts)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&[&web, &servers]), ["web-01", "db-01"], "each once");
+        assert!(ids(&[]).is_empty());
+
+        let role = entry(json!({ "source_id": "git", "name": "nginx",
+            "state": { "Ansible": { "Role": "nginx" } } }));
+        let states = [role];
+        assert_eq!(
+            engine_of_stack(&states, &["git/nginx".into()]).as_deref(),
+            Some("ansible")
+        );
+        assert_eq!(engine_of_stack(&states, &[]), None);
     }
 
     #[test]

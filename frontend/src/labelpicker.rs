@@ -220,31 +220,44 @@ pub fn MatchingHosts(
     /// are listed greyed.
     #[prop(optional, into)]
     engine: MaybeProp<String>,
+    /// The hosts have to be picked: no filter is no host yet.
+    #[prop(optional)]
+    picked: bool,
+    /// The fleet's size, when `hosts` is already a part of it.
+    #[prop(optional, into)]
+    total: MaybeProp<usize>,
 ) -> impl IntoView {
     let search = RwSignal::new(String::new());
     let report = Memo::new(move |_| {
         let engine = engine.get();
-        LabelSelector::parse(&selector.get()).map(|parsed| {
-            hosts.with(|h| match_report(&parsed, h, &search.get(), LISTED, engine.as_deref()))
-        })
+        let text = selector.get();
+        if picked && text.trim().is_empty() {
+            return Err("No host picked");
+        }
+        LabelSelector::parse(&text)
+            .map_err(|_| "No valid selector")
+            .map(|parsed| {
+                hosts.with(|h| match_report(&parsed, h, &search.get(), LISTED, engine.as_deref()))
+            })
     });
     view! {
         <aside class="matching-hosts">
-            <h3>"Matching hosts"</h3>
-            {move || match report.get() {
-                // the selector field says what is wrong (once applied)
-                Err(_) => view! { <p class="muted small">"No valid selector"</p> }.into_any(),
-                Ok(r) => view! {
-                    <p class="matching-count"><strong>{r.matching}</strong>
-                        <span class="muted">{format!(" of {}", crate::ux::count(r.total, "host"))}</span>
-                        {(r.other_engine > 0).then(|| view! {
-                            <span class="muted" title="Never run: bound to another engine">
-                                {format!(", {} of another engine", r.other_engine)}</span>
-                        })}</p>
-                }.into_any(),
-            }}
-            <input type="search" placeholder="Search a host…" spellcheck="false"
-                prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev)) />
+            <div class="matching-head">
+                {move || match report.get() {
+                    // the selector field says what is wrong (once applied)
+                    Err(why) => view! { <p class="muted small">{why}</p> }.into_any(),
+                    Ok(r) => view! {
+                        <p class="matching-count"><strong>{r.matching}</strong>
+                            <span class="muted">{format!(" of {}", crate::ux::count(total.get().unwrap_or(r.total), "host"))}</span>
+                            {(r.other_engine > 0).then(|| view! {
+                                <span class="muted" title="Never run: bound to another engine">
+                                    {format!(", {} of another engine", r.other_engine)}</span>
+                            })}</p>
+                    }.into_any(),
+                }}
+                <input type="search" placeholder="Search a host…" spellcheck="false"
+                    prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev)) />
+            </div>
             {move || report.get().ok().map(|r| {
                 let searching = !search.with(|s| s.trim().is_empty());
                 let empty = r.rows.is_empty();

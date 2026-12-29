@@ -26,7 +26,7 @@ with Apply.*
 
 ## 1. Create an account without sudo
 
-Install regency and log in, then open **Hosts → Add host** and pick *SSH*:
+Install regency and log in, then open **Hosts → New host** and pick *SSH*:
 step 3 shows the public key of regency's runner. On two or three servers,
 as root:
 

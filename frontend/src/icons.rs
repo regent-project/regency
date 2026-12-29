@@ -88,7 +88,7 @@ fn paths(name: &str) -> &'static str {
         }
         // D59: growing bars, batch after batch (Rollouts)
         "waves" => r#"<path d="M5 19.5v-4M10 19.5v-7M15 19.5v-10M20 19.5v-14"/>"#,
-        // D49: a page with a check mark (Evidence)
+        // D49: a page with a check mark (Compliance report)
         "evidence" => {
             r#"<path d="M6.5 3.5h8l4 4v11a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z"/><path d="M14 3.5V8h4.5M8.5 14l2.2 2.2 4-4"/>"#
         }

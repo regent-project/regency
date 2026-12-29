@@ -371,6 +371,7 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             at,
             accepted,
             ignored,
+            ignored_by,
         } => {
             let id = regencylib::hooks::hook_doc_id(hook_id);
             let Some(stored) = couch
@@ -384,6 +385,7 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 hook.stats.last_call = hook.stats.last_call.max(Some(at));
                 hook.stats.accepted += accepted;
                 hook.stats.ignored += ignored;
+                hook.stats.ignored_by.add(ignored_by);
             })
             .await?;
         }

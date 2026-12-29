@@ -536,6 +536,11 @@ pub fn schedule_to(schedule: &Schedule, rev: &str) -> api::Schedule {
     if let Some(call) = &schedule.runbook {
         message.set_runbook(runbook_run_to(call));
     }
+    if schedule.enabled
+        && let Ok(next) = schedule.recurrence.next_fire(chrono::Utc::now())
+    {
+        message.set_next_fire(next.timestamp_millis());
+    }
     message
 }
 

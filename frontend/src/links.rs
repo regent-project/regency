@@ -266,6 +266,14 @@ pub fn jobs_url(search: &str) -> String {
     page_url("/jobs", &[("q", search.to_string())])
 }
 
+/// Same, only those in `state` ([`crate::pages::WENT_WRONG`] included).
+pub fn jobs_in_state_url(search: &str, state: &str) -> String {
+    page_url(
+        "/jobs",
+        &[("q", search.to_string()), ("state", state.to_string())],
+    )
+}
+
 pub fn source_url(id: &str) -> String {
     open_url("/config/sources", id)
 }
@@ -554,6 +562,14 @@ pub fn job(job: &api::JobSummary) -> AnyView {
     }
     let of = crate::map::job_assignment(job, &Default::default()).map(assignment);
     view! { {label} {of.map(|of| view! { " " {of} })} }.into_any()
+}
+
+/// The *Source* of what regency holds itself unless a Git source defines it.
+pub fn defined_by(git_source: &str) -> AnyView {
+    if git_source.is_empty() {
+        return "—".into_any();
+    }
+    view! { {source(git_source)} " " <span class="badge">"git"</span> }.into_any()
 }
 
 /// Whether a list's filter keeps `reference`: `infra/` is one source's items.

@@ -6,6 +6,7 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 
 use crate::client::api;
+use crate::ordered::{SortList, SortRow, move_item};
 use crate::{Session, icons, prefs};
 
 pub struct NavEntry {
@@ -50,7 +51,7 @@ pub const SECTIONS: &[(&str, &[NavEntry])] = &[
             entry("/config/secrets", "lock", "Secrets"),
             entry("/config/notifications", "bell", "Notifications"),
             entry("/config/audit", "audit", "Audit log"),
-            entry("/config/evidence", "evidence", "Evidence"),
+            entry("/config/compliance", "evidence", "Compliance report"),
             entry("/config/security", "shield", "Security"),
             entry("/config/settings", "sliders", "Settings"),
         ],
@@ -72,19 +73,14 @@ pub fn arranged<'a>(entries: &'a [NavEntry], order: &[String]) -> Vec<&'a NavEnt
     list
 }
 
-/// Moves `href` one place up or down among its section's entries and
-/// returns the whole order to keep.
-pub fn moved(order: &[String], entries: &[NavEntry], href: &str, by: isize) -> Vec<String> {
+/// Moves the entry at `from` to `to` among its section's and returns the whole
+/// order to keep.
+pub fn moved(order: &[String], entries: &[NavEntry], from: usize, to: usize) -> Vec<String> {
     let mut section: Vec<String> = arranged(entries, order)
         .into_iter()
         .map(|e| e.href.to_string())
         .collect();
-    if let Some(at) = section.iter().position(|h| h == href) {
-        let to = at as isize + by;
-        if to >= 0 && (to as usize) < section.len() {
-            section.swap(at, to as usize);
-        }
-    }
+    move_item(&mut section, from, to);
     let mut kept: Vec<String> = order
         .iter()
         .filter(|h| !entries.iter().any(|e| e.href == h.as_str()))
@@ -156,73 +152,74 @@ pub fn NavMenu() -> impl IntoView {
     let customizing = RwSignal::new(false);
     let sidebar = Memo::new(move |_| prefs::read(sidebar_of).unwrap_or_default());
     view! {
-        <nav class:customizing=move || customizing.get()>
-            {move || {
-                let s = sidebar.get();
-                let editing = customizing.get();
-                (!s.pinned.is_empty() || editing).then(|| {
-                    let pins = s.pinned.into_iter().map(|p| {
-                        let path = p.path.clone();
+            <nav class:customizing=move || customizing.get()>
+                {move || {
+                    let s = sidebar.get();
+                    let editing = customizing.get();
+                    (!s.pinned.is_empty() || editing).then(|| {
+                        let pins = s.pinned.into_iter().map(|p| {
+                            let path = p.path.clone();
+                            view! {
+                                <div class="nav-row">
+                                    <A href=p.path.clone() attr:title=p.path.clone()>
+                                        <span class="nav-icon"><icons::Icon name="bookmark" /></span>
+                                        <span class="nav-label">{p.label.clone()}</span>
+                                    </A>
+                                    {editing.then(|| view! {
+                                        <button class="nav-tool" title="Unpin" aria-label="Unpin"
+                                            on:click=move |_| {
+                                                let path = path.clone();
+                                                edit(session, move |s| s.pinned.retain(|p| p.path != path));
+                                            }><icons::Icon name="close" /></button>
+                                    })}
+                                </div>
+                            }
+                        }).collect_view();
                         view! {
-                            <div class="nav-row">
-                                <A href=p.path.clone() attr:title=p.path.clone()>
-                                    <span class="nav-icon"><icons::Icon name="bookmark" /></span>
-                                    <span class="nav-label">{p.label.clone()}</span>
-                                </A>
-                                {editing.then(|| view! {
-                                    <button class="nav-tool" title="Unpin" aria-label="Unpin"
-                                        on:click=move |_| {
-                                            let path = path.clone();
-                                            edit(session, move |s| s.pinned.retain(|p| p.path != path));
-                                        }><icons::Icon name="close" /></button>
-                                })}
-                            </div>
+                            <div class="nav-section">"Favorites"</div>
+                            {pins}
+                            {editing.then(|| view! {
+                                <button class="nav-add" title="Pin this page, with its filters"
+                                    on:click=move |_| if let Some(path) = here() {
+                                        let label = label_of(&path);
+                                        pin(session, path, label);
+                                    }>
+                                    <span class="nav-icon"><icons::Icon name="pin" /></span>
+                                    <span class="nav-label">"Pin this page"</span>
+                                </button>
+                            })}
                         }
-                    }).collect_view();
-                    view! {
-                        <div class="nav-section">"Favorites"</div>
-                        {pins}
-                        {editing.then(|| view! {
-                            <button class="nav-add" title="Pin this page, with its filters"
-                                on:click=move |_| if let Some(path) = here() {
-                                    let label = label_of(&path);
-                                    pin(session, path, label);
-                                }>
-                                <span class="nav-icon"><icons::Icon name="pin" /></span>
-                                <span class="nav-label">"Pin this page"</span>
-                            </button>
-                        })}
-                    }
-                })
-            }}
-            {move || {
-                let s = sidebar.get();
-                let editing = customizing.get();
-                SECTIONS.iter().map(|(title, entries)| {
-                    let list = arranged(entries, &s.order);
-                    let count = list.len();
-                    let rows = list.into_iter().enumerate().filter_map(|(at, e)| {
-                        let hidden = s.hidden.iter().any(|h| h == e.href);
-                        if hidden && !editing {
-                            return None;
+                    })
+                }}
+                {move || {
+                    let s = sidebar.get();
+                    let editing = customizing.get();
+                    SECTIONS.iter().map(|(title, entries)| {
+                        let list = arranged(entries, &s.order);
+                        if !editing {
+                            let rows: Vec<_> = list.into_iter()
+                                .filter(|e| !s.hidden.iter().any(|h| h == e.href))
+                                .map(|e| view! { <div class="nav-row">{link(e)}</div> })
+                                .collect();
+                            return (!rows.is_empty()).then(|| view! {
+                                <div class="nav-section">{*title}</div>
+                                {rows}
+                            }).into_any();
                         }
-                        let href = e.href;
+                        let kept_out = s.hidden.clone();
                         let order = s.order.clone();
-                        let order_down = s.order.clone();
-                        Some(view! {
-                            <div class="nav-row" class:nav-hidden=hidden>
-                                {link(e)}
-                                {editing.then(|| view! {
-                                    <button class="nav-tool" title="Move up" disabled=at == 0
-                                        on:click=move |_| {
-                                            let order = moved(&order, entries, href, -1);
-                                            edit(session, move |s| s.order = order);
-                                        }>"↑"</button>
-                                    <button class="nav-tool" title="Move down" disabled=at + 1 == count
-                                        on:click=move |_| {
-                                            let order = moved(&order_down, entries, href, 1);
-                                            edit(session, move |s| s.order = order);
-                                        }>"↓"</button>
+                        view! {
+                            <div class="nav-section">{*title}</div>
+                            <SortList on_move=move |(from, to)| {
+                                let order = moved(&order, entries, from, to);
+                                edit(session, move |s| s.order = order);
+                            }>
+    {list.into_iter().enumerate().map(|(at, e)| {
+                            let href = e.href;
+                            let hidden = kept_out.iter().any(|h| h == href);
+                            view! {
+                                <SortRow at=Signal::stored(at) name=e.label class=if hidden { "nav-row nav-hidden" } else { "nav-row" }>
+                                    {link(e)}
                                     <button class="nav-tool" title=if hidden { "Show" } else { "Hide (the page stays reachable by its address)" }
                                         on:click=move |_| edit(session, move |s| {
                                             if hidden {
@@ -231,34 +228,31 @@ pub fn NavMenu() -> impl IntoView {
                                                 s.hidden.push(href.to_string());
                                             }
                                         })>
-                                        {if hidden { view! { <icons::Icon name="eye-off" /> } } else { view! { <icons::Icon name="eye" /> } }}
+                                        {if hidden { view! { <icons::Icon name="eye-off" /> }.into_any() } else { view! { <icons::Icon name="eye" /> }.into_any() }}
                                     </button>
-                                })}
-                            </div>
-                        })
-                    }).collect::<Vec<_>>();
-                    (!rows.is_empty()).then(|| view! {
-                        <div class="nav-section">{*title}</div>
-                        {rows}
-                    })
-                }).collect_view()
-            }}
-            <div class="nav-customize">
-                <button class="nav-add" on:click=move |_| customizing.update(|c| *c = !*c)>
-                    <span class="nav-icon"><icons::Icon name="edit" /></span>
-                    <span class="nav-label">{move || if customizing.get() { "Done" } else { "Customize" }}</span>
-                </button>
-                <Show when=move || customizing.get()>
-                    <button class="nav-add" on:click=move |_| edit(session, |s| {
-                            s.hidden.clear();
-                            s.order.clear();
-                        })>
-                        <span class="nav-label muted">"Reset"</span>
+                                </SortRow>
+                            }
+                        }).collect::<Vec<_>>()}
+    </SortList>
+                        }.into_any()
+                    }).collect_view()
+                }}
+                <div class="nav-customize">
+                    <button class="nav-add" on:click=move |_| customizing.update(|c| *c = !*c)>
+                        <span class="nav-icon"><icons::Icon name="edit" /></span>
+                        <span class="nav-label">{move || if customizing.get() { "Done" } else { "Customize" }}</span>
                     </button>
-                </Show>
-            </div>
-        </nav>
-    }
+                    <Show when=move || customizing.get()>
+                        <button class="nav-add" on:click=move |_| edit(session, |s| {
+                                s.hidden.clear();
+                                s.order.clear();
+                            })>
+                            <span class="nav-label muted">"Reset"</span>
+                        </button>
+                    </Show>
+                </div>
+            </nav>
+        }
 }
 
 #[cfg(test)]
@@ -280,13 +274,12 @@ mod tests {
     fn moving_keeps_other_sections_order() {
         let (_, menu) = SECTIONS[0];
         let order = vec!["/jobs".to_string()];
-        let order = moved(&order, menu, "/states", -1);
+        let order = moved(&order, menu, 2, 1);
         assert_eq!(order[0], "/jobs");
         let menu_order: Vec<_> = arranged(menu, &order).iter().map(|e| e.href).collect();
         assert_eq!(
             menu_order,
             ["/", "/states", "/hosts", "/assignments", "/runbooks"]
         );
-        assert_eq!(moved(&order, menu, "/", -1), order);
     }
 }

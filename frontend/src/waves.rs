@@ -87,14 +87,20 @@ impl WavesForm {
 }
 
 #[component]
-pub fn WavesFields(form: RwSignal<WavesForm>) -> impl IntoView {
+pub fn WavesFields(
+    form: RwSignal<WavesForm>,
+    #[prop(into)] hosts: Signal<Vec<(String, crate::labels::HostLabels)>>,
+) -> impl IntoView {
     view! {
         <fieldset class="waves">
+            <div class="form-line">
             <label class="check" title="A few hosts first, then more; stops when a wave fails">
                 <input type="checkbox" prop:checked=move || form.with(|f| f.on)
                     on:change=move |ev| form.update(|f| f.on = event_target_checked(&ev)) />
                 "In waves"
             </label>
+            {ux::docs_link("operations/waves.html")}
+            </div>
             <Show when=move || form.with(|f| f.on)>
                 <label>"Wave sizes"
                     <input type="text" placeholder="1, 10%, 50%" prop:value=move || form.with(|f| f.sizes.clone())
@@ -105,9 +111,11 @@ pub fn WavesFields(form: RwSignal<WavesForm>) -> impl IntoView {
                 <label>"Pause between waves"
                     <input type="text" placeholder="none, 10m or manual" prop:value=move || form.with(|f| f.pause.clone())
                         on:input=move |ev| form.update(|f| f.pause = event_target_value(&ev)) /></label>
-                <label>"First hosts (canaries)"
-                    <input type="text" placeholder=r#"{canary="true"}"# prop:value=move || form.with(|f| f.first.clone())
-                        on:input=move |ev| form.update(|f| f.first = event_target_value(&ev)) /></label>
+                <div class="field"><span class="field-label">"First hosts (canaries)"</span>
+                    <crate::selectorinput::SelectorInput selector=Signal::derive(move || form.with(|f| f.first.clone()))
+                        hosts placeholder="none in particular"
+                        set_selector=Callback::new(move |text: String| form.update(|f| f.first = text)) />
+                </div>
                 <label class="check">
                     <input type="checkbox" prop:checked=move || form.with(|f| f.non_compliant_ok)
                         on:change=move |ev| form.update(|f| f.non_compliant_ok = event_target_checked(&ev)) />
@@ -271,6 +279,8 @@ pub fn RolloutsPage() -> impl IntoView {
                         } else {
                             view! { "schedule " {crate::links::schedule(&r.schedule_id)} }.into_any()
                         };
+                        let failed: u32 = r.waves.iter().map(|w| w.failed).sum();
+                        let failed_jobs = crate::links::jobs_in_state_url(&r.origin, crate::pages::WENT_WRONG);
                         let current = r.waves.last().map(|w| {
                             let mut text = format!("{} ok · {} failed", w.ok, w.failed);
                             if w.running > 0 { text.push_str(&format!(" · {} running", w.running)); }
@@ -287,7 +297,8 @@ pub fn RolloutsPage() -> impl IntoView {
                                 <td>{what}<div class="muted small">{ux::count(r.hosts as usize, "host")}</div></td>
                                 <td class="small">{plan_text(r.plan.as_ref())}</td>
                                 <td>{format!("{} / {}", r.waves.len(), r.planned_waves)}</td>
-                                <td class="small">{current}</td>
+                                <td class="small">{current}
+                                    {(failed > 0).then(|| view! { " " <a class="badge failed" href=failed_jobs title="What went wrong, every wave">{format!("{failed} failed")}</a> })}</td>
                                 <td><span class=format!("badge {}", state_class(&state))>{crate::pages::humanize(&state)}</span>
                                     {until.map(|u| view! { <span class="muted small">{u}</span> })}
                                     {(!r.reason.is_empty()).then(|| view! { <div class="muted small">{r.reason.clone()}</div> })}

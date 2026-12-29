@@ -1033,8 +1033,8 @@ pub fn ReplPanel(
             </div>
             {move || repl.error.get().map(|e| view! { <p class="error small">{e}</p> })}
 
-            <section class="repl-section">
-                <h3>"Hosts"</h3>
+            <section class="repl-section" aria-label="Hosts">
+                <h3><span class="step-n">"1"</span>"Hosts"</h3>
                 <crate::selectorinput::SelectorInput
                     selector=Signal::derive(move || repl.selector.get())
                     set_selector=Callback::new(move |text: String| repl.selector.set(text))
@@ -1069,24 +1069,26 @@ pub fn ReplPanel(
                 </Show>
             </section>
 
-            <section class="repl-section">
-                <h3>"Run with"</h3>
-                <div class="modes" role="tablist">
-                    {[(Kind::Regent, "Regent", "One attribute"),
-                      (Kind::Ansible, "Ansible", "One module"),
-                      (Kind::Raw, "Raw", "Shell")]
+            <section class="repl-section" aria-label="Run with">
+                <h3><span class="step-n">"2"</span>"Run with"</h3>
+                <select aria-label="Run with" on:change=move |ev| repl.kind.set(match event_target_value(&ev).as_str() {
+                    "ansible" => Kind::Ansible,
+                    "raw" => Kind::Raw,
+                    _ => Kind::Regent,
+                })>
+                    {[(Kind::Regent, "regent", "Regent (one attribute)"),
+                      (Kind::Ansible, "ansible", "Ansible (one module)"),
+                      (Kind::Raw, "raw", "Raw (shell)")]
                         .into_iter()
-                        .map(|(kind, label, title)| view! {
-                            <button type="button" role="tab" title=title
-                                class:active=move || repl.kind.get() == kind
-                                on:click=move |_| repl.kind.set(kind)>{label}</button>
+                        .map(|(kind, value, label)| view! {
+                            <option value=value selected=move || repl.kind.get() == kind>{label}</option>
                         })
                         .collect_view()}
-                </div>
+                </select>
             </section>
 
-            <section class="repl-section repl-details">
-                <h3>"Command"</h3>
+            <section class="repl-section repl-details" aria-label="Command">
+                <h3><span class="step-n">"3"</span>"Command"</h3>
                 {move || match repl.kind.get() {
                     Kind::Raw => view! { <Terminal repl targets make send /> }.into_any(),
                     Kind::Regent => view! { <RegentForm repl make send /> }.into_any(),

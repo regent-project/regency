@@ -375,7 +375,32 @@ pub fn daily(days: &[ComplianceDay], period: Period) -> Vec<DayCount> {
     counts
 }
 
-/// An exception listed by the export: a waiver (D49) or a pause (D45).
+/// The pairs that [`daily`] counts as failing on `date`, by host then
+/// assignment, each with the check that says so (of that day or before).
+pub fn failing_on(days: &[ComplianceDay], date: NaiveDate) -> Vec<(&ComplianceDay, &Check)> {
+    let date = date.to_string();
+    let mut last: BTreeMap<(&str, &str), (&ComplianceDay, &Check)> = BTreeMap::new();
+    for day in days.iter().filter(|d| d.day <= date) {
+        let known = day
+            .checks
+            .iter()
+            .filter(|c| verdict(&c.compliance).is_some());
+        let Some(check) = known.max_by_key(|c| c.at) else {
+            continue;
+        };
+        let newest = last
+            .entry((&day.host_id, &day.assignment))
+            .or_insert((day, check));
+        if check.at > newest.1.at {
+            *newest = (day, check);
+        }
+    }
+    last.into_values()
+        .filter(|(_, check)| verdict(&check.compliance) == Some(false))
+        .collect()
+}
+
+/// An exception listed by the export: a rule left out (D49) or a pause (D45).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exception {
     pub kind: String,
@@ -600,7 +625,7 @@ impl Evidence<'_> {
             .collect();
         format!(
             r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>Compliance evidence {from} – {to}</title>
+<html><head><meta charset="utf-8"><title>Compliance report {from} – {to}</title>
 <style>
 body {{ font: 13px/1.4 system-ui, sans-serif; margin: 2em; color: #111; }}
 h1 {{ font-size: 20px; }} h2 {{ font-size: 16px; margin-top: 2em; }}
@@ -611,7 +636,7 @@ dl {{ display: grid; grid-template-columns: max-content auto; gap: 2px 12px; }}
 dt {{ font-weight: 600; }}
 @media print {{ body {{ margin: 0; }} tr {{ break-inside: avoid; }} }}
 </style></head><body>
-<h1>Compliance evidence</h1>
+<h1>Compliance report</h1>
 <dl><dt>Period</dt><dd>{from} to {to} (UTC days, both included)</dd>
 <dt>Scope</dt><dd>{scope}</dd>
 <dt>Generated</dt><dd>{generated} by {by}</dd>
@@ -621,7 +646,7 @@ dt {{ font-weight: 600; }}
 <table><thead><tr><th>Host</th><th>Assignment</th><th>Checks</th><th>Days compliant</th><th>Non-compliance episodes</th><th>Mean hours to remediate</th><th>Last state</th></tr></thead>
 <tbody>
 {rows}</tbody></table>
-<h2>Exceptions (waivers, paused enforcement)</h2>
+<h2>Exceptions (rules left out, paused enforcement)</h2>
 <table><thead><tr><th>Kind</th><th>Target</th><th>Detail</th><th>Reason</th></tr></thead>
 <tbody>
 {exceptions}</tbody></table>
@@ -704,6 +729,18 @@ mod tests {
         assert_eq!(pair.episodes.len(), 2);
         assert_eq!(pair.mean_time_to_remediate(), Some(Duration::hours(2)));
         assert_eq!(pair.episodes[1].until, None);
+        // the same days as `daily` counts, with the check to blame
+        let blamed: Vec<Vec<&str>> = (2..=5)
+            .map(|d| {
+                failing_on(&days, NaiveDate::from_ymd_opt(2026, 11, d).unwrap())
+                    .into_iter()
+                    .map(|(_, check)| check.job_id.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(blamed, [vec![], vec![], vec!["j3"], vec!["j3"]]);
+        let bad: Vec<u32> = daily(&days, period).iter().map(|c| c.bad).collect();
+        assert_eq!(bad, [0, 0, 1, 1]);
         assert_eq!(pair.last.as_deref(), Some("failed"));
         assert_eq!(pair.share(), Some(0.5));
         let daily = daily(&days, period);
@@ -722,7 +759,7 @@ mod tests {
             to: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
         };
         let exceptions = [Exception {
-            kind: "waiver".into(),
+            kind: "rule".into(),
             target: "s/web".into(),
             detail: "rule motd".into(),
             reason: "legal, \"kept\"".into(),
@@ -739,7 +776,7 @@ mod tests {
         };
         let csv = evidence.csv();
         assert!(
-            csv.contains(r#"exception,waiver,s/web,rule motd,"legal, ""kept""""#),
+            csv.contains(r#"exception,rule,s/web,rule motd,"legal, ""kept""""#),
             "{csv}"
         );
         assert!(evidence.html().contains("legal, &quot;kept&quot;"));

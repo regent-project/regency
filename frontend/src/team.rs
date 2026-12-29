@@ -5,7 +5,7 @@
 //! run: it asks before an Apply concurrent with someone else's and says
 //! when an Apply waits for approval.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use leptos::prelude::*;
@@ -459,6 +459,8 @@ pub fn ActivityPage() -> impl IntoView {
                 <tbody>
                     {move || shown.get().into_iter().map(|e| {
                         let jobs = crate::links::jobs_url(&e.command_id);
+                        let failed = e.jobs.get("FAILED").copied().unwrap_or(0);
+                        let failed_jobs = crate::links::jobs_in_state_url(&e.command_id, "FAILED");
                         view! {
                             <tr class:in-progress=e.in_progress>
                                 <td>{ux::when(e.at)}</td>
@@ -469,6 +471,7 @@ pub fn ActivityPage() -> impl IntoView {
                                 <td>
                                     {e.in_progress.then(|| view! { <span class="badge running">"In progress"</span>" " })}
                                     <a href=jobs title="Its jobs">{progress(&e)}</a>
+                                    {(failed > 0).then(|| view! { " " <a class="badge failed" href=failed_jobs title="Its failed jobs">{format!("{failed} failed")}</a> })}
                                 </td>
                             </tr>
                         }
@@ -820,7 +823,7 @@ pub fn Comments(
                     </div>
                 }
             }).collect_view()}
-            <textarea rows="1" placeholder="Comment for the team" prop:value=move || text.get()
+            <textarea rows="1" aria-label="Comment" prop:value=move || text.get()
                 on:input=move |ev| text.set(event_target_value(&ev))></textarea>
             <div class="toolbar" class:hidden=move || text.with(|t| t.trim().is_empty()) && editing.with(Option::is_none)>
                 <button class="small primary" on:click=post>{move || if editing.get().is_some() { "Save" } else { "Comment" }}</button>
@@ -1145,15 +1148,7 @@ fn event_label(event: &str) -> &str {
         .map_or(event, |(_, label)| label)
 }
 
-fn split_list(text: &str) -> Vec<String> {
-    text.split([',', ' ', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
-}
-
-/// Profile card: the user's (and their teams') notification subscriptions.
+/// D38: the fleet's notification rules.
 #[component]
 pub fn Notifications() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -1223,6 +1218,48 @@ pub fn Notifications() -> impl IntoView {
             }
         });
     };
+    let set_enabled = move |s: api::Subscription, enabled: bool| {
+        let request = api::UpsertSubscriptionRequest {
+            command_id: command_id("subscription"),
+            subscription: Some(api::Subscription { enabled, ..s }),
+        };
+        spawn_local(async move {
+            match client()
+                .upsert_subscription(authed(request, &session.token()))
+                .await
+            {
+                Ok(_) => {
+                    ux::toast("Rule saved");
+                    set_timeout(load, Duration::from_millis(1000));
+                }
+                Err(status) => {
+                    session.check(&status);
+                    ux::toast_error(format!("Not saved: {}", status.message()));
+                }
+            }
+        });
+    };
+    let filter = RwSignal::new(String::new());
+    crate::links::filter_from_url(filter);
+    let total = move || data.with(|d| d.as_ref().map_or(0, |d| d.subscriptions.len()));
+    let visible = move || {
+        let needle = filter.get();
+        data.with(|d| {
+            d.as_ref()
+                .map(|d| d.subscriptions.clone())
+                .unwrap_or_default()
+        })
+        .into_iter()
+        .filter(|s| {
+            let events: Vec<&str> = s.events.iter().map(|e| event_label(e)).collect();
+            let mut text = vec![s.selector.clone(), events.join(" ")];
+            text.extend(
+                [&s.assignments, &s.attributes, &s.email, &s.channels].map(|l| l.join(" ")),
+            );
+            crate::links::kept(&needle, &s.name, &text.join(" "))
+        })
+        .collect::<Vec<_>>()
+    };
     crate::links::open_from_url(
         "notification rule",
         "",
@@ -1242,6 +1279,7 @@ pub fn Notifications() -> impl IntoView {
     );
     view! {
         <ux::PageHead title="Notifications">
+            <ux::ListFilter filter what="rule" shown=Signal::derive(move || visible().len()) total=Signal::derive(total) />
             <button class="primary" on:click=new_rule>"New rule"</button>
         </ux::PageHead>
         {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
@@ -1253,17 +1291,14 @@ pub fn Notifications() -> impl IntoView {
             } else {
                 None
             };
-            view! {
-                {warning.map(|w| view! { <p class="warn">{w}</p> })}
-                    {if d.subscriptions.is_empty() {
-                        view! { <p class="muted">"No rule yet: nobody is notified"</p> }.into_any()
-                    } else {
-                        view! {
+            warning.map(|w| view! { <p class="warn">{w}</p> })
+        })}
                             <table class="table">
-                                <thead><tr><th>"Name"</th><th>"Events"</th><th>"Hosts"</th><th>"To"</th><th>"Changed"</th><th></th></tr></thead>
+                                <thead><tr><th>"Name"</th><th>"Events"</th><th>"Hosts"</th><th>"To"</th><th>"State"</th><th>"Changed"</th><th></th></tr></thead>
                                 <tbody>
-                                    {d.subscriptions.clone().into_iter().map(|s| {
-                                        let (edit, remove, tried) = (s.clone(), s.clone(), s.clone());
+                                    {move || visible().into_iter().map(|s| {
+                                        let (edit, remove, tried, toggled) = (s.clone(), s.clone(), s.clone(), s.clone());
+                                        let enabled = s.enabled;
                                         let events: Vec<&str> = s.events.iter().map(|e| event_label(e)).collect();
                                         let to: Vec<String> = s.email.iter().chain(s.channels.iter()).cloned().collect();
                                         let mut hosts: Vec<AnyView> = Vec::new();
@@ -1281,26 +1316,25 @@ pub fn Notifications() -> impl IntoView {
                                         }
                                         let hosts = hosts.into_iter().map(|part| view! { <div>{part}</div> }).collect_view();
                                         view! {
-                                            <tr class:muted=!s.enabled>
-                                                <td><a href=crate::links::notification_url(&s.name)>{s.name.clone()}</a>{(!s.enabled).then(|| view! { " " <span class="badge unknown">"Disabled"</span> })}</td>
+                                            <tr>
+                                                <td><a href=crate::links::notification_url(&s.name)>{s.name.clone()}</a></td>
                                                 <td class="small">{events.join(", ")}</td>
                                                 <td class="small code">{hosts}</td>
                                                 <td class="small">{to.join(", ")}</td>
+                                                <td>{ux::enabled_badge(enabled)}</td>
                                                 <td class="small muted">{ux::when(s.updated_at)}" · "{crate::links::who(&s.updated_by)}</td>
-                                                <td class="actions">
+                                                <td class="actions"><div class="row-buttons">
                                                     <button on:click=move |_| editing.set(Some(edit.clone()))>"Edit"</button>
                                                     <button title="Sends a test message now" on:click=move |_| test(tried.clone())>"Test"</button>
+                                                    <button on:click=move |_| set_enabled(toggled.clone(), !enabled)>{if enabled { "Disable" } else { "Enable" }}</button>
                                                     <button class="danger" on:click=move |_| delete(remove.clone())>"Delete"</button>
-                                                </td>
+                                                </div></td>
                                             </tr>
                                         }
                                     }).collect_view()}
                                 </tbody>
                             </table>
-                        }.into_any()
-                    }}
-            }
-        })}
+        <ux::EmptyList what="rule" shown=Signal::derive(move || visible().len()) total=Signal::derive(total) error />
         {move || editing.get().map(|s| {
             let options = data.get_untracked().unwrap_or_default();
             view! { <SubscriptionForm subscription=s options=options
@@ -1322,9 +1356,45 @@ fn SubscriptionForm(
     let name = RwSignal::new(subscription.name.clone());
     let events = RwSignal::new(subscription.events.clone());
     let selector = RwSignal::new(subscription.selector.clone());
-    let assignments = RwSignal::new(subscription.assignments.join(", "));
-    let attributes = RwSignal::new(subscription.attributes.join(", "));
-    let email = RwSignal::new(subscription.email.join(", "));
+    let assignments = RwSignal::new(subscription.assignments.clone());
+    let hosts = crate::catalog::hosts_to_filter(session);
+    let known = crate::catalog::assignments_to_pick(session);
+    // the picked assignments' hosts; none picked: every host
+    let watched = Memo::new(move |_| {
+        let picked = assignments.get();
+        if picked.is_empty() {
+            return hosts.get();
+        }
+        let selectors: Vec<crate::labels::LabelSelector> = known.with(|known| {
+            known
+                .iter()
+                .filter(|(reference, _)| picked.contains(reference))
+                .filter_map(|(_, selector)| crate::labels::LabelSelector::parse(selector).ok())
+                .collect()
+        });
+        hosts.with(|hosts| {
+            hosts
+                .iter()
+                .filter(|(_, labels)| selectors.iter().any(|s| s.matches(labels)))
+                .cloned()
+                .collect()
+        })
+    });
+    let attributes = RwSignal::new(subscription.attributes.clone());
+    let known_attributes = crate::catalog::attributes_to_pick(session);
+    let email = RwSignal::new(subscription.email.clone());
+    // those the other rules write to
+    let known_email: BTreeSet<String> = options
+        .subscriptions
+        .iter()
+        .flat_map(|s| s.email.iter().cloned())
+        .collect();
+    let known_email = StoredValue::new(
+        known_email
+            .into_iter()
+            .map(|address| (address, String::new()))
+            .collect::<Vec<_>>(),
+    );
     let channels = RwSignal::new(subscription.channels.clone());
     let enabled = RwSignal::new(subscription.enabled);
     let id = subscription.subscription_id.clone();
@@ -1341,9 +1411,9 @@ fn SubscriptionForm(
                 name: name.get_untracked(),
                 events: events.get_untracked(),
                 selector: selector.get_untracked(),
-                assignments: split_list(&assignments.get_untracked()),
-                attributes: split_list(&attributes.get_untracked()),
-                email: split_list(&email.get_untracked()),
+                assignments: assignments.get_untracked(),
+                attributes: attributes.get_untracked(),
+                email: email.get_untracked(),
                 channels: channels.get_untracked(),
                 enabled: enabled.get_untracked(),
                 ..Default::default()
@@ -1373,14 +1443,29 @@ fn SubscriptionForm(
             }
         })
     };
+    let about_remediations = move || events.with(|e| e.iter().any(|e| e == "host_remediated"));
+    let more_set = move || {
+        let attributes = attributes.get();
+        [selector.get(), assignments.get().join(", ")]
+            .into_iter()
+            .chain(about_remediations().then(|| attributes.join(", ")))
+            .filter(|text| !text.is_empty() && text != "{}")
+            .collect::<Vec<_>>()
+    };
     view! {
-        <ux::Modal size="large" title=title on_close=move |()| on_done.run(false)>
+        <ux::Modal size="full" title=title on_close=move |()| on_done.run(false)>
             <form class="form subscription" on:submit=|ev| ev.prevent_default()>
-                <div class="grid">
+                <ux::Step n=1 title="Rule">
+                <div class="step-fields">
                 <label>"Name"<input type="text" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></label>
-                <label class="check enabled"><input type="checkbox" prop:checked=move || enabled.get()
+                <label class="check"><input type="checkbox" prop:checked=move || enabled.get()
                     on:change=move |ev| enabled.set(event_target_checked(&ev)) />"Enabled"</label>
-                <fieldset class="span events"><legend>"Tell me when"</legend>
+                </div>
+                </ux::Step>
+                <div class="editor-grid">
+                <div class="column">
+                <ux::Step n=2 title="Tell me when">
+                <div class="events">
                     {EVENTS.iter().map(|(key, label)| {
                         let key = key.to_string();
                         let checked = key.clone();
@@ -1388,23 +1473,16 @@ fn SubscriptionForm(
                             prop:checked=move || events.with(|e| e.contains(&checked))
                             on:change=move |ev| toggle(events, key.clone(), event_target_checked(&ev)) />{*label}</label> }
                     }).collect_view()}
-                </fieldset>
-                <label>"Hosts"
-                    <input type="text" placeholder="every host, or {env=\"prod\"}" prop:value=move || selector.get()
-                        on:input=move |ev| selector.set(event_target_value(&ev)) /></label>
-                <label>"Assignments"
-                    <input type="text" placeholder="every assignment, or git/web" prop:value=move || assignments.get()
-                        on:input=move |ev| assignments.set(event_target_value(&ev)) /></label>
-                <Show when=move || events.with(|e| e.iter().any(|e| e == "host_remediated"))>
-                    <label>"Remediated attributes"
-                        <input type="text" placeholder="any, or app-pool, nginx-config" prop:value=move || attributes.get()
-                            on:input=move |ev| attributes.set(event_target_value(&ev)) /></label>
-                </Show>
-                <label>"E-mail to"
-                    <input type="text" placeholder="me@example.com" disabled=!options.email_available
-                        title=if options.email_available { "" } else { "E-mail is not configured on the notifier" }
-                        prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
-                <fieldset class="channels"><legend>"Channels"</legend>
+                </div>
+                </ux::Step>
+                <ux::Step n=3 title="Send to">
+                <div class="field"><span class="field-label">"E-mail"</span>
+                    <crate::picker::MultiPicker values=email set=Callback::new(move |list| email.set(list))
+                        known=Signal::derive(move || known_email.get_value()) free=true disabled=!options.email_available
+                        label="Add an address" none="Type an address"
+                        every=if options.email_available { "me@example.com" } else { "not configured on the notifier" } />
+                </div>
+                <div class="field"><span class="field-label">"Channels"</span><div class="channels">
                     {if options.channels.is_empty() {
                         view! { <p class="muted small">"None configured"</p> }.into_any()
                     } else {
@@ -1415,7 +1493,29 @@ fn SubscriptionForm(
                                 on:change=move |ev| toggle(channels, c2.clone(), event_target_checked(&ev)) />{c.clone()}</label> }
                         }).collect_view().into_any()
                     }}
-                </fieldset>
+                </div></div>
+                </ux::Step>
+                <ux::Folded set=Signal::derive(more_set)>
+                <div class="field"><span class="field-label">"Hosts"</span>
+                    <crate::selectorinput::SelectorInput selector=Signal::derive(move || selector.get()) hosts=hosts placeholder="every host"
+                        set_selector=Callback::new(move |text: String| selector.set(text)) />
+                </div>
+                <div class="field"><span class="field-label">"Assignments"</span>
+                    <crate::picker::MultiPicker values=assignments set=Callback::new(move |list| assignments.set(list)) known
+                        label="Add an assignment" none="No other assignment" every="every assignment" />
+                </div>
+                <Show when=about_remediations>
+                    <div class="field"><span class="field-label">"Remediated attributes"</span>
+                        <crate::picker::MultiPicker values=attributes set=Callback::new(move |list| attributes.set(list))
+                            known=known_attributes free=true label="Add an attribute" none="No other attribute" every="every attribute" />
+                    </div>
+                </Show>
+                </ux::Folded>
+                </div>
+                <div class="column">
+                    <crate::labelpicker::MatchingHosts selector=selector hosts=watched
+                        total=Signal::derive(move || Some(hosts.with(Vec::len))) />
+                </div>
                 </div>
                 <div class="toolbar">
                     <button type="button" class="primary" on:click=save>"Save"</button>
@@ -1442,6 +1542,5 @@ mod tests {
         assert_eq!(what(&entry), "Apply on assignments web");
         assert_eq!(progress(&entry), "3/4 jobs");
         assert_eq!(who("User::\"alice\""), "alice");
-        assert_eq!(split_list("a@x.io, b@x.io\nc"), ["a@x.io", "b@x.io", "c"]);
     }
 }

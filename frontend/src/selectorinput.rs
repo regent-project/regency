@@ -430,6 +430,9 @@ pub fn SelectorInput(
     #[prop(optional)] empty: &'static str,
     #[prop(optional)] labels: bool,
     #[prop(optional)] all_hosts: bool,
+    /// Shown in the empty field, when empty means something.
+    #[prop(optional)]
+    placeholder: &'static str,
 ) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
     // the pairs set: those of the selector
@@ -606,6 +609,7 @@ pub fn SelectorInput(
                 }).collect_view()}
                 <input node_ref=input class="mono selector-pair" spellcheck="false" autocomplete="off"
                     placeholder=move || match (labels, chips.with(Vec::is_empty) && !every_host.get()) {
+                        (_, true) if !placeholder.is_empty() => placeholder,
                         (true, true) => r#"labels, e.g. env="prod""#,
                         (true, false) => "+ label",
                         (false, true) => r#"label filter, e.g. env="prod""#,

@@ -106,6 +106,14 @@ pub fn severity(state: &str) -> u8 {
     }
 }
 
+/// The state filter of the Jobs page keeping what [`went_wrong`].
+pub const WENT_WRONG: &str = "went_wrong";
+
+/// Whether a job is one to look at: failed, or its host not compliant.
+pub fn went_wrong(job: &api::JobSummary) -> bool {
+    severity(&job.compliance) == 4 || matches!(job.state.as_str(), "FAILED" | "EXPIRED")
+}
+
 /// The host's assignments, lowest priority first, and why they fail.
 pub fn assignments_line(host: &api::HostSummary) -> impl IntoView + use<> {
     let text = if host.assignments.is_empty() && !host.agent.is_empty() {
@@ -383,13 +391,12 @@ pub fn Login() -> impl IntoView {
     let password_step = move || {
         view! {
             <h1>"Sign in"</h1>
-            <p class="muted">"Enter your username and password to sign in."</p>
             <label>"Username"
-                <input placeholder="Username" autocomplete="username"
+                <input autocomplete="username"
                     prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) />
             </label>
             <label>"Password"
-                <input placeholder="Password" type="password" autocomplete="current-password"
+                <input type="password" autocomplete="current-password"
                     prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) />
             </label>
             <button class="primary" type="submit" disabled=move || busy.get()>"Sign in"</button>
@@ -619,8 +626,10 @@ pub fn Hosts() -> impl IntoView {
     // for hosts, observed or defined (host definitions: `crate::hostdefs`)
     let hostdefs = RwSignal::new(Vec::<crate::config::Entry>::new());
     let assignment_docs = RwSignal::new(Vec::<crate::config::Entry>::new());
+    let source_docs = RwSignal::new(Vec::<crate::config::Entry>::new());
     let reload_catalog = move || {
         crate::config::load_catalog_with(session, "hostdef", hostdefs, RwSignal::new(None));
+        crate::config::load_catalog_with(session, "source", source_docs, RwSignal::new(None));
         crate::config::load_catalog_with(
             session,
             "assignment",
@@ -646,6 +655,10 @@ pub fn Hosts() -> impl IntoView {
     });
     let definitions =
         Memo::new(move |_| hostdefs.with(|d| crate::hostdefs::definitions_by_host(d)));
+    let editable = Memo::new(move |_| {
+        hostdefs.with(|d| source_docs.with(|s| crate::hostdefs::editable_by_host(d, s)))
+    });
+    let editing = RwSignal::new(None::<crate::onboarding::HostTarget>);
     // D25: the "Add a host" dialog
     let adding = RwSignal::new(false);
     // outside the dialog, which may be closed before the host is written
@@ -865,11 +878,17 @@ pub fn Hosts() -> impl IntoView {
     };
     view! {
         <crate::ux::PageHead title="Hosts">
-            <button class="primary" on:click=move |_| adding.set(true)>"Add host"</button>
+            <button class="primary" on:click=move |_| adding.set(true)>"New host"</button>
         </crate::ux::PageHead>
         <Show when=move || adding.get()>
             <crate::onboarding::AddHostDialog on_saved=added on_close=Callback::new(move |()| adding.set(false)) />
         </Show>
+        {move || editing.get().map(|target| view! {
+            <crate::onboarding::AddHostDialog edit=target
+                on_close=Callback::new(move |()| editing.set(None))
+                // the catalog is written asynchronously (D10)
+                on_saved=Callback::new(move |()| set_timeout(reload_catalog, std::time::Duration::from_millis(1500))) />
+        })}
         <div class="host-filters">
             {label_body}
             {move || selector.get().err().map(|e| view! { <p class="error">{e.to_string()}</p> })}
@@ -937,7 +956,7 @@ pub fn Hosts() -> impl IntoView {
         let head_columns = columns_now.clone();
         let columns_now = std::sync::Arc::new(columns_now);
         view! {
-        <table class="hosts-table">
+        <table class="dense">
             <thead><tr>
                 <th class="pick"><input type="checkbox" title="Select every host shown (all pages)"
                     prop:checked=all_picked
@@ -947,6 +966,7 @@ pub fn Hosts() -> impl IntoView {
                         picked.update(|p| for id in ids { if on { p.insert(id); } else { p.remove(&id); } });
                     } /></th>
                 {head_columns.iter().map(|id| head_cell(HOST_COLUMNS, id, sort)).collect_view()}
+                <th></th>
             </tr></thead>
             <tbody>
                 <For each=move || {
@@ -964,6 +984,7 @@ pub fn Hosts() -> impl IntoView {
                     let agent = (!host.agent.is_empty()).then(|| host.agent.clone());
                     let undefined = def_sources.is_empty() && agent.is_none();
                     let id = host.host_id.clone();
+                    let (assessed, applied, row_host) = (id.clone(), id.clone(), host.clone());
                     let is_picked = Memo::new({
                         let id = id.clone();
                         move |_| picked.with(|p| p.contains(&id))
@@ -1011,6 +1032,27 @@ pub fn Hosts() -> impl IntoView {
                                 view! { <td>{values}</td> }.into_any()
                             }
                         }).collect_view()}
+                        <td class="actions"><div class="row-buttons">
+                            <button on:click=move |_| crate::desired::run_host(session, assessed.clone(), api::Mode::Assess)>"Assess"</button>
+                            <button class="primary apply" on:click=move |_| crate::desired::run_host(session, applied.clone(), api::Mode::Apply)>{move || session.apply_label()}</button>
+                            {move || {
+                                let editable = editable.with(|e| e.get(&row_host.host_id).cloned()).unwrap_or_default();
+                                let first = editable.own.first().cloned();
+                                let (edited, deleted) = (row_host.host_id.clone(), row_host.clone());
+                                view! {
+                                    {first.map(|def| view! {
+                                        <button on:click=move |_| editing.set(Some(crate::onboarding::HostTarget {
+                                            source_id: crate::config::str_of(&def.item, "source_id"),
+                                            host_id: edited.clone(),
+                                            item: Some(def.item.clone()),
+                                        }))>"Edit"</button>
+                                    })}
+                                    {(!editable.elsewhere).then(|| view! {
+                                        <button class="danger" on:click=move |_| crate::hostdefs::delete_host(session, &deleted, editable.own.clone(), reload_catalog)>"Delete"</button>
+                                    })}
+                                }
+                            }}
+                        </div></td>
                     </tr>
                     }
                     }
@@ -1234,7 +1276,7 @@ pub fn HostDialog(#[prop(optional, into)] on_closed: Option<Callback<()>>) -> im
         shown.get().map(|id| {
             view! {
                 <crate::ux::Modal size="full" title=id.clone() on_close=close drafts_only=true>
-                    <HostView host_id=id.clone() />
+                    <HostView host_id=id.clone() on_deleted=Callback::new(close) />
                 </crate::ux::Modal>
             }
         })
@@ -1242,7 +1284,7 @@ pub fn HostDialog(#[prop(optional, into)] on_closed: Option<Callback<()>>) -> im
 }
 
 #[component]
-fn HostView(host_id: String) -> impl IntoView {
+fn HostView(host_id: String, #[prop(optional)] on_deleted: Option<Callback<()>>) -> impl IntoView {
     let session = expect_context::<Session>();
     let repl_host = host_id.clone();
     let comment_host = host_id.clone();
@@ -1321,6 +1363,10 @@ fn HostView(host_id: String) -> impl IntoView {
         });
     }
     crate::ux::keep_fresh(load_history);
+    let trend_day = RwSignal::new(None::<String>);
+    let trend_host = StoredValue::new(host_id.clone());
+    // a memo: a live update must not rebuild what is being read or written
+    let seen = Memo::new(move |_| summary.with(Option::is_some));
     let open_report = move |report: api::ReportSummary| {
         let (job_id, month) = (report.job_id.clone(), report.month.clone());
         opened.set(Some((report, false)));
@@ -1368,35 +1414,34 @@ fn HostView(host_id: String) -> impl IntoView {
             });
         }
     };
-    // D8: manual deletion of the host and its jobs/reports
+    let hostdefs = RwSignal::new(Vec::<crate::config::Entry>::new());
+    let sources = RwSignal::new(Vec::<crate::config::Entry>::new());
+    let editable = {
+        let host_id = host_id.clone();
+        Memo::new(move |_| {
+            hostdefs.with(|defs| {
+                sources.with(|sources| {
+                    crate::hostdefs::editable_by_host(defs, sources)
+                        .remove(&host_id)
+                        .unwrap_or_default()
+                })
+            })
+        })
+    };
     let delete_host = {
         let host_id = host_id.clone();
         move || {
-            let host_id = host_id.clone();
-            let text = format!(
-                "{host_id}, its jobs and its reports are deleted for good. Its definitions stay; it comes back if it runs or reports again."
-            );
-            crate::ux::confirm_then(
-                crate::ux::Ask::danger("Delete this host's data?", text, "Delete host data"),
-                move || {
-                    spawn_local(async move {
-                        let request = api::DeleteHostRequest {
-                            command_id: command_id("delete-host"),
-                            host_id,
-                        };
-                        match client()
-                            .delete_host(authed(request, &session.token()))
-                            .await
-                        {
-                            Ok(_) => crate::ux::toast("Host data deleted"),
-                            Err(status) => crate::ux::toast_error(format!(
-                                "Deletion refused: {}",
-                                status.message()
-                            )),
-                        }
-                    });
-                },
-            );
+            let host = summary.get_untracked().unwrap_or_else(|| api::HostSummary {
+                host_id: host_id.clone(),
+                compliance: "never_run".to_string(),
+                ..Default::default()
+            });
+            let own = editable.get_untracked().own;
+            crate::hostdefs::delete_host(session, &host, own, move || {
+                if let Some(deleted) = on_deleted {
+                    deleted.try_run(());
+                }
+            });
         }
     };
 
@@ -1432,32 +1477,56 @@ fn HostView(host_id: String) -> impl IntoView {
         // D45: a pause is what matters first during an incident
         <crate::pause::HostPause host_id=host_id.clone() asking=pausing
             live=Signal::derive(move || summary.get().map(|host| host.pause)) />
-        // D38: the team's notes first, before the host's state (handover)
-        <section class="host-comments">
-            <h2>"Comments"</h2>
-            <crate::team::Comments target=format!("host:{comment_host}") />
-        </section>
-        <Show when=move || ready.get() && summary.with(Option::is_none)>
-            <p class="muted">"Never run"</p>
-        </Show>
         <Show when=move || error.get().is_some()>
             <p class="error">{move || error.get()}</p>
         </Show>
+        <section>
+            <div class="editor-top">
+                <div class="property host-state">
+                    <div class="field-label">"State"</div>
+                    {move || match summary.get() {
+                        Some(host) => view! {
+                            <div>{badge(host_state(&host).to_string())} {notes_mark(host.notes.as_ref())}</div>
+                            {(!host.error.is_empty()).then(|| view! { <div class="muted">{host.error.clone()}</div> })}
+                            <div class="muted small">"Last report " {crate::ux::when(host.state_at)}</div>
+                        }.into_any(),
+                        None if ready.get() => view! { <div class="muted">"Never run"</div> }.into_any(),
+                        None => view! { <div class="muted">"Loading…"</div> }.into_any(),
+                    }}
+                </div>
+                <Show when=move || seen.get()>
+                    <div class="property">
+                        <div class="field-label">"Compliance, last 30 days"</div>
+                        <crate::evidence::ComplianceTrend host_id=trend_host.get_value() day=trend_day />
+                    </div>
+                </Show>
+                // D38: the team's notes (handover)
+                <div class="property comments-property">
+                    <div class="field-label">"Comments"</div>
+                    <crate::team::Comments target=format!("host:{comment_host}") />
+                </div>
+            </div>
+            <Show when=move || seen.get()>
+                <crate::evidence::ComplianceFailures host_id=trend_host.get_value() day=trend_day />
+            </Show>
+        </section>
+        <Show when=move || !running.with(Vec::is_empty)>
+            <h2>"In progress"</h2>
+            <crate::live::HostLive running=running />
+        </Show>
+        <div class="editor-grid">
+        <div class="column">
         {move || summary.get().map(|host| {
             let approve = approve.clone();
             view! {
                 <dl>
-                    <dt>"State"</dt><dd>{badge(host_state(&host).to_string())} {notes_mark(host.notes.as_ref())} " " <span class="muted">{host.error.clone()}</span></dd>
                     <dt>"Assignments"</dt><dd>{assignments_line(&host)}{assignment_states(&host)}</dd>
-                    <dt>"Last 30 days"</dt>
-                    <dd><crate::evidence::ComplianceTrend host_id=host.host_id.clone() /></dd>
                     {crate::runbooks::remediation_lines(&host)}
                     {engine_lines(&host)}
                     {agent_lines(&host)}
-                    <dt>"Last report"</dt><dd>{crate::ux::when(host.state_at)}</dd>
+                    {label_lines(&host.labels)}
                     <dt>"First seen"</dt><dd>{crate::ux::when(host.first_seen)}</dd>
                     <dt>"Last seen"</dt><dd>{crate::ux::when(host.last_seen)}</dd>
-                    {label_lines(&host.labels)}
                     {(!host.pinned_fingerprint.is_empty() || !host.pending_fingerprints.is_empty()).then(|| view! { <dt>"Certificate"</dt><dd>
                         {(!host.pinned_fingerprint.is_empty()).then(|| view! { <code>{host.pinned_fingerprint.clone()}</code> })}
                         {host.pending_fingerprints.iter().map(|fp| {
@@ -1470,13 +1539,13 @@ fn HostView(host_id: String) -> impl IntoView {
                 </dl>
             }
         })}
-        <Show when=move || !running.with(Vec::is_empty)>
-            <h2>"In progress"</h2>
-            <crate::live::HostLive running=running />
-        </Show>
+        <crate::hostdefs::HostDefinitions host_id=host_id.clone() hostdefs sources />
+        </div>
+        <div class="column">
         <h2>"Desired state"</h2>
         <HostStateExplorer host=explored with_last_run=true without_actions=true />
-        <crate::hostdefs::HostDefinitions host_id=host_id.clone() />
+        </div>
+        </div>
 
         <h2>"History"</h2>
         <table>
@@ -1525,7 +1594,9 @@ fn HostView(host_id: String) -> impl IntoView {
         <crate::repl::ReplHistory host_id=repl_host.clone() />
         // B9: destructive actions apart from the read-only history
         <section class="danger-zone">
-            <button class="danger" on:click=move |_| delete_host()>"Delete host data"</button>
+            <button class="danger" disabled=move || editable.with(|e| e.elsewhere)
+                title=move || if editable.with(|e| e.elsewhere) { "Defined in Git: remove it there first" } else { "" }
+                on:click=move |_| delete_host()>"Delete"</button>
         </section>
         </div>
     }
@@ -1761,21 +1832,22 @@ pub fn Jobs() -> impl IntoView {
         let sort = sort.get();
         let mut list: Vec<api::JobSummary> = Vec::new();
         each_job(&mut |j| {
-            let shown = (state.is_empty() || j.state == state)
-                && (words.is_empty() || {
-                    let hay = format!(
-                        "{} {} {} {} {} {} runbook:{}",
-                        j.host_id,
-                        j.origin,
-                        j.state,
-                        j.compliance,
-                        j.error,
-                        job_label(j.mode),
-                        j.runbook
-                    )
-                    .to_lowercase();
-                    words.iter().all(|w| hay.contains(w.as_str()))
-                });
+            let shown =
+                (state.is_empty() || j.state == state || state == WENT_WRONG && went_wrong(j))
+                    && (words.is_empty() || {
+                        let hay = format!(
+                            "{} {} {} {} {} {} runbook:{}",
+                            j.host_id,
+                            j.origin,
+                            j.state,
+                            j.compliance,
+                            j.error,
+                            job_label(j.mode),
+                            j.runbook
+                        )
+                        .to_lowercase();
+                        words.iter().all(|w| hay.contains(w.as_str()))
+                    });
             if shown {
                 list.push(j.clone());
             }
@@ -1893,6 +1965,14 @@ pub fn Jobs() -> impl IntoView {
                 prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev)) />
             <select on:change=move |ev| state_filter.set(event_target_value(&ev))>
                 <option value="" selected=move || state_filter.with(String::is_empty)>"All states"</option>
+                {move || {
+                    let mut wrong = 0;
+                    each_job(&mut |job| wrong += usize::from(went_wrong(job)));
+                    let current = state_filter.with(|s| s == WENT_WRONG);
+                    (wrong > 0 || current).then(|| view! {
+                        <option value=WENT_WRONG selected=current title="Failed, expired, or not compliant">{format!("Went wrong ({wrong})")}</option>
+                    })
+                }}
                 {move || states.get().into_iter().map(|(name, n)| {
                     let current = state_filter.get() == name;
                     view! { <option value=name.clone() selected=current>{format!("{} ({n})", humanize(&name))}</option> }

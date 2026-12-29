@@ -318,7 +318,7 @@ pub fn CredentialEditor(
             <p class="muted small">{move || kind_hint(&form.with(|f| f.kind.clone()))}</p>
             <div class="toolbar">
                 <button class="primary" disabled=move || saving.get() on:click=move |_| save()>
-                    {move || if saving.get() { "Saving…" } else if editing { "Save" } else { "Create" }}
+                    {move || if saving.get() { "Saving…" } else { "Save" }}
                 </button>
                 <button on:click=move |_| on_cancel.run(())>"Cancel"</button>
             </div>
@@ -408,9 +408,6 @@ pub fn CredentialsCard() -> impl IntoView {
                 <tbody>
                     {move || {
                         let rows = list.get();
-                        if rows.is_empty() {
-                            return view! { <tr><td colspan="6" class="muted">"No credential yet."</td></tr> }.into_any();
-                        }
                         rows.into_iter().map(|credential| {
                             let hosts = used_by(&credential.reference());
                             let used = if hosts.is_empty() { "—".into_any() } else { crate::links::some_hosts(&hosts) };
@@ -433,6 +430,7 @@ pub fn CredentialsCard() -> impl IntoView {
                     }}
                 </tbody>
             </table>
+            <crate::ux::EmptyList what="credential" shown=Signal::derive(move || list.with(Vec::len)) total=Signal::derive(move || list.with(Vec::len)) error />
         </div>
     }
 }

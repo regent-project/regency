@@ -2,6 +2,8 @@
 //! explorer of a host's effective desired state (host page and map's right
 //! panel).
 
+use std::collections::BTreeSet;
+
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::Value;
@@ -573,18 +575,18 @@ fn waived_view(waived: Vec<api::WaivedRule>) -> Option<impl IntoView> {
             .into_iter()
             .map(|w| {
                 let from = if w.origin.is_empty() {
-                    view! { <span class="warn" title="The waiver waives nothing">"no such attribute"</span> }.into_any()
+                    view! { <span class="warn" title="This exception leaves nothing out">"no such attribute"</span> }.into_any()
                 } else {
                     view! { <span class="muted small">"from " {crate::links::state(&w.origin)}</span> }.into_any()
                 };
                 view! {
-                    <tr><td><code>{w.rule}</code> " " <span class="badge muted">"waived"</span></td>
+                    <tr><td><code>{w.rule}</code> " " <span class="badge muted">"left out"</span></td>
                         <td>{w.reason}</td><td class="small">{crate::links::assignment(&w.assignment)}</td><td>{from}</td></tr>
                 }
             })
             .collect::<Vec<_>>();
         view! {
-            <h4 title="Excluded by their assignment: neither assessed nor applied on this host">"Waived rules"</h4>
+            <h4 title="Excluded by their assignment: neither assessed nor applied on this host">"Exceptions"</h4>
             <table class="vars"><thead><tr><th>"Rule"</th><th>"Reason"</th><th>"Assignment"</th><th></th></tr></thead>
                 <tbody>{rows}</tbody></table>
         }
@@ -644,8 +646,7 @@ pub fn AnsibleView(composition: api::AnsibleComposition) -> impl IntoView {
             <h4>{crate::pages::engine_badge("ansible")} " " {title}
                 <span class="muted small">" · roles from " {crate::links::source(&composition.content)}</span></h4>
             {warnings}
-            <p class="muted small">"Roles, in run order:"</p>
-            <ol class="roles">{roles}</ol>
+            <ol class="roles" title="Roles, in run order">{roles}</ol>
             {if no_vars {
                 view! { <p class="muted small">"No vars."</p> }.into_any()
             } else {
@@ -667,7 +668,8 @@ pub fn DesiredStateView(
     #[prop(optional, into)]
     last_run: Option<Signal<Option<LastRun>>>,
 ) -> impl IntoView {
-    let open = RwSignal::new(false);
+    // positions of the unfolded attributes
+    let expanded = RwSignal::new(BTreeSet::<usize>::new());
     move || match state.get() {
         None => view! { <p class="muted">"No desired state"</p> }.into_any(),
         Some(entry) => {
@@ -731,7 +733,15 @@ pub fn DesiredStateView(
                     });
                     view! {
                         <li class=class>
-                            <details prop:open=move || open.get()>
+                            <details prop:open=move || expanded.with(|e| e.contains(&i))
+                                on:toggle=move |ev| {
+                                    let open = event_target::<web_sys::Element>(&ev).has_attribute("open");
+                                    if expanded.with_untracked(|e| e.contains(&i)) != open {
+                                        expanded.update(|e| {
+                                            if open { e.insert(i); } else { e.remove(&i); }
+                                        });
+                                    }
+                                }>
                                 <summary>
                                     <span class="index">{i + 1}</span>
                                     {runbook.map(|name| view! { <span class="step-kind" title="Remediated by this runbook">"runbook " {crate::links::runbook(&name)}</span> })}
@@ -777,6 +787,8 @@ pub fn DesiredStateView(
                 })
                 .collect::<Vec<_>>();
             let has_warnings = !warnings.is_empty();
+            let all_expanded =
+                Memo::new(move |_| expanded.with(|e| (0..count).all(|i| e.contains(&i))));
             let summary = if entry.revision.is_empty() {
                 format!("{count} attributes")
             } else {
@@ -786,8 +798,11 @@ pub fn DesiredStateView(
                 {has_warnings.then(|| view! { <ul class="composition-warnings">{warnings}</ul> })}
                 <div class="toolbar">
                     <span class="muted">{summary}</span>
-                    <button on:click=move |_| open.set(true)>"Expand all"</button>
-                    <button on:click=move |_| open.set(false)>"Collapse all"</button>
+                    {(count > 0).then(|| view! {
+                        <button class="small" on:click=move |_| expanded.set(
+                            if all_expanded.get_untracked() { BTreeSet::new() } else { (0..count).collect() }
+                        )>{move || if all_expanded.get() { "Collapse all" } else { "Expand all" }}</button>
+                    })}
                 </div>
                 {if count == 0 {
                     view! { <p class="muted">"No attributes"</p> }.into_any()

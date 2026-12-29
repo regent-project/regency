@@ -119,6 +119,9 @@ pub fn CodeEditor(
     #[prop(optional)] placeholder: &'static str,
     #[prop(optional)] label: &'static str,
     #[prop(optional)] title: &'static str,
+    /// The book's page explaining it, linked next to the label.
+    #[prop(optional)]
+    docs: &'static str,
     /// Lines shown before it grows.
     #[prop(default = 8)]
     rows: u32,
@@ -194,7 +197,8 @@ pub fn CodeEditor(
     });
     view! {
         <div class="code-field" title=title style=format!("--editor-min: {}em", f64::from(rows) * 1.6)>
-            {(!label.is_empty()).then(|| view! { <span class="code-label">{label}</span> })}
+            {(!label.is_empty()).then(|| view! { <span class="code-label">{label}
+                {(!docs.is_empty()).then(|| view! { " " {crate::ux::docs_link(docs)} })}</span> })}
             <div class="code-editor" node_ref=host></div>
             <Show when=move || !ready.get()>
                 <textarea class="code" rows=rows spellcheck="false" placeholder=placeholder aria-label=label

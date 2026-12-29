@@ -15,7 +15,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::Utc;
-use regencylib::hooks::{CALLS_PER_MINUTE, HookDef, HookFormat, HookStats, HookValue, hook_doc_id};
+use regencylib::hooks::{
+    CALLS_PER_MINUTE, HookDef, HookFormat, HookStats, HookValue, IgnoreReason, IgnoredBy,
+    hook_doc_id,
+};
 use regencylib::labels::LabelSelector;
 use regencylib::messages::{CommandBody, run_key};
 use regencylib::model::DB_ORDERS;
@@ -77,6 +80,22 @@ fn hook_to(hook: &HookDef) -> proto::Hook {
     );
     message.set_accepted(hook.stats.accepted);
     message.set_ignored(hook.stats.ignored);
+    for (reason, ignored) in &hook.stats.ignored_by.0 {
+        let mut alerts = proto::IgnoredAlerts::new();
+        alerts.set_reason(reason.as_str());
+        alerts.set_count(ignored.count);
+        alerts.set_last_at(
+            ignored
+                .last
+                .map(|at| at.timestamp_millis())
+                .unwrap_or_default(),
+        );
+        for host in &ignored.hosts {
+            alerts.hosts_mut().push(host.as_str());
+        }
+        alerts.set_detail(ignored.detail.as_str());
+        message.ignored_by_mut().push(alerts);
+    }
     message
 }
 
@@ -298,6 +317,29 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
+/// Keeps what a call did on its hook.
+async fn count_call(api: &Api, hook: &HookDef, accepted: u64, ignored_by: IgnoredBy) {
+    api.publish_quietly(
+        &hook.run_as,
+        format!("hook-called:{}:{}", hook.hook_id, rand::random::<u64>()),
+        CommandBody::HookCalled {
+            hook_id: hook.hook_id.clone(),
+            at: Utc::now(),
+            accepted,
+            ignored: ignored_by.count(),
+            ignored_by,
+        },
+    )
+    .await;
+}
+
+/// A call with the right token that could not be read or run at all.
+async fn count_refused(api: &Api, hook: &HookDef, reason: IgnoreReason, detail: &str) {
+    let mut ignored = IgnoredBy::default();
+    ignored.push(reason, Utc::now(), "", detail);
+    count_call(api, hook, 0, ignored).await;
+}
+
 async fn call(
     State(api): State<Arc<Api>>,
     Path(hook_id): Path<String>,
@@ -332,20 +374,29 @@ async fn call(
     let payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
         Err(e) => {
-            return answer(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": format!("not JSON: {e}") }),
-            );
+            let problem = format!("not JSON: {e}");
+            count_refused(&api, &hook, IgnoreReason::NotUnderstood, &problem).await;
+            return answer(StatusCode::BAD_REQUEST, json!({ "error": problem }));
         }
     };
     let calls = match hook.alerts(&payload) {
         Ok(calls) => calls,
-        Err(e) => return answer(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        Err(e) => {
+            count_refused(&api, &hook, IgnoreReason::NotUnderstood, &e).await;
+            return answer(StatusCode::BAD_REQUEST, json!({ "error": e }));
+        }
     };
     let mut caller = match api.hook_caller(&hook) {
         Ok(caller) => caller,
         Err(status) => {
             warn!(hook_id = %hook_id, run_as = %hook.run_as, reason = status.message(), "webhook refused");
+            count_refused(
+                &api,
+                &hook,
+                IgnoreReason::PrincipalRefused,
+                status.message(),
+            )
+            .await;
             return answer(
                 StatusCode::FORBIDDEN,
                 json!({ "error": "the hook's principal may not run it" }),
@@ -359,15 +410,23 @@ async fn call(
         .filter(|v| !v.is_empty())
         .unwrap_or("webhook")
         .to_string();
-    let mut ignored = calls.resolved + calls.without_host;
+    let now = Utc::now();
+    let mut ignored = IgnoredBy::default();
+    for _ in 0..calls.resolved {
+        ignored.push(IgnoreReason::Resolved, now, "", "");
+    }
+    for _ in 0..calls.without_host {
+        ignored.push(IgnoreReason::NoHost, now, "", "");
+    }
     let (hostdefs, assignment_defs) = api.view.hostdefs();
+    let agents = api.view.agents();
     let bounded: BTreeSet<String> = resolve_with_agents(
         &HostSelector {
             selector: Some(hook.selector.clone()),
             ..HostSelector::default()
         },
         &hostdefs,
-        &api.view.agents(),
+        &agents,
         &assignment_defs,
         &DefaultPools::default(),
         None,
@@ -380,8 +439,15 @@ async fn call(
     let (mut accepted, mut deduplicated, mut pending) = (0u64, 0u64, 0u64);
     for alert in calls.by_host() {
         if !bounded.contains(&alert.host) {
-            info!(hook_id = %hook_id, host_id = %alert.host, "webhook alert ignored: unknown host or outside the hook's selector");
-            ignored += 1;
+            let known = agents.contains_key(&alert.host)
+                || hostdefs.iter().any(|def| def.host_id == alert.host);
+            let reason = if known {
+                IgnoreReason::OutsideHosts
+            } else {
+                IgnoreReason::UnknownHost
+            };
+            info!(hook_id = %hook_id, host_id = %alert.host, reason = reason.as_str(), "webhook alert ignored");
+            ignored.push(reason, now, &alert.host, "");
             continue;
         }
         let command_id = hook.command_id(&alert.host, window);
@@ -410,21 +476,12 @@ async fn call(
             Err(status) => {
                 RUN.lock().expect("runs").remove(&command_id);
                 warn!(hook_id = %hook_id, host_id = %alert.host, reason = status.message(), "webhook run refused");
-                ignored += 1;
+                ignored.push(IgnoreReason::RunRefused, now, &alert.host, status.message());
             }
         }
     }
-    api.publish_quietly(
-        &hook.run_as,
-        format!("hook-called:{hook_id}:{}", rand::random::<u64>()),
-        CommandBody::HookCalled {
-            hook_id: hook_id.clone(),
-            at: Utc::now(),
-            accepted: accepted + pending,
-            ignored: ignored as u64,
-        },
-    )
-    .await;
+    let (ignored, ignored_by) = (ignored.count(), ignored);
+    count_call(&api, &hook, accepted + pending, ignored_by).await;
     info!(hook_id = %hook_id, accepted, pending, deduplicated, ignored, "webhook called");
     answer(
         StatusCode::ACCEPTED,

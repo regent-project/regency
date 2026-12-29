@@ -6,18 +6,19 @@ use std::collections::HashMap;
 use chrono::{Duration, NaiveDate, Utc};
 use regencylib::evidence::{
     AuditLine, ComplianceDay, Evidence, Exception, Period, Summarizer, compliance_db, daily,
+    failing_on,
 };
 use regencylib::model::{
     AuditEvent, AuditOutcome, DB_SETTINGS, SETTINGS_DOC_ID, SettingsDoc, audit_db,
 };
-use regencylib::policy::Resource;
+use regencylib::policy::{DecisionCache, Resource};
 use regencylib::proto as api;
 use serde_json::{Value, json};
 use tonic::Status;
 
-use crate::api::{Api, internal};
+use crate::api::{Api, ApiRef, internal};
 use crate::auth::Caller;
-use crate::convert::selector_checked;
+use crate::convert::{mode_to, selector_checked};
 
 /// Longest period of one export or trend.
 const MAX_DAYS: i64 = 400;
@@ -26,6 +27,8 @@ const MAX_DAY_DOCS: usize = 2_000_000;
 /// Audit entries listed by one export at most.
 const MAX_AUDIT: usize = 50_000;
 const BATCH: usize = 2_000;
+/// Failing pairs listed for one day at most.
+const MAX_FAILING: usize = 500;
 
 fn date(text: &str, what: &str) -> Result<NaiveDate, Status> {
     NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d")
@@ -154,9 +157,9 @@ impl Api {
         for def in self.view.assignments().iter() {
             for waiver in &def.exclude {
                 exceptions.push(Exception {
-                    kind: "waiver".into(),
+                    kind: "rule".into(),
                     target: def.reference(),
-                    detail: format!("rule {} (current)", waiver.rule),
+                    detail: format!("{} (current)", waiver.rule),
                     reason: waiver.reason.clone(),
                 });
             }
@@ -243,7 +246,7 @@ impl Api {
                 settings.audit_retention_months().unwrap_or_default()
             ),
             "Days compliant: a day counts with the state of the last check up to its end (checks carry over to the next days); cancelled checks say nothing.".to_string(),
-            "Waivers and pauses are those in force when the export was made.".to_string(),
+            "Exceptions are those in force when the export was made.".to_string(),
         ];
         if !audit_allowed {
             notes.push(
@@ -267,7 +270,7 @@ impl Api {
             notes: &notes,
         };
         let mut response = api::ExportEvidenceResponse::new();
-        let stem = format!("regency-evidence-{}-{}", period.from, period.to);
+        let stem = format!("regency-compliance-{}-{}", period.from, period.to);
         if html {
             response.set_content(evidence.html());
             response.set_content_type("text/html; charset=utf-8");
@@ -311,6 +314,16 @@ impl Api {
             from: today - Duration::days(days - 1),
             to: today,
         };
+        let failing_day = match request.failing_on().to_string().as_str() {
+            "" => None,
+            text => {
+                let day = date(text, "failing_on")?;
+                if day < period.from || day > period.to {
+                    return Err(Status::invalid_argument("failing_on is out of the period"));
+                }
+                Some(day)
+            }
+        };
         let mut docs = Vec::new();
         for month in period.months() {
             let rows = self
@@ -343,6 +356,32 @@ impl Api {
             day.set_good(count.good);
             day.set_bad(count.bad);
             response.days_mut().push(day);
+        }
+        if let Some(day) = failing_day {
+            let reader = ApiRef {
+                view: self.view.clone(),
+            };
+            let authorizer = self.view.authorizer();
+            let mut cache = DecisionCache::default();
+            let mut total = 0;
+            for (doc, check) in failing_on(&docs, day) {
+                if !reader.readable(caller, &mut cache, &authorizer, &doc.host_id) {
+                    continue;
+                }
+                total += 1;
+                if total as usize > MAX_FAILING {
+                    continue;
+                }
+                let mut failure = api::ComplianceFailure::new();
+                failure.set_host_id(doc.host_id.as_str());
+                failure.set_assignment(doc.assignment.as_str());
+                failure.set_job_id(check.job_id.as_str());
+                failure.set_mode(mode_to(check.mode));
+                failure.set_checked_at(check.at.timestamp_millis());
+                failure.set_compliance(check.compliance.as_str());
+                response.failing_mut().push(failure);
+            }
+            response.set_failing_total(total);
         }
         Ok(response)
     }

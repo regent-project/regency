@@ -50,7 +50,7 @@ Templates with every key: `packaging/config/<service>.toml` in the repository.
 | `[runner] repl_concurrency` | 16 | REPL commands run at once by the runner, apart from regular tasks (they never take their slots) |
 | `[runner] control_lookback_sec` | 86400 | how far back cancels are read at start |
 | `[runner] shutdown_grace_sec` | 60 | time left to running tasks on stop |
-| `[runner] ssh_key` | unset | the runner's SSH key file (OpenSSH, public key in `<file>.pub`), generated (ed25519) when missing; its public key is shown by **Hosts → Add host** |
+| `[runner] ssh_key` | unset | the runner's SSH key file (OpenSSH, public key in `<file>.pub`), generated (ed25519) when missing; its public key is shown by **Hosts → New host** |
 | `[ansible] …` | | the Ansible engine of an Ansible runner: `program_dir`, `content_cache`, `cache_revisions`, `galaxy_servers`, `keyring`, `cancel_grace_sec`, `diff_max_bytes`, `vault_password` (a secret reference) ([Automation engines](../operations/automation-engines.md#runners)) |
 | `[runner] lock_retry_sec` | 5 | partition ownership round |
 | `[runner] agent_concurrency` | 256 | tasks of agent-based hosts waiting for their agent at once (apart from `concurrency` / `apply_concurrency`: the work happens on the hosts) |

@@ -15,7 +15,7 @@ badge: **R** (Regent) or **A** (Ansible).
 ## Binding hosts and assignments
 
 A host's engine is a field of its definition (`Engine: Ansible` in a Git
-hosts file, or the *Engine* selector of the host page and the Add host
+hosts file, or the *Engine* selector of the host page and the New host
 dialog); it defaults to Regent. It is also the built-in label `engine`, so
 assignments can select by it:
 

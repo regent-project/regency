@@ -22,6 +22,13 @@ const LIST_REFRESH_MS: u64 = 15_000;
 const TICK_MS: u64 = 30_000;
 pub const BOOK_URL: &str = "https://regent-project.github.io/regency/";
 
+/// A link to a page of the book (`operations/compliance.html#exceptions`).
+pub fn docs_link(page: &str) -> impl IntoView + use<> {
+    view! {
+        <a class="small" href=format!("{BOOK_URL}{page}") target="_blank" rel="noopener">"Documentation"</a>
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Toast {
     id: u32,
@@ -125,10 +132,13 @@ pub fn set_if_changed<T: PartialEq + Send + Sync + 'static>(signal: RwSignal<T>,
     }
 }
 
-/// `1 host`, `3 hosts`.
+/// `1 host`, `3 hosts`, `2 policies`.
 pub fn count(n: usize, what: &str) -> String {
-    let s = if n == 1 { "" } else { "s" };
-    format!("{n} {what}{s}")
+    match what.strip_suffix('y') {
+        _ if n == 1 => format!("1 {what}"),
+        Some(stem) if !stem.ends_with(['a', 'e', 'o', 'u']) => format!("{n} {stem}ies"),
+        _ => format!("{n} {what}s"),
+    }
 }
 
 /// A page's title, with its actions on the right.
@@ -145,7 +155,110 @@ pub fn PageHead(
     }
 }
 
-const FIRST_FIELD: &str = ".modal-body input:not([disabled]):not([readonly]):not([type=checkbox]):not([type=radio]):not([type=file])";
+/// One numbered step of a form: what to fill in, in order. `n` 0: no number;
+/// no `title`: no heading.
+#[component]
+pub fn Step(
+    #[prop(into)] n: Signal<usize>,
+    #[prop(into)] title: Signal<&'static str>,
+    #[prop(optional)] tip: &'static str,
+    children: Children,
+) -> impl IntoView {
+    view! {
+        <section class="step" aria-label=move || title.get()>
+            <Show when=move || !title.get().is_empty()>
+                <h3 title=tip>
+                    <Show when=move || n.get() != 0><span class="step-n">{move || n.get()}</span></Show>
+                    {move || title.get()}
+                </h3>
+            </Show>
+            {children()}
+        </section>
+    }
+}
+
+/// The rarely filled in part of a form, folded; `set` sums up what it holds,
+/// so nothing set is hidden.
+#[component]
+pub fn Folded(
+    #[prop(default = "More options")] title: &'static str,
+    #[prop(into)] set: Signal<Vec<String>>,
+    /// The book's page explaining it.
+    #[prop(optional)]
+    docs: &'static str,
+    children: Children,
+) -> impl IntoView {
+    view! {
+        <details class="more folded">
+            <summary>{title}
+                {(!docs.is_empty()).then(|| view! { " " {docs_link(docs)} })}
+                {move || {
+                    let set = set.get().join(" · ");
+                    (!set.is_empty()).then(|| view! { <span class="muted small">{set}</span> })
+                }}
+            </summary>
+            <div class="folded-fields">{children()}</div>
+        </details>
+    }
+}
+
+/// The search field of a list, after how many of its items it keeps.
+#[component]
+pub fn ListFilter(
+    filter: RwSignal<String>,
+    /// What is listed, singular.
+    what: &'static str,
+    #[prop(into)] shown: Signal<usize>,
+    #[prop(into)] total: Signal<usize>,
+) -> impl IntoView {
+    let hint = format!("Search a {what}…").replace("a a", "an a");
+    view! {
+        <span class="muted">{move || {
+            let (shown, total) = (shown.get(), total.get());
+            if filter.with(|f| f.trim().is_empty()) {
+                count(total, what)
+            } else {
+                format!("{shown} of {}", count(total, what))
+            }
+        }}</span>
+        <input type="search" placeholder=hint.clone() aria-label=hint spellcheck="false"
+            prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev)) />
+    }
+}
+
+/// What a list says instead of being empty, once it had the time to load.
+#[component]
+pub fn EmptyList(
+    /// What is listed, singular.
+    what: &'static str,
+    #[prop(into)] shown: Signal<usize>,
+    #[prop(into)] total: Signal<usize>,
+    /// Why it did not load, if it did not.
+    #[prop(optional, into)]
+    error: Signal<Option<String>>,
+) -> impl IntoView {
+    move || {
+        (shown.get() == 0 && error.with(Option::is_none)).then(|| {
+            let text = if total.get() == 0 {
+                format!("No {what} yet.")
+            } else {
+                format!("No {what} matches.")
+            };
+            view! { <p class="muted empty-list">{text}</p> }
+        })
+    }
+}
+
+/// The *State* of what can be turned off.
+pub fn enabled_badge(enabled: bool) -> impl IntoView {
+    if enabled {
+        view! { <span class="badge compliant">"Enabled"</span> }
+    } else {
+        view! { <span class="badge unknown">"Disabled"</span> }
+    }
+}
+
+const FIRST_FIELD: &str = ".modal-body input:not(:disabled):not([readonly]):not([type=search]):not([type=checkbox]):not([type=radio]):not([type=file])";
 
 fn has_draft(dialog: &web_sys::Element) -> bool {
     let Ok(fields) = dialog.query_selector_all("textarea:not([readonly])") else {
@@ -175,9 +288,18 @@ pub fn Modal(
     /// A view rather than a form: only a text left in it is worth asking.
     #[prop(optional)]
     drafts_only: bool,
+    /// Notified once what was typed is saved, for a dialog staying open.
+    #[prop(optional)]
+    saved: Option<Trigger>,
     children: Children,
 ) -> impl IntoView {
     let typed = StoredValue::new(false);
+    if let Some(saved) = saved {
+        Effect::new(move |_| {
+            saved.track();
+            typed.set_value(false);
+        });
+    }
     let pressed_beside = StoredValue::new(false);
     let overlay = NodeRef::<leptos::html::Div>::new();
     let dialog = NodeRef::<leptos::html::Div>::new();
@@ -275,6 +397,15 @@ pub fn Modal(
                             Ask::plain("Discard your changes?", "What you entered here is not saved.", "Discard"),
                             move || navigate(&to.url, Default::default()),
                         );
+                    }
+                }
+                // picks a suggestion
+                on:mousedown=move |ev| {
+                    let suggestion = ev.target()
+                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                        .is_some_and(|e| matches!(e.closest(".selector-suggestions"), Ok(Some(_))));
+                    if suggestion {
+                        typed.set_value(true);
                     }
                 }
                 on:input=move |_| typed.set_value(true)

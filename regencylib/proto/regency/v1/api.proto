@@ -835,6 +835,7 @@ message Schedule {
   // (`{key="value", …}`; exactly one of the two)
   string label_selector = 15;
   RunbookRun runbook = 16;    // D65: runs this runbook (mode Apply)
+  int64 next_fire = 17;       // Unix ms, set by api; 0 = disabled, or on_change
 }
 
 message CronRecurrence {
@@ -1612,6 +1613,7 @@ message GetComplianceHistoryRequest {
   string host_id = 1;           // one of host_id, assignment
   string assignment = 2;        // source/name
   uint32 days = 3;              // default 30, at most 400; ends today (UTC)
+  string failing_on = 4;        // YYYY-MM-DD of the period: fill `failing`
 }
 
 message ComplianceDayCount {
@@ -1622,6 +1624,20 @@ message ComplianceDayCount {
 
 message GetComplianceHistoryResponse {
   repeated ComplianceDayCount days = 1;  // oldest first
+  // the pairs that ended the day `failing_on` non-compliant / failed (hosts
+  // the caller may read, by host id, at most 500)
+  repeated ComplianceFailure failing = 2;
+  uint32 failing_total = 3;     // how many there are, listed or not
+}
+
+// The check that left a (host, assignment) pair failing at the end of a day.
+message ComplianceFailure {
+  string host_id = 1;
+  string assignment = 2;        // source/name
+  string job_id = 3;
+  Mode mode = 4;
+  int64 checked_at = 5;         // Unix ms; that day or an earlier one
+  string compliance = 6;
 }
 
 // D65: an incoming webhook running a runbook on alerting hosts
@@ -1640,6 +1656,18 @@ message Hook {
   int64 last_call = 11;     // ms, 0 = never (read only)
   uint64 accepted = 12;     // hosts run (read only)
   uint64 ignored = 13;      // alerts ignored (read only)
+  repeated IgnoredAlerts ignored_by = 14;  // and why (read only)
+}
+
+// The alerts of a webhook that ran nothing, for one reason
+message IgnoredAlerts {
+  // not_understood | principal_refused | no_host | unknown_host |
+  // outside_hosts | run_refused | resolved
+  string reason = 1;
+  uint64 count = 2;
+  int64 last_at = 3;            // Unix ms
+  repeated string hosts = 4;    // the latest first, at most 5
+  string detail = 5;            // the latest error
 }
 
 message ListHooksRequest {}

@@ -69,7 +69,7 @@ Also in **Settings → Sign-in and accounts**, for local accounts:
 | Setting | Default | Effect |
 |---|---|---|
 | Failed sign-ins before lockout | 10 (0 = never) | a name with that many failed sign-ins is refused for the lockout duration, even with the right password |
-| Lockout duration | 15 min | |
+| Lockout | `15m` | |
 | Password maximum age | 0 (never) | older passwords must be changed at the next sign-in |
 | Previous passwords that cannot be reused | 0 | up to 24 |
 | Require two-factor authentication | off | users without a second factor set one up at their next sign-in |
@@ -128,11 +128,12 @@ preferences*), whatever their role; no policy is needed for it:
   - the **top bar's counters** (fleet, jobs in progress, applies to
     approve, runs in progress). A change freeze is always shown;
   - the **sidebar**: *Customize* at its bottom hides entries (their pages
-    stay reachable by address), moves them within their section, and
+    stay reachable by address), moves them within their section (drag
+    them, or use the arrow keys on their handle), and
     pins the current page with its filters under *Favorites*. The *Views*
     menu of a page also pins a saved view;
   - **tables** (Hosts, Jobs): the *Columns* menu above
-    each one shows, hides and orders columns. It also adds a column per
+    each one shows, hides and orders columns (by dragging). It also adds a column per
     label key on Hosts (e.g. `env`), and sets the rows
     per page and the default sort. Exports keep every column;
   - **default views**: *Make default* on a saved view opens its page with
@@ -298,7 +299,7 @@ At most 200 characters, ASCII only.
 
 **Finding it again.** The *Ticket* column of the audit log; type the number
 in the log's text filter to list everything done under it. It is also in
-the compliance evidence export and in the log lines sent to a SIEM. An Apply
+the compliance report and in the log lines sent to a SIEM. An Apply
 that waited for an approval keeps its requester's ticket.
 
 **Making it mandatory.** Tick *Every change needs a ticket* in Settings →

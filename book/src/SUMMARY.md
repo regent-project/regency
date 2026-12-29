@@ -47,7 +47,7 @@
 - [Hosts and labels](operations/hosts.md)
 - [Sources (Git)](operations/sources.md)
 - [HPC and Kubernetes nodes](operations/hpc.md)
-- [Compliance: baseline packs, waivers, evidence](operations/compliance.md)
+- [Compliance: baseline packs, exceptions, report](operations/compliance.md)
 - [Assignments and effective desired states](operations/assignments.md)
 - [Automation engines (Ansible)](operations/automation-engines.md)
 - [Writing runbooks](operations/runbooks.md)

@@ -25,10 +25,14 @@ its assignments, and nothing else.
 Like the rest of the catalog, assignments come from a Git source
 (`assignments/*.yaml`, read-only in regency, see [Sources](sources.md)),
 the API, or the web UI: **Assignments** creates, edits and deletes them.
+Its *Compliance* column counts the hosts that comply with each assignment and
+those that do not; **Why?** lists the latter with the attributes that failed.
 The desired states are picked from the catalog, so they are created first
-(**Desired states**). The form reads like a sheet: source, name and priority on
-top, then two columns, **Hosts** and **Desired states**, whose rows line
-up. The hosts are chosen with label filters, as in Grafana's Loki stream selector: key-value pairs
+(**Desired states**). On top, the assignment's properties: the priority (with the source
+and name of a new assignment), its compliance over the last 30 days
+([what failed on a day](compliance.md#compliance-history-and-trends)) and the
+team's comments. Below, two columns, **Hosts** and
+**Desired states**. The hosts are chosen with label filters, as in Grafana's Loki stream selector: key-value pairs
 (`env = "prod"`), each shown as a chip once set, no braces. Type a pair, or
 let the suggestions guide you: label keys, then operators, then the key's
 known values, each with how many hosts have it (↑ / ↓, Enter or Tab to
@@ -36,10 +40,13 @@ accept, Ctrl+Space to show them again). A pair becomes a chip when a value
 is picked or when you press Enter (`env=prod` works too); click a chip to
 edit it, × to remove it, Backspace in the empty field to take the last one
 back. No filter selects every host. The
-stack is a line of chips too, base first, each moved with ◀ ▶ or removed
-with ×. Below them, **Matching hosts** lists the hosts the selector
+stack is a numbered list, base first, each state overriding those above it:
+drag a row to move it, the others show the new order meanwhile (or press
+↑ / ↓ on its handle), × removes it. **+** lists the other desired states; type to narrow
+the list. Below them, the left column lists the hosts the selector
 selects, and **Final desired state** shows the result as you edit: the
-suspected conflicts and every attribute with its origin. Clicking an
+suspected conflicts and every attribute with its origin. **Exceptions** leaves rules out on these
+hosts, each with a reason ([Exceptions](compliance.md#exceptions)). Clicking an
 assignment's name shows the result read-only.
 
 ![Creating an assignment in the web UI: in the dialog above the Assignments list, label filters env="prod", role="api" and region="eu-west-1", picked from the labels in use, narrow the matching hosts from 697 to 27; the desired state dataset/db is added, the final desired state lists its two attributes with where they come from, and the assignment is saved](../images/assignment.gif)
