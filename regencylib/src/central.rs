@@ -854,10 +854,26 @@ fn checks_of<T: DeserializeOwned>(
     }
 }
 
+/// TOML has no null: an unset option of the effective configuration.
+fn without_nulls(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key.clone(), without_nulls(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_nulls).collect()),
+        other => other.clone(),
+    }
+}
+
 /// The keys an instance got from its file or environment.
 pub fn local_layers(instance: &InstanceStatus) -> toml::Table {
     let mut table = toml::Table::new();
-    let Ok(toml::Value::Table(effective)) = toml::Value::try_from(&instance.config) else {
+    let Ok(toml::Value::Table(effective)) = toml::Value::try_from(without_nulls(&instance.config))
+    else {
         return table;
     };
     let mut values = BTreeMap::new();
@@ -964,8 +980,10 @@ mod tests {
             "api": {
                 "session_key": { "SecRef": "k" },
                 "mfa_seal_key": { "SecRef": "m" },
-                "tls_offloaded": false
-            }
+                "tls_offloaded": false,
+                "frontend_dir": null
+            },
+            "oidc": [{ "issuer": "https://idp", "audience": null }]
         });
         let instance = InstanceStatus {
             schema_version: 1,

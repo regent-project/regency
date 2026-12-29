@@ -894,6 +894,15 @@ pub enum CommandBody {
     UserUpsert(UserDoc),
     #[serde(rename = "user.delete")]
     UserDelete { name: String },
+    /// D12: an API token created or revoked. Applied to the stored account,
+    /// whatever else changed meanwhile (`user.upsert` keeps its tokens).
+    #[serde(rename = "user.token_add")]
+    UserTokenAdd {
+        name: String,
+        token: crate::model::TokenHash,
+    },
+    #[serde(rename = "user.token_revoke")]
+    UserTokenRevoke { name: String, token_id: String },
     /// D53: a SCIM group, created or replaced (from api's SCIM endpoint).
     #[serde(rename = "user.scim_group")]
     UserScimGroup(crate::model::ScimGroupDoc),
@@ -1025,6 +1034,11 @@ impl CommandBody {
             CommandBody::CatalogSourceSynced(_) => "catalog.source_synced",
             CommandBody::CatalogLabels(_) => "catalog.labels",
             CommandBody::UserUpsert(_) => "user.upsert",
+            CommandBody::UserTokenAdd { name: _, token: _ } => "user.token_add",
+            CommandBody::UserTokenRevoke {
+                name: _,
+                token_id: _,
+            } => "user.token_revoke",
             CommandBody::UserDelete { .. } => "user.delete",
             CommandBody::UserScimGroup(_) => "user.scim_group",
             CommandBody::UserScimGroupDelete { id: _ } => "user.scim_group_delete",
@@ -1096,6 +1110,11 @@ impl CommandBody {
             | CommandBody::CatalogUpsert(_)
             | CommandBody::CatalogDelete { .. }
             | CommandBody::UserUpsert(_)
+            | CommandBody::UserTokenAdd { name: _, token: _ }
+            | CommandBody::UserTokenRevoke {
+                name: _,
+                token_id: _,
+            }
             | CommandBody::UserDelete { .. }
             | CommandBody::UserScimGroup(_)
             | CommandBody::UserScimGroupDelete { id: _ }
@@ -1147,6 +1166,8 @@ impl CommandBody {
             CommandBody::CatalogSourceSynced(head) => head.source_id.clone(),
             CommandBody::CatalogLabels(labels) => labels.status.source_id.clone(),
             CommandBody::UserUpsert(user) => user.name.clone(),
+            CommandBody::UserTokenAdd { name, token } => format!("{name}.{}", token.token_id),
+            CommandBody::UserTokenRevoke { name, token_id } => format!("{name}.{token_id}"),
             CommandBody::UserDelete { name } => name.clone(),
             CommandBody::UserScimGroup(group) => format!("scim_group:{}", group.id),
             CommandBody::UserScimGroupDelete { id } => format!("scim_group:{id}"),

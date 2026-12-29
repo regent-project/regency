@@ -105,7 +105,7 @@ impl CancelPublisher {
         self.send(body).await
     }
 
-    async fn send(&self, body: Vec<u8>) -> Result<(), ControlError> {
+    pub async fn send(&self, body: Vec<u8>) -> Result<(), ControlError> {
         let status = self
             .producer
             .send_with_confirm(Message::builder().body(body).build())

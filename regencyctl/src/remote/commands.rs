@@ -446,8 +446,9 @@ async fn login(args: LoginArgs, globals: &Globals) -> anyhow::Result<()> {
     if context.server.is_empty() {
         return Err(exit(EXIT_USAGE, format!("no server for context {name}")));
     }
-    if args.ca_file.is_some() {
-        context.ca_file = args.ca_file.clone();
+    if let Some(ca) = &args.ca_file {
+        // the context is used from any directory
+        context.ca_file = Some(std::path::absolute(ca)?.to_string_lossy().into_owned());
     }
     if args.server_name.is_some() {
         context.server_name = args.server_name.clone();
@@ -1530,6 +1531,9 @@ fn runbook_inputs(pairs: &[String]) -> anyhow::Result<String> {
     Ok(serde_json::Value::Object(inputs).to_string())
 }
 
+/// `logs -f`: silence after the job's end before leaving.
+const LAST_LINES: std::time::Duration = std::time::Duration::from_secs(2);
+
 const TERMINAL: [&str; 4] = ["COMPLETED", "CANCELLED", "EXPIRED", "FAILED"];
 
 /// What the jobs of a run say: 0 ok, 10 still non-compliant, 11 failed.
@@ -1696,14 +1700,41 @@ async fn logs(client: &mut Client, job: &str, follow: bool) -> anyhow::Result<()
             }))
             .await?
             .into_inner();
-        while let Some(event) = stream.message().await? {
-            match event.event {
-                Some(api::live_event::Event::Entry(entry)) => println!("{}", log_line(&entry)),
-                Some(api::live_event::Event::Lost(lost)) => eprintln!("({lost} updates missed)"),
-                Some(api::live_event::Event::SnapshotDone(_)) | None => {}
+        let mut states = client
+            .api
+            .watch_jobs(client.req(api::WatchJobsRequest {
+                filter: Some(api::watch_jobs_request::Filter::JobId(job.to_string())),
+                since_hours: 24 * 400,
+            }))
+            .await?
+            .into_inner();
+        // the last lines may arrive after the job's end
+        let mut ended = false;
+        loop {
+            tokio::select! {
+                event = stream.message() => match event? {
+                    Some(event) => match event.event {
+                        Some(api::live_event::Event::Entry(entry)) => {
+                            println!("{}", log_line(&entry));
+                        }
+                        Some(api::live_event::Event::Lost(lost)) => {
+                            eprintln!("({lost} updates missed)");
+                        }
+                        Some(api::live_event::Event::SnapshotDone(_)) | None => {}
+                    },
+                    None => return Ok(()),
+                },
+                event = states.message(), if !ended => match event? {
+                    Some(event) => {
+                        if let Some(api::job_event::Event::Upsert(job)) = event.event {
+                            ended = TERMINAL.contains(&job.state.as_str());
+                        }
+                    }
+                    None => return Ok(()),
+                },
+                _ = tokio::time::sleep(LAST_LINES), if ended => return Ok(()),
             }
         }
-        return Ok(());
     }
     let log = client
         .api

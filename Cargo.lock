@@ -8244,6 +8244,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "lapin",
+ "libc",
  "rand 0.10.5",
  "regency-client",
  "regencylib",

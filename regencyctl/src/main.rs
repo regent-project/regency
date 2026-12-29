@@ -52,6 +52,12 @@ async fn main() {
     let args = Args::parse();
     let command = match args.command {
         Commands::Remote(command) => {
+            // `regencyctl … | head` ends quietly, like any Unix tool
+            #[cfg(unix)]
+            // SAFETY: restores the default disposition, before any output
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
             let code = match remote::commands::run(*command, &args.globals).await {
                 Ok(code) => code,
                 Err(e) => {

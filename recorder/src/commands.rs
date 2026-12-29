@@ -240,16 +240,48 @@ async fn check_owner(
 
 /// D50: the Git source owning a stored schedule / policy (`Some(None)`:
 /// stored, owned by nobody; `None`: not stored).
+/// The Git source owning the stored schedule or policy, unless that source
+/// was deleted: anyone allowed to may then edit or delete it.
 async fn stored_owner<T: serde::de::DeserializeOwned>(
     couch: &Couch,
     db: &str,
     doc_id: &str,
     owner: impl Fn(&T) -> Option<String>,
 ) -> Result<Option<Option<String>>, CommandError> {
+    let Some(stored) = couch.get::<T>(db, doc_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(match owner(&stored.doc) {
+        Some(source_id) if source_kind(couch, &source_id).await?.is_some() => Some(source_id),
+        _ => None,
+    }))
+}
+
+/// A sync still under way when its source is deleted leaves nothing behind.
+async fn known_source(couch: &Couch, source_id: Option<&str>) -> Result<(), CommandError> {
+    if let Some(source_id) = source_id
+        && source_kind(couch, source_id).await?.is_none()
+    {
+        return refuse(format!("unknown source {source_id}"));
+    }
+    Ok(())
+}
+
+/// Ids of the `prefix` documents owned by `source_id`.
+async fn owned_docs<T: DeserializeOwned>(
+    couch: &Couch,
+    db: &str,
+    prefix: &str,
+    source_id: &str,
+    owner: impl Fn(&T) -> Option<&str>,
+) -> Result<Vec<String>, CouchError> {
     Ok(couch
-        .get::<T>(db, doc_id)
+        .all_docs_prefix::<T>(db, prefix)
         .await?
-        .map(|stored| owner(&stored.doc)))
+        .into_iter()
+        .filter(|stored| owner(&stored.doc) == Some(source_id))
+        .map(|stored| stored.id)
+        .collect())
 }
 
 /// D50, like D11 for catalog items: Git-owned schedules and policies are
@@ -328,6 +360,7 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             )
             .await?;
             git_owned(issuer, schedule.source.as_deref(), stored.as_ref())?;
+            known_source(couch, schedule.source.as_deref()).await?;
             if put_if_changed(
                 couch,
                 DB_ORDERS,
@@ -543,6 +576,25 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                         delete_doc(couch, DB_CATALOG, &id).await?;
                     }
                 }
+                // D50: and so do its schedules and policies
+                let schedules =
+                    owned_docs::<Schedule>(couch, DB_ORDERS, "schedule:", source_id, |s| {
+                        s.source.as_deref()
+                    })
+                    .await?;
+                let policies =
+                    owned_docs::<PolicyDoc>(couch, DB_POLICIES, "policy:", source_id, |p| {
+                        p.source.as_deref()
+                    })
+                    .await?;
+                for (db, id) in schedules
+                    .iter()
+                    .map(|id| (DB_ORDERS, id))
+                    .chain(policies.iter().map(|id| (DB_POLICIES, id)))
+                {
+                    delete_doc(couch, db, id).await?;
+                    info!(doc_id = %id, source_id = %source_id, "deleted with its source");
+                }
             }
             delete_doc(couch, DB_CATALOG, doc_id).await?;
             info!(doc_id = %doc_id, source_id = %source_id, "catalog item deleted");
@@ -610,10 +662,13 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                 (Some(stored), None) => user.scim = Some(stored.clone()),
                 _ => {}
             }
-            // D39: password age and history follow the stored hash; last uses
-            // of tokens only move forward
+            let rev = existing.as_ref().and_then(|stored| stored.rev.clone());
+            let before = existing.as_ref().map(|stored| stored.doc.clone());
+            // D39: password age and history follow the stored hash
             match existing.map(|stored| stored.doc) {
                 Some(stored) => {
+                    // tokens change through user.token_add / token_revoke only
+                    user.tokens = stored.tokens;
                     if stored.password_hash != user.password_hash {
                         user.password_history = regencylib::identity::push_history(
                             &stored.password_history,
@@ -627,13 +682,6 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                         user.password_history = stored.password_history;
                         user.password_changed_at = stored.password_changed_at;
                     }
-                    for token in &mut user.tokens {
-                        if let Some(before) =
-                            stored.tokens.iter().find(|t| t.token_id == token.token_id)
-                        {
-                            token.last_used = token.last_used.max(before.last_used);
-                        }
-                    }
                 }
                 None => {
                     user.password_history = Vec::new();
@@ -643,9 +691,38 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
                         .map(|_| command.issued_at.timestamp());
                 }
             }
-            if put_if_changed(couch, DB_USERS, &id, &user).await? {
+            if before.as_ref() != Some(&user) {
+                // at the revision read: a token added meanwhile is a conflict
+                let mut stored = Stored::new(&id, user);
+                stored.rev = rev;
+                couch.put(DB_USERS, &stored).await?;
+                let user = &stored.doc;
                 info!(user = %user.name, disabled = user.disabled, "account written");
             }
+        }
+        CommandBody::UserTokenAdd { name, token } => {
+            let id = user_doc_id(name);
+            let Some(stored) = couch.get::<UserDoc>(DB_USERS, &id).await? else {
+                return refuse("no such account");
+            };
+            modify(couch, DB_USERS, &id, stored.doc, |user| {
+                if user.tokens.iter().all(|t| t.token_id != token.token_id) {
+                    user.tokens.push(token.clone());
+                }
+            })
+            .await?;
+            info!(user = %name, token_id = %token.token_id, "API token added");
+        }
+        CommandBody::UserTokenRevoke { name, token_id } => {
+            let id = user_doc_id(name);
+            let Some(stored) = couch.get::<UserDoc>(DB_USERS, &id).await? else {
+                return Ok(());
+            };
+            modify(couch, DB_USERS, &id, stored.doc, |user| {
+                user.tokens.retain(|t| t.token_id != *token_id);
+            })
+            .await?;
+            info!(user = %name, token_id = %token_id, "API token revoked");
         }
         CommandBody::UserScimGroup(group) => {
             if group.id.is_empty() || group.id.contains(':') || group.display_name.trim().is_empty()
@@ -741,15 +818,12 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             let Some(stored) = couch.get::<UserDoc>(DB_USERS, &user_doc_id(name)).await? else {
                 return Ok(());
             };
-            let mut user = stored.doc;
-            let Some(token) = user.tokens.iter_mut().find(|t| t.token_id == *token_id) else {
-                return Ok(());
-            };
-            if token.last_used.is_some_and(|last| last >= *at) {
-                return Ok(());
-            }
-            token.last_used = Some(*at);
-            put_if_changed(couch, DB_USERS, &user_doc_id(name), &user).await?;
+            modify(couch, DB_USERS, &user_doc_id(name), stored.doc, |user| {
+                if let Some(token) = user.tokens.iter_mut().find(|t| t.token_id == *token_id) {
+                    token.last_used = token.last_used.max(Some(*at));
+                }
+            })
+            .await?;
         }
         CommandBody::AuditRecord(_) => {
             return refuse("audit events are written by the writer");
@@ -990,6 +1064,7 @@ pub async fn apply(couch: &Couch, command: &Command) -> Result<(), CommandError>
             )
             .await?;
             git_owned(issuer, policy.source.as_deref(), stored.as_ref())?;
+            known_source(couch, policy.source.as_deref()).await?;
             if put_if_changed(
                 couch,
                 DB_POLICIES,

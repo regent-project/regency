@@ -465,6 +465,152 @@ first_cleanup_delay_sec = 0
         })
         .await;
     }
+    // tokens created back to back are all kept, whatever a user.upsert built
+    // from an older account carries
+    let account = unique("ci");
+    let send = async |issuer: &str, body: CommandBody| {
+        let command = Command::new(unique("c"), issuer, body);
+        publisher
+            .publish_json(
+                EX_COMMANDS,
+                command.routing_key(),
+                &command.to_bytes().unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let admin = "User::\"admin\"";
+    let user: UserDoc = serde_json::from_value(serde_json::json!({
+        "name": account, "account": "service_account",
+    }))
+    .unwrap();
+    send(admin, CommandBody::UserUpsert(user.clone())).await;
+    let tokens = |names: &'static [&'static str], disabled: bool| {
+        let (couch, account) = (couch.clone(), account.clone());
+        eventually("account with its tokens", move || {
+            let (couch, account) = (couch.clone(), account.clone());
+            async move {
+                let stored = couch
+                    .get::<UserDoc>(DB_USERS, &user_doc_id(&account))
+                    .await
+                    .ok()??;
+                let mut kept: Vec<&str> = stored
+                    .doc
+                    .tokens
+                    .iter()
+                    .map(|t| t.token_id.as_str())
+                    .collect();
+                kept.sort();
+                (kept == names && stored.doc.disabled == disabled).then_some(())
+            }
+        })
+    };
+    tokens(&[], false).await;
+    for token_id in ["t1", "t2", "t3"] {
+        let token: TokenHash =
+            serde_json::from_value(serde_json::json!({ "token_id": token_id, "hash": "h" }))
+                .unwrap();
+        let name = account.clone();
+        send(admin, CommandBody::UserTokenAdd { name, token }).await;
+    }
+    tokens(&["t1", "t2", "t3"], false).await;
+    let disabled = UserDoc {
+        disabled: true,
+        ..user
+    };
+    send(admin, CommandBody::UserUpsert(disabled)).await;
+    tokens(&["t1", "t2", "t3"], true).await;
+    send(
+        admin,
+        CommandBody::UserTokenRevoke {
+            name: account.clone(),
+            token_id: "t2".into(),
+        },
+    )
+    .await;
+    tokens(&["t1", "t3"], true).await;
+
+    // D50: a Git source's schedules and policies go with it
+    let git = unique("git");
+    let git_source: CatalogItem = serde_json::from_value(serde_json::json!({
+        "type": "source", "revision": "1", "source_id": git, "kind": "git",
+        "repo": "https://git.example/infra.git",
+    }))
+    .unwrap();
+    let source_doc = git_source.doc_id();
+    let owned = Schedule {
+        schedule_id: format!("{git}.nightly"),
+        source: Some(git.clone()),
+        ..schedule.clone()
+    };
+    let policy: PolicyDoc = serde_json::from_value(serde_json::json!({
+        "policy_id": format!("{git}.readers"),
+        "text": "permit(principal, action, resource);",
+        "source": git,
+    }))
+    .unwrap();
+    send(admin, CommandBody::CatalogUpsert(git_source)).await;
+    eventually("Git source", || async {
+        couch
+            .get::<Value>(regencylib::model::DB_CATALOG, &source_doc)
+            .await
+            .ok()?
+    })
+    .await;
+    send(
+        "service:sourcesync",
+        CommandBody::ScheduleUpsert(owned.clone()),
+    )
+    .await;
+    send(
+        "service:sourcesync",
+        CommandBody::PolicyUpsert(policy.clone()),
+    )
+    .await;
+    let owned_ids = [
+        (DB_ORDERS, schedule_doc_id(&owned.schedule_id)),
+        (DB_POLICIES, policy_doc_id(&policy.policy_id)),
+    ];
+    for (db, id) in &owned_ids {
+        eventually("owned by the source", || async {
+            couch.get::<Value>(db, id).await.ok()?
+        })
+        .await;
+    }
+    send(
+        admin,
+        CommandBody::CatalogDelete {
+            doc_id: source_doc.clone(),
+            source_id: git.clone(),
+        },
+    )
+    .await;
+    for (db, id) in &owned_ids {
+        eventually("deleted with its source", || async {
+            couch
+                .get::<Value>(db, id)
+                .await
+                .ok()?
+                .is_none()
+                .then_some(())
+        })
+        .await;
+    }
+    // a sync still under way does not bring it back
+    send(
+        "service:sourcesync",
+        CommandBody::ScheduleUpsert(owned.clone()),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        couch
+            .get::<Value>(DB_ORDERS, &owned_ids[0].1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     // re-applying the same schedule keeps its revision (D3 keys stay stable)
     publisher
         .publish_json(

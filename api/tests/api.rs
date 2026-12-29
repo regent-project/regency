@@ -239,6 +239,8 @@ async fn backend_authenticates_authorizes_and_streams() {
                 "user.profile",
                 "user.mfa",
                 "user.token_used",
+                "user.token_add",
+                "user.token_revoke",
                 "policy.*",
                 "config.*",
                 "approval.*",
@@ -1686,7 +1688,15 @@ external = 1
                     name: dana.clone(),
                     account: AccountKind::User,
                     password_hash: Some(regencylib::passwords::hash("dana-password-123").unwrap()),
-                    tokens: vec![],
+                    tokens: vec![regencylib::model::TokenHash {
+                        token_id: "stored".to_string(),
+                        hash: "unused".to_string(),
+                        name: String::new(),
+                        created_at: None,
+                        expires_at: None,
+                        scope: Default::default(),
+                        last_used: None,
+                    }],
                     groups: BTreeSet::from(["admins".to_string()]),
                     disabled: false,
                     bootstrap: false,
@@ -1718,6 +1728,51 @@ external = 1
         .into_inner()
         .token()
         .to_string();
+
+    // tokens created back to back are added one by one: a whole account built
+    // from the replica's view would drop the first
+    let mut wanted = Vec::new();
+    for name in ["ci-a", "ci-b"] {
+        let mut create = api::CreateApiTokenRequest::new();
+        create.set_command_id(unique("cmd").as_str());
+        create.set_account(dana.as_str());
+        create.set_name(name);
+        let created = client
+            .create_api_token(authed(create, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
+        wanted.push(format!("add {name} {}", created.token_id()));
+    }
+    let mut revoke = api::RevokeApiTokenRequest::new();
+    revoke.set_command_id(unique("cmd").as_str());
+    revoke.set_account(dana.as_str());
+    revoke.set_token_id("stored");
+    client
+        .revoke_api_token(authed(revoke, &admin_token))
+        .await
+        .unwrap();
+    wanted.push("revoke stored".to_string());
+    let mut seen = Vec::new();
+    while seen.len() < wanted.len() {
+        let delivery = tokio::time::timeout(Duration::from_secs(10), commands.next())
+            .await
+            .expect("the token commands")
+            .unwrap()
+            .unwrap();
+        delivery.ack(BasicAckOptions::default()).await.unwrap();
+        match Command::from_bytes(&delivery.data).unwrap().body {
+            CommandBody::UserTokenAdd { name, token } if name == dana => {
+                seen.push(format!("add {} {}", token.name, token.token_id));
+            }
+            CommandBody::UserTokenRevoke { name, token_id } if name == dana => {
+                seen.push(format!("revoke {token_id}"));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(seen, wanted);
+
     let tools = unique("tools");
     let git_source: CatalogItem = serde_json::from_value(serde_json::json!({
         "type": "source", "revision": "1", "source_id": tools, "kind": "git",

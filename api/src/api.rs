@@ -127,19 +127,35 @@ impl Api {
     /// D45: tell runners, so the Applies already queued for the host are
     /// skipped (or run again after a resume).
     async fn notify_pause(&self, notice: &regencylib::messages::PauseNotice) -> Result<(), Status> {
-        let mut guard = self.control().await?;
-        if let Err(e) = guard
-            .as_ref()
-            .expect("connected")
-            .publish_pause(notice)
+        self.append_control(notice.to_bytes().map_err(internal)?)
             .await
-        {
-            *guard = None;
-            return Err(Status::unavailable(format!(
-                "recorded, but runners were not told (queued Applies may still run): retry: {e}"
-            )));
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "recorded, but runners were not told (queued Applies may still run): retry: {e}"
+                ))
+            })
+    }
+
+    /// Appends to `regency.control`. A publisher that lost its connection
+    /// (broker restarted) only says so when used: tried again on a new one.
+    /// Reading a message twice is harmless.
+    async fn append_control(&self, body: Vec<u8>) -> Result<(), String> {
+        let mut last = String::new();
+        for _ in 0..2 {
+            let mut guard = self
+                .control()
+                .await
+                .map_err(|status| status.message().to_string())?;
+            match guard.as_ref().expect("connected").send(body.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    warn!(error = %e, "control stream publisher lost");
+                    *guard = None;
+                    last = e.to_string();
+                }
+            }
         }
-        Ok(())
+        Err(last)
     }
 
     /// The authenticated caller of an RPC; refused while its sign-in must
@@ -608,15 +624,10 @@ impl Api {
         job: &JobDoc,
     ) -> Result<(), Status> {
         // D7: append to regency.control, then CANCELLING
-        let mut guard = self.control().await?;
         let request = CancelRequest::new(job_id, &caller.principal.display());
-        if let Err(e) = guard.as_ref().expect("set above").publish(&request).await {
-            *guard = None;
-            return Err(Status::unavailable(format!(
-                "cancel not recorded, retry: {e}"
-            )));
-        }
-        drop(guard);
+        self.append_control(request.to_bytes().map_err(internal)?)
+            .await
+            .map_err(|e| Status::unavailable(format!("cancel not recorded, retry: {e}")))?;
         let event = LifecycleEvent::new(
             job_id,
             JobState::Cancelling,
@@ -749,6 +760,39 @@ impl Api {
         Ok(None)
     }
 
+    /// What a deleted Git source left behind is nobody's.
+    fn source_exists(&self, source_id: &str) -> bool {
+        self.view
+            .catalog_item(&format!("source:{source_id}"))
+            .is_some()
+    }
+
+    /// Deleting a Git source deletes its schedules and policies: the caller
+    /// needs the rights to delete them.
+    async fn allow_deleting_owned(&self, caller: &Caller, source_id: &str) -> Result<(), Status> {
+        let schedules = self
+            .view
+            .couch
+            .all_docs_prefix::<Schedule>(DB_ORDERS, "schedule:")
+            .await
+            .map_err(internal)?;
+        for schedule in schedules.into_iter().map(|stored| stored.doc) {
+            if schedule.source.as_deref() == Some(source_id) {
+                self.allow(
+                    caller,
+                    "schedule.delete",
+                    &Resource::Schedule(schedule.schedule_id),
+                )?;
+            }
+        }
+        for policy in self.view.policies() {
+            if policy.source.as_deref() == Some(source_id) {
+                self.allow(caller, "policy.delete", &Resource::Policy(policy.policy_id))?;
+            }
+        }
+        Ok(())
+    }
+
     /// D50: schedules from Git are edited in Git only (D11).
     async fn not_from_git_schedule(&self, schedule_id: &str) -> Result<(), Status> {
         let stored = self
@@ -757,7 +801,10 @@ impl Api {
             .get::<Schedule>(DB_ORDERS, &format!("schedule:{schedule_id}"))
             .await
             .map_err(internal)?;
-        match stored.and_then(|s| s.doc.source) {
+        match stored
+            .and_then(|s| s.doc.source)
+            .filter(|source| self.source_exists(source))
+        {
             Some(source) => Err(Status::failed_precondition(format!(
                 "schedule {schedule_id} comes from Git source {source}: edit it there"
             ))),
@@ -1015,6 +1062,7 @@ impl Api {
             .into_iter()
             .find(|p| p.policy_id == policy_id)
             .and_then(|p| p.source)
+            .filter(|source| self.source_exists(source))
         {
             Some(source) => Err(Status::failed_precondition(format!(
                 "policy {policy_id} comes from Git source {source}: edit it there"
@@ -1563,6 +1611,13 @@ fn audit_detail(body: &CommandBody) -> String {
             }
             parts.join("; ")
         }
+        CommandBody::UserTokenAdd { name: _, token } => {
+            format!("API token created: {}", token.name)
+        }
+        CommandBody::UserTokenRevoke {
+            name: _,
+            token_id: _,
+        } => "API token revoked".to_string(),
         CommandBody::HostPause(pause) => match pause.until {
             Some(until) => format!(
                 "until {}: {}",
@@ -2383,7 +2438,12 @@ impl Regency for Api {
                 item.set_expires_at(session.expires_at);
                 item.set_address(session.address);
                 item.set_agent(session.agent);
-                item.set_last_used(session.last_used.unwrap_or_default());
+                // recorded to the hour: never before the sign-in
+                item.set_last_used(
+                    session
+                        .last_used
+                        .map_or(0, |last| last.max(session.created_at)),
+                );
                 response.sessions_mut().push(item);
             }
             Ok(Response::new(response))
@@ -4768,6 +4828,8 @@ impl Regency for Api {
             self.allow(&caller, "catalog.delete", &self.catalog_resource(&item))?;
             if let CatalogBody::Source(source) = &item.body {
                 self.check_unlinked(&source.source_id)?;
+                self.allow_deleting_owned(&caller, &source.source_id)
+                    .await?;
             }
             // D66: only its source's synchronization removes them
             if let CatalogBody::RunbookFiles(_) = &item.body {
@@ -4999,8 +5061,7 @@ impl Regency for Api {
                     "token names have at most 100 characters",
                 ));
             }
-            let mut user = self
-                .view
+            self.view
                 .user(&account)
                 .ok_or_else(|| Status::not_found("no such account"))?;
             let now = chrono::Utc::now().timestamp();
@@ -5025,7 +5086,7 @@ impl Regency for Api {
                     .map_err(internal)?
                     .map_err(internal)?
             };
-            user.tokens.push(TokenHash {
+            let token = TokenHash {
                 token_id: token_id.clone(),
                 hash: hashed,
                 name,
@@ -5033,9 +5094,16 @@ impl Regency for Api {
                 expires_at,
                 scope,
                 last_used: None,
-            });
-            self.upsert_user(&caller, &request.get_ref().command_id().to_string(), user)
-                .await?;
+            };
+            self.publish_command(
+                &caller,
+                &request.get_ref().command_id().to_string(),
+                CommandBody::UserTokenAdd {
+                    name: account.clone(),
+                    token,
+                },
+            )
+            .await?;
             let mut response = api::CreateApiTokenResponse::new();
             response.set_token(format!("rgt_{account}.{token_id}.{secret}"));
             response.set_token_id(token_id);
@@ -5058,17 +5126,22 @@ impl Regency for Api {
             let account = message.account().to_string();
             let token_id = message.token_id().to_string();
             require(&token_id, "token_id")?;
-            let mut user = self
+            let user = self
                 .view
                 .user(&account)
                 .ok_or_else(|| Status::not_found("no such account"))?;
-            let before = user.tokens.len();
-            user.tokens.retain(|t| t.token_id != token_id);
-            if user.tokens.len() == before {
+            if user.tokens.iter().all(|t| t.token_id != token_id) {
                 return Err(Status::not_found("no such token"));
             }
-            self.upsert_user(&caller, &message.command_id().to_string(), user)
-                .await
+            self.publish_command(
+                &caller,
+                &message.command_id().to_string(),
+                CommandBody::UserTokenRevoke {
+                    name: account,
+                    token_id,
+                },
+            )
+            .await
         }
         .instrument(rpc_span("RevokeApiToken"))
         .await

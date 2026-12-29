@@ -304,6 +304,21 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// The first required argument missing or empty.
+fn missing_argument(name: &str, arguments: &Value) -> Option<String> {
+    let tool = tools().into_iter().find(|tool| tool["name"] == name)?;
+    tool["inputSchema"]["required"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|required| {
+            arguments[*required]
+                .as_str()
+                .is_none_or(|value| value.trim().is_empty())
+        })
+        .map(str::to_string)
+}
+
 /// One request's answer (`None` for notifications).
 pub async fn handle(client: &mut Client, message: &Value) -> Option<Value> {
     let id = message.get("id")?.clone();
@@ -328,7 +343,11 @@ pub async fn handle(client: &mut Client, message: &Value) -> Option<Value> {
             } else {
                 arguments
             };
-            match call(client, name, &arguments).await {
+            let answer = match missing_argument(name, &arguments) {
+                Some(missing) => Err(anyhow::anyhow!("{missing} is required")),
+                None => call(client, name, &arguments).await,
+            };
+            match answer {
                 Ok(value) => {
                     let text = match value {
                         Value::String(text) => text,
@@ -374,6 +393,23 @@ pub async fn serve(mut client: Client) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_arguments_are_asked_for() {
+        assert_eq!(
+            missing_argument("run_apply", &json!({ "hosts": ["web-01"] })),
+            Some("reason".to_string())
+        );
+        assert_eq!(
+            missing_argument("describe_host", &json!({ "host_id": " " })),
+            Some("host_id".to_string())
+        );
+        assert_eq!(
+            missing_argument("describe_host", &json!({ "host_id": "web-01" })),
+            None
+        );
+        assert_eq!(missing_argument("list_hosts", &json!({})), None);
+    }
 
     #[test]
     fn every_tool_has_an_object_schema() {
