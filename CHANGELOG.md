@@ -41,6 +41,19 @@ Fixes from running 0.26 and 0.27 on the lab.
 - `mcp`: a tool called without a required argument says which one;
   `run_apply` no longer runs without a reason.
 
-## scheduler, runner, agent gateway, sourcesync, notifier, frontend, all-in-one
+## runner
+
+- Uses regent-sdk 0.37.1, like every component. **Package checks:** a missing
+  package no longer passes as installed on Fedora 41 and later, nor a package
+  removed but not purged on Debian and Ubuntu: the next Assess may report
+  hosts that were wrongly compliant.
+- `Alloy` and `FluentBit` can be compliant on Debian 12 and later without
+  `/etc/apt/sources.list`; `FluentBit` installs `gnupg` and `NodeExporter`
+  installs `tar` when missing.
+- Package installs get 10 minutes by default (was 1), full upgrades 30
+  (was 5).
+- Agents get these fixes with regops 0.27.2.
+
+## scheduler, agent gateway, sourcesync, notifier, frontend, all-in-one
 
 No change.
