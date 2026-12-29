@@ -8,9 +8,12 @@ for a component that did not change); it becomes the GitHub release notes.
 Each new release starts this file fresh: the notes of earlier releases are
 the GitHub releases (and this file's git history). See RELEASING.md.
 
-# Unreleased
+# Release v0.28.0
 
-Fixes from running 0.26 and 0.27 on the lab.
+Fixes from running 0.26 and 0.27 on the lab. Upgrade the recorder first (see api).
+
+New in the documentation: ANSSI compliance on 16 servers, checked before and
+after by an independent scanner (OpenSCAP).
 
 ## api
 
@@ -54,6 +57,27 @@ Fixes from running 0.26 and 0.27 on the lab.
   (was 5).
 - Agents get these fixes with regops 0.27.2.
 
-## scheduler, agent gateway, sourcesync, notifier, frontend, all-in-one
+## scheduler
+
+Uses regent-sdk 0.37.1: upgrade it together with the runners, which refuse
+tasks built with another version.
+
+## agent-gateway
+
+Uses regent-sdk 0.37.1.
+
+## sourcesync
+
+Uses regent-sdk 0.37.1.
+
+## notifier
 
 No change.
+
+## frontend
+
+No change.
+
+## all-in-one
+
+Contains every change above.

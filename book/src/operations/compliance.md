@@ -8,7 +8,7 @@ of desired states you assign like any other, among them:
 - **Linux base** (`operations/linux-base`): SSH, kernel, journal, time,
   audit, automatic updates.
 - **ANSSI-BP-028** (`security/anssi-bp-028`): levels minimal, intermediary
-  and enhanced.
+  and enhanced. [On 16 servers, checked by OpenSCAP](../use-cases/anssi.md).
 
 Its README lists the other packs, what each state does, which states to stack
 for common kinds of servers, and the limits. The packs have not been tested

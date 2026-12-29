@@ -31,6 +31,10 @@
 - [Your first drift, read-only](getting-started/first-drift.md)
 - [First steps in the web UI](getting-started/first-steps.md)
 
+# Use cases
+
+- [ANSSI compliance, checked by another tool](use-cases/anssi.md)
+
 # Deployment
 
 - [Choosing a deployment](deployment/overview.md)
