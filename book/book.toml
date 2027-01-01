@@ -9,6 +9,7 @@ src = "src"
 git-repository-url = "https://github.com/regent-project/regency"
 edit-url-template = "https://github.com/regent-project/regency/edit/main/book/{path}"
 site-url = "/regency/"
+additional-js = ["mermaid-init.js"]
 
 [output.html.search]
 enable = true

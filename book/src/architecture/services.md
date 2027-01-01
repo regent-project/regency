@@ -9,12 +9,13 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
 - Holds **schedules** (stored in CouchDB). They are spread over
   *shards* (256 by default); each shard is led by exactly one scheduler at a
   time, which fires the shard's schedules. Leadership is an exclusive RabbitMQ
-  queue: it disappears when its holder's connection does.
-- Firing is aligned to wall-clock slots (`every 15 min` fires at :00, :15…),
+  queue ([source][lock-queue]): it disappears when its holder's connection does.
+- Firing is aligned to wall-clock slots (`every 15 min` fires at :00, :15…) ([source][slot]),
   so two schedulers briefly leading the same shard produce the same task
   keys, and the duplicate is recorded once. Missed slots are never replayed.
 - Expands **run now** commands from api into one task per selected host.
-- Re-checks the order's author against the current policies at every firing.
+- Re-checks the order's author against the current policies at every firing
+  ([source][author]).
 - Publishes tasks on `regency.tasks`, then a `PENDING` event.
 
 ## runner
@@ -25,9 +26,11 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
 - Resolves secret references with **its own** secret providers: a runner
   pool can hold credentials no other pool has.
 - Checks every task against its [security level](../operations/security.md)
-  (e.g. at level 2, SSH hosts must declare their host key).
+  (e.g. at level 2, SSH hosts must declare their host key) ([source][check-host]).
+- Sends the read-only commands of a host's checks together, in a few scripts:
+  see [Answer pool](answer-pool.md).
 - Publishes `RUNNING`, then the report; acknowledges the task only once the
-  report is safely in RabbitMQ.
+  report is safely in RabbitMQ ([source][ack]).
 - Follows the `regency.control` stream to cancel queued or running tasks.
 - Tasks of **agent-based hosts** (no host definition with a connection, an
   agent that accepts jobs) go to the agent gateway holding the host's
@@ -43,7 +46,8 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
   **built-in CA** (enrollment tokens issued by an admin, short-lived
   certificates renewed automatically), and **pinned self-signed**
   certificates approved in the UI.
-- Refuses a report whose host id differs from the certificate identity;
+- Refuses a report whose host id differs from the certificate identity
+  ([source][cert-match]);
   forwards the host's bytes unchanged.
 - `WatchDesiredState`: streams each agent its desired state (one per
   assignment selecting it, with its revision and the host's pause), at
@@ -88,3 +92,10 @@ exposing `/healthz`, `/readyz` and Prometheus `/metrics` on a health port.
   job, a schedule…); api sends a snapshot, then every change.
 - Commands are validated, authorized, then published; api answers
   "accepted" and the result appears in the live views.
+
+[lock-queue]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/shard.rs#L241-L259
+[slot]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/recurrence.rs#L92-L112
+[author]: https://github.com/regent-project/regency/blob/v0.29.0/scheduler/src/schedules.rs#L299-L329
+[check-host]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/security.rs#L218-L261
+[ack]: https://github.com/regent-project/regency/blob/v0.29.0/runner/src/executor.rs#L571-L581
+[cert-match]: https://github.com/regent-project/regency/blob/v0.29.0/agent-gateway/src/service.rs#L140-L161

@@ -60,7 +60,8 @@ change a host's colour.
 A raw command runs **as typed**, as in `ssh -t host '<command>'`: through the
 login user's shell, in a pseudo-terminal, with no automation engine. Type
 `sudo` yourself when you need it; it must not ask for a password. The output
-is kept as received, colours included, and shown as a terminal would.
+is kept as received, colours included ([source][raw-sdk]), and shown as a terminal
+would.
 
 - **No host lock**: like a person logged in on the host, a raw command may
   run during a regular job.
@@ -70,7 +71,7 @@ is kept as received, colours included, and shown as a terminal would.
   for input runs until its time limit or Ctrl+C.
 - **Never twice**: a command handed back by a runner (runner stopped, broker
   link lost) is not run again, since it may have run already. It is reported
-  as not run.
+  as not run ([source][never-twice]).
 
 The right panel holds the **targets**, the **mode** and the **action** (for
 raw commands, the terminal's prompt). Built-in answers appear under the
@@ -197,6 +198,8 @@ REPL commands never get in the way of regular jobs:
   lock at most 10 s, then reports *host busy*. A regular job arriving while
   a REPL Apply holds the lock waits for it.
 
+These limits in the code: [60 s and 10 s][repl-ttl].
+
 ## Agent-based hosts
 
 A host managed by [regops](agent-based-hosts.md) can take *Regent*,
@@ -288,3 +291,7 @@ in every session (only hosts whose output you may read). Terminal colours
 and cursor moves are left out; each match lists its first five lines. One
 search reads at most 5,000 commands' output (256 MiB), newest first: it
 says when older output was not searched.
+
+[raw-sdk]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/hosts/raw.rs#L1-L8
+[never-twice]: https://github.com/regent-project/regency/blob/v0.29.0/runner/src/executor.rs#L608-L633
+[repl-ttl]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/repl.rs#L26-L35

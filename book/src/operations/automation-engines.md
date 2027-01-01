@@ -100,7 +100,8 @@ or a folder in its path, e.g. `inventory/`). Regency then:
 Runners decrypt Ansible Vault content with `[ansible] vault_password` (a
 secret reference, e.g. `{ SecRef = "ansible-vault", Provider = "files" }`);
 regops with its `[Ansible] vault_password`. The password is never written
-in a task, a log or a report.
+in a task, a log or a report: `ansible-playbook` gets it from its environment
+([source][vault]).
 
 ## Assess and Apply
 
@@ -108,10 +109,11 @@ in a task, a log or a report.
   would change the host make it *non compliant*. Check mode cannot run
   `command` / `shell` tasks: when some were skipped and nothing else would
   change, the host is **partially assessed** (hatched green), with the
-  unchecked tasks listed. It is never shown compliant.
+  unchecked tasks listed. It is never shown compliant
+  ([source][partial]).
 - **Apply** runs the play. Facts are always gathered.
 - **Cancel** stops the run between tasks: the running task ends, notified
-  handlers still run.
+  handlers still run ([source][strategy]).
 
 The live view and the run logs show each Ansible task (`role : task`) with
 its status (ok, changed, would change, failed, skipped, not checked) and
@@ -173,3 +175,7 @@ version; at level 3, collection signatures checked (`keyring` required).
 
 ansible-core is GPLv3: regency runs it as a separate program and never
 links it.
+
+[vault]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/engine/ansible/run.rs#L642-L648
+[partial]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/engine/ansible/callback.rs#L257-L263
+[strategy]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/engine/ansible/regent_strategy.py#L38-L51

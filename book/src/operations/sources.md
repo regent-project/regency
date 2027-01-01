@@ -182,7 +182,10 @@ reference resolved by sourcesync (an access token). **Sync now** forces an
 immediate synchronization.
 
 sourcesync applies only the differences, tagged with the commit sha. A file
-with errors is reported and never deletes what it defined before.
+with errors is reported and never deletes what it defined before ([source][no-delete]).
 
 At security level 2 and above, sourcesync only accepts `https://`
-repositories (or local paths).
+repositories (or local paths) ([source][git-url]).
+
+[no-delete]: https://github.com/regent-project/regency/blob/v0.29.0/sourcesync/src/main.rs#L619-L621
+[git-url]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/security.rs#L263-L275

@@ -49,12 +49,13 @@ assessed. How an Apply remediates an attribute:
 - with the attribute's **built-in logic** (install the package, write the
   line), or with a **runbook** it names (`Remediate: !Runbook { Name: …,
   Inputs: … }`), for what has no built-in fix;
-- then the attribute is **checked again** (`Recheck`, on by default): the
-  attribute's check decides whether the host is fixed, however the runbook
-  went;
+- then the attribute is **checked again** (`Recheck`, on by default)
+  ([source][recheck]): a runbook that ended well is not enough, the attribute's
+  check decides whether the host is fixed. A remediation that fails is
+  reported as failed, without a re-check;
 - after **3 failed remediations** in a row (`RemediationLimit`, `0` = no
   limit), the next Applies leave the attribute non-compliant without
-  touching it, and say so (*limit reached*), until someone resets the
+  touching it, and say so (*limit reached*) ([source][limit]), until someone resets the
   count (host page, *Failed remediations*).
 
 A service reloads or restarts after a change declaratively, like Puppet's
@@ -96,7 +97,7 @@ trigger. It says where it runs (`From: Host` or `From: Runner`, mandatory),
 declares typed inputs (`String`, `Number`, `Bool`, `List`, `Secret`), and
 its scripts get them as environment variables (`REGENT_INPUT_<NAME>`,
 `REGENT_HOST_ID`, `REGENT_ATTRIBUTE`, `REGENT_CHECK_OUTPUT`…) and as a JSON
-file (`REGENT_CONTEXT_FILE`). Success is the exit code; the first failing
+file (`REGENT_CONTEXT_FILE`) ([source][runbook-env]). Success is the exit code; the first failing
 line of a script stops it (`|| true` where you want otherwise), the first
 failing action stops the runbook (`ContinueOnError: true` per action).
 
@@ -165,8 +166,8 @@ probe and runbook parts have not been exercised on real Windows hosts yet.
 Credentials never appear in desired states or inventories: they are
 **secret references** (`{ SecRef: ops_key, Provider: files }`) resolved by a
 *secret provider* where the work runs (files, environment variables, AWS
-Secrets Manager, Google Secret Manager…). regency enforces this: anything
-carrying a plaintext credential is refused.
+Secrets Manager, Google Secret Manager…). regency enforces this: a
+connection with an inline login and password is refused ([source][inline]).
 
 ## Tasks and reports
 
@@ -180,7 +181,14 @@ database.
 ## The host lock
 
 On any host, several assessments may run at once, but a remediation runs
-alone. regent-sdk enforces it with a lock taken **on the host itself**
-(`flock` on Linux, a lock file on Windows), shared by every regent process —
+alone ([source][lock-mode]). regent-sdk enforces it with a lock taken **on the host itself**
+(`flock` on Linux ([source][flock]), a lock file on Windows), shared by every regent process —
 regency runners and the regops agent alike. A busy host makes the task fail
 with "host busy", which is recorded like any other report.
+
+[recheck]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/hosts/managed_host.rs#L1831-L1846
+[limit]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/runbook/history.rs#L82-L90
+[runbook-env]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/runbook/run.rs#L97-L134
+[inline]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/validate.rs#L8-L40
+[lock-mode]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/hosts/managed_host.rs#L817-L829
+[flock]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/hosts/lock.rs#L238-L255

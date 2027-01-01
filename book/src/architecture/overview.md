@@ -32,11 +32,12 @@ Three rules shape everything:
 
 1. **RabbitMQ carries all the work.** Services never call each other; they
    publish messages to exchanges and consume from replicated (quorum)
-   queues. A message is acknowledged only after its effect is durable.
+   queues ([source][quorum]). A message is acknowledged only after its effect is
+   durable.
 2. **recorder is the only writer of CouchDB.** Every change of state —
    reports, job events, catalog edits, settings, users, policies,
    configuration — goes through recorder as a message. Everyone else only
-   reads.
+   reads ([source][validate-update]).
 3. **The browser only talks to api.** api follows CouchDB's change
    feeds, filters what each user may see, and streams it; commands from the
    UI become messages.
@@ -61,3 +62,6 @@ Three rules shape everything:
 All services are written in Rust and share one library (`regencylib`):
 message formats, the CouchDB model, the RabbitMQ topology, shard ownership,
 security checks, configuration and logging.
+
+[quorum]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/topology.rs#L194-L206
+[validate-update]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/databases.rs#L99-L103

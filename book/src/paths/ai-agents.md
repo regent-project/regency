@@ -15,7 +15,7 @@ trust it less.
 - Put it in the shipped **`agents`** group: it may read the fleet, Assess,
   comment, and **request** an Apply, never Apply on its own (`apply.request`
   without `apply.unattended`). Every Apply it asks for waits for a person's
-  approval ([approvals](../operations/teamwork.md#concurrent-applies-approvals-and-change-freezes)).
+  approval ([source][roles], [approvals](../operations/teamwork.md#concurrent-applies-approvals-and-change-freezes)).
 - Give its token an **expiry**, and make it **read-only** when it only
   needs to look.
 
@@ -49,3 +49,5 @@ audit log apply unchanged.
 - **SREs:** alert on audit entries of kind `agent` with outcome `denied`,
   and require a [ticket](../operations/access.md#tickets)
   (`require_ticket`) with every request.
+
+[roles]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/policy.rs#L56-L82

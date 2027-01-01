@@ -28,7 +28,7 @@ Save, and open the runbook again: it lists the files read, with their commit.
 | expects to start in another folder | *Working directory* |
 | goes on after a failing command, on purpose | tick *Do not stop at a failing line* |
 | takes parameters | declare *Inputs*, then use them as arguments or as `REGENT_INPUT_<NAME>` |
-| needs a password | a `Secret` input, read from its environment variable (refused in arguments, which `ps` shows) |
+| needs a password | a `Secret` input, read from its environment variable (refused in arguments, which `ps` shows [source][secret-args]) |
 | leaves a file for the next action | write it in `$REGENT_RUN_DIR`, shared by the actions of a run and deleted at its end |
 
 ## 3. Choose where it runs
@@ -63,3 +63,5 @@ Following a branch means that **whoever can push to it changes what runs on your
 hosts**. Protect the branch, or give a commit: it cannot move. The runbook
 says when what it runs changed since its last run, each job names the commit
 of the scripts it ran, and an approved run uses the version its approver saw.
+
+[secret-args]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/runbook/mod.rs#L442-L463

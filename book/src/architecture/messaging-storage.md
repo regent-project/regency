@@ -14,13 +14,14 @@
 | `regency.dead` | dead letters | recorder (`regency.dead`), kept for inspection (`regency.dead.parked`) |
 | stream `regency.control` | cancel request | runners |
 
-- Every queue is a **quorum queue** (replicated). Publishers wait for the
+- Every work queue is a **quorum queue** (replicated) ([source][quorum]). Publishers wait for the
   broker's confirmation and use `mandatory` (an unroutable message is an
-  error, never silently dropped).
+  error, never silently dropped) ([source][publish]).
 - A task for an agent-based host that no agent gateway replica holds is
   unroutable: the runner records it at once as *host unreachable*.
 - Each service account may publish only on the exchanges it needs and
-  consume only its own queues (least privilege, set by `regencyctl init`).
+  consume only its own queues (least privilege, set by `regencyctl init`)
+  ([source][permissions]).
 - A message that keeps failing is dead-lettered after a delivery limit; a
   recurring task that waited longer than its slot expires and is recorded
   as `EXPIRED`.
@@ -39,7 +40,8 @@
 | `regency_settings` | settings (retention, deny list) |
 | `regency_config` | central service configuration |
 
-Every database refuses writes from anyone but recorder. Monthly databases
+Every database refuses writes from anyone but recorder (and CouchDB server
+admins) ([source][validate-update]). Monthly databases
 make retention cheap: dropping a month is dropping a database.
 
 ## Message evolution
@@ -48,4 +50,10 @@ Reports are protobuf and keep unknown fields, so hosts running different
 regent-sdk versions coexist. JSON messages carry a `schema_version` and only
 change additively within a version. Tasks also carry the regent-sdk version
 that built them: a runner with another SDK version refuses the task (the job
-records why) instead of misreading it.
+records why) instead of misreading it ([source][other-sdk]).
+
+[quorum]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/topology.rs#L194-L206
+[publish]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/amqp.rs#L209-L243
+[permissions]: https://github.com/regent-project/regency/blob/v0.29.0/regencyctl/src/permissions.rs#L35-L131
+[validate-update]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/databases.rs#L99-L103
+[other-sdk]: https://github.com/regent-project/regency/blob/v0.29.0/runner/src/executor.rs#L960-L993

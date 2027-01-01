@@ -51,12 +51,13 @@ Rules worth knowing:
 
 - Firings are aligned to the clock (`every 15 min` fires at :00, :15, :30,
   :45) and **missed firings are not replayed**: after an outage, only the
-  current slot runs.
+  current slot runs ([source][slot]).
 - A recurring task that cannot start before the next firing expires
   (`EXPIRED`) instead of piling up.
 - The assignment's hosts and its desired state are resolved at each
   firing (latest revisions), and the order's **author is re-checked** against the current
-  policies: if they may no longer run it, the firing is skipped and recorded.
+  policies: if they may no longer run it, the firing is skipped and recorded
+  ([source][author]).
 - Editing a schedule changes its revision; jobs of the new revision get new
   keys.
 
@@ -113,7 +114,8 @@ A webhook holds:
 - where the **host id** is: `labels.instance` by default (a trailing
   `:port` is dropped), or a JSON pointer;
 - the **hosts it may touch**, a label selection (`{role="web"}`; `{}` for
-  any host): an alert naming another host, or an unknown one, is ignored;
+  any host): an alert naming another host, or an unknown one, is ignored
+  ([source][hook-hosts]);
 - a **cooldown** (10 minutes by default): one run per host within that
   time, so a notification repeated by Alertmanager is the same run.
 
@@ -125,7 +127,7 @@ and a change freeze applies. Each run is audited with the
 
 The call is `POST /hooks/v1/<id>` on api's port with `Authorization:
 Bearer <token>`. The token is shown **once**, when the webhook is created
-or its token rotated (regency keeps only its SHA-256). An Alertmanager
+or its token rotated (regency keeps only its SHA-256) ([source][hook]). An Alertmanager
 receiver:
 
 ```yaml
@@ -175,3 +177,8 @@ type a host id (or part of it) to see all of that host's jobs. The state
 *Went wrong* keeps the jobs that failed or found their host not compliant.
 `regencyctl get jobs` warns likewise, and lists all the jobs of the hosts
 selected with `-l '{host="…"}'`.
+
+[slot]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/recurrence.rs#L92-L112
+[author]: https://github.com/regent-project/regency/blob/v0.29.0/scheduler/src/schedules.rs#L299-L329
+[hook-hosts]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/hooks.rs#L421-L452
+[hook]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/hooks.rs#L50-L52

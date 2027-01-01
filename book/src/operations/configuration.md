@@ -12,7 +12,7 @@ Every service reads its settings from four layers, lowest first:
    top-level `instance`.
 
 A key set in the file or the environment is **pinned**: the central
-configuration cannot change it, and the UI shows it as such. This keeps the
+configuration cannot change it ([source][layers]), and the UI shows it as such. This keeps the
 last word with whoever deploys the service (Helm values, Ansible, …).
 
 ## Local-only keys
@@ -21,7 +21,8 @@ What a service needs before it can read the central configuration, or what
 identifies it, is never taken from it:
 
 `[rabbitmq]`, `[couchdb]`, `[secrets]`, `[health]`, `[log]`, `[central]`,
-`instance`, `security.internal`, and the runner's `runner.pool`.
+`instance`, `security.internal`, and the runner's `runner.pool`
+([source][local-keys]).
 
 ## Editing the central configuration
 
@@ -99,3 +100,6 @@ credential rotation touches. Values are never shown: they stay with their
 providers.
 
 See [Service configuration keys](../reference/configuration.md) for every key.
+
+[layers]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/central.rs#L213-L225
+[local-keys]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/central.rs#L43-L55

@@ -82,6 +82,8 @@ map, by relabelling hosts or changing a selector: see
    named `nginx workers`.
 4. Unnamed attributes are always added.
 
+The code: [`compose`][compose].
+
 Each attribute of the final state shows the state it comes from and, if
 it replaced attributes of the same `Name`, the states it overrides (like
 `git blame`): `nginx workers` · `infra/nginx-prod` · *overrides
@@ -103,7 +105,7 @@ assignments, so:
   another; two different `LineInFile` on the same line of the same file) is
   a **conflict**: the host is *invalid* (amber on the map, the conflict
   named on its panel) and **no task is built for it** until an assignment
-  or a state is fixed. To override on purpose, put both states in one
+  or a state is fixed ([source][add-up]). To override on purpose, put both states in one
   stack.
 
 "Baseline everywhere, nginx on the web hosts" is two assignments:
@@ -118,7 +120,7 @@ source reports it as an error on the file, and a host they would both
 select is *invalid*.
 
 Each assignment has a revision (a hash of the assignment, its stack and its
-states' revisions): it changes whenever one of them changes.
+states' revisions) ([source][revision]): it changes whenever one of them changes.
 
 ## Suspected conflicts
 
@@ -182,3 +184,7 @@ but still applies the state of its own Git repository; regency warns when
 that state differs from its effective state (see [Agent-based
 hosts](agent-based-hosts.md#in-the-fleet-labels-assignments-freshness)).
 Pulling the final state from regency needs a new regops release.
+
+[compose]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/assignment.rs#L829-L890
+[add-up]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/assignment.rs#L742-L819
+[revision]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/assignment.rs#L406-L439

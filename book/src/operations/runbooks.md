@@ -120,7 +120,7 @@ never in the script's text.
 }
 ```
 
-`attribute` and `check_output` are `null` for a direct run.
+`attribute` and `check_output` are `null` for a direct run ([source][runbook-env]).
 
 A script's text is **not** templated (unless it sets `Render: true`): read
 the variables, which cannot break the script's quoting. The other keys
@@ -129,7 +129,8 @@ the variables, which cannot break the script's quoting. The other keys
 
 ## One example per interpreter
 
-Each runbook below takes a `pool` and a list of `databases`.
+Each runbook below takes a `pool` and a list of `databases`. How each
+interpreter is called on Linux: [source][interpreters].
 
 | `Interpreter` | Runs | Stops at the first failing line |
 |---|---|---|
@@ -277,3 +278,6 @@ reg -i inventory.yaml -r runbooks/ --runbook example-sh --input pool=MyAppPool -
 In regency: the *Runbooks* page, a Git source's
 [`runbooks/`](sources.md), then
 [runs, schedules and webhooks](jobs-schedules.md).
+
+[runbook-env]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/runbook/run.rs#L97-L134
+[interpreters]: https://github.com/regent-project/regent-sdk/blob/v0.38.0/src/runbook/script.rs#L383-L402

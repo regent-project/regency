@@ -98,7 +98,7 @@ host.
 The same host id may appear in several sources. Identical definitions merge
 (their labels are combined). Different definitions mark the host
 **conflicting**: it is flagged on the map and in the table, and no task is
-built for it until the sources agree.
+built for it until the sources agree ([source][conflicting]).
 
 ## Runner pools
 
@@ -220,7 +220,7 @@ how long (1 hour to 1 week, or until resumed). While a host is paused:
 - **Applies are skipped**, whether from a schedule, a run, or already
   queued when you paused it. Each skipped Apply is recorded as a job
   `CANCELLED` with "skipped: host paused by … : <reason>" (not a failure,
-  no colour change).
+  no colour change) ([source][pause]).
 - **Assess keeps running**: the host's colour shows how far it drifted
   from its desired state, which is what you need before resuming.
 - **An Apply started by hand asks first** ("Apply is paused on some
@@ -274,3 +274,5 @@ regops agent cannot be removed this way (the agent would set it again):
 change it in the agent's `[Regency] labels`. Assignments from Git sources
 are read-only on the map too.
 
+[conflicting]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/selector.rs#L316-L327
+[pause]: https://github.com/regent-project/regency/blob/v0.29.0/scheduler/src/dispatch.rs#L478-L492

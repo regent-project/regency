@@ -13,10 +13,10 @@
 
 The **bootstrap admin** (`admin`) is created at first start with the
 initial password you provide; it can be disabled but not deleted, and is
-always authorized, so no policy can lock everyone out.
+always authorized ([source][bootstrap]), so no policy can lock everyone out.
 
 After login, api issues a short-lived session token. Passwords and
-tokens are hashed (argon2id) before they leave api.
+tokens are hashed (argon2id) before they leave api ([source][argon2]).
 
 OIDC providers are configured in api:
 
@@ -82,7 +82,7 @@ second factor set up. The bootstrap admin's password set at installation
 never expires.
 
 Failed sign-ins, wrong second-factor codes (5 per 5 minutes) and used
-authenticator codes (never accepted twice) are counted across every api
+authenticator codes (never accepted twice [source][totp]) are counted across every api
 replica: each one shares what it sees on the RabbitMQ stream
 `regency.auth` (kept a day) and reads the others'. A replica that starts
 reads the stream back `[api] auth_lookback_sec` (a day); keep it longer
@@ -92,8 +92,8 @@ than the lockout duration.
 
 The web client keeps its session in an **HttpOnly cookie**
 (`regency_session`, `SameSite=Strict`, `Secure` when api is reached over
-HTTPS), out of reach of scripts in the page; every request also carries
-the session's `x-regency-csrf` header, so another site cannot use the
+HTTPS) ([source][cookie]), out of reach of scripts in the page; every request also carries
+the session's `x-regency-csrf` header ([source][csrf]), so another site cannot use the
 cookie. This needs the web client served by api itself (the default); a
 web client served from another origin keeps the session token in the
 browser's storage as before. API tokens, `regencyctl` and other programs
@@ -104,7 +104,7 @@ use the `authorization` header and no cookie.
 Create them on the **Users** page (*New API token*): a name (what uses
 it), a lifetime in days (empty: never expires) and, optionally, **read
 only**: such a token may read (hosts, jobs, activity, audit log, if the
-account's policies allow it) but never sends a command. The token is shown
+account's policies allow it) but never sends a command ([source][read-only]). The token is shown
 once. The Users page lists each account's tokens with their creation,
 expiry and last use (to the hour; hover a token); expired ones stay listed
 until revoked. Programs send it as `authorization: Bearer <token>`.
@@ -203,7 +203,7 @@ their app and their recovery codes: Users page, *Reset 2FA* (needs
 API tokens and OIDC sign-ins are not affected: an identity provider
 applies its own second factor.
 
-The secrets of the authenticator apps are stored encrypted with their
+The secrets of the authenticator apps are stored encrypted ([source][seal]) with their
 own key, api's `mfa_seal_key` (not `session_key`: rotating the session
 key keeps every second factor). To rotate `mfa_seal_key`, give the new
 key with a new `mfa_seal_key_id` and keep the old one under
@@ -267,7 +267,7 @@ Cedar action `audit.read` (the `admins` group).
 **No change without its entry.** A change is carried out only once its
 audit entry is safely queued for storage (RabbitMQ publisher confirm): if
 that fails, api answers *audit log unavailable, nothing done* and the
-change is not made (retry with the same command id). Sign-ins and
+change is not made (retry with the same command id) ([source][audit-first]). Sign-ins and
 refusals are recorded on a best-effort basis: they are always in api's
 logs.
 
@@ -320,7 +320,8 @@ only. The ticket says under which change, for everything done from the tab.
 
 ### Exporting to a SIEM
 
-Every entry is also one JSON line of api's log, target `regency::audit`,
+Every entry is also one JSON line of api's log, target `regency::audit`
+([source][audit-line]),
 with the fields `principal`, `kind`, `via`, `action`, `audit_target`,
 `outcome` (`ok`, `denied`, `failed`), `detail`, `address`, `command_id`
 and `ticket`, next to the usual `timestamp`, `service` and `instance`.
@@ -338,9 +339,10 @@ Every read and every command is checked with [Cedar](https://www.cedarpolicy.com
 policies. Resources form a hierarchy — `Source` ⊃ `Assignment` ⊃ `Host` —
 plus desired states, schedules, settings and policies. A host is in an
 `Assignment` while its labels match the assignment's selector, so a policy
-on an assignment follows the hosts' labels.
+on an assignment follows the hosts' labels. The whole vocabulary is in the
+[Cedar schema][schema].
 
-Built-in roles, by group membership:
+Built-in roles, by group membership ([source][roles]):
 
 | Group | May |
 |---|---|
@@ -379,3 +381,15 @@ permit(
 
 Policies are managed through the API (`UpsertPolicy`, `DeletePolicy`),
 validated before they are accepted, and applied by every api at once.
+
+[bootstrap]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/policy.rs#L224-L232
+[argon2]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/passwords.rs#L1-L24
+[totp]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/authlimits.rs#L141-L144
+[cookie]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/auth.rs#L1173-L1180
+[csrf]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/auth.rs#L902-L918
+[read-only]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/api.rs#L391-L395
+[seal]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/mfa.rs#L71-L96
+[audit-first]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/api.rs#L428-L454
+[audit-line]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/audit.rs#L128-L141
+[schema]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/policy.cedarschema
+[roles]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/policy.rs#L56-L82

@@ -45,4 +45,5 @@ for storage. The rest are rust-written stateless and scalable components.
   [Security levels](operations/security.md).
 - Running regency day to day: [Operations](operations/configuration.md).
 
-regency is open source (Apache-2.0).
+regency is open source (Apache-2.0). Where a page states how regency behaves, a
+*source* link leads to the code doing it, in the release it was checked against.

@@ -24,7 +24,8 @@ or `REGENCY_SECURITY_INTERNAL` / `REGENCY_SECURITY_EXTERNAL` (numbers or names:
 can be open inside and hardened outside.
 
 **Both default to 3.** A service whose configuration is weaker than its
-levels refuses to start (exit status 2) and lists every missing piece, e.g.:
+levels refuses to start (exit status 2) and lists every missing piece
+([source][refuse-start]), e.g.:
 
 ```
 refusing to start:
@@ -32,9 +33,11 @@ refusing to start:
 ```
 
 Secrets are always secret references, at every level: inventories and
-tasks never carry plaintext passwords.
+tasks never carry plaintext passwords ([source][inline]).
 
 ## Internal level (every service, and `regencyctl`)
+
+The code: [`check_internal`][check-internal].
 
 | Level | Requires |
 |---|---|
@@ -152,3 +155,7 @@ warnings (open services exposed, encrypted outside but clear inside…). The
 external level can be changed there (central configuration) unless an
 instance sets it in its file or environment. The internal level is always
 a local startup parameter.
+
+[refuse-start]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/security.rs#L277-L303
+[inline]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/validate.rs#L8-L40
+[check-internal]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/security.rs#L158-L216

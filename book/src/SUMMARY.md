@@ -23,6 +23,7 @@
 - [Services](architecture/services.md)
 - [Messaging and storage](architecture/messaging-storage.md)
 - [Job lifecycle](architecture/jobs.md)
+- [Answer pool](architecture/answer-pool.md)
 - [High availability](architecture/high-availability.md)
 
 # Getting started
@@ -34,6 +35,10 @@
 # Use cases
 
 - [ANSSI compliance, checked by another tool](use-cases/anssi.md)
+
+# Benchmarks
+
+- [Drift detection: Regent and Ansible](benchmarks/drift-detection.md)
 
 # Deployment
 

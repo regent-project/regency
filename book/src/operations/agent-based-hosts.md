@@ -26,9 +26,10 @@ enrollment_token_path = "/etc/regops/regency-enrollment.token"
 labels = { env = "prod", kind = "web" }       # regops 0.17.0+
 ```
 
-Reports wait in a local spool until the agent gateway accepts them, so a
-network outage loses nothing; the compliance loop never waits for the
-network.
+Reports wait in a local spool until the agent gateway accepts them, so they
+survive a network outage; the compliance loop never waits for the network.
+The spool keeps the latest 1,000 reports (`spool_max_entries`), then drops the
+oldest ([source][spool]).
 
 ## In the fleet: labels, assignments, freshness
 
@@ -82,7 +83,7 @@ accept_raw = false         # run the REPL's raw shell commands (needs accept_tas
   sends the host's state for each [assignment](assignments.md) selecting it
   (by its labels), at connection and whenever it changes (a new commit, an
   edit, a pause). The agent stores the last state on disk
-  (`/var/lib/regops/state.json`) and keeps applying it when regency is
+  (`/var/lib/regops/state.json`) ([source][store]) and keeps applying it when regency is
   unreachable. It runs one pass per assignment, so each assignment's
   colour on the map is the host's own. While the host is
   [paused](hosts.md), its passes only assess.
@@ -99,7 +100,8 @@ accept_raw = false         # run the REPL's raw shell commands (needs accept_tas
   typed, in a terminal, as the user regops runs as (`regops` with the
   packages, with the sudo rights you give it), without the host lock.
   Who may send them is decided in regency (the `repl.raw` permission).
-  Leave it off on hosts where nobody should get a shell from regency.
+  Leave it off on hosts where nobody should get a shell from regency: the
+  agent itself refuses them ([source][accept-raw]).
 - The drift warning concerns agents applying their own Git repository;
   those taking their state from regency get none.
 - A state the agent cannot read (sent by a newer regency) is kept as it was
@@ -117,7 +119,8 @@ the channel is used only for hosts without one.
 | **Self-signed** | regops generates it and logs its fingerprint; an admin **approves** it on the host page (pending until then) | 1–2 |
 
 Enrollment tokens come from **Hosts → New host** or the API
-(`IssueEnrollmentToken`, bound to one host id, short expiry). With the
+(`IssueEnrollmentToken`, bound to one host id, short expiry); a certificate
+is signed for that host id only ([source][sign]). With the
 all-in-one image and the Helm chart, the built-in CA is generated for you;
 the agent gateway publishes its certificate (shown by **New host**), to give
 regops as `ca_cert_path`. The all-in-one's agent gateway certificate names
@@ -129,9 +132,11 @@ URL** says otherwise.
 accounts → Autosign** lists host id patterns (`lab-*`, `ci-??`); a
 self-signed certificate whose host id matches one is approved at first
 contact instead of waiting for an admin. It is a trust on first use, so it
-works only while the agent gateway's external security level is 0 or 1.
+works only while the agent gateway's external security level is 0 or 1
+([source][autosign]).
 
-The agent gateway refuses a report whose host id differs from the certificate.
+The agent gateway refuses a report whose host id differs from the certificate
+([source][cert-match]).
 Deleting a host's data also drops its pinned fingerprint.
 
 ## Agentless and agent-based at once
@@ -139,3 +144,10 @@ Deleting a host's data also drops its pinned fingerprint.
 A host may run regops and also be defined in the catalog (reached by
 runners): give regops the same `host_id`. regops and runners share the host lock, so a remediation from
 one never overlaps work from the other.
+
+[spool]: https://github.com/regent-project/regops/blob/v0.28.0/src/reporting/spool.rs#L24-L61
+[store]: https://github.com/regent-project/regops/blob/v0.28.0/src/agent.rs#L214-L227
+[accept-raw]: https://github.com/regent-project/regops/blob/v0.28.0/src/agent.rs#L880-L888
+[sign]: https://github.com/regent-project/regency/blob/v0.29.0/agent-gateway/src/ca.rs#L36-L69
+[autosign]: https://github.com/regent-project/regency/blob/v0.29.0/agent-gateway/src/main.rs#L177
+[cert-match]: https://github.com/regent-project/regency/blob/v0.29.0/agent-gateway/src/service.rs#L140-L161

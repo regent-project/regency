@@ -27,7 +27,7 @@ every one can run several replicas, and losing one never loses work.
 - Where exactly one actor must do something (firing a schedule,
   running a remediation on a host), regency uses **ownership through
   RabbitMQ**: exclusive queues act as locks that vanish when their holder
-  disconnects, so there is no lease to renew and no clock to trust.
+  disconnects ([source][lock-queue]), so there is no lease to renew and no clock to trust.
 - The host lock (in regent-sdk) protects hosts even from a runner that lost
   its connection to RabbitMQ but still talks to the host.
 
@@ -51,5 +51,9 @@ compliant between runs, and regency runners can still assess it on demand.
 A host has one global `host_id`, whatever the sources defining it.
 Its history, its live state and its remediation queue are tied to that id.
 If two sources describe the same host differently, regency flags the host as
-*conflicting* and refuses to touch it until the sources agree — it never
+*conflicting* and refuses to touch it until the sources agree
+([source][conflicting]) — it never
 connects with credentials that might be wrong.
+
+[lock-queue]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/shard.rs#L241-L259
+[conflicting]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/selector.rs#L316-L327

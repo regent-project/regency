@@ -12,7 +12,7 @@ hosts than you allow. Waves are optional: you choose them for a run (the
 | Field | Meaning | Default |
 |---|---|---|
 | Wave sizes | Hosts per wave, as counts or percentages of all the hosts: `1, 10%, 50%`. The last size repeats until every host is done. | — |
-| Failures allowed per wave | A count or a percentage of the wave: `0`, `2`, `10%`. A wave with more failed hosts stops the rollout. | `0` |
+| Failures allowed per wave | A count or a percentage of the wave: `0`, `2`, `10%`. A wave with more failed hosts stops the rollout ([source][stop]). | `0` |
 | Pause between waves | None, a duration (`10m`), or `manual`: wait until someone presses *Continue*. | none |
 | First | A label selector of the hosts going first (canaries), e.g. `{canary="true"}`. Then the others, by host id. | — |
 | Still non-compliant is not a failure | By default, a host still non-compliant after its Apply counts as failed. | off |
@@ -22,7 +22,7 @@ A host **fails** when its job failed, expired or was dead-lettered, when
 its report is an error or a failed remediation, when it is still
 non-compliant after the Apply (unless you said otherwise), or when it did
 not finish within the wave timeout. Hosts whose Apply was skipped (paused
-hosts, cancelled jobs) count as skipped, not failed.
+hosts, cancelled jobs) count as skipped, not failed ([source][outcome]).
 
 In a Git source, a schedule takes the plan under `Waves`:
 
@@ -43,7 +43,8 @@ Waves:
 
 - The **hosts are fixed when the rollout starts**, in rollout order. Before
   each wave they are checked again: a host no longer selected, or on
-  which the author may no longer Apply, is skipped (with the reason).
+  which the author may no longer Apply, is skipped (with the reason)
+  ([source][eligible]).
 - One scheduler drives each rollout (the leader of its shard): if it stops,
   another one takes over and carries on where the rollout is.
 - **A change freeze holds the next wave** of a run (unless its author has
@@ -73,3 +74,7 @@ API: `RunNowRequest.waves`, `Schedule.waves`, `ListRollouts`, `GetRollout`,
 `ControlRollout`; `Accepted.rollout_id` is set when a run starts a rollout.
 Rollouts are `rollout:{id}` documents of the monthly jobs databases (same
 retention).
+
+[stop]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/rollout.rs#L774-L789
+[outcome]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/rollout.rs#L669-L732
+[eligible]: https://github.com/regent-project/regency/blob/v0.29.0/scheduler/src/rollouts.rs#L545-L604

@@ -101,7 +101,7 @@ asks for confirmation first.
 
 A request waits for someone else's approval: a person with `apply.approve`
 on every host it selects (admins in the shipped roles); never its
-requester. Approving runs it at once; requests expire after 24 hours. A
+requester ([source][four-eyes]). Approving runs it at once; requests expire after 24 hours. A
 request keeps the runbook it asks for: editing the runbook afterwards does
 not change what an approval runs, the new version needs its own request. When
 `apply.unattended` covers only some of a run's hosts, the whole run becomes
@@ -111,7 +111,7 @@ a request. A principal with neither action cannot Apply.
 end). During it, every Apply asked from regency becomes a request, even
 with `apply.unattended`, unless its principal also has **`freeze.bypass`**
 (on `Settings::"global"`): no shipped role has it, not even admins; give
-it with a policy to the identities that must deploy during a freeze (CI
+it with a policy ([source][gate]) to the identities that must deploy during a freeze (CI
 service accounts, for instance). REPL Applies are refused during a freeze
 (unless `freeze.bypass`); schedules keep running (pause them if the
 freeze must stop them too). An Apply schedule's author needs
@@ -119,3 +119,6 @@ freeze must stop them too). An Apply schedule's author needs
 
 The audit log says which way an Apply went: run at once, request (and
 why), or freeze bypassed.
+
+[four-eyes]: https://github.com/regent-project/regency/blob/v0.29.0/regencylib/src/collab.rs#L563-L579
+[gate]: https://github.com/regent-project/regency/blob/v0.29.0/api/src/teamwork.rs#L222-L247
